@@ -453,19 +453,6 @@ export function TaskPage({ taskId }: { taskId: string }) {
           </span>
         )}
         <div className="spacer" data-tauri-drag-region />
-        {!foreign && activeOrPreparing && (
-          <button
-            type="button"
-            className="btn small danger task-stop-btn"
-            data-testid="task-stop-btn-main"
-            disabled={stopping}
-            title={preparing ? "终止正在准备的工作区或启动流程（保留已有改动与日志）" : "强制打断 Agent 并回收子进程（标已停止，保留改动与日志）"}
-            onClick={handleForceStop}
-          >
-            <Icon name="stop" size={12} />
-            {stopping ? "终止中…" : "终止"}
-          </button>
-        )}
         {!task.scratch && !foreign && (
           <button
             className="btn icon ghost"
@@ -506,7 +493,15 @@ export function TaskPage({ taskId }: { taskId: string }) {
             {highlights.length > 0 && <em className="badge">{highlights.length > 99 ? "99+" : highlights.length}</em>}
           </button>
         )}
-        <MoreMenu detail={detail} foreign={foreign} running={running} onCompact={handleCompact} />
+        <MoreMenu
+          detail={detail}
+          foreign={foreign}
+          running={running}
+          activeOrPreparing={activeOrPreparing}
+          stopping={stopping}
+          onForceStop={handleForceStop}
+          onCompact={handleCompact}
+        />
         {!foreign && session.workspace_mode !== "empty_dir" && (
           <button className={"btn icon ghost badged" + (panel === "changes" ? " on" : "")} aria-pressed={panel === "changes"} onClick={() => setPanel(panel === "changes" ? null : "changes")}
             title={changed ? `改动面板，${changed} 个文件` : "改动面板"} aria-label={changed ? `改动，${changed} 个文件` : "改动"}>
@@ -951,18 +946,6 @@ export function LiveStatusCard({
           {activeEffort && <span className="pill">{activeEffort}</span>}
           <time className="muted small" data-testid="live-elapsed-time">已用时 {clock(elapsedMs)}</time>
         </div>
-        {onCancel && (
-          <button
-            type="button"
-            className="btn small danger"
-            data-testid="task-stop-btn-live"
-            disabled={isStopping || acting !== null}
-            onClick={handleCancel}
-          >
-            <Icon name="stop" size={12} />
-            {isStopping || acting === "cancel" ? "终止中…" : "终止"}
-          </button>
-        )}
       </div>
       {steps.length > 0 && (
         <div className="row-flex small muted" style={{ flexWrap: "wrap", gap: 6, marginTop: 6 }}>
@@ -1017,7 +1000,23 @@ export function LiveStatusCard({
   );
 }
 
-function MoreMenu({ detail, foreign, running, onCompact }: { detail: TaskDetail; foreign: boolean; running: boolean; onCompact: () => void }) {
+function MoreMenu({
+  detail,
+  foreign,
+  running,
+  activeOrPreparing,
+  stopping,
+  onForceStop,
+  onCompact,
+}: {
+  detail: TaskDetail;
+  foreign: boolean;
+  running: boolean;
+  activeOrPreparing: boolean;
+  stopping: boolean;
+  onForceStop: () => void;
+  onCompact: () => void;
+}) {
   const [open, setOpen] = useState(false);
   const btn = useRef<HTMLButtonElement>(null);
   const task = detail.task;
@@ -1040,6 +1039,14 @@ function MoreMenu({ detail, foreign, running, onCompact }: { detail: TaskDetail;
       </button>
       {open && (
         <Menu anchor={{ el: btn.current!, align: "right" }} onClose={() => setOpen(false)}>
+            {!foreign && activeOrPreparing && (
+              <>
+                <MenuItem icon="stop" danger disabled={stopping} onClick={act(() => onForceStop())}>
+                  {stopping ? "终止中…" : "终止当前任务"}
+                </MenuItem>
+                <hr />
+              </>
+            )}
             {session.cwd && <MenuItem icon="folder" onClick={act(() => openPath(session.cwd!))}>打开工作目录</MenuItem>}
             {session.cwd && <MenuItem icon="copy" onClick={act(() => navigator.clipboard.writeText(session.cwd!))}>复制工作目录路径</MenuItem>}
             {session.branch && <MenuItem icon="branch" onClick={act(() => navigator.clipboard.writeText(session.branch!))}>复制分支名</MenuItem>}

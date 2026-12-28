@@ -155,7 +155,7 @@ export function summarizeChecklist(data: TaskChecklistData, isLive: boolean): Ch
   let state: ChecklistSummary["state"];
   if (failed > 0) {
     state = "failed";
-  } else if (inProgress > 0 || (isLive && settled < total)) {
+  } else if (isLive && (inProgress > 0 || settled < total)) {
     state = "running";
   } else if (total > 0 && settled === total) {
     state = "completed";
@@ -180,7 +180,7 @@ export function summarizeChecklist(data: TaskChecklistData, isLive: boolean): Ch
 
 /** 折叠态标题摘要文案（对齐 Hermesh 单行紧凑预览）。 */
 export function checklistHeadline(summary: ChecklistSummary, isLive: boolean): string {
-  if (summary.activeStep) {
+  if (isLive && summary.activeStep) {
     return summary.activeStep.activeForm ?? summary.activeStep.title;
   }
   if (summary.state === "failed" && summary.failedStep) {
@@ -188,6 +188,9 @@ export function checklistHeadline(summary: ChecklistSummary, isLive: boolean): s
   }
   if (summary.state === "completed") {
     return "全部步骤已完成";
+  }
+  if (!isLive && summary.state === "paused") {
+    return `结束时完成 ${summary.completed}/${summary.total}`;
   }
   if (isLive && summary.nextPendingStep) {
     return summary.nextPendingStep.title;

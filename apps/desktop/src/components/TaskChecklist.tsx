@@ -198,7 +198,7 @@ export function TaskChecklist({
         ? "步骤失败"
         : summary.state === "running"
           ? "进行中"
-          : "已暂停";
+          : `结束时完成 ${doneCount}/${summary.total}`;
 
   const toggle = () => {
     manualOverrideRef.current = true;
@@ -265,21 +265,22 @@ export function TaskChecklist({
           {normalized.explanation && <div className="tcheck-note">{normalized.explanation}</div>}
           <ol className="tcheck-list">
             {normalized.steps.map((step, idx) => {
-              const isActive = step.status === "in_progress";
-              const tag = stepStatusLabel(step.status);
+              const effectiveStatus = !isLive && step.status === "in_progress" ? "pending" : step.status;
+              const isActive = effectiveStatus === "in_progress";
+              const tag = stepStatusLabel(effectiveStatus);
               const labelText = isActive && step.activeForm ? step.activeForm : step.title;
               return (
                 <li
                   key={`${step.id}-${idx}`}
                   ref={isActive ? activeRowRef : undefined}
-                  className={"tcheck-row is-" + step.status}
-                  data-step-status={step.status}
+                  className={"tcheck-row is-" + effectiveStatus}
+                  data-step-status={effectiveStatus}
                 >
-                  <StepIcon status={step.status} />
+                  <StepIcon status={effectiveStatus} />
                   <span className="tcheck-step-text" title={step.title}>
                     {labelText}
                   </span>
-                  {tag && <span className={"tcheck-step-badge is-" + step.status}>{tag}</span>}
+                  {tag && <span className={"tcheck-step-badge is-" + effectiveStatus}>{tag}</span>}
                 </li>
               );
             })}

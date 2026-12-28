@@ -307,7 +307,7 @@ export function GitPage({ initialProject }: { initialProject?: string }) {
           {st?.merging && (
             <div className="banner warn small gs-b">
               <span className="banner-t">合并进行中{st.conflicted.length ? `，冲突：${st.conflicted.join(", ")}` : "，冲突已全部解决"}</span>
-              <button className="btn small" disabled={busy} onClick={() => run("中止合并", { op: "merge_abort" })}>中止合并</button>
+              <button className={"btn small" + (st.conflicted.length > 0 ? " danger" : "")} disabled={busy} onClick={() => run("中止合并", { op: "merge_abort" })}>中止合并</button>
               {st.conflicted.length === 0 && <button className="btn small primary" disabled={busy} onClick={async () => { const m = await promptDialog("完成合并提交", "Merge"); if (m) run("完成合并", { op: "commit", message: m }); }}>完成合并提交</button>}
             </div>
           )}

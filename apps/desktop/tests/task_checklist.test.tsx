@@ -253,4 +253,25 @@ describe("TaskChecklist 复刻 Hermesh 任务进度清单 UI", () => {
     expect(card.querySelectorAll("li.tcheck-row")).toHaveLength(3);
     expect(card.querySelector('li[data-step-status="failed"]')?.textContent).toContain("失败");
   });
+
+  test("回合已结束但清单仍含未完成步骤时，不显示「进行中」，改为「结束时完成 X/Y」", async () => {
+    const endedIncomplete = {
+      plan: [
+        { step: "定位根因", status: "completed" },
+        { step: "补齐幂等键", status: "inProgress" },
+        { step: "补充单测", status: "pending" },
+      ],
+    };
+
+    await act(() =>
+      root.render(
+        <TaskChecklist data={endedIncomplete} variant="dock" isLive={false} scopeKey="task-done:turn-1" />,
+      ),
+    );
+
+    const dock = container.querySelector('[data-testid="task-checklist-dock"]')!;
+    expect(dock.getAttribute("data-state")).toBe("paused");
+    expect(dock.textContent).toContain("结束时完成 1/3");
+    expect(dock.textContent).not.toContain("进行中");
+  });
 });
