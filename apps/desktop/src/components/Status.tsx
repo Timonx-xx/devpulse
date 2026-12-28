@@ -4,9 +4,9 @@ export const STATUS_TEXT: Record<TaskStatus, string> = { active: "进行中", at
 
 export type NavTone = "attention" | "unread" | "running";
 
-/** 导航指示灯，全站统一：黄=需注意，蓝=未读，绿=运行。必须带悬停说明；更新提示不用灯。 */
+/** 导航指示灯，全站统一：黄点=需注意，蓝点=未读，蓝三点=运行。必须带悬停说明；更新提示不用灯。 */
 export function NavLight({ tone, label }: { tone: NavTone; label: string }) {
-  return <span className={"dot nav-light nl-" + tone} role="img" aria-label={label} title={label} />;
+  return <span className={"dot nav-light nl-" + tone} role="img" aria-label={label} title={label}>{tone === "running" && <><i /><i /><i /></>}</span>;
 }
 
 /** 加载态：三点波浪加扫光文字，全站统一。 */

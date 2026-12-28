@@ -69,9 +69,9 @@ html[data-os="mac"] .side-drag { padding-left: 78px; }   /* 让位给红绿灯 *
 .side-brand::before { content: ""; flex: none; width: 20px; height: 20px; background: center / contain no-repeat url("./brand/light.svg"); }
 :root[data-theme="dark"] .side-brand::before { background-image: url("./brand/dark.svg"); }
 .side-top { padding: 12px 8px 0; }
-.nav { display: flex; align-items: center; gap: 8px; width: 100%; height: 32px; padding: 0 8px; border: 0; background: none; border-radius: var(--r-md); text-align: left; font-size: var(--fs-reading); line-height: 20px; color: var(--text-primary); transition: background var(--t-fast) var(--ease), box-shadow var(--t-fast) var(--ease), color var(--t-fast) var(--ease); }
+.nav { display: flex; align-items: center; gap: 8px; width: 100%; height: 30px; padding: 0 8px; border: 0; background: none; border-radius: var(--r-md); text-align: left; font-size: var(--fs-reading); line-height: 20px; color: var(--text-primary); transition: background var(--t-fast) var(--ease), box-shadow var(--t-fast) var(--ease), color var(--t-fast) var(--ease); }
 .nav .icon { color: var(--text-secondary); }
-.nav + .nav, .nav + .nav-row, .nav-row + .nav { margin-top: 6px; }
+.nav + .nav, .nav + .nav-row, .nav-row + .nav { margin-top: 1px; }
 .nav-l { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .nav-k { flex: none; font-size: var(--fs-caption); color: var(--text-tertiary); display: none; font-variant-numeric: tabular-nums; } .nav:hover:where(:not(:disabled)) .nav-k, .nav:focus-visible .nav-k { display: block; }
 .side-label { display: flex; align-items: center; height: 28px; padding: 0 12px; font-size: var(--fs-body); color: var(--text-secondary); }
@@ -145,7 +145,7 @@ html[data-os="mac"] .side-drag { padding-left: 78px; }   /* 让位给红绿灯 *
 .task-light[aria-label="执行失败"] { background: var(--light-failed); }
 .task-light[aria-label="未读"] { background: var(--light-unread); }
 .task-light[aria-label="运行中"] { display: inline-flex; align-items: center; gap: 2px; width: auto; height: 14px; border-radius: 0; background: none; }
-.task-light[aria-label="运行中"] i { width: 3.2px; height: 3.2px; border-radius: 50%; background: var(--light-unread); opacity: .75; }
+.task-light[aria-label="运行中"] i { width: 3px; height: 3px; border-radius: 50%; background: var(--light-unread); opacity: .75; }
 .gmark { display: inline-flex; align-items: center; justify-content: center; flex: none; opacity: .74; }
 .gmark .icon { width: 14px; height: 14px; stroke-width: 1.35; }
 .gmark.pushed { color: var(--git-pushed); }
@@ -174,9 +174,9 @@ html[data-os="mac"] .side-drag { padding-left: 78px; }   /* 让位给红绿灯 *
 .tag { display: inline-block; font-size: var(--fs-micro); line-height: 1.5; padding: 0 6px; margin-right: 6px; border-radius: var(--r-xs); background: var(--fill-subtle); color: var(--text-secondary); }
 .dot { flex: none; display: inline-block; width: 7px; height: 7px; border-radius: 50%; }
 .dot-w, .dot-warn { background: var(--light-attention); } .dot-ok { background: var(--light-running); } .dot-bad, .dot-r { background: var(--light-failed); } .dot-u { background: var(--light-unread); }
-/* 导航灯：黄=需注意 蓝=未读 绿=运行 */
-.nl-attention { background: var(--light-attention); } .nl-unread { background: var(--light-unread); } .nl-running { background: var(--light-running); }
-.run-dots { display: inline-flex; align-items: center; gap: 2px; height: 14px; } .run-dots i { flex: none; width: 3.2px; height: 3.2px; border-radius: 50%; background: var(--light-unread); opacity: .75; }
+/* 导航灯：黄点=需注意 蓝点=未读 蓝三点=运行（静态，不闪烁） */
+.nl-attention { background: var(--light-attention); } .nl-unread { background: var(--light-unread); } .nl-running { display: inline-flex; align-items: center; gap: 2px; width: auto; height: 14px; border-radius: 0; background: none; } .nl-running i { width: 3px; height: 3px; border-radius: 50%; background: var(--light-unread); opacity: .75; }
+.run-dots { display: inline-flex; align-items: center; gap: 2px; height: 14px; } .run-dots i { flex: none; width: 3px; height: 3px; border-radius: 50%; background: var(--light-unread); opacity: .75; }
 @media (prefers-reduced-motion: no-preference) {
   .run-dots i { animation: wave 1.2s ease-in-out infinite; }
   .run-dots i:nth-child(1) { animation-delay: -.4s; }
@@ -552,7 +552,7 @@ h3 { font-size: var(--fs-body); margin: 24px 0 8px; padding: 0 2px; display: fle
 .nt-recent-item:active:where(:not(:disabled)) { background: var(--bg-card-active); transition-duration: var(--t-press); }
 .nt-recent-top { display: flex; align-items: center; gap: 6px; width: 100%; min-width: 0; }
 .nt-recent-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--light-idle); }
-.nt-recent-dot.active { background: var(--light-running); }
+.nt-recent-dot.active { background: var(--light-unread); }
 .nt-recent-dot.attention { background: var(--light-attention); }
 .nt-recent-dot.uncommitted { background: var(--accent); }
 .nt-recent-dot.just-done { background: var(--light-unread); }
@@ -2260,7 +2260,7 @@ button.kbh-row:hover:not(:disabled), button.kbh-stale:hover:where(:not(:disabled
 :is(.lrow, .lim-id, .select.agent, .menu, .sp-ic, .ob-choice-top) .agent-mark { margin-right: 0; }
 .lim-id .agent-mark { --mark-size: 32px; }
 [data-state="已完成"] { color: var(--success-text); }
-.project-dot { width: 7px; height: 7px; border-radius: 50%; }
+.project-dot { width: 7px; height: 7px; border-radius: var(--r-bar); } /* 方形，避免绿色项目被看成在线或运行 */
 [data-state="进行中"] { color: var(--accent-text); }
 [data-state="执行失败"] { color: var(--danger-text); }
 [data-state="已归档"], [data-state="已停止"] { color: var(--text-secondary); }
@@ -2333,7 +2333,7 @@ button.kbh-row:hover:not(:disabled), button.kbh-stale:hover:where(:not(:disabled
 .routes svg:not(.icon) { position: absolute; width: 100%; height: 100%; fill: none; stroke: var(--border-default); }
 .routes path { vector-effect: non-scaling-stroke; }
 .routes .waiting { stroke: var(--warning-text); }
-.routes .flow { stroke: var(--light-running); stroke-width: 2px; stroke-dasharray: 7 4 1 4; }
+.routes .flow { stroke: var(--light-unread); stroke-width: 2px; stroke-dasharray: 7 4 1 4; }
 @media (prefers-reduced-motion: no-preference) { .routes .flow { animation: route-shift 2s linear infinite; } }
 @keyframes route-shift { to { stroke-dashoffset: -32; } }
 .route-node, .route-hub { position: absolute; transform: translateY(-50%); background: var(--bg-tile); border-radius: var(--r-lg); border: 1px solid var(--border-default); }
@@ -2356,7 +2356,7 @@ button.route-node:active:where(:not(:disabled)) { background: var(--bg-card-acti
 .route-hub b { margin: 4px 0 4px; font-size: var(--fs-reading); }
 .route-hub strong { display: block; margin-top: 6px; font-size: var(--fs-body); }
 .route-hub small { margin: 2px 0 8px; } .route-hub small.off { color: var(--warning-text); }
-.route-live { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--light-running); } .route-live.wait { background: var(--light-attention); }
+.route-live { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--light-unread); } .route-live.wait { background: var(--light-attention); }
 .route-agents { display: flex; flex: none; gap: 4px; } .route-agents .agent-mark { margin: 0; --mark-size: 14px; }
 .route-hub-machine { display: block; width: 100%; padding: 6px 8px; border-radius: var(--r-md); background: var(--fill-hover); font-size: var(--fs-caption); color: var(--text-secondary); }
 .route-hub-machine > span:first-child { display: flex; align-items: center; justify-content: center; gap: 6px; }
@@ -2551,18 +2551,18 @@ button:is(.route-hub-machine, .route-device)[aria-pressed=true] { background: va
 .sp-row[aria-selected=true] .sp-ic { color: var(--text-primary); }
 .sp-row:focus-visible { outline: 2px solid var(--focus-ring-color); outline-offset: -2px; }
 .sp-ic { position: relative; flex: none; display: grid; place-items: center; width: 22px; height: 22px; color: var(--text-secondary); }
-.sp-dot { position: absolute; right: -2px; bottom: -1px; width: 7px; height: 7px; border-radius: 50%; box-shadow: 0 0 0 1px var(--bg-popover); } .sp-dot.run { background: var(--light-running); } .sp-dot.wait { background: var(--light-attention); } .sp-dot.fail { background: var(--light-failed); } .sp-dot.arch { background: var(--bg-popover); box-shadow: 0 0 0 1px var(--bg-popover), inset 0 0 0 1px var(--light-idle); }
+.sp-dot { position: absolute; right: -2px; bottom: -1px; width: 7px; height: 7px; border-radius: 50%; box-shadow: 0 0 0 1px var(--bg-popover); } .sp-dot.run { background: var(--light-unread); } .sp-dot.wait { background: var(--light-attention); } .sp-dot.fail { background: var(--light-failed); } .sp-dot.arch { background: var(--bg-popover); box-shadow: 0 0 0 1px var(--bg-popover), inset 0 0 0 1px var(--light-idle); }
 .sp-main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .sp-t { display: flex; align-items: center; gap: 6px; min-width: 0; } .sp-t b { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: var(--fw-medium); }
 .sp-t em { flex: none; padding: 0 6px; border-radius: var(--r-md); font-style: normal; font-size: var(--fs-micro); line-height: 17px; background: var(--fill-subtle); color: var(--text-secondary); }
-.sp-t em.sp-run { background: var(--success-subtle); color: var(--success-text); } .sp-t em.sp-todo { background: var(--warning-subtle); color: var(--warning-text); }
+.sp-t em.sp-run { background: var(--accent-subtle); color: var(--accent-text); } .sp-t em.sp-todo { background: var(--warning-subtle); color: var(--warning-text); }
 .sp-s { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-caption); color: var(--text-secondary); }
 .sp-r { flex: none; display: flex; align-items: center; gap: 6px; font-size: var(--fs-caption); color: var(--text-secondary); }
 .sp-more { display: block; width: 100%; padding: 6px 8px; border: 0; background: none; text-align: left; font-size: var(--fs-caption); color: var(--text-secondary); } button.sp-more:hover:where(:not(:disabled)) { color: var(--text-primary); }
 .sp-none { padding: 72px 16px; text-align: center; color: var(--text-secondary); }
 .sp-p { display: flex; flex-direction: column; align-items: flex-start; gap: 12px; min-width: 0; padding: 16px; border-left: 1px solid var(--border-subtle); overflow-y: auto; }
 .sp-pt { font-size: var(--fs-heading); font-weight: var(--fw-strong); line-height: 1.4; overflow-wrap: anywhere; }
-.sp-st { padding: 1px 8px; border-radius: var(--r-lg); font-size: var(--fs-caption); background: var(--fill-subtle); color: var(--text-secondary); } .sp-st.run { background: var(--success-subtle); color: var(--success-text); } .sp-st.wait { background: var(--warning-subtle); color: var(--warning-text); }
+.sp-st { padding: 1px 8px; border-radius: var(--r-lg); font-size: var(--fs-caption); background: var(--fill-subtle); color: var(--text-secondary); } .sp-st.run { background: var(--accent-subtle); color: var(--accent-text); } .sp-st.wait { background: var(--warning-subtle); color: var(--warning-text); }
 .sp-br { align-self: stretch; padding: 8px 12px; border-radius: var(--r-md); background: var(--fill-hover); } .sp-br > div { display: flex; align-items: center; gap: 6px; } .sp-br b { flex: 1; font-weight: var(--fw-medium); } .sp-br i { font-style: normal; font-variant-numeric: tabular-nums; } .sp-br code { display: block; margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-secondary); }
 .sp-p dl { align-self: stretch; margin: 0; } .sp-p dl > div { display: flex; gap: 12px; padding: 2px 0; } .sp-p dt { flex: none; width: 48px; color: var(--text-tertiary); } .sp-p dd { margin: 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sp-text { margin: 0; font-size: var(--fs-body); line-height: 1.6; color: var(--text-secondary); overflow-wrap: anywhere; }
