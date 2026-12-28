@@ -184,6 +184,9 @@ export function TeamFeishuSection({
   useEffect(() => {
     if (isAdmin && online && !adminWizard) void loadOnboarding();
   }, [isAdmin, online, adminWizard]);
+  // 向导一旦出现就记为进行中：口令、浏览器授权或后台事件任一途径绑定成功，都会继续到「核对身份」
+  const memberStarted = loaded && memberWizard && memberReady && flow === null;
+  useEffect(() => { if (memberStarted) setFlow("active"); }, [memberStarted]);
   const now = useNow(retrying);
 
   if (!hub && !loaded) return null;

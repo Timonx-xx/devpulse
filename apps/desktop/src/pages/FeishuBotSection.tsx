@@ -68,6 +68,10 @@ export function FeishuBotSection({ onJoinTeam }: { onJoinTeam?: () => void }) {
   // 接通、认主人都由后台状态推进，不需要手动刷新
   useLivePoll(async () => setCfg(await api.feishuBotConfig()), wizard && bound && (!online || !owner), 2000);
 
+  // 已建好机器人但没认出主人时进入向导，认出后仍要走到完成页
+  const resumed = Boolean(cfg) && wizard && bound && flow === null;
+  useEffect(() => { if (resumed) setFlow("active"); }, [resumed]);
+
   if (!cfg || !link) return null;
 
   const run = async (job: () => Promise<FeishuBotConfigView | void>, done?: string) => {
@@ -322,7 +326,7 @@ export function FeishuBotSection({ onJoinTeam }: { onJoinTeam?: () => void }) {
     },
     {
       key: "chats", tone: chats.length ? "ok" : "idle", label: "飞书群", value: chats.length ? `已进 ${chats.length} 个群：${chats.slice(0, 3).map((c) => c.name).join("、")}` : "单聊现已可用，进群可选",
-      action: <button type="button" className="link small" aria-expanded={showGroup} onClick={() => setShowGroup((v) => !v)}>{showGroup ? "收起" : "想拉进飞书群？"}</button>,
+      action: <button type="button" className="link small" aria-expanded={showGroup} onClick={() => setShowGroup((v) => !v)}>{showGroup ? "收起" : chats.length ? "拉进新群" : "想拉进飞书群？"}</button>,
     },
     {
       key: "docs", tone: badDocs.length || denied ? "warn" : docs.length ? "ok" : "idle", label: "表格和文档",

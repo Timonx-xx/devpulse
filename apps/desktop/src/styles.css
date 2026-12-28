@@ -2742,6 +2742,7 @@ button:is(.route-hub-machine, .route-device)[aria-pressed=true] { background: va
 .fw-track { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin: 0; padding: 0; list-style: none; }
 .fw-track li + li::before { content: "›"; margin-right: 6px; color: var(--text-tertiary); }
 .fw-pill { display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 10px 0 5px; border: 1px solid var(--border-subtle); border-radius: 999px; background: var(--bg-canvas); color: var(--text-secondary); font-size: 12px; transition: background var(--t-fast), border-color var(--t-fast); }
+.fw-pill:disabled { opacity: 1; cursor: default; }
 .fw-pill.on { border-color: var(--accent-border-strong); background: var(--accent-subtle); color: var(--accent-text); font-weight: 600; }
 .fw-pill.done { border-color: var(--success-border); background: var(--success-subtle); color: var(--success-text); }
 .fw-pill.done:hover { border-color: var(--success-text); }

@@ -5,7 +5,7 @@ import { api, type FeishuBrand, type HubFeishuMemberBinding, type HubFeishuOAuth
 import { toast, toastError } from "../store";
 import { classifyFeishuOAuthError, type ClassifiedFeishuOAuthError } from "../feishuOAuth";
 import { copyFeishuText as copy } from "../feishuFlow";
-import { DEFAULT_FEISHU_OAUTH_REDIRECT, feishuConsoleVersionUrl } from "../feishuText";
+import { DEFAULT_FEISHU_OAUTH_REDIRECT, feishuConsoleVersionUrl, realFeishuName } from "../feishuText";
 import { Icon } from "./Icon";
 import { RawReason } from "./RawReason";
 import { Row } from "./Form";
@@ -35,7 +35,7 @@ export function TeamFeishuOAuth({ spaceId, isAdmin, brand, appId, confirmed: oau
       setManualOAuthCode("");
       if (ev.payload.ok) {
         setOauthError(null);
-        toast("已绑定你的飞书", ev.payload.binding?.feishu_name || undefined, "success");
+        toast("已绑定你的飞书", realFeishuName(ev.payload.binding?.feishu_name) || undefined, "success");
         onBound();
       } else {
         setOauthError(classifyFeishuOAuthError(ev.payload.error ?? "飞书授权未完成"));
@@ -78,7 +78,7 @@ export function TeamFeishuOAuth({ spaceId, isAdmin, brand, appId, confirmed: oau
       const binding = await api.hubFeishuOAuthComplete(manualOAuthCode, spaceId, oauthFlow?.state ?? null);
       setOauthFlow(null);
       setManualOAuthCode("");
-      toast("已绑定你的飞书", binding.feishu_name, "success");
+      toast("已绑定你的飞书", realFeishuName(binding.feishu_name) || undefined, "success");
       onBound();
     } catch (e) {
       const classified = classifyFeishuOAuthError(e);

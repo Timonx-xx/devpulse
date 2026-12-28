@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { api, errText, onHubEvent, type HubFeishuIdentityCheck, type HubFeishuMemberBinding, type HubFeishuPairCode } from "../api";
-import { countdownText, humanizeFeishuText, isMissingEndpoint } from "../feishuText";
+import { countdownText, humanizeFeishuText, isMissingEndpoint, realFeishuName } from "../feishuText";
 import { copyFeishuText, useLivePoll, useNow } from "../feishuFlow";
 import { Icon } from "./Icon";
 import { Dialog } from "./Dialog";
@@ -127,7 +127,7 @@ export function FeishuQuickBindDialog({ spaceId, onClose }: { spaceId: string; o
       {name === null ? (
         <>
           <p className="muted">发一句口令，飞书表格的负责人就会自动填上你。</p>
-          <TeamPairPanel spaceId={spaceId} onBound={(b) => setName(b.feishu_name || "")} />
+          <TeamPairPanel spaceId={spaceId} onBound={(b) => setName(realFeishuName(b.feishu_name))} />
           <Waiting>正在等你在飞书发送口令</Waiting>
         </>
       ) : (

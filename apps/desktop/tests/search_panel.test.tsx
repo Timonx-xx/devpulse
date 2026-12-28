@@ -173,3 +173,14 @@ test("筛选项不适用的来源不显示", () => {
   expect(keys({ status: "todo" })).toEqual(["capsule"]);
   expect(keys({ project: "p" })).toEqual(["task", "capsule", "doc"]);
 });
+
+test("搜「飞书绑定」给出直达设置的命令，回车即可打开；其他词不出现", async () => {
+  await mount();
+  await type("导出");
+  expect(panel().querySelector(".sp-cmd")).toBeNull();
+  await type("飞书绑定");
+  expect(panel().querySelector(".sp-cmd")!.textContent).toContain("飞书绑定与诊断");
+  await key("Enter");
+  expect(close).toHaveBeenCalled();
+  expect(getState().view).toMatchObject({ kind: "settings", pane: "feishu" });
+});
