@@ -190,4 +190,18 @@ describe("设计系统静态门禁（docs/design-system.md §7.1）", () => {
     const once = [...stylesCss.matchAll(/(?<![-\w])animation:\s*([^;}]+)/g)].map((m) => m[1]).filter((v) => !/infinite|none/.test(v));
     expect(once.filter((v) => !/^[a-z-]+ var\(--t-[a-z]+\) var\(--ease\)$/.test(v))).toEqual([]);
   });
+
+  test("全仓 TSX 不使用原生 <select>，统一使用自定义 Select 组件", () => {
+    const violations: string[] = [];
+    for (const file of walkTsFiles(srcDir)) {
+      if (!file.endsWith(".tsx")) continue;
+      const lines = readFileSync(file, "utf8").split("\n");
+      lines.forEach((line, idx) => {
+        if (/<select\b/.test(line)) {
+          violations.push(`${relative(srcDir, file)}:${idx + 1}: ${line.trim()}`);
+        }
+      });
+    }
+    expect(violations).toEqual([]);
+  });
 });

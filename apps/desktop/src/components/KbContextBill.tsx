@@ -4,6 +4,7 @@ import { resolveExpertFlags, setExpertFlag, useExpertFlags, type ExpertFlags } f
 import { actions } from "../store";
 import { ATTR_LABEL } from "../kbLabels";
 import { Icon } from "./Icon";
+import { Select } from "./Select";
 
 export interface L2ExpandedItem {
   path: string;
@@ -696,23 +697,18 @@ export function KbContextBill({
 
           {showInjectionDetails && onChangeProfile && advancedOpen && (
             <div className="kb-bill-adv">
-              <label className="kb-bill-adv-field">
+              <div className="kb-bill-adv-field">
                 <span className="kb-bill-adv-label">任务类型</span>
-                <select
-                  aria-label="选择任务类型"
+                <Select
+                  label="选择任务类型"
                   value={taskProfileOverride ?? "auto"}
-                  onChange={(e) => {
-                    const v = e.target.value;
-                    onChangeProfile(v === "auto" ? null : (v as TaskProfile));
-                  }}
-                >
-                  {PROFILE_OPTIONS.map((opt) => (
-                    <option key={opt.value} value={opt.value}>
-                      {opt.value === "auto" && profileText ? `自动识别（当前：${profileText}）` : opt.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
+                  onChange={(v) => onChangeProfile(v === "auto" ? null : (v as TaskProfile))}
+                  options={PROFILE_OPTIONS.map((opt) => ({
+                    value: opt.value,
+                    label: opt.value === "auto" && profileText ? `自动识别（当前：${profileText}）` : opt.label,
+                  }))}
+                />
+              </div>
               {taskProfileOverride ? (
                 <button type="button" className="kb-bill-link-act" onClick={() => onChangeProfile(null)}>
                   恢复自动

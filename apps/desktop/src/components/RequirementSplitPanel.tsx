@@ -978,17 +978,18 @@ export function RequirementSplitPanel({
                           placeholder="REQ-01"
                           aria-label="需求编号"
                         />
-                        <select
-                          className="input req-prio-in"
+                        <Select
+                          label="优先级"
+                          className="form-sel req-prio-in"
                           value={item.priority}
-                          onChange={(e) => updateDraft(idx, { priority: e.target.value })}
-                          aria-label="优先级"
-                        >
-                          <option value="P0">P0</option>
-                          <option value="P1">P1</option>
-                          <option value="P2">P2</option>
-                          <option value="P3">P3</option>
-                        </select>
+                          onChange={(v) => updateDraft(idx, { priority: v })}
+                          options={[
+                            { value: "P0", label: "P0" },
+                            { value: "P1", label: "P1" },
+                            { value: "P2", label: "P2" },
+                            { value: "P3", label: "P3" },
+                          ]}
+                        />
                         <input
                           className="input req-title-in"
                           value={item.title}
@@ -1030,11 +1031,12 @@ export function RequirementSplitPanel({
                           <label className="req-field">
                             <span>分发去向</span>
                             <div className="req-dispatch-pick">
-                              <select
-                                className="input"
+                              <Select
+                                label="分发去向"
+                                className="form-sel"
                                 value={item.dispatch_mode}
-                                onChange={(e) => {
-                                  const mode = e.target.value as RequirementDispatchMode;
+                                onChange={(v) => {
+                                  const mode = v as RequirementDispatchMode;
                                   if (mode === "pool") {
                                     updateDraft(idx, {
                                       dispatch_mode: "pool",
@@ -1050,29 +1052,29 @@ export function RequirementSplitPanel({
                                     });
                                   }
                                 }}
-                              >
-                                <option value="pool">项目待认领池</option>
-                                <option value="directed">定向胶囊</option>
-                              </select>
+                                options={[
+                                  { value: "pool", label: "项目待认领池" },
+                                  { value: "directed", label: "定向胶囊" },
+                                ]}
+                              />
                               {item.dispatch_mode === "directed" && (
-                                <select
-                                  className="input"
+                                <Select
+                                  label="定向接收人"
+                                  className="form-sel"
                                   value={item.assignee_user_id ?? ""}
-                                  onChange={(e) => {
-                                    const m = members.find((x) => x.user_id === e.target.value);
+                                  placeholder="暂无可选成员"
+                                  onChange={(v) => {
+                                    const m = members.find((x) => x.user_id === v);
                                     updateDraft(idx, {
                                       assignee_user_id: m?.user_id ?? null,
                                       assignee_name: m?.display_name ?? null,
                                     });
                                   }}
-                                >
-                                  {members.length === 0 && <option value="">暂无可选成员</option>}
-                                  {members.map((m) => (
-                                    <option key={m.user_id} value={m.user_id}>
-                                      {m.display_name}（@{m.username}）
-                                    </option>
-                                  ))}
-                                </select>
+                                  options={members.map((m) => ({
+                                    value: m.user_id,
+                                    label: `${m.display_name}（@${m.username}）`,
+                                  }))}
+                                />
                               )}
                             </div>
                           </label>
@@ -1159,18 +1161,14 @@ export function RequirementSplitPanel({
                       </label>
                       {writeBitable && (
                         bitableOptions.length > 0 ? (
-                          <select
-                            className="input"
-                            style={{ flex: 1 }}
+                          <Select
+                            label="目标飞书多维表"
+                            block
+                            className="form-sel"
                             value={targetBindingId}
-                            onChange={(e) => setTargetBindingId(e.target.value)}
-                          >
-                            {bitableOptions.map((b) => (
-                              <option key={b.id} value={b.id}>
-                                {b.label}
-                              </option>
-                            ))}
-                          </select>
+                            onChange={setTargetBindingId}
+                            options={bitableOptions.map((b) => ({ value: b.id, label: b.label }))}
+                          />
                         ) : (
                           <span className="muted small">未绑定多维表格，仅在 DevPulse 中保存或分发</span>
                         )

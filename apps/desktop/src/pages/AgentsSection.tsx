@@ -1442,14 +1442,17 @@ function EditAgentInline({
       <div className="agent-edit-grid">
         <label className="field">
           <span>项目资料读取方式</span>
-          <select
-            className="input"
+          <Select
+            label="项目资料读取方式"
+            block
+            className="form-sel"
             value={explorerTier}
-            onChange={(e) => setExplorerTier(e.target.value as ExplorerTier)}
-          >
-            <option value="native_explorer">由 Agent 自行查找</option>
-            <option value="guided_explorer">提供项目目录和检索指引</option>
-          </select>
+            onChange={(v) => setExplorerTier(v as ExplorerTier)}
+            options={[
+              { value: "native_explorer", label: "由 Agent 自行查找" },
+              { value: "guided_explorer", label: "提供项目目录和检索指引" },
+            ]}
+          />
         </label>
         <label className="field">
           <span>补充自定义模型 ID（逗号分隔，可选）</span>
@@ -1573,14 +1576,17 @@ function AddCustomAgentForm({ onSaved, onCancel }: { onSaved: () => Promise<void
         </div>
         <label className="field">
           <span>项目资料读取方式</span>
-          <select
-            className="input"
+          <Select
+            label="项目资料读取方式"
+            block
+            className="form-sel"
             value={explorerTier}
-            onChange={(e) => setExplorerTier(e.target.value as ExplorerTier)}
-          >
-            <option value="guided_explorer">提供项目目录和检索指引</option>
-            <option value="native_explorer">由 Agent 自行查找</option>
-          </select>
+            onChange={(v) => setExplorerTier(v as ExplorerTier)}
+            options={[
+              { value: "guided_explorer", label: "提供项目目录和检索指引" },
+              { value: "native_explorer", label: "由 Agent 自行查找" },
+            ]}
+          />
         </label>
         <div className="agent-edit-foot">
           <button className="btn small" onClick={onCancel}>取消</button>
@@ -1919,32 +1925,28 @@ function AgentResourcesInspector({
         </div>
 
         <div className="agent-inspector-scope">
-          <select
-            className="input small"
-            aria-label="选择配置视角"
+          <Select
+            label="选择配置视角"
             value={scopeProjectId}
-            onChange={(e) => setScopeProjectId(e.target.value)}
-          >
-            <option value="">全局默认</option>
-            {localProjects.map((p) => (
-              <option key={p.id} value={p.id}>
-                项目覆盖：{p.name}
-              </option>
-            ))}
-          </select>
+            onChange={setScopeProjectId}
+            options={[
+              { value: "", label: "全局默认" },
+              ...localProjects.map((p) => ({ value: p.id, label: `项目覆盖：${p.name}` })),
+            ]}
+          />
           {scopeProjectId && (
-            <select
-              className="input small"
-              aria-label="项目规则冲突策略"
+            <Select
+              label="项目规则冲突策略"
               disabled={saving}
               value={currentScope.arbitration_mode ?? ""}
-              onChange={(e) => updateProjectArbitrationMode(e.target.value)}
-            >
-              <option value="">冲突策略：跟随全局</option>
-              <option value="trust_native">信任本机规则</option>
-              <option value="devpulse_first">DevPulse 优先</option>
-              <option value="granular">逐项自定义</option>
-            </select>
+              onChange={updateProjectArbitrationMode}
+              options={[
+                { value: "", label: "冲突策略：跟随全局" },
+                { value: "trust_native", label: "信任本机规则" },
+                { value: "devpulse_first", label: "DevPulse 优先" },
+                { value: "granular", label: "逐项自定义" },
+              ]}
+            />
           )}
           {profile?.capability && (
             <span className="pill" title={profile.capability.note}>{profile.capability.badge}</span>

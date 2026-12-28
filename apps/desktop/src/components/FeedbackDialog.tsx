@@ -22,6 +22,7 @@ import {
 import { activeSpaceOf, toast, toastError, useStore } from "../store";
 import { Dialog } from "./Dialog";
 import { Icon } from "./Icon";
+import { Select } from "./Select";
 
 interface FeedbackRequest {
   id: number;
@@ -420,23 +421,23 @@ export function FeedbackDialog({
           {recentTasks.length > 0 && (
             <label className="field fb-task-pick">
               <span>关联任务上下文</span>
-              <select
-                className="input"
-                aria-label="关联任务上下文"
+              <Select
+                label="关联任务上下文"
+                block
+                className="form-sel"
                 value={selectedTaskId}
-                onChange={(e) => {
-                  const next = e.target.value;
+                onChange={(next) => {
                   setSelectedTaskId(next);
                   void refreshDiagnostics(next);
                 }}
-              >
-                <option value="">自动选取最近活跃任务</option>
-                {recentTasks.map((t) => (
-                  <option key={t.id} value={t.id}>
-                    {t.title.slice(0, 32)} ({t.id.slice(0, 8)} · {t.status})
-                  </option>
-                ))}
-              </select>
+                options={[
+                  { value: "", label: "自动选取最近活跃任务" },
+                  ...recentTasks.map((t) => ({
+                    value: t.id,
+                    label: `${t.title.slice(0, 32)} (${t.id.slice(0, 8)} · ${t.status})`,
+                  })),
+                ]}
+              />
             </label>
           )}
         </div>

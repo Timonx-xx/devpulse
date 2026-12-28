@@ -281,8 +281,8 @@ test("按项目精简直达设置页时自动展开目标 Agent、定位项目�
   });
 
   // 自动展开目标 Agent 且切到项目覆盖视角 + 冲突页签
-  const scopeSel = el.querySelector<HTMLSelectElement>('select[aria-label="选择配置视角"]')!;
-  expect(scopeSel.value).toBe("proj-alpha");
+  const scopeSel = el.querySelector<HTMLButtonElement>('button.select[title="选择配置视角"]')!;
+  expect(scopeSel.dataset.value).toBe("proj-alpha");
   expect(el.textContent).toContain("同名 Skill：deploy");
 
   // 打开两处文件位置对比

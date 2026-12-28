@@ -13,6 +13,7 @@ import {
   type UpsertTaskRequirement,
 } from "../api";
 import { actions, toast, toastError } from "../store";
+import { Select } from "./Select";
 import { Dialog } from "./Dialog";
 import { Icon } from "./Icon";
 
@@ -1180,20 +1181,15 @@ export function DriftPreActionDialog({
             {checking ? "AI 只读审计中…" : "运行 AI 只读 Diff 审计"}
           </button>
           {agents.some((a) => a.available) && (
-            <select
-              className="input drift-agent-sel"
-              aria-label="只读审计 Agent"
+            <Select
+              label="只读审计 Agent"
+              className="form-sel drift-agent-sel"
               value={agentId}
-              onChange={(e) => setAgentId(e.target.value)}
-            >
-              {agents
+              onChange={setAgentId}
+              options={agents
                 .filter((a) => a.available)
-                .map((a) => (
-                  <option key={a.id} value={a.id}>
-                    审计 Agent：{a.name}
-                  </option>
-                ))}
-            </select>
+                .map((a) => ({ value: a.id, label: `审计 Agent：${a.name}` }))}
+            />
           )}
           <div className="spacer" />
           {checking && activeAuditId && (

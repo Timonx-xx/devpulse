@@ -129,7 +129,7 @@ test("普通模式默认仅展示人话参考资料，不暴露 token 细目；�
   expect(collapsedPlain).toContain("已参考 3 篇项目资料");
   expect(collapsedPlain).not.toMatch(/token/i);
   expect(collapsedPlain).not.toMatch(FORBIDDEN_JARGON);
-  expect(container.querySelector("select")).toBeNull();
+  expect(container.querySelector('button.select[title="选择任务类型"]')).toBeNull();
   expect(container.querySelector(".kb-bill-body")).toBeNull();
 
   // 普通模式展开态：展示人话说明与文档清单，但不显示 token 细目、系统指令账单与任务类型下拉
@@ -176,7 +176,7 @@ test("普通模式默认仅展示人话参考资料，不暴露 token 细目；�
   expect(expandedExpert).toContain("参考");
   expect(expandedExpert).not.toMatch(FORBIDDEN_JARGON);
   expect(expandedExpert).not.toContain("718");
-  expect(container.querySelector("select")).toBeNull();
+  expect(container.querySelector('button.select[title="选择任务类型"]')).toBeNull();
 
   // 点击「高级」小入口才出现档位下拉，并支持手动改档
   const advBtn = container.querySelector<HTMLButtonElement>(".kb-bill-adv-btn")!;
@@ -185,14 +185,20 @@ test("普通模式默认仅展示人话参考资料，不暴露 token 细目；�
     advBtn.click();
   });
 
-  const select = container.querySelector<HTMLSelectElement>("select")!;
-  expect(select).toBeTruthy();
-  expect(select.getAttribute("aria-label")).toBe("选择任务类型");
+  const selectBtn = container.querySelector<HTMLButtonElement>('button.select[title="选择任务类型"]')!;
+  expect(selectBtn).toBeTruthy();
+  expect(selectBtn.getAttribute("aria-label")).toContain("选择任务类型");
   expect(container.textContent).not.toMatch(/注入|档位/);
-  expect(select.value).toBe("auto");
+  expect(selectBtn.dataset.value).toBe("auto");
   await act(async () => {
-    select.value = "locate";
-    select.dispatchEvent(new Event("change", { bubbles: true }));
+    selectBtn.click();
+  });
+  const locateOpt = [...document.querySelectorAll<HTMLButtonElement>('[role="option"]')].find((b) =>
+    b.textContent?.includes("只读定位"),
+  )!;
+  expect(locateOpt).toBeTruthy();
+  await act(async () => {
+    locateOpt.click();
   });
   expect(onChangeProfile).toHaveBeenCalledWith("locate");
 });

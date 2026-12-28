@@ -5,8 +5,8 @@ import { Menu } from "./Menu";
 export interface Option { value: string; label: string; hint?: string; badges?: string[]; /** 分组标题；相邻同组选项只显示一次 */ group?: string }
 
 /** 与深色主题一致的下拉选择，替代系统原生 select。 */
-export function Select({ value, options, onChange, icon, placeholder = "请选择", block, label }: {
-  value: string; options: Option[]; onChange: (v: string) => void; icon?: IconName; placeholder?: string; block?: boolean; label: string;
+export function Select({ value, options, onChange, icon, placeholder = "请选择", block, label, disabled, className }: {
+  value: string; options: Option[]; onChange: (v: string) => void; icon?: IconName; placeholder?: string; block?: boolean; label: string; disabled?: boolean; className?: string;
 }) {
   const ref = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
@@ -14,8 +14,8 @@ export function Select({ value, options, onChange, icon, placeholder = "请选�
   return (
     <>
       <button
-        ref={ref} type="button" className={"select" + (block ? " block" : "") + (open ? " open" : "")} disabled={options.length === 0}
-        aria-haspopup="listbox" aria-expanded={open} aria-label={`${label}：${cur?.label ?? placeholder}`} title={label}
+        ref={ref} type="button" className={"select" + (block ? " block" : "") + (open ? " open" : "") + (className ? ` ${className}` : "")} disabled={disabled || options.length === 0}
+        aria-haspopup="listbox" aria-expanded={open} aria-label={`${label}：${cur?.label ?? placeholder}`} title={label} data-value={value}
         onClick={(e) => { e.preventDefault(); setOpen(true); }}
         onKeyDown={(e) => { if (e.key === "ArrowDown") { e.preventDefault(); setOpen(true); } }}
       >
