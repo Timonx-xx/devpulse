@@ -15,6 +15,7 @@ import {
 import { actions, activeTeamOf, scopedProjectsOf, toast, toastError, useStore } from "../store";
 import { Dialog } from "../components/Dialog";
 import { Icon } from "../components/Icon";
+import { FeishuCollabTip } from "../components/FeishuCollabTip";
 import { FeishuLogo } from "../components/SourceBadge";
 import { confirmDialog } from "../components/Modals";
 import { RequirementSplitPanel } from "../components/RequirementSplitPanel";
@@ -104,7 +105,7 @@ export function FeishuPage({ initialProject, mentions, itemId }: { initialProjec
       setSelBinding((cur) => (cur && !bs.some((b) => b.id === cur) ? "" : cur));
       actions.refreshFeishuMentions();
     } catch (e) {
-      toastError(e, "加载飞书绑定失败");
+      toastError(e, "加载飞书文档失败");
     }
   };
 
@@ -410,8 +411,8 @@ export function FeishuPage({ initialProject, mentions, itemId }: { initialProjec
           <Icon name="alert" />
           <span className="banner-t">
             {activeTeam?.connected
-              ? "个人飞书文档尚未配置。团队绑定的飞书文档与评论 @ 提及已由团队中心自动同步至「协作胶囊」，也可配置个人飞书应用在本页直连同步。"
-              : "请先配置飞书应用并授权，再同步文档和评论。"}
+              ? "本机还没设置飞书文档。团队的飞书文档和评论 @ 提及已自动同步到「协作胶囊」，也可以在本机单独设置。"
+              : "还差一步：先在「设置 → 飞书」设置好读取文档的飞书应用，再同步文档和评论。"}
           </span>
           {activeTeam?.connected && (
             <button className="btn small" onClick={() => actions.go({ kind: "capsules" })}>查看协作胶囊</button>
@@ -718,6 +719,7 @@ export function FeishuPage({ initialProject, mentions, itemId }: { initialProjec
       {modal && pid && (
         <BindingDialog
           projectId={pid}
+          docAppId={cfg?.app_id}
           editing={modal === "add" ? undefined : modal}
           onClose={() => setModal(null)}
           onSaved={async (b, syncNow) => {
@@ -733,11 +735,14 @@ export function FeishuPage({ initialProject, mentions, itemId }: { initialProjec
 
 function BindingDialog({
   projectId,
+  docAppId,
   editing,
   onClose,
   onSaved,
 }: {
   projectId: string;
+  /** 本机读取文档所用的飞书应用；与聊天机器人不是同一个时不能给出机器人名。 */
+  docAppId?: string;
   editing?: FeishuBinding;
   onClose: () => void;
   onSaved: (b: FeishuBinding, syncNow: boolean) => Promise<void>;
@@ -748,6 +753,14 @@ function BindingDialog({
   const [syncToKb, setSyncToKb] = useState(editing?.sync_to_kb ?? true);
   const [pollEnabled, setPollEnabled] = useState(editing?.poll_enabled ?? true);
   const [busy, setBusy] = useState(false);
+  const [botName, setBotName] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (editing || !docAppId) return;
+    api.feishuBotConfig()
+      .then((c) => setBotName(c.app_id === docAppId ? c.status.bot_name : null))
+      .catch(() => {});
+  }, [docAppId]);
 
   const submit = async () => {
     if (!editing && !url.trim()) return;
@@ -778,6 +791,7 @@ function BindingDialog({
         </>
       }
     >
+      {!editing && <FeishuCollabTip botName={botName} fallback="你在「设置 → 飞书」里使用的飞书应用" />}
       {!editing && (
         <label className="field">
           飞书文档链接（多维表格将同步所有子表）

@@ -46,6 +46,7 @@ import { TeamBackup } from "./TeamBackup";
 import { StoreSection } from "./StoreSection";
 import { TeamActivityFeed } from "../components/TeamActivityFeed";
 import type { ActivityScope } from "../activityFeed";
+import { FeishuCollabTip } from "../components/FeishuCollabTip";
 import { TeamFeishuSection } from "./TeamFeishuSection";
 
 export { startCapsuleFromTask } from "./CapsulesPage";
@@ -1288,7 +1289,7 @@ function TeamHome({
       `解除「${u.display_name}」的飞书绑定`,
       <p>
         确认解除成员 <b>{u.display_name}</b>（@{u.username}）当前绑定的飞书账号 {label}？
-        解绑后对方可在「团队 → 飞书」使用 6 位绑定码重新绑定正确的本人飞书账号。
+        解绑后对方可在「团队 → 飞书」用绑定口令重新绑定本人的飞书账号。
       </p>,
       { okText: "确认解绑", danger: true },
     );
@@ -2174,7 +2175,7 @@ function TeamHome({
 
           {tab === "feishu" && (
             <div className="team-feishu-wrap">
-              <TeamFeishuSection hub={hub} spaceId={spaceId} onAuthExpired={() => onLogout(true)} />
+              <TeamFeishuSection key={spaceId} hub={hub} spaceId={spaceId} onAuthExpired={() => onLogout(true)} />
             </div>
           )}
 
@@ -2655,6 +2656,14 @@ export function ProjectFeishuBindingsDialog({
   const [inspectingId, setInspectingId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [syncingId, setSyncingId] = useState<string | null>(null);
+  const [botName, setBotName] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!canManage) return;
+    api.hub("GET", "/api/feishu/bot/status", undefined, spaceId)
+      .then((r) => setBotName(r?.status?.bot_name ?? null))
+      .catch(() => {});
+  }, [spaceId, canManage]);
 
   const loadBindings = async () => {
     try {
@@ -2870,6 +2879,7 @@ export function ProjectFeishuBindingsDialog({
 
       {canManage && (
         <div className="card" style={{ padding: 12, marginBottom: 12 }}>
+          <FeishuCollabTip botName={botName} fallback="团队机器人" />
           <div className="team-form-grid">
             <label className="field">
               <span>飞书文档 / 多维表链接</span>

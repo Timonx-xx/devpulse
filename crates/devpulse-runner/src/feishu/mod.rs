@@ -246,9 +246,9 @@ impl FeishuService {
         Ok(FeishuTestResult {
             ok: true,
             message: if user_bound {
-                "应用凭据有效，已获取 tenant_access_token 且已绑定飞书身份".into()
+                "密钥有效，已授权你的飞书身份".into()
             } else {
-                "应用凭据有效，已获取 tenant_access_token（建议继续完成 OAuth 身份绑定以读取个人权限文档与 @提及）".into()
+                "密钥有效（建议继续点「打开飞书授权」，以读取你有权限的文档和 @提及）".into()
             },
             tenant_token_ok: true,
             user_bound,
@@ -613,7 +613,7 @@ impl FeishuService {
     ) -> Result<FeishuSyncReport, String> {
         let cfg = self.config_view()?;
         if cfg.app_id.is_empty() || !cfg.has_app_secret {
-            return Err("请先在「设置 → 飞书文档」填写 App ID 和 App Secret".into());
+            return Err("还没设置读取文档用的飞书应用，请先到「设置 → 飞书」扫码创建机器人，或在「读取飞书表格与文档 → 高级设置」里填写".into());
         }
         let token = self.active_bearer_token().await?;
         let my_open_id = cfg.identity.as_ref().map(|i| i.open_id.clone());
@@ -886,7 +886,7 @@ impl FeishuService {
         let parsed = parse_feishu_url(raw_url)?;
         let cfg = self.config_view()?;
         if cfg.app_id.is_empty() || !cfg.has_app_secret {
-            return Err("本机尚未配置个人飞书应用 App ID / Secret（可先在「设置 → 飞书文档」配置，或在团队空间使用团队飞书应用读取）".into());
+            return Err("本机还没设置读取文档用的飞书应用，请先到「设置 → 飞书」扫码创建机器人，或在团队空间用团队机器人读取".into());
         }
         let token = self.active_bearer_token().await?;
         let mut user_names = self.load_cached_user_names();
