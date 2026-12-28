@@ -565,9 +565,9 @@ export function TeamFeishuSection({
             </ol>
             <div className="fw-acts">
               {openConsole("打开飞书后台去开放并发布")}
-              <Whisper>选全部成员，再发布</Whisper>
               <button type="button" className="btn small" onClick={() => copyFeishuText(consoleUrl, "飞书后台链接")}><Icon name="copy" size={13} />复制后台链接</button>
               {confirmOpen}
+              <Whisper>选全部成员，再发布</Whisper>
             </div>
             <button type="button" className="link small" onClick={() => setScopeSkipped(true)}>公司飞书需要审批？先继续下一步</button>
           </>

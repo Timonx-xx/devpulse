@@ -141,4 +141,10 @@ describe("设计系统静态门禁（docs/design-system.md §7.1）", () => {
     );
     expect(stylesCss).toContain("@media (max-width: 560px) { .feishu-status-pills { grid-template-columns: minmax(0, 1fr); } }");
   });
+
+  test("飞书向导按钮旁提示采用纯文本不可点击样式，禁止按钮感边框与胶囊背景", () => {
+    expect(stylesCss).toMatch(
+      /\.fw-whisper\s*\{[^}]*border:\s*0;[^}]*border-radius:\s*0;[^}]*background:\s*transparent;[^}]*pointer-events:\s*none;/,
+    );
+  });
 });

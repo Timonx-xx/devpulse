@@ -2761,7 +2761,7 @@ button:is(.route-hub-machine, .route-device)[aria-pressed=true] { background: va
 .fw-lead { font-size: 13px; color: var(--text-secondary); }
 .fw-list { margin: 0; padding-left: 20px; display: flex; flex-direction: column; gap: 4px; font-size: 13px; line-height: 1.6; color: var(--text-primary); }
 .fw-acts { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.fw-whisper { position: relative; padding: 3px 9px; border: 1px solid var(--accent-border); border-radius: 999px; background: var(--bg-popover); color: var(--text-primary); font-size: 12px; pointer-events: none; }
+.fw-whisper { display: inline-flex; align-items: center; padding: 0; border: 0; border-radius: 0; background: transparent; box-shadow: none; color: var(--text-tertiary); font-size: 12px; line-height: 1.5; cursor: default; pointer-events: none; user-select: none; }
 .fw-wait, .fw-ok { display: flex; align-items: center; gap: 8px; padding: 8px 11px; border-radius: var(--r-md); font-size: 12.5px; line-height: 1.5; }
 .fw-wait { background: var(--fill-hover); color: var(--text-secondary); }
 .fw-ok { border: 1px solid var(--success-border); background: var(--success-subtle); color: var(--success-text); }

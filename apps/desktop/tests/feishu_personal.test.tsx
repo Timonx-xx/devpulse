@@ -118,6 +118,9 @@ test("S0 新用户：全程 2 步，扫码接通亮绿 0.8 秒后自动进入第
   await click("开始个人绑定");
   expect(container.querySelectorAll(".fw-track li")).toHaveLength(2);
   expect(container.querySelectorAll(".fw-card")).toHaveLength(1);
+  const whisper = container.querySelector(".fw-whisper");
+  expect(whisper?.tagName).toBe("SPAN");
+  expect(whisper?.textContent).toBe("点一下，用手机扫");
   expect(text()).not.toMatch(JARGON);
   expect(text()).not.toContain("高级设置");
 
