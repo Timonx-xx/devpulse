@@ -2737,6 +2737,8 @@ button:is(.route-hub-machine, .route-device)[aria-pressed=true] { background: va
 .fp-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
 .fp-head-l, .fp-head-r { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .fp-steps { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 6px; list-style: none; margin: 0; padding: 0; }
+.fp-steps.fp-steps-compact { grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); }
+.fp-toggle { font-size: 12px; }
 .fp-step { display: flex; align-items: flex-start; gap: 6px; padding: 7px 8px; border-radius: var(--r-md); border: 1px solid var(--border-subtle); background: var(--bg-canvas); min-width: 0; }
 .fp-step.st-done { border-color: var(--success-border); background: var(--success-subtle); }
 .fp-step.st-active { border-color: var(--accent-border-strong); background: var(--accent-subtle); }

@@ -145,13 +145,33 @@ test("接通后自动检查一次并给出人话修复卡，收发测试确认�
     });
     await flush();
 
-    // 5 步进度条全部可见
-    expect(container.querySelectorAll(".fp-step").length).toBe(5);
-    expect(container.textContent).toContain("创建机器人");
-    expect(container.textContent).toContain("接通飞书");
+    // 已完成步骤默认折叠（步骤 1、2 已完成），仅露出 3 个未完成步骤；可展开查看全部 5 步
+    expect(container.querySelectorAll(".fp-step").length).toBe(3);
+    expect(container.textContent).not.toContain("创建机器人");
+    expect(container.textContent).not.toContain("接通飞书");
     expect(container.textContent).toContain("自动检查");
     expect(container.textContent).toContain("处理问题");
     expect(container.textContent).toContain("收发测试");
+    const toggleStepsBtn = container.querySelector('[data-testid="fp-toggle-steps"]') as HTMLButtonElement;
+    expect(toggleStepsBtn.textContent).toContain("展开已完成（2 步）");
+    await act(async () => toggleStepsBtn.click());
+    expect(container.querySelectorAll(".fp-step").length).toBe(5);
+    expect(container.textContent).toContain("创建机器人");
+    expect(container.textContent).toContain("接通飞书");
+    expect(toggleStepsBtn.textContent).toContain("收起已完成");
+    await act(async () => toggleStepsBtn.click());
+    expect(container.querySelectorAll(".fp-step").length).toBe(3);
+
+    // 检查结果列表中已通过项默认折叠（仅展示 3 项未通过/提醒），可展开查看全部 5 项
+    expect(container.querySelectorAll(".fp-diag-item").length).toBe(3);
+    expect(container.textContent).not.toContain("机器人密钥");
+    const toggleChecksBtn = container.querySelector('[data-testid="fp-toggle-passed-checks"]') as HTMLButtonElement;
+    expect(toggleChecksBtn.textContent).toContain("展开已通过（2 项）");
+    await act(async () => toggleChecksBtn.click());
+    expect(container.querySelectorAll(".fp-diag-item").length).toBe(5);
+    expect(container.textContent).toContain("机器人密钥");
+    await act(async () => toggleChecksBtn.click());
+    expect(container.querySelectorAll(".fp-diag-item").length).toBe(3);
 
     // 接通后无需点击即自动检查一次
     expect(api.feishuBotDiagnostics).toHaveBeenCalledTimes(1);
@@ -223,4 +243,81 @@ test("接通超过 8 秒提示网络较慢", async () => {
   } finally {
     vi.useRealTimers();
   }
+});
+
+test("团队飞书接入进度：前 4 步已完成时默认折叠只露收发测试，全通过检查与表格同样折叠可展开", async () => {
+  vi.mocked(api.hub).mockImplementation(async (method, path) => {
+    if (method === "GET" && path.startsWith("/api/feishu/bot/verify/status")) {
+      return { status: "idle" };
+    }
+    if (method === "POST" && path === "/api/feishu/bot/diagnostics") {
+      return {
+        checked_at: Date.now(),
+        brand: "feishu",
+        app_id: "cli_team_1",
+        bot_name: "团队助手",
+        bot_open_id: "ou_bot",
+        overall_ok: true,
+        checks: [
+          { id: "credentials", title: "应用凭证有效", status: "ok", summary: "凭证有效", fix_steps: [] },
+          { id: "bot_release", title: "机器人启用与版本发布", status: "ok", summary: "已发布", fix_steps: [] },
+          { id: "scope_chats", title: "可用范围与群聊可达性", status: "ok", summary: "已入群 1 个", fix_steps: [] },
+          { id: "doc_permissions", title: "表格 / 文档协作者权限", status: "ok", summary: "全部可读", fix_steps: [] },
+        ],
+        chats: [{ chat_id: "oc_1", name: "研发群" }],
+        docs: [
+          {
+            title: "需求跟踪表",
+            url: "https://acme.feishu.cn/base/app_ok",
+            status: "ok",
+            summary: "可正常读写",
+            fix_steps: [],
+          },
+        ],
+        console_version_url: "https://open.feishu.cn/app/cli_team_1/version",
+        console_auth_url: "https://open.feishu.cn/app/cli_team_1/auth",
+        console_security_url: "https://open.feishu.cn/app/cli_team_1/safe",
+      };
+    }
+    return {};
+  });
+
+  await act(async () => {
+    root.render(
+      <FeishuPipeline
+        scope="team"
+        spaceId="sp_team"
+        brand="feishu"
+        bound={true}
+        canVerify={true}
+        status={connected({ bot_name: "团队助手" })}
+      />,
+    );
+  });
+  await flush();
+
+  // 步骤 1-4 已完成被默认折叠，仅展示未完成的第 5 步「收发测试」
+  expect(container.textContent).toContain("4 / 5 步完成");
+  expect(container.querySelectorAll(".fp-step").length).toBe(1);
+  expect(container.querySelector(".fp-step")?.textContent).toContain("收发测试");
+  expect(container.querySelector(".fp-steps")?.className).toContain("fp-steps-compact");
+  const stepsToggle = container.querySelector('[data-testid="fp-toggle-steps"]') as HTMLButtonElement;
+  expect(stepsToggle.textContent).toContain("展开已完成（4 步）");
+  await act(async () => stepsToggle.click());
+  expect(container.querySelectorAll(".fp-step").length).toBe(5);
+
+  // 全部 4 项检查已通过：默认折叠列表并展示通过摘要，点击可展开
+  expect(container.textContent).toContain("全部 4 项已通过");
+  expect(container.querySelectorAll(".fp-diag-item").length).toBe(0);
+  const checksToggle = container.querySelector('[data-testid="fp-toggle-passed-checks"]') as HTMLButtonElement;
+  expect(checksToggle.textContent).toContain("展开已通过（4 项）");
+  await act(async () => checksToggle.click());
+  expect(container.querySelectorAll(".fp-diag-item").length).toBe(4);
+
+  // 已关联表格全部通过：同样默认折叠并可展开
+  expect(container.textContent).toContain("全部 1 篇正常");
+  expect(container.querySelectorAll(".fp-doc-item").length).toBe(0);
+  const docsToggle = container.querySelector('[data-testid="fp-toggle-passed-docs"]') as HTMLButtonElement;
+  await act(async () => docsToggle.click());
+  expect(container.querySelectorAll(".fp-doc-item").length).toBe(1);
 });

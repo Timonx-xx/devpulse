@@ -73,6 +73,9 @@ export function FeishuPipeline({
   const [verify, setVerify] = useState<FeishuVerifyPingView | null>(null);
   const [verifyBusy, setVerifyBusy] = useState(false);
   const [verifyErr, setVerifyErr] = useState<string | null>(null);
+  const [showAllSteps, setShowAllSteps] = useState(false);
+  const [showPassedChecks, setShowPassedChecks] = useState(false);
+  const [showPassedDocs, setShowPassedDocs] = useState(false);
   const pollRef = useRef<number | null>(null);
   const autoChecked = useRef(false);
   const slow = useSlowConnect(status?.state);
@@ -350,6 +353,19 @@ export function FeishuPipeline({
   const fixItems = checks.filter(
     (c) => (c.status === "error" || c.status === "warn") && c.id !== "verify_roundtrip" && c.id !== "doc_permissions",
   );
+  const doneStepsCount = steps.filter((s) => s.status === "done").length;
+  const pendingSteps = steps.filter((s) => s.status !== "done");
+  const allStepsDone = pendingSteps.length === 0;
+  const visibleSteps = showAllSteps || doneStepsCount === 0 ? steps : pendingSteps;
+
+  const passedChecks = checks.filter((c) => c.status === "ok");
+  const pendingChecks = checks.filter((c) => c.status !== "ok");
+  const visibleChecks = showPassedChecks || passedChecks.length === 0 ? checks : pendingChecks;
+
+  const passedDocs = diag ? diag.docs.filter((d) => d.status === "ok") : [];
+  const pendingDocs = diag ? diag.docs.filter((d) => d.status !== "ok") : [];
+  const visibleDocs = diag ? (showPassedDocs || passedDocs.length === 0 ? diag.docs : pendingDocs) : [];
+
   const botName = diag?.bot_name ?? status?.bot_name;
 
   const verifyBox = (
@@ -430,9 +446,24 @@ export function FeishuPipeline({
         <div className="fp-head-l">
           <Icon name="shield" size={14} />
           <b>飞书接入进度</b>
-          <span className="pill">
-            {steps.filter((s) => s.status === "done").length} / 5 步完成
+          <span className={"pill" + (allStepsDone ? " team-st-ok" : "")}>
+            {doneStepsCount} / {steps.length} 步完成
           </span>
+          {doneStepsCount > 0 && (
+            <button
+              type="button"
+              className="link small fp-toggle"
+              data-testid="fp-toggle-steps"
+              aria-expanded={showAllSteps}
+              onClick={() => setShowAllSteps((v) => !v)}
+            >
+              {showAllSteps
+                ? "收起已完成"
+                : allStepsDone
+                  ? `查看全部 ${steps.length} 步`
+                  : `展开已完成（${doneStepsCount} 步）`}
+            </button>
+          )}
         </div>
         <div className="fp-head-r">
           {bound && onReconnect && wsState !== "connected" && (
@@ -452,27 +483,32 @@ export function FeishuPipeline({
         </div>
       </div>
 
-      <ol className="fp-steps" aria-label="飞书接入进度">
-        {steps.map((s) => (
-          <li key={s.num} className={"fp-step st-" + s.status}>
-            <span className="fp-step-badge">
-              {s.status === "done" ? (
-                <Icon name="check" size={11} />
-              ) : s.status === "error" ? (
-                <Icon name="alert" size={11} />
-              ) : s.status === "active" ? (
-                <span className="spin" />
-              ) : (
-                s.num
-              )}
-            </span>
-            <div className="fp-step-info">
-              <b>{s.title}</b>
-              <small>{s.note}</small>
-            </div>
-          </li>
-        ))}
-      </ol>
+      {visibleSteps.length > 0 && (
+        <ol
+          className={"fp-steps" + (visibleSteps.length < steps.length ? " fp-steps-compact" : "")}
+          aria-label="飞书接入进度"
+        >
+          {visibleSteps.map((s) => (
+            <li key={s.num} className={"fp-step st-" + s.status}>
+              <span className="fp-step-badge">
+                {s.status === "done" ? (
+                  <Icon name="check" size={11} />
+                ) : s.status === "error" ? (
+                  <Icon name="alert" size={11} />
+                ) : s.status === "active" ? (
+                  <span className="spin" />
+                ) : (
+                  s.num
+                )}
+              </span>
+              <div className="fp-step-info">
+                <b>{s.title}</b>
+                <small>{s.note}</small>
+              </div>
+            </li>
+          ))}
+        </ol>
+      )}
 
       {/* 检查结果与处理办法 */}
       {diagErr && (
@@ -490,33 +526,65 @@ export function FeishuPipeline({
             {diag.chats.length > 0 && (
               <span className="pill team-st-ok">已入群 {diag.chats.length} 个</span>
             )}
+            {passedChecks.length > 0 && pendingChecks.length === 0 && (
+              <span className="pill team-st-ok">全部 {passedChecks.length} 项已通过</span>
+            )}
+            {passedChecks.length > 0 && (
+              <button
+                type="button"
+                className="link small fp-toggle"
+                data-testid="fp-toggle-passed-checks"
+                aria-expanded={showPassedChecks}
+                onClick={() => setShowPassedChecks((v) => !v)}
+              >
+                {showPassedChecks ? "收起已通过" : `展开已通过（${passedChecks.length} 项）`}
+              </button>
+            )}
           </div>
-          <div className="fp-diag-list">
-            {checks.map((c) => (
-              <div key={c.id} className={"fp-diag-item st-" + c.status}>
-                <span
-                  className={
-                    "dot " +
-                    (c.status === "ok"
-                      ? "dot-ok"
-                      : c.status === "error"
-                        ? "dot-bad"
-                        : c.status === "warn"
-                          ? "dot-w"
-                          : "dot-n")
-                  }
-                />
-                <b>{c.title}</b>
-                <span className="small">{c.summary}</span>
-              </div>
-            ))}
-          </div>
+          {visibleChecks.length > 0 && (
+            <div className="fp-diag-list">
+              {visibleChecks.map((c) => (
+                <div key={c.id} className={"fp-diag-item st-" + c.status}>
+                  <span
+                    className={
+                      "dot " +
+                      (c.status === "ok"
+                        ? "dot-ok"
+                        : c.status === "error"
+                          ? "dot-bad"
+                          : c.status === "warn"
+                            ? "dot-w"
+                            : "dot-n")
+                    }
+                  />
+                  <b>{c.title}</b>
+                  <span className="small">{c.summary}</span>
+                </div>
+              ))}
+            </div>
+          )}
 
           {/* 已关联的表格 / 文档逐篇结果 */}
           {diag.docs.length > 0 && (
             <div className="fp-doc-list" data-testid="fp-doc-diag-list">
-              <div className="small muted"><b>已关联的表格和文档</b></div>
-              {diag.docs.map((d, idx) => {
+              <div className="fp-diag-h">
+                <span className="small muted"><b>已关联的表格和文档</b></span>
+                {passedDocs.length > 0 && pendingDocs.length === 0 && (
+                  <span className="pill team-st-ok">全部 {passedDocs.length} 篇正常</span>
+                )}
+                {passedDocs.length > 0 && (
+                  <button
+                    type="button"
+                    className="link small fp-toggle"
+                    data-testid="fp-toggle-passed-docs"
+                    aria-expanded={showPassedDocs}
+                    onClick={() => setShowPassedDocs((v) => !v)}
+                  >
+                    {showPassedDocs ? "收起已通过" : `展开已通过（${passedDocs.length} 篇）`}
+                  </button>
+                )}
+              </div>
+              {visibleDocs.map((d, idx) => {
                 const f = friendlyDoc(d, botName);
                 return (
                   <div key={`${d.url}-${idx}`} className={"fp-doc-item st-" + d.status}>
