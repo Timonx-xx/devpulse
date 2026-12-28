@@ -254,7 +254,7 @@ export function CapsuleContextCard({
         <div className="cap-sec" data-testid="capsule-layer2-handover">
           <div className="cap-sec-h">
             <Icon name="list" size={14} />
-            <b>结构化交接（第二层）</b>
+            <b>交接信息</b>
             <span className="muted small">四字段与类别专项</span>
           </div>
           <div className="cap-handover-grid">
@@ -282,7 +282,7 @@ export function CapsuleContextCard({
         <div className="cap-sec" data-testid="capsule-layer3-extras">
           <div className="cap-sec-h">
             <Icon name="shield" size={14} />
-            <b>深化信息与加密附件（第三层）</b>
+            <b>深化信息与加密附件</b>
             {attachments.length > 0 && <span className="muted small">{attachments.length} 个 Hub 加密对象</span>}
           </div>
           {extras?.ruled_out?.trim() && (

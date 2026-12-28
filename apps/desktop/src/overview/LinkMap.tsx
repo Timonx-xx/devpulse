@@ -99,8 +99,8 @@ export function LinkMap({
   const repos = projects.map(p => ({ ...p, list: byProject.get(p.id) ?? [] }))
     .sort((a,b) => score(b.list) - score(a.list) || (b.list[0]?.last_activity_at ?? 0) - (a.list[0]?.last_activity_at ?? 0)).slice(0,4);
   const count = Math.max(1, repos.length);
-  const height = Math.max(showMultiDeviceSync ? 236 : 212, 62 * Math.max(count, sources.length));
-  const pos = (i: number, n: number) => 50 + (i - (n - 1) / 2) * Math.min(100/n, 80*100/height);
+  const height = Math.min(148, Math.max(showMultiDeviceSync ? 140 : 122, 42 * Math.max(count, sources.length)));
+  const pos = (i: number, n: number) => 50 + (i - (n - 1) / 2) * Math.min(100 / n, (44 * 100) / height);
   const edge = (i: number, n: number, left: boolean, list: Task[]) => {
     const y = pos(i,n);
     const { running, waiting } = linkCounts(list.filter(t => selection.has(t)), briefs);
@@ -130,7 +130,7 @@ export function LinkMap({
         </div>;
       })}
       <div className="route-hub">
-        <Icon name={isTeam ? "team" : "device"} size={22} />
+        <Icon name={isTeam ? "team" : "device"} size={16} />
         <b>{hub?.name || (isTeam ? "团队中心" : "本机工作台")}</b>
         <small className={hub && !hub.connected ? "off" : undefined}>{hub ? (hub.connected ? "团队中心已连接" : "团队中心离线") : model}</small>
         <Machine className="route-hub-machine" title={[localMachineName, "本机在线", ...localAgents.map(id => agentDisplayName(id))].join(" · ")}

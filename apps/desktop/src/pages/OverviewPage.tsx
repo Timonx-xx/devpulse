@@ -158,18 +158,16 @@ function LiveView() {
       {((hub && !hub.connected) || sync?.last_error) && <div className="route-banner"><Icon name="alert" />
         {hub && !hub.connected ? "团队中心离线，本机任务可继续。" : "同步失败，其他设备状态可能已过期。"}
       </div>}
-      {attention.length > 0 && <div className="route-banner"><Icon name="shield" />有 {attention.length} 个任务需要你确认后才能继续。</div>}
       {attention.length > 0 && (
         <Section title="待处理" count={attention.length}>
           {attention.map((t) => <AttentionRow key={t.id} t={t} b={briefs[t.id]} place={place(t)} />)}
         </Section>
       )}
-      <LinkMap tasks={tasks} briefs={briefs} projects={projects} me={(hub?.connected && hub.user?.display_name) || "我"}
-        devices={devices} localId={localId} hub={hub} sync={sync} engines={enabledAgents.map(a => a.id)} model={activeModel.model ? `${modelName(models, activeModel.model)}${activeModel.effort ? ` · ${effortLabel(activeModel.effort)}` : ""}` : "默认模型"} pick={pick} onPick={setPick} onAddProject={addProjectFlow} />
       <Section title="进行中" count={working.length} aside={<button className="link" onClick={() => actions.go({ kind: "new" })}>新建任务</button>}>
         {working.length === 0 && <p className="ov-none">{pick ? "当前筛选下没有进行中的任务" : "没有进行中的任务"}</p>}
         {working.map((t) => {
-          const start = briefs[t.id]?.started_at;
+          const b = briefs[t.id];
+          const start = b?.started_at;
           const progress = live[t.id];
           const isStopping = progress?.progress?.stage === "stopping";
           const clockEnd = isStopping ? (progress?.progress?.frozenAt ?? now) : now;
@@ -177,15 +175,29 @@ function LiveView() {
             ? "终止中（正在回收子进程…）"
             : stepOf(progress) || progress?.plan?.plan?.find((x: any) => x.status === "inProgress")?.step ||
               Object.values(progress?.deltas ?? {}).findLast(d => d.kind === "agent")?.text.slice(-70) || "执行中";
+          const projName = t.scratch ? "临时会话" : projects.find((p) => p.id === t.project_id)?.name ?? "独立任务";
+          const devName = b ? cleanDeviceName(devices[b.exec_device], b.exec_device) ?? (b.exec_device === localId ? "本机" : null) : null;
+          const rest = [projName, devName, b?.branch].filter(Boolean).join(" · ");
           return (
             <button key={t.id} className="lrow" onClick={() => open(t)}>
-              <AgentMark engine={briefs[t.id]?.engine} />
-              <span className="lrow-t"><b>{t.title}</b><small><ProjectDot id={t.project_id} />{step} · {place(t)}</small></span>
+              <AgentMark engine={b?.engine} />
+              <span className="lrow-t">
+                <b>{t.title}</b>
+                <small className="lrow-sub">
+                  <span className="run-dots" aria-hidden="true"><i /><i /><i /></span>
+                  <span className="lrow-step">{step}</span>
+                  <span aria-hidden="true">·</span>
+                  <ProjectDot id={t.project_id} />
+                  <span className="lrow-place">{rest}</span>
+                </small>
+              </span>
               <time>{start ? clock(Math.max(0, clockEnd - start)) : ""}</time>
             </button>
           );
         })}
       </Section>
+      <LinkMap tasks={tasks} briefs={briefs} projects={projects} me={(hub?.connected && hub.user?.display_name) || "我"}
+        devices={devices} localId={localId} hub={hub} sync={sync} engines={enabledAgents.map(a => a.id)} model={activeModel.model ? `${modelName(models, activeModel.model)}${activeModel.effort ? ` · ${effortLabel(activeModel.effort)}` : ""}` : "默认模型"} pick={pick} onPick={setPick} onAddProject={addProjectFlow} />
       {other.length > 0 && <Section title="异常与中断" count={other.length}>
         {other.map(t => <AttentionRow key={t.id} t={t} b={briefs[t.id]} place={place(t)} />)}
       </Section>}

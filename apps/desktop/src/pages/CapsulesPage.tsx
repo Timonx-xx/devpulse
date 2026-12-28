@@ -1523,7 +1523,7 @@ function NewCapsuleDialog({
       {/* 第二层：结构化交接四字段（均可留空，留空在详情页显式标注「发起方未写」）与类别专项 */}
       <div className="cap-tier-box" data-testid="capsule-create-layer2">
         <div className="cap-tier-h">
-          <b>第二层 · 结构化交接（四字段均可留空）</b>
+          <b>交接信息（选填）</b>
           <span className="muted small">留空项将在详情页显式标注「发起方未写」</span>
         </div>
         <div className="cap-tier-grid">
@@ -1572,7 +1572,7 @@ function NewCapsuleDialog({
           onClick={() => setLayer3Open((v) => !v)}
         >
           <Icon name="chevron" size={12} className={"chev" + (layer3Open ? " open" : "")} />
-          <b>第三层 · 可选深化与加密附件</b>
+          <b>深化信息与加密附件（选填）</b>
           <span className="muted small">
             已排除方案 / 风险提示 / 图片与文档附件
             {pendingAttachments.length > 0 ? `（已选 ${pendingAttachments.length} 个）` : ""}

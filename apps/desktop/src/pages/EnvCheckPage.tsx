@@ -455,9 +455,13 @@ export function EnvCheckPage({ onNavigatePane }: { onNavigatePane?: (pane: strin
           <div className="ec-hero-title">
             <span className={"dot " + (errCount > 0 ? "dot-bad" : "dot-ok")} />
             <b>环境自检中心</b>
-            <span className={"pill " + (errCount > 0 ? "team-st-warn" : "team-st-ok")}>
-              {okCount} / 5 项正常{errCount > 0 ? ` · ${errCount} 项待修复` : ""}
-            </span>
+            {errCount > 0 ? (
+              <span className="pill team-st-warn">
+                {okCount} / 5 项正常 · {errCount} 项待修复
+              </span>
+            ) : (
+              <span className="muted small">{okCount} / 5 项正常</span>
+            )}
           </div>
           <p className="muted small">
             一页核对 Agent 登录、模型与 5 秒 AI 连通、Hub 团队中心、飞书配置与目录权限，定位问题并直达修复。
@@ -495,7 +499,7 @@ export function EnvCheckPage({ onNavigatePane }: { onNavigatePane?: (pane: strin
           <div className="ec-card-h">
             <span className={"dot " + LEVEL_META[agentCheck.level].dot} />
             <b>{agentCheck.summary}</b>
-            <span className={LEVEL_META[agentCheck.level].pill}>{LEVEL_META[agentCheck.level].label}</span>
+            {agentCheck.level !== "ok" && <span className={LEVEL_META[agentCheck.level].pill}>{LEVEL_META[agentCheck.level].label}</span>}
             <div className="spacer" />
             <button type="button" className="btn small" onClick={() => goPane("engine")}>
               管理 Agent
@@ -522,11 +526,11 @@ export function EnvCheckPage({ onNavigatePane }: { onNavigatePane?: (pane: strin
           <div className="ec-card-h">
             <span className={"dot " + LEVEL_META[modelCheck.level].dot} />
             <b>{modelCheck.summary}</b>
-            <span className={LEVEL_META[modelCheck.level].pill}>{LEVEL_META[modelCheck.level].label}</span>
+            {modelCheck.level !== "ok" && <span className={LEVEL_META[modelCheck.level].pill}>{LEVEL_META[modelCheck.level].label}</span>}
             <div className="spacer" />
             <button
               type="button"
-              className="btn small primary"
+              className="btn small"
               data-testid="ec-ping-btn"
               disabled={pingBusy || loading}
               onClick={() => void runConnectivityPing()}
@@ -612,7 +616,7 @@ export function EnvCheckPage({ onNavigatePane }: { onNavigatePane?: (pane: strin
           <div className="ec-card-h">
             <span className={"dot " + LEVEL_META[hubCheck.level].dot} />
             <b>{hubCheck.summary}</b>
-            <span className={LEVEL_META[hubCheck.level].pill}>{LEVEL_META[hubCheck.level].label}</span>
+            {hubCheck.level !== "ok" && <span className={LEVEL_META[hubCheck.level].pill}>{LEVEL_META[hubCheck.level].label}</span>}
             <div className="spacer" />
             {report && report.hub_spaces.length > 0 ? (
               <button type="button" className="btn small" onClick={() => actions.go({ kind: "team" })}>
@@ -636,7 +640,7 @@ export function EnvCheckPage({ onNavigatePane }: { onNavigatePane?: (pane: strin
                   {!h.connected && (
                     <button
                       type="button"
-                      className="btn small primary"
+                      className="btn small"
                       onClick={() => {
                         actions.selectSpace(h.space_id);
                         actions.go({ kind: "team" });
@@ -658,9 +662,9 @@ export function EnvCheckPage({ onNavigatePane }: { onNavigatePane?: (pane: strin
           <div className="ec-card-h">
             <span className={"dot " + LEVEL_META[feishuCheck.level].dot} />
             <b>{feishuCheck.summary}</b>
-            <span className={LEVEL_META[feishuCheck.level].pill}>{LEVEL_META[feishuCheck.level].label}</span>
+            {feishuCheck.level !== "ok" && <span className={LEVEL_META[feishuCheck.level].pill}>{LEVEL_META[feishuCheck.level].label}</span>}
             <div className="spacer" />
-            <button type="button" className="btn small primary" onClick={() => goPane("feishu")}>
+            <button type="button" className="btn small" onClick={() => goPane("feishu")}>
               前往飞书设置
             </button>
           </div>
@@ -681,7 +685,7 @@ export function EnvCheckPage({ onNavigatePane }: { onNavigatePane?: (pane: strin
           <div className="ec-card-h">
             <span className={"dot " + LEVEL_META[dirCheck.level].dot} />
             <b>{dirCheck.summary}</b>
-            <span className={LEVEL_META[dirCheck.level].pill}>{LEVEL_META[dirCheck.level].label}</span>
+            {dirCheck.level !== "ok" && <span className={LEVEL_META[dirCheck.level].pill}>{LEVEL_META[dirCheck.level].label}</span>}
             <div className="spacer" />
             <button type="button" className="btn small" onClick={() => goPane("storage")}>
               数据目录设置
@@ -712,7 +716,7 @@ export function EnvCheckPage({ onNavigatePane }: { onNavigatePane?: (pane: strin
               <div className="ec-fix-acts">
                 <button
                   type="button"
-                  className="btn small primary"
+                  className="btn small"
                   data-testid="ec-enable-longpaths-btn"
                   disabled={longpathsBusy}
                   onClick={() => void enableGitLongpaths()}
@@ -731,9 +735,13 @@ export function EnvCheckPage({ onNavigatePane }: { onNavigatePane?: (pane: strin
                   <span className={"dot " + (!d.ok ? "dot-bad" : d.warning ? "dot-w" : "dot-ok")} />
                   <b>{d.label}</b>
                   <code className="small muted ec-path" title={d.path}>{d.path}</code>
-                  <span className={"pill " + (!d.ok ? "ec-pill-bad" : d.warning ? "team-st-warn" : "team-st-ok")}>
-                    {!d.exists ? "不存在" : d.readable && d.writable ? "可读写" : d.readable ? "只读" : "无权限"}
-                  </span>
+                  {!d.ok || d.warning ? (
+                    <span className={"pill " + (!d.ok ? "ec-pill-bad" : "team-st-warn")}>
+                      {!d.exists ? "不存在" : d.readable && d.writable ? "可读写" : d.readable ? "只读" : "无权限"}
+                    </span>
+                  ) : (
+                    <span className="muted small">可读写</span>
+                  )}
                   {d.exists && (
                     <button
                       type="button"

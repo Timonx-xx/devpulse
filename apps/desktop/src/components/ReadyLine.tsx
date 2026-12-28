@@ -70,7 +70,10 @@ export function ReadyLine({
         </span>
       ) : null}
       {ready !== null ? (
-        <span className="nt-seg"><i className={"nt-dot" + (ready ? "" : " off")} />{agentName} {ready ? "已就绪" : "未就绪"}</span>
+        <span className="nt-seg">
+          <i className={"nt-dot" + (ready ? "" : " off")} />
+          {!ready && agentName.startsWith("未选择") ? agentName : `${agentName} ${ready ? "已就绪" : "未就绪"}`}
+        </span>
       ) : note && <span className="nt-seg"><i className="nt-dot wait" />{agentName} {note}</span>}
     </div>
   );
