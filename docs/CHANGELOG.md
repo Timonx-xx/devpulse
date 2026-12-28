@@ -1,5 +1,13 @@
 # 变更记录
 
+## devpulse：v0.2.125 复审剩余项收口（v0.2.126）（Hub 同步：无需升级 Hub，Schema 仍为 v9，纯桌面端）
+
+- **Hub 同步说明（无需升级 Hub · Schema 仍为 v9 · 无需改库迁移）**：本次为纯桌面端样式、巡检场景与文档勘误收口，零功能逻辑改动，不涉及 `devpulse-hub`、`devpulse-core`、`devpulse-runner`、`devpulse-feishu` 或数据库 Schema 改动；团队部署无需升级或重启 Hub。
+- **1. 提单弹窗底部预览区严格统一 16px**：`styles.css` 将 `.cap-preview-box` 的 `gap` 由 8px 调整为 16px，并清零直接子元素（`.banner` / `.row-flex` / `.cap-sec` / `.cap-ctx` 等）的外边距；`CapsulesPage.tsx` 删除警示条内联 `marginBottom: 8` 与未推送改动区块内联 `marginTop: 8`。DOM 实测「发送到团队」与「仅存本机」两种模式下，深化信息卡、警示条、说明行与现场卡片间距全部精确为 16px（消除原 28px 叠加问题）。
+- **2. 深色菜单与快捷键分隔线对比度修复**：深色主题下 `.menu hr` 与 `.shortcut-row` 分隔线由 `--border-subtle`（`#2b2e36`）改用 `--border-default`（`#343843`），与菜单底色 `#262931` 及快捷键列表底色 `#282b33` 的对比度提升至约 1.24 / 1.21，清晰可见；同步更新 `design_system_gate.test.ts` 静态门禁断言。
+- **3. 方案文档与变更日志勘误**：在 `docs/plan-ui-polish-opus.md` 中将仍使用 `.cap-pill` 的 `CapsuleCard` 移至 `Tag` 未迁移范围；更正 `CHANGELOG.md` 与 `docs/CHANGELOG.md` 中 `v0.2.125` 关于提单弹窗 16px 间距的范围表述。
+- **4. 巡检覆盖展开菜单与滚底预览并同步手册**：`apps/desktop/tests/visual/run.mjs` 新增展开菜单（`menu-open`）与提单弹窗滚底（`capsule-new-bottom`）场景，重拍 `1240×800` 与 `1920×1040` 双尺寸双主题全量 88 张证据包并实测间距与分隔线；同步重拍在线新手手册 57 张界面截图并推送 `gh-pages`。
+
 ## devpulse：v0.2.124 双复审小修清单全部收口（v0.2.125）（Hub 同步：无需升级 Hub，Schema 仍为 v9，纯桌面端）
 
 - **Hub 同步说明（无需升级 Hub · Schema 仍为 v9 · 无需改库迁移）**：本次为纯桌面端样式、测试门禁与文档收口，不涉及 `devpulse-hub`、`devpulse-core`、`devpulse-runner`、`devpulse-feishu` 或数据库 Schema 改动；团队部署无需升级或重启 Hub。
@@ -7,7 +15,7 @@
 - **2. 分隔线令牌统一与飞书左栏贴线修复**：
   - 菜单 `.menu hr` 与快捷键弹窗 `.shortcut-row` 分隔线由 `--bg-control` 改用 `--border-subtle`，消除深色近黑分隔线。
   - 修复 v0.2.124 引入的飞书页左栏贴线：为 `.feishu-nav .kb-top` 单独设置 `padding: 6px 12px`、`.feishu-nav .kb-list` 设置 `padding-top: 8px`，按钮与分隔线留白 6px、卡片与分隔线留白 8px，且左栏分隔线与右栏 `.feishu-filters` 分隔线像素级对齐（均在 y=89px）。
-- **3. 提单弹窗组间距严格统一 16px**：`.dialog-b` 组间距规则纳入 `.cap-form-row` / `.cap-title-row` / `.cap-preview-box` / `.banner`，清零网格容器内 `.field` 旧 12px 外边距并设网格行距 16px，移除 `CapsulesPage.tsx` 顶部内联 `marginBottom: 8`；实测所有表单组间距严格为 16px。
+- **3. 提单弹窗上半部分表单组间距统一 16px**：`.dialog-b` 组间距规则纳入 `.cap-form-row` / `.cap-title-row` / `.cap-preview-box` / `.banner`，清零网格容器内 `.field` 旧 12px 外边距并设网格行距 16px，移除 `CapsulesPage.tsx` 顶部内联 `marginBottom: 8`（底部预览区 `.cap-preview-box` 子元素叠加导致的 28px 间距已于 v0.2.126 一并收口）。
 - **4. 环境自检警示态与 32px 控件高度收敛**：环境自检存在「需注意」项时顶部状态灯改用警示色（`dot-w`）并展示「X 项需注意」提示（全部正常时保持无彩色标签）；新任务页 `.hero .select` 高度由 34px 收敛为 32px。
 - **5. 巡检工具防主题串味与门禁加固**：`apps/desktop/tests/visual/run.mjs` 改为深浅主题分批执行、同步设置 `prefers-color-scheme` 并加 `--disable-gpu` / `Page.bringToFront`，截图前强制校验 `dataset.theme` 与页面实际背景亮度，同时将控件高度门禁严格收紧为 `24/28/32px`（移除 34px 豁免）；新增设计系统静态门禁与环境自检警示态回归单测。
 - **6. 方案文档诚实补全与手册同步**：`docs/plan-ui-polish-opus.md` 补齐 `Button` 未接入业务页、`Tag` 仅迁胶囊/团队未迁任务页、`SkeletonList` 仅接知识库及多设备链路图边界未完项；重拍 1240×800 与 1920×1040 共 80 张双主题证据包、README 4 张配图与在线新手手册 57 张界面截图。

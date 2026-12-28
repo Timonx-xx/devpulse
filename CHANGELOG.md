@@ -4,8 +4,13 @@
 
 ## 近期重点版本速览
 
+### [v0.2.126](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.126)（纯桌面端 UI 复审剩余项收口 · 无需升级 Hub）
+- **提单弹窗预览区 16px 统一间距**：`.cap-preview-box` 纵向间距由 8px 调整为 16px 并清零直接子元素（`.banner` / `.row-flex` / `.cap-sec` / `.cap-ctx`）外边距，移除 `CapsulesPage.tsx` 警示条内联 `marginBottom: 8` 与未推送改动区块内联 `marginTop: 8`，消除「发送到团队」与「仅存本机」模式下预览区 28px 叠加间距，全弹窗各表单组及底部预览区严格统一为 16px。
+- **深色菜单与快捷键分隔线对比度提升**：深色主题下 `.menu hr` 与 `.shortcut-row` 分隔线由 `--border-subtle`（`#2b2e36`）升级为 `--border-default`（`#343843`，对比度 1.21–1.24），解决列表与菜单底色调亮后分隔线近乎不可见的问题，同步更新设计系统静态门禁断言。
+- **方案文档勘误与巡检补全**：更正 `docs/plan-ui-polish-opus.md` 中 `Tag` 迁移范围（将仍用 `.cap-pill` 的 `CapsuleCard` 移入未迁移范围）与 `v0.2.125` 变更日志中的 16px 范围描述；`pnpm test:visual` 新增展开菜单（`menu-open`）与提单弹窗滚底（`capsule-new-bottom`）双主题双尺寸场景并重拍全量 88 张证据包与在线新手手册截图。
+
 ### [v0.2.125](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.125)（纯桌面端 UI 复审小修与巡检门禁加固 · 无需升级 Hub）
-- **弹窗层级与表单间距收口**：深色弹窗内「交接说明」（`.capsule-body`）与快捷键列表卡（`.shortcuts-list`）统一升级为 `--bg-raised` + `--border-default` 清晰分层；清零提单弹窗网格容器（`.cap-form-row` / `.cap-title-row`）内字段外边距，全部表单组间距统一精确为 16px。
+- **弹窗层级与表单间距收口**：深色弹窗内「交接说明」（`.capsule-body`）与快捷键列表卡（`.shortcuts-list`）统一升级为 `--bg-raised` + `--border-default` 清晰分层；清零提单弹窗网格容器（`.cap-form-row` / `.cap-title-row`）内字段外边距，上半部分表单组间距统一为 16px（底部预览区 `.cap-preview-box` 残留 28px 间距已于 v0.2.126 收口）。
 - **分隔线与飞书左栏对齐修复**：菜单分隔线（`.menu hr`）与快捷键行分隔线（`.shortcut-row`）由 `--bg-control` 改用 `--border-subtle`，消除深色近黑线条；恢复飞书页左栏顶部容器底部内边距（`.feishu-nav .kb-top`）与列表上留白，消除蓝边贴线并与右栏分隔线精确齐平。
 - **环境自检与控件高度规范**：环境自检存在「需注意」告警项时顶部状态灯改亮警示色并提示项数；新任务页内嵌下拉高度收敛至 32px，全站标准控件高度严格落入 24/28/32px 阶梯。
 - **巡检门禁与文档同步**：`pnpm test:visual` 改为深浅主题分批隔离、禁用无头 GPU 拼接伪影，并在截图前实测校验 `dataset.theme` 与页面亮度、收紧控件高度门禁至 24/28/32px；`docs/plan-ui-polish-opus.md` 补全 `Button`、`Tag`、骨架屏与多设备链路图未完范围；同步重拍 80 张双尺寸证据包、README 配图与在线新手手册 57 张界面截图。
