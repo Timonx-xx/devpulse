@@ -18,6 +18,19 @@ const user = (id: string, role: string, is_owner?: boolean) => ({ id, username: 
 const button = (text: string, scope: ParentNode = document) => [...scope.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes(text));
 const click = (text: string) => act(async () => { const b = button(text); if (!b) throw new Error("缺少按钮 " + text); b.click(); });
 const row = (name: string) => [...el.querySelectorAll<HTMLElement>(".contact")].find((r) => r.querySelector("b")!.textContent === name)!;
+const openRowMenu = async (name: string) => {
+  const trigger = row(name).querySelector<HTMLButtonElement>('button[aria-label="更多操作"]');
+  if (!trigger) return null;
+  await act(async () => trigger.click());
+  return document.querySelector<HTMLElement>('[role="menu"]');
+};
+const closeMenu = async () => {
+  if (document.querySelector('[role="menu"]')) {
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+  }
+};
 
 async function mount(me: string, users: ReturnType<typeof user>[], transfer: unknown = null) {
   const team = { space_id: "a", team_id: "t", name: "研发", url: "https://a.example", connected: true, user: users.find((u) => u.id === me) } as unknown as HubSpaceState;
@@ -43,20 +56,28 @@ test("管理员只能管理普通成员，任免与移交仅超级管理员可�
   const users = [user("boss", "admin", true), user("amy", "admin", false), user("ben", "admin", false), user("cat", "member", false)];
   await mount("amy", users);
   expect(row("boss").textContent).toContain("超级管理员");
-  for (const name of ["boss", "ben"]) for (const act of ["停用", "注销", "改为成员", "移交"]) expect(button(act, row(name))).toBeUndefined();
-  expect(button("停用", row("cat"))).toBeTruthy();
-  expect(button("设为管理员", row("cat"))).toBeUndefined();
+  for (const name of ["boss", "ben"]) expect(await openRowMenu(name)).toBeNull();
+  const catMenu = (await openRowMenu("cat"))!;
+  expect(catMenu).toBeTruthy();
+  expect(button("停用", catMenu)).toBeTruthy();
+  expect(button("设为管理员", catMenu)).toBeUndefined();
+  await closeMenu();
   await act(async () => root.unmount());
   root = createRoot(el);
   await mount("boss", users);
-  expect(button("设为管理员", row("cat"))).toBeTruthy();
-  expect(button("改为成员", row("ben"))).toBeTruthy();
+  const bossCatMenu = (await openRowMenu("cat"))!;
+  expect(button("设为管理员", bossCatMenu)).toBeTruthy();
+  await closeMenu();
+  const bossBenMenu = (await openRowMenu("ben"))!;
+  expect(button("改为成员", bossBenMenu)).toBeTruthy();
+  await closeMenu();
 });
 
 test("移交需输入密码，接收人可接受", async () => {
   const users = [user("boss", "admin", true), user("cat", "member", false)];
   let hub = await mount("boss", users);
-  await act(async () => button("移交超级管理员", row("cat"))!.click());
+  const catMenu = (await openRowMenu("cat"))!;
+  await act(async () => button("移交超级管理员", catMenu)!.click());
   expect(button("发起移交")!.disabled).toBe(true);
   const input = document.querySelector<HTMLInputElement>(".dialog input[type=password]")!;
   await act(async () => {
@@ -75,8 +96,10 @@ test("移交需输入密码，接收人可接受", async () => {
 
 test("旧 Hub 没有超级管理员时保留管理员原有操作", async () => {
   await mount("amy", [user("amy", "admin"), user("ben", "admin")]);
-  expect(button("改为成员", row("ben"))).toBeTruthy();
-  expect(button("移交", row("ben"))).toBeUndefined();
+  const benMenu = (await openRowMenu("ben"))!;
+  expect(button("改为成员", benMenu)).toBeTruthy();
+  expect(button("移交", benMenu)).toBeUndefined();
+  await closeMenu();
 });
 
 test("审计描述覆盖角色变化与下架理由", () => {

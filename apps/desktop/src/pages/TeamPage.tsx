@@ -27,7 +27,6 @@ import {
 } from "../api";
 import { actions, activeTeamOf, localSpaceOf, scopedProjectsOf, toast, toastError, useStore } from "../store";
 import { ChangeHubUrlDialog } from "../components/ChangeHubUrlDialog";
-import { CopyLine } from "../components/CopyLine";
 import { Dialog } from "../components/Dialog";
 import { TeamRestore } from "./TeamRestore";
 import { HubMigrationWizard } from "../components/HubMigrationWizard";
@@ -37,9 +36,10 @@ import { Menu, MenuItem } from "../components/Menu";
 import { confirmDialog, promptDialog } from "../components/Modals";
 import { RequirementSplitPanel } from "../components/RequirementSplitPanel";
 import { Select } from "../components/Select";
-import { Loading, Avatar } from "../components/Status";
+import { Loading, Avatar, EmptyState } from "../components/Status";
+import { Tag } from "../components/Tag";
 import { AuditDialog, OwnerTransferBanner, TransferDialog } from "../components/TeamOwner";
-import { Toolbar, ViewTabs } from "../components/Toolbar";
+import { Overflow, Toolbar, ViewTabs } from "../components/Toolbar";
 import { TeamStoragePanel } from "../components/TeamStoragePanel";
 import { humanizePilotError } from "../pilot";
 import { startCapsuleToUser } from "./CapsulesPage";
@@ -1485,84 +1485,76 @@ function TeamHome({
         <div className="team-wrap">
           {tab === "projects" && (
             <>
-              <div className="team-policy-card">
-                <div className="team-policy-t">
-                  <div className="hook-title-row"><Icon name="team" size={14} /><b>团队名称</b></div>
-                  <small className="muted">{isAdmin ? "修改后会同步给所有成员。" : "只有管理员可以修改。"}</small>
-                </div>
-                <span className="team-name-v" title={team.name}>{team.name}</span>
-                {isAdmin && <button className="btn small" onClick={renameTeam}>重命名…</button>}
-              </div>
-              <div className="team-policy-card">
-                <div className="team-policy-t">
-                  <div className="hook-title-row">
-                    <Icon name="link" size={14} />
-                    <b>团队中心地址</b>
-                    {team.team_id && (
-                      <span className="pill" title={`team_id: ${team.team_id}`}>
-                        ID {team.team_id.slice(0, 8)}
-                      </span>
-                    )}
+              <div className="team-overview-card">
+                <div className="team-overview-row">
+                  <div className="team-policy-t">
+                    <div className="hook-title-row">
+                      <Icon name="team" size={14} />
+                      <b className="team-name-v" title={team.name}>{team.name}</b>
+                      {team.team_id && (
+                        <Tag title={`team_id: ${team.team_id}`}>ID {team.team_id.slice(0, 8)}</Tag>
+                      )}
+                    </div>
+                    <small className="muted">
+                      <code title={team.url}>{team.url}</code>
+                    </small>
                   </div>
-                  <small className="muted">
-                    换服务器或换域名时可原地更换地址（强制校验 team_id 防连错团队，保留本地仓库绑定）。
-                  </small>
-                </div>
-                <span className="team-name-v" title={team.url}><code>{team.url}</code></span>
-                <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
-                  <button
-                    type="button"
-                    className="btn small"
-                    onClick={() => setSwitchUrlModal({ open: true, initialUrl: migrationBanner?.target ?? undefined })}
-                  >
-                    更换地址…
-                  </button>
-                  {isOwner && (
+                  <div className="team-overview-acts">
+                    {isAdmin && <button type="button" className="btn small" onClick={renameTeam}>重命名…</button>}
                     <button
                       type="button"
                       className="btn small"
-                      onClick={() => setShowMigrationWizard(true)}
+                      onClick={() => setSwitchUrlModal({ open: true, initialUrl: migrationBanner?.target ?? undefined })}
                     >
-                      迁移服务器…
+                      更换地址…
                     </button>
-                  )}
-                </div>
-              </div>
-              {isAdmin ? (
-                <div className="team-policy-card">
-                  <div className="team-policy-t">
-                    <div className="hook-title-row">
-                      <Icon name="shield" size={14} />
-                      <b>提交时强制记录变更</b>
-                      {team.require_commit_hook && <span className="kb-badge guard">强制生效中</span>}
-                    </div>
-                    <small className="muted">
-                      团队项目的每次提交都需附上变更记录，成员无法关闭。
-                    </small>
+                    {isOwner && (
+                      <button
+                        type="button"
+                        className="btn small"
+                        onClick={() => setShowMigrationWizard(true)}
+                      >
+                        迁移服务器…
+                      </button>
+                    )}
                   </div>
-                  <input
-                    type="checkbox"
-                    className="switch"
-                    aria-label="提交时强制记录变更"
-                    checked={!!team.require_commit_hook}
-                    disabled={savingHookPolicy}
-                    onChange={(e) => toggleTeamCommitHookPolicy(e.target.checked)}
-                  />
                 </div>
-              ) : team.require_commit_hook ? (
-                <div className="banner warn small" style={{ marginBottom: 12 }}>
-                  <Icon name="shield" size={14} />
-                  <span className="banner-t">
-                    团队要求提交时记录变更，成员无法关闭。
-                  </span>
-                  <button
-                    className="btn small"
-                    onClick={() => actions.go({ kind: "settings", pane: "prompt" })}
-                  >
-                    管理提交钩子
-                  </button>
-                </div>
-              ) : null}
+                {isAdmin ? (
+                  <div className="team-overview-row">
+                    <div className="team-policy-t">
+                      <div className="hook-title-row">
+                        <Icon name="shield" size={14} />
+                        <b>提交时强制记录变更</b>
+                        {team.require_commit_hook && <Tag tone="accent">强制生效中</Tag>}
+                      </div>
+                      <small className="muted">团队项目的每次提交都需附上变更记录，成员无法关闭。</small>
+                    </div>
+                    <input
+                      type="checkbox"
+                      className="switch"
+                      aria-label="提交时强制记录变更"
+                      checked={!!team.require_commit_hook}
+                      disabled={savingHookPolicy}
+                      onChange={(e) => toggleTeamCommitHookPolicy(e.target.checked)}
+                    />
+                  </div>
+                ) : team.require_commit_hook ? (
+                  <div className="team-overview-row">
+                    <div className="team-policy-t">
+                      <div className="hook-title-row">
+                        <Icon name="shield" size={14} />
+                        <b>团队要求提交时记录变更</b>
+                      </div>
+                    </div>
+                    <button
+                      className="btn small"
+                      onClick={() => actions.go({ kind: "settings", pane: "prompt" })}
+                    >
+                      管理提交钩子
+                    </button>
+                  </div>
+                ) : null}
+              </div>
               <div className="team-bar">
                 <span className="muted small">
                   提单、认领和查阅知识库无需本地仓库，修改代码时再绑定目录。
@@ -1580,13 +1572,11 @@ function TeamHome({
               </div>
 
               {hubProjects.length === 0 ? (
-                <div className="empty">
-                  <Icon name="folder" size={26} className="empty-i" />
-                  <span>暂无可访问的项目</span>
-                  <span className="muted small">
-                    {isAdmin ? "新建项目后即可添加成员。" : "请联系管理员将你加入项目。"}
-                  </span>
-                </div>
+                <EmptyState
+                  icon="folder"
+                  title="暂无可访问的项目"
+                  description={isAdmin ? "新建项目后即可邀请成员并同步知识库。" : "请联系管理员将你加入项目。"}
+                />
               ) : (
                 <div className="list team-proj-list">
                   {hubProjects.map((hp) => {
@@ -1595,205 +1585,157 @@ function TeamHome({
                     const canUse = hp.is_member || hp.visibility === "team";
                     return (
                       <div key={hp.id} className="team-proj-item team-proj-stack">
-                        <div className="team-proj-top">
+                        <div className="team-proj-row">
                           <div className="team-proj-main">
                             <div className="team-proj-head">
-                              <Icon name="folder" size={15} />
+                              <Icon name="folder" size={14} />
                               <b>{hp.name}</b>
                               <code className="team-proj-slug">#{hp.slug}</code>
-                              <span className={"pill " + (hp.visibility === "team" ? "team-st-ok" : "")}>
+                              <Tag tone={hp.visibility === "team" ? "success" : "neutral"}>
                                 {hp.visibility === "team" ? "全团队可见" : "私有隔离"}
-                              </span>
+                              </Tag>
                               {hp.drift_policy === "block" && (
-                                <span className="pill team-st-danger" title="改动偏离需求时，团队禁止提交或合并">
-                                  偏离强制阻断
-                                </span>
+                                <Tag tone="danger" title="改动偏离需求时，团队禁止提交或合并">
+                                  偏离阻断
+                                </Tag>
                               )}
                               {hp.allow_unpushed_patch && (
-                                <span className="pill" title="允许定向胶囊附带经确认的限时未推送 Patch（≤64 KiB / 24h）">
-                                  允许限时 Patch
-                                </span>
+                                <Tag title="允许定向胶囊附带经确认的限时未推送 Patch（≤64 KiB / 24h）">
+                                  限时 Patch
+                                </Tag>
                               )}
-                              {hp.my_role === "maintainer" && <span className="pill team-pill-admin">维护者</span>}
-                              {!canUse && <span className="pill team-st-muted">未加入</span>}
-                              {canUse && (
-                                <span className={"pill " + (local?.local_path ? "team-st-ok" : "")}>
-                                  {local?.local_path ? "已绑定目录" : "未绑定目录"}
+                              {hp.my_role === "maintainer" && <Tag tone="accent">维护者</Tag>}
+                              {!canUse && <Tag>未加入</Tag>}
+                              <span className="muted small">{hp.member_count} 位成员</span>
+                            </div>
+                            <div className="team-proj-dir">
+                              {canUse ? (
+                                local?.local_path ? (
+                                  <>
+                                    <span className="team-proj-path" title={local.local_path}>
+                                      <Icon name="folder" size={12} />
+                                      <code>{local.local_path}</code>
+                                    </span>
+                                    <button type="button" className="link small" onClick={() => bindLocalFolder(hp)}>更换</button>
+                                    <button type="button" className="link small" onClick={() => unbindLocalFolder(hp)}>解绑</button>
+                                  </>
+                                ) : (
+                                  <>
+                                    <span className="muted">未绑定本地目录（免仓可用）</span>
+                                    <button type="button" className="link small" onClick={() => bindLocalFolder(hp)}>绑定目录…</button>
+                                  </>
+                                )
+                              ) : null}
+                              {hp.sanitized_remote && (
+                                <span className="team-proj-remote muted" title={hp.sanitized_remote}>
+                                  <Icon name="branch" size={12} />
+                                  <code>{hp.sanitized_remote}</code>
                                 </span>
                               )}
                             </div>
-                            <div className="team-proj-meta muted small">
-                              <span>{hp.member_count} 位成员</span>
-                              {canUse && !local?.local_path && (
-                                <span>未绑定本地目录，可提单、认领和查看知识库</span>
-                              )}
-                            </div>
-                            {(local?.local_path || hp.sanitized_remote) && (
-                              <div className="team-proj-info">
-                                {local?.local_path && <CopyLine icon="folder" label="本地代码目录" value={local.local_path} />}
-                                {hp.sanitized_remote && <CopyLine icon="branch" label="仓库地址" value={hp.sanitized_remote} />}
-                              </div>
-                            )}
                           </div>
                           <div className="team-proj-acts">
                             {canUse && local && (
                               <button
-                                className="btn small primary"
+                                type="button"
+                                className="btn small"
                                 onClick={() => actions.go({ kind: "new", projectId: local.id })}
                               >
                                 <Icon name="plus" size={13} />{local.local_path ? "新建任务" : "新建任务或提单"}
                               </button>
                             )}
-                            {canUse && local && (
-                              <button
-                                className="btn small"
-                                onClick={() => setReqModalProj({ hub: hp, localId: local.id })}
-                              >
-                                <Icon name="spark" size={13} />需求拆解
-                              </button>
-                            )}
-                            {canUse && local && (
-                              <button
-                                className="btn small"
-                                onClick={() => actions.go({ kind: "docs", projectId: local.id })}
-                              >
-                                <Icon name="book" size={13} />共享知识库
-                              </button>
-                            )}
-                            {canUse && (
-                              <button
-                                className="btn small"
-                                title="按项目配置环境分支知识快照映射（单分支可不启用）"
-                                onClick={() =>
-                                  setEnvsModalProj({
-                                    hub: hp,
-                                    localId: local?.id ?? null,
-                                    hasLocal: !!local?.local_path,
-                                  })
-                                }
-                              >
-                                <Icon name="branch" size={13} />
-                                环境分支{(hp.active_env_count ?? 0) > 0 ? ` (${hp.active_env_count})` : ""}
-                              </button>
-                            )}
-                            {(canUse || isAdmin) && (
-                              <button className="btn small" onClick={() => setFeishuModalProj(hp)}>
-                                <Icon name="file" size={13} />飞书源
-                              </button>
-                            )}
-                            {(canUse || isAdmin) && (
-                              <button className="btn small" onClick={() => setMembersModalProj(hp)}>
-                                <Icon name="team" size={13} />{canManage ? "成员权限" : "查看成员"}
-                              </button>
-                            )}
-                            {isAdmin && <div className="spacer" />}
-                            {isAdmin && (
-                              <button
-                                className={"btn small" + (hp.drift_policy === "block" ? " danger" : "")}
-                                title="默认需确认后继续，管理员可改为禁止提交和合并"
-                                onClick={async () => {
-                                  const nextPolicy = hp.drift_policy === "block" ? "warn_confirm" : "block";
-                                  try {
-                                    await api.hub(
-                                      "PUT",
-                                      `/api/projects/${hp.id}`,
-                                      { drift_policy: nextPolicy },
-                                      spaceId,
+                            <Overflow
+                              items={[
+                                canUse && local && {
+                                  icon: "spark",
+                                  label: "需求拆解",
+                                  onClick: () => setReqModalProj({ hub: hp, localId: local.id }),
+                                },
+                                canUse && local && {
+                                  icon: "book",
+                                  label: "项目知识库",
+                                  onClick: () => actions.go({ kind: "docs", projectId: local.id }),
+                                },
+                                canUse && {
+                                  icon: "branch",
+                                  label: `环境分支${(hp.active_env_count ?? 0) > 0 ? ` (${hp.active_env_count})` : ""}`,
+                                  onClick: () =>
+                                    setEnvsModalProj({
+                                      hub: hp,
+                                      localId: local?.id ?? null,
+                                      hasLocal: !!local?.local_path,
+                                    }),
+                                },
+                                (canUse || isAdmin) && {
+                                  icon: "file",
+                                  label: "飞书源",
+                                  onClick: () => setFeishuModalProj(hp),
+                                },
+                                (canUse || isAdmin) && {
+                                  icon: "team",
+                                  label: canManage ? "成员权限" : "查看成员",
+                                  onClick: () => setMembersModalProj(hp),
+                                },
+                                isAdmin && {
+                                  icon: "shield",
+                                  label: hp.drift_policy === "block" ? "偏离策略：改为提示确认" : "偏离策略：禁止偏离时提交",
+                                  onClick: async () => {
+                                    const nextPolicy = hp.drift_policy === "block" ? "warn_confirm" : "block";
+                                    try {
+                                      await api.hub("PUT", `/api/projects/${hp.id}`, { drift_policy: nextPolicy }, spaceId);
+                                      toast(
+                                        nextPolicy === "block" ? "已启用偏离强制阻断" : "已切回偏离提示确认",
+                                        hp.name,
+                                        nextPolicy === "block" ? "warn" : "success",
+                                      );
+                                      await load(true);
+                                    } catch (e) {
+                                      toastError(e, "更新偏离策略失败");
+                                    }
+                                  },
+                                },
+                                isAdmin && {
+                                  icon: "diff",
+                                  label: hp.allow_unpushed_patch ? "关闭限时 Patch" : "允许限时 Patch",
+                                  onClick: async () => {
+                                    const nextAllow = !hp.allow_unpushed_patch;
+                                    try {
+                                      await api.hub("PUT", `/api/projects/${hp.id}`, { allow_unpushed_patch: nextAllow }, spaceId);
+                                      toast(
+                                        nextAllow ? "已允许项目未推送 Patch 附件" : "已关闭项目未推送 Patch 附件",
+                                        hp.name,
+                                        "success",
+                                      );
+                                      await load();
+                                    } catch (e) {
+                                      toastError(e, "更新 Patch 附件策略失败");
+                                    }
+                                  },
+                                },
+                                isAdmin && {
+                                  icon: "trash",
+                                  label: "归档项目",
+                                  danger: true,
+                                  onClick: async () => {
+                                    const ok = await confirmDialog(
+                                      `归档项目「${hp.name}」`,
+                                      <p>归档后项目将从活跃列表隐藏，成员无法再同步任务或发送新胶囊。</p>,
+                                      { okText: "归档", danger: true },
                                     );
-                                    toast(
-                                      nextPolicy === "block" ? "已启用偏离强制阻断" : "已切回偏离提示确认",
-                                      hp.name,
-                                      nextPolicy === "block" ? "warn" : "success",
-                                    );
-                                    await load(true);
-                                  } catch (e) {
-                                    toastError(e, "更新偏离策略失败");
-                                  }
-                                }}
-                              >
-                                <Icon name="shield" size={13} />
-                                {hp.drift_policy === "block" ? "改为提示确认" : "禁止偏离时提交"}
-                              </button>
-                            )}
-                            {isAdmin && (
-                              <button
-                                className="btn small"
-                                title="默认关闭；开启后允许定向胶囊经逐文件显式确认附带加密限时未推送 Patch（≤64 KiB、≤24h）"
-                                onClick={async () => {
-                                  const nextAllow = !hp.allow_unpushed_patch;
-                                  try {
-                                    await api.hub(
-                                      "PUT",
-                                      `/api/projects/${hp.id}`,
-                                      { allow_unpushed_patch: nextAllow },
-                                      spaceId,
-                                    );
-                                    toast(
-                                      nextAllow ? "已允许项目未推送 Patch 附件" : "已关闭项目未推送 Patch 附件",
-                                      hp.name,
-                                      "success",
-                                    );
-                                    await load();
-                                  } catch (e) {
-                                    toastError(e, "更新 Patch 附件策略失败");
-                                  }
-                                }}
-                              >
-                                <Icon name="diff" size={13} />
-                                {hp.allow_unpushed_patch ? "关闭限时 Patch" : "允许限时 Patch"}
-                              </button>
-                            )}
-                            {isAdmin && (
-                              <button
-                                className="link small danger"
-                                onClick={async () => {
-                                  const ok = await confirmDialog(
-                                    `归档项目「${hp.name}」`,
-                                    <p>归档后项目将从活跃列表隐藏，成员无法再同步任务或发送新胶囊。</p>,
-                                    { okText: "归档", danger: true },
-                                  );
-                                  if (!ok) return;
-                                  try {
-                                    await api.hub("DELETE", `/api/projects/${hp.id}`, undefined, spaceId);
-                                    toast("已归档项目", hp.name, "info");
-                                    await load(true);
-                                  } catch (e) {
-                                    toastError(e, "归档失败");
-                                  }
-                                }}
-                              >
-                                归档
-                              </button>
-                            )}
+                                    if (!ok) return;
+                                    try {
+                                      await api.hub("DELETE", `/api/projects/${hp.id}`, undefined, spaceId);
+                                      toast("已归档项目", hp.name, "info");
+                                      await load(true);
+                                    } catch (e) {
+                                      toastError(e, "归档失败");
+                                    }
+                                  },
+                                },
+                              ]}
+                            />
                           </div>
                         </div>
-                        {canUse && (
-                          <details className="team-proj-adv">
-                            <summary>
-                              <span>本地代码目录（可选）</span>
-                              <span className="muted small">
-                                {local?.local_path ? "已绑定 · 可改绑或解绑" : "非开发成员无需设置"}
-                              </span>
-                            </summary>
-                            <div className="team-proj-adv-body">
-                              <span className="muted small">
-                                {local?.local_path
-                                  ? "可在此项目中修改代码、管理分支和查看差异。"
-                                  : "修改代码、运行测试或查看差异前，请绑定本机 Git 仓库。"}
-                              </span>
-                              <div className="row-flex">
-                                <button className="btn small" onClick={() => bindLocalFolder(hp)}>
-                                  <Icon name="folder" size={13} />{local?.local_path ? "更换本地目录…" : "绑定本地代码目录…"}
-                                </button>
-                                {local?.local_path && (
-                                  <button className="btn small ghost" onClick={() => unbindLocalFolder(hp)}>
-                                    解绑本地目录
-                                  </button>
-                                )}
-                              </div>
-                            </div>
-                          </details>
-                        )}
                       </div>
                     );
                   })}
@@ -1878,71 +1820,71 @@ function TeamHome({
                             {u.feishu_bound ? "管理飞书绑定" : "绑定本人飞书"}
                           </button>
                         )}
-                        {isAdmin && !isSelf && !u.is_owner && (isOwner || u.role !== "admin") && (
-                          <>
-                            {!u.disabled && (
-                              <>
-                                {myRole?.is_owner && <button className="link small" disabled={rowBusy} onClick={() => setTransferTo(u)}>移交超级管理员</button>}
-                                {isOwner && <button
-                                  className="link small"
-                                  disabled={rowBusy}
-                                  onClick={() =>
-                                    manage(
-                                      u,
-                                      u.role === "admin" ? "改为普通成员" : "设为管理员",
-                                      u.role === "admin"
-                                        ? "改为普通成员后，对方需重新登录，且无法再管理成员和邀请码。"
-                                        : "对方重新登录后可管理项目、普通成员和邀请码。",
-                                      { role: u.role === "admin" ? "member" : "admin" },
-                                    )
-                                  }
-                                >
-                                  {u.role === "admin" ? "改为成员" : "设为管理员"}
-                                </button>}
-                                <button
-                                  className="link small"
-                                  disabled={rowBusy}
-                                  onClick={() =>
-                                    manage(u, "强制下线", "清除该成员所有设备登录状态，需重新登录。", { revoke: true })
-                                  }
-                                >
-                                  强制下线
-                                </button>
-                                {u.feishu_bound && (
-                                  <button
-                                    className={"link small" + (u.feishu_name_mismatch ? " danger" : "")}
-                                    disabled={rowBusy}
-                                    onClick={() => unbindMemberFeishu(u)}
-                                  >
-                                    解绑飞书
-                                  </button>
-                                )}
-                              </>
-                            )}
-                            <button
-                              className={"link small" + (!u.disabled ? " danger" : "")}
-                              disabled={rowBusy}
-                              onClick={() =>
-                                manage(
-                                  u,
-                                  u.disabled ? "启用账号" : "停用账号",
-                                  u.disabled ? "重新启用后，该成员可以再次登录团队中心。" : "停用后该成员会立刻掉线且无法再登录。",
-                                  { disabled: !u.disabled },
-                                  !u.disabled,
-                                )
-                              }
-                            >
-                              {u.disabled ? "启用" : "停用"}
-                            </button>
-                            <button className="link small danger" disabled={rowBusy} onClick={() => deleteMember(u)}>
-                              注销
-                            </button>
-                          </>
-                        )}
                         {!u.disabled && !isSelf && (
                           <button className="btn small" disabled={rowBusy} onClick={() => startCapsuleToUser(u.id)}>
                             <Icon name="relay" size={13} />发胶囊
                           </button>
+                        )}
+                        {isAdmin && !isSelf && !u.is_owner && (isOwner || u.role !== "admin") && (
+                          <Overflow
+                            items={[
+                              !u.disabled && myRole?.is_owner && {
+                                icon: "shield",
+                                label: "移交超级管理员",
+                                disabled: rowBusy,
+                                onClick: () => setTransferTo(u),
+                              },
+                              !u.disabled && isOwner && {
+                                icon: "team",
+                                label: u.role === "admin" ? "改为成员" : "设为管理员",
+                                disabled: rowBusy,
+                                onClick: () =>
+                                  manage(
+                                    u,
+                                    u.role === "admin" ? "改为普通成员" : "设为管理员",
+                                    u.role === "admin"
+                                      ? "改为普通成员后，对方需重新登录，且无法再管理成员和邀请码。"
+                                      : "对方重新登录后可管理项目、普通成员和邀请码。",
+                                    { role: u.role === "admin" ? "member" : "admin" },
+                                  ),
+                              },
+                              !u.disabled && {
+                                icon: "stop",
+                                label: "强制下线",
+                                disabled: rowBusy,
+                                onClick: () =>
+                                  manage(u, "强制下线", "清除该成员所有设备登录状态，需重新登录。", { revoke: true }),
+                              },
+                              !u.disabled && u.feishu_bound && {
+                                icon: "link",
+                                label: "解绑飞书",
+                                danger: !!u.feishu_name_mismatch,
+                                disabled: rowBusy,
+                                onClick: () => unbindMemberFeishu(u),
+                              },
+                              {
+                                icon: u.disabled ? "checkCircle" : "alert",
+                                label: u.disabled ? "启用" : "停用",
+                                danger: !u.disabled,
+                                disabled: rowBusy,
+                                onClick: () =>
+                                  manage(
+                                    u,
+                                    u.disabled ? "启用账号" : "停用账号",
+                                    u.disabled ? "重新启用后，该成员可以再次登录团队中心。" : "停用后该成员会立刻掉线且无法再登录。",
+                                    { disabled: !u.disabled },
+                                    !u.disabled,
+                                  ),
+                              },
+                              {
+                                icon: "trash",
+                                label: "注销",
+                                danger: true,
+                                disabled: rowBusy,
+                                onClick: () => deleteMember(u),
+                              },
+                            ]}
+                          />
                         )}
                       </div>
                     </div>
