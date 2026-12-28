@@ -164,4 +164,21 @@ describe("设计系统静态门禁（docs/design-system.md §7.1）", () => {
     const tokens = [...stylesCss.matchAll(/--fs-[a-z]+:\s*([^;]+)/g)].map((m) => m[1]);
     expect(tokens.filter((v) => !/^\d+px$/.test(v))).toEqual([]);
   });
+
+  test("圆角只引用令牌，描边与阴影扩散为整数像素", () => {
+    const radii = [...stylesCss.matchAll(/border-(?:[a-z-]+-)?radius:\s*([^;}]+)/g)].flatMap((m) => m[1].trim().split(/\s+/));
+    expect(radii.filter((v) => !/^(var\(--r-[a-z0-9]+\)|0|50%|inherit)$/.test(v))).toEqual([]);
+    const lines = [...stylesCss.matchAll(/(?:border(?:-[a-z]+)?|box-shadow|outline):\s*([^;}]+)/g)].map((m) => m[1]);
+    expect(lines.filter((v) => /\d*\.\d+px/.test(v))).toEqual([]);
+  });
+
+  test("内外边距与间隔落在 2/4/6/8/12/16/20/24/32/40/48 阶梯上（1px 微调除外）", () => {
+    const ladder = new Set(["1px", "2px", "4px", "6px", "8px", "12px", "16px", "20px", "24px", "32px", "40px", "48px"]);
+    /** 让位给红绿灯、滚动区底部留白等由固定结构决定的尺寸 */
+    const structural = new Set(["42px", "55px", "56px", "64px", "72px", "78px"]);
+    const off = [...stylesCss.matchAll(/(?<![-\w])(?:padding|margin|gap|row-gap|column-gap)(?:-[a-z]+)?:\s*([^;}(]+)(?=[;}])/g)]
+      .flatMap((m) => m[1].trim().split(/\s+/))
+      .filter((v) => /^[\d.]+px$/.test(v) && !ladder.has(v) && !structural.has(v));
+    expect([...new Set(off)]).toEqual([]);
+  });
 });
