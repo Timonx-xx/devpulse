@@ -3304,6 +3304,8 @@ fn app(hub: Hub) -> Router {
         .route("/api/feishu/bot/register/cancel", post(feishu_bot::qr_register_cancel))
         .route("/api/feishu/bot/reconnect", post(feishu_bot::reconnect))
         .route("/api/feishu/bot/diagnostics", post(feishu_bot::diagnostics))
+        .route("/api/feishu/bot/onboarding", post(feishu_bot::onboarding))
+        .route("/api/feishu/probe-doc", post(feishu_bot::probe_doc))
         .route("/api/feishu/bot/verify/send", post(feishu_bot::verify_send))
         .route("/api/feishu/bot/verify/status", get(feishu_bot::verify_status))
         .route("/api/feishu/dispatches/pending", get(feishu_bot::pending_dispatches))

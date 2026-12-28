@@ -19,7 +19,7 @@ use devpulse_feishu::card::{
     CardOut, CardTemplate, analysis_result_card_with_release, analyzing_card, approval_card,
     cancelled_capsule_card, card_callback_response, claimed_idle_card, directed_intake_card_with_group,
     done_capsule_card, executing_capsule_card, failed_capsule_card, hold_card, pool_intake_card_with_group,
-    task_result_card, verify_confirmed_card, verify_ping_card,
+    demo_card, demo_done_card, task_result_card, verify_confirmed_card, verify_ping_card,
 };
 use devpulse_feishu::{analysis_needs_more_info, is_confirm_execute_reply, is_direct_execute_prompt, strip_direct_execute_prefix};
 use devpulse_feishu::register::{
@@ -48,6 +48,8 @@ struct PendingHubVerifyPing {
     open_id: String,
     message_id: String,
     bot_name: String,
+    /// 交互示例卡（而非测试卡）。
+    demo: bool,
     sent_at: i64,
     expires_at: i64,
     confirmed_at: Option<i64>,
@@ -314,10 +316,10 @@ impl EventHandler for HubBotHandler {
                 let place = ChatPlace { id: oid, kind: ChatKind::Dm, name: None };
                 let console_url = api.app_console_url();
                 let card = CardOut {
-                    title: Some("DevPulse 团队中心长连接已就绪".into()),
+                    title: Some("飞书机器人已接通".into()),
                     template: CardTemplate::Green,
                     markdown: format!(
-                        "团队飞书自建应用已通过扫码创建并建立中心长连接！扫码创建的自建应用默认**可用范围仅创建者**，未开放前无法拉入团队群。\n\n**下一步清单（完成即可拉群使用）：**\n1. 前往开放平台将「可用范围」改为**全部成员**或**指定部门**并**发布版本**：[打开版本管理与发布]({console_url})\n2. 把机器人拉入目标团队飞书群\n3. 在群里 `@机器人 /help`（或 `@机器人 #项目名 提单 …`）测试"
+                        "现在只有你能看见它，再做两件事同事就能用了：\n\n1. [打开可见范围设置]({console_url})，选「全部成员」并发布\n2. 把机器人拉进团队群\n\n做完后 DevPulse 会自动变绿，不用回来点确认。"
                     ),
                     ..Default::default()
                 };
@@ -339,6 +341,8 @@ impl EventHandler for HubBotHandler {
                 }
                 InboundEvent::CardAction(action) => handle_hub_card_action(&hub, &api, action).await,
                 InboundEvent::BotAdded { chat_id, .. } => {
+                    // 让打开着设置页的管理员马上看到「已进群」变化
+                    hub.stream.notify_team("contacts.updated", "");
                     let observed = api.collect_chat_member_names(&chat_id).await;
                     if !observed.is_empty() {
                         let snap = hub.bot.status();
@@ -358,7 +362,10 @@ impl EventHandler for HubBotHandler {
                     }
                     None
                 }
-                InboundEvent::BotDeleted { .. } => None,
+                InboundEvent::BotDeleted { .. } => {
+                    hub.stream.notify_team("contacts.updated", "");
+                    None
+                }
             }
         })
     }
@@ -705,7 +712,7 @@ pub async fn qr_register_poll(
             Ok(Json(json!({
                 "status": "completed",
                 "brand": creds.brand,
-                "message": "团队飞书自建应用已创建并启动中心长连接；扫码应用默认可用范围仅创建者，请按页面下一步清单在开放平台修改可用范围并发布版本后再拉群使用",
+                "message": "机器人已创建，下一步让同事能看到它",
                 "auto_bound": auto_bound,
                 "auto_bind_skipped_reason": auto_bind_skipped_reason,
                 "config": view,
@@ -936,8 +943,92 @@ pub async fn diagnostics(State(hub): State<Hub>, headers: HeaderMap) -> ApiResul
     Ok(Json(json!(report)))
 }
 
+/// 管理员向导的实时进度：同事能否看见机器人、机器人进了哪些群。
+///
+/// 只有拿到证据才返回 `open`：线上版本的可见名单里有创建者以外的人，或已有其他成员绑定成功。
+pub async fn onboarding(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
+    {
+        let db = hub.db();
+        let user = hub.auth_db(&db, &headers)?;
+        require_admin(&user)?;
+    }
+    let api = build_hub_feishu_api(&hub)?;
+    let (mut visibility, chats) = tokio::join!(api.app_visibility(), api.list_bot_chats(20));
+    let app_id = api.app_id().to_string();
+    let confirmed = {
+        let db = hub.db();
+        // 换过应用后，旧绑定不能证明同事看得见新机器人
+        let other_bound: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM feishu_member_bindings b JOIN feishu_config c ON c.id = 1
+              WHERE b.user_id <> COALESCE(c.updated_by, '') AND b.updated_at > c.updated_at)",
+            [],
+            |r| r.get(0),
+        )?;
+        if other_bound {
+            visibility.state = "open".into();
+        }
+        if visibility.state == "open" {
+            db.execute("UPDATE feishu_config SET scope_confirmed = 1 WHERE id = 1 AND app_id = ?1", [&app_id])?;
+        }
+        load_stored_config(&db)?.scope_confirmed
+    };
+    Ok(Json(json!({
+        "visibility": visibility.state,
+        "pending_review": visibility.pending_review,
+        "scope_confirmed": confirmed,
+        "chats": chats.as_ref().ok(),
+        "chats_ok": chats.is_ok(),
+        "bot_name": hub.bot.status().bot_name,
+        "console_url": api.app_console_url(),
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ProbeDocReq {
+    pub url: String,
+    pub project_id: String,
+}
+
+/// 关联文档前核验链接：团队管理员或该项目维护者可用，不保存任何内容。
+pub async fn probe_doc(State(hub): State<Hub>, headers: HeaderMap, Json(req): Json<ProbeDocReq>) -> ApiResult {
+    let parsed = devpulse_core::feishu::parse_feishu_url(&req.url).map_err(|e| bad(&e))?;
+    let is_admin = {
+        let db = hub.db();
+        let user = hub.auth_db(&db, &headers)?;
+        if !crate::projects::can_manage_project(&db, &user, &req.project_id)? {
+            return Err(ApiError(StatusCode::FORBIDDEN, "仅团队管理员或项目维护者可关联飞书文档".into()));
+        }
+        user.role == "admin"
+    };
+    let api = build_hub_feishu_api(&hub)?;
+    let target = FeishuDocTarget {
+        title: String::new(),
+        url: req.url.trim().to_string(),
+        doc_type: parsed.doc_type.as_str().to_string(),
+        doc_token: parsed.doc_token,
+        table_id: parsed.table_id,
+    };
+    let bot_name = hub.bot.status().bot_name.unwrap_or_default();
+    let mut probe = api.probe_doc(&target, &bot_name).await;
+    if !is_admin {
+        // 应用后台只有管理员进得去
+        probe.fix_url = None;
+        probe.detail = None;
+    }
+    Ok(Json(json!({ "probe": probe, "bot_name": bot_name })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct VerifySendReq {
+    #[serde(default)]
+    pub demo: bool,
+}
+
 /// 团队版双向验证测试：向当前登录成员已绑定的飞书账号私聊发送带「确认收到」按钮的验证卡片。
-pub async fn verify_send(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
+///
+/// `demo` 为真时改发交互示例卡；旧客户端发送空对象，行为不变。
+pub async fn verify_send(State(hub): State<Hub>, headers: HeaderMap, req: Option<Json<VerifySendReq>>) -> ApiResult {
+    let demo = req.is_some_and(|Json(r)| r.demo);
     let (user_id, open_id) = {
         let db = hub.db();
         let user = hub.auth_db(&db, &headers)?;
@@ -950,7 +1041,7 @@ pub async fn verify_send(State(hub): State<Hub>, headers: HeaderMap) -> ApiResul
             .optional()?;
         let oid = oid
             .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| bad("你尚未绑定团队飞书账号，请先在上方通过 6 位绑定口令绑定后再发送验证消息"))?;
+            .ok_or_else(|| bad("你还没有绑定飞书，请先把绑定口令发给机器人"))?;
         (user.id, oid)
     };
 
@@ -967,7 +1058,11 @@ pub async fn verify_send(State(hub): State<Hub>, headers: HeaderMap) -> ApiResul
         id: open_id.clone(),
         name: None,
     };
-    let card = verify_ping_card(&bot_name, "团队版", token.clone());
+    let card = if demo {
+        demo_card(token.clone())
+    } else {
+        verify_ping_card(&bot_name, "团队版", token.clone())
+    };
     let mid = api
         .send_card(&place, None, &card)
         .await
@@ -986,6 +1081,7 @@ pub async fn verify_send(State(hub): State<Hub>, headers: HeaderMap) -> ApiResul
                 open_id,
                 message_id: mid.clone(),
                 bot_name,
+                demo,
                 sent_at,
                 expires_at,
                 confirmed_at: None,
@@ -3591,6 +3687,10 @@ async fn handle_intake_message(
     true
 }
 
+fn verify_done_card(demo: bool, bot_name: &str, operator: Option<&str>) -> CardOut {
+    if demo { demo_done_card() } else { verify_confirmed_card(bot_name, operator) }
+}
+
 pub(crate) async fn handle_hub_card_action(hub: &Hub, api: &FeishuBotApi, action: InboundCardAction) -> Option<Value> {
     // 0. 优先处理「双向验证测试卡片」按钮回执
     let verify_hit = {
@@ -3598,22 +3698,23 @@ pub(crate) async fn handle_hub_card_action(hub: &Hub, api: &FeishuBotApi, action
         let mut g = hub.bot.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(item) = g.pending_verifies.get_mut(&action.token) {
             if item.confirmed_at.is_some() {
-                let done_card = verify_confirmed_card(&item.bot_name, item.confirmed_by.as_deref());
+                let done_card = verify_done_card(item.demo, &item.bot_name, item.confirmed_by.as_deref());
                 return Some(card_callback_response(
                     "info",
-                    "双向验证已完成，无需重复点击",
+                    "已经确认过了，不用重复点",
                     Some((&done_card, &action.place)),
                 ));
             }
             if item.expires_at <= now {
-                return Some(card_callback_response("warning", "验证卡片已过期，请在桌面端重新发送测试", None));
+                return Some(card_callback_response("warning", "这张卡片已过期，请在 DevPulse 里重新发一张", None));
             }
             if !item.open_id.is_empty() && item.open_id != action.operator_open_id {
-                return Some(card_callback_response("warning", "请由发起验证测试的本人点击确认", None));
+                return Some(card_callback_response("warning", "只有收到卡片的本人可以点这个按钮", None));
             }
             item.confirmed_at = Some(now);
             item.confirmed_by = action.operator_name.clone();
             let hit = (
+                item.demo,
                 item.user_id.clone(),
                 item.bot_name.clone(),
                 item.ping_id.clone(),
@@ -3625,9 +3726,9 @@ pub(crate) async fn handle_hub_card_action(hub: &Hub, api: &FeishuBotApi, action
             None
         }
     };
-    if let Some((user_id, bot_name, ping_id, confirmed_by)) = verify_hit {
+    if let Some((demo, user_id, bot_name, ping_id, confirmed_by)) = verify_hit {
         // 改卡必须随回调响应返回：响应前调用 PATCH 改卡会被飞书用原卡片还原，按钮看起来没有变化。
-        let done_card = verify_confirmed_card(&bot_name, confirmed_by.as_deref());
+        let done_card = verify_done_card(demo, &bot_name, confirmed_by.as_deref());
         let seq = {
             let db = hub.db();
             push_event(
@@ -3646,7 +3747,7 @@ pub(crate) async fn handle_hub_card_action(hub: &Hub, api: &FeishuBotApi, action
         }
         return Some(card_callback_response(
             "success",
-            "双向验证已通过，桌面端已收到回执",
+            "已收到，DevPulse 那边已经变绿",
             Some((&done_card, &action.place)),
         ));
     }
@@ -9342,6 +9443,7 @@ mod tests {
                     open_id: "ou_u1".into(),
                     message_id: "om_verify_1".into(),
                     bot_name: "团队助手".into(),
+                    demo: false,
                     sent_at: now,
                     expires_at: now + VERIFY_TTL_MS,
                     confirmed_at: None,
@@ -9382,7 +9484,7 @@ mod tests {
         )
         .await
         .expect("toast");
-        assert!(ok.to_string().contains("双向验证已通过"));
+        assert!(ok.to_string().contains("DevPulse 飞书双向验证已通过"));
         assert!(deny.get("card").is_none(), "他人点击不得改卡");
         assert_eq!(ok["card"]["type"], "raw");
         assert_eq!(ok["card"]["data"]["header"]["template"], "green");
@@ -9839,5 +9941,74 @@ mod tests {
         let _ = srv.await;
         drop(hub);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn onboarding_needs_real_evidence_and_probe_respects_roles() {
+        use axum::routing::{get, post};
+        let vis = Arc::new(std::sync::Mutex::new(json!({"is_all": false, "visible_list": {"open_ids": ["ou_admin"]}})));
+        let vis_c = vis.clone();
+        let app = axum::Router::new()
+            .route(
+                "/open-apis/auth/v3/tenant_access_token/internal",
+                post(|| async { Json(json!({"code": 0, "tenant_access_token": "tk", "expire": 7200})) }),
+            )
+            .route(
+                "/open-apis/application/v6/applications/me",
+                get(|| async {
+                    Json(json!({"code": 0, "data": {"app": {"creator_id": "ou_admin", "online_version_id": "oav_1", "owner": {"owner_id": "ou_admin"}}}}))
+                }),
+            )
+            .route(
+                "/open-apis/application/v6/applications/me/app_versions/{v}",
+                get(move || {
+                    let v = vis_c.lock().unwrap().clone();
+                    async move { Json(json!({"code": 0, "data": {"app_version": {"status": 1, "remark": {"visibility": v}}}})) }
+                }),
+            )
+            .route(
+                "/open-apis/im/v1/chats",
+                get(|| async { Json(json!({"code": 0, "data": {"items": [{"chat_id": "oc_1", "name": "研发群"}], "has_more": false}})) }),
+            )
+            .fallback(|| async { Json(json!({"code": 91403, "msg": "Forbidden"})) });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let (hub, admin, bob) = make_hub_with_members();
+        {
+            let db = hub.db();
+            db.execute(
+                "INSERT INTO feishu_config(id, app_id, ws_enabled, brand, updated_by, updated_at) VALUES (1, 'cli_t', 0, 'feishu', 'u_admin', 100)",
+                [],
+            )
+            .unwrap();
+            db.execute("INSERT INTO hub_projects(id, name, slug, created_by, created_at, updated_at) VALUES ('p1','demo','demo','u_admin',1,1)", [])
+                .unwrap();
+        }
+        hub.bot.set_api_for_test(FeishuBotApi::with_base("cli_t", "s", Brand::Feishu, format!("http://{addr}")));
+
+        assert!(onboarding(State(hub.clone()), bob.clone()).await.is_err(), "成员不可见管理员进度");
+        let v = onboarding(State(hub.clone()), admin.clone()).await.unwrap().0;
+        assert_eq!(v["visibility"], "creator_only", "旧绑定不能当作新机器人已开放的证据");
+        assert_eq!(v["scope_confirmed"], false);
+        assert_eq!(v["chats"][0]["name"], "研发群");
+
+        *vis.lock().unwrap() = json!({"is_all": true});
+        let v = onboarding(State(hub.clone()), admin.clone()).await.unwrap().0;
+        assert_eq!(v["visibility"], "open");
+        assert_eq!(v["scope_confirmed"], true);
+
+        let req = || Json(ProbeDocReq { url: "https://demo.feishu.cn/base/AppX?table=tbl1".into(), project_id: "p1".into() });
+        assert!(probe_doc(State(hub.clone()), bob.clone(), req()).await.is_err());
+        let denied = probe_doc(State(hub.clone()), admin, req()).await.unwrap().0;
+        assert_eq!(denied["probe"]["ok"], false);
+        hub.db()
+            .execute("INSERT INTO hub_project_members(project_id, user_id, project_role, added_at) VALUES ('p1','u_bob','maintainer',1)", [])
+            .unwrap();
+        let v = probe_doc(State(hub.clone()), bob, req()).await.unwrap().0;
+        assert_eq!(v["probe"]["ok"], false);
+        assert!(v["probe"]["fix_url"].is_null(), "非管理员不应看到应用后台入口");
+        srv.abort();
     }
 }
