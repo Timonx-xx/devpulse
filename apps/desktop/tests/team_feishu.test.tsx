@@ -732,3 +732,34 @@ test("已绑定的普通成员只看身份与收发测试，不把同事的测�
   expect(container.textContent).toContain("请提醒管理员");
   expect(container.innerHTML).not.toContain("open.feishu.cn");
 });
+
+test("已绑定但飞书未返回昵称或返回占位名时显示已有团队名，绝不出现「未返回昵称」吓人文案", async () => {
+  mockMember({
+    caps: memberCaps({ scope_confirmed: true }),
+    state: "connected",
+    binding: { user_id: "u_li", open_id: "ou_li_576f", feishu_name: "", bound_at: 1, updated_at: 1 },
+  });
+  await act(async () => root.render(<TeamFeishuSection hub={memberHubOf()} spaceId="sp_team" />));
+  await flush();
+  await flush();
+
+  expect(container.textContent).toContain("李四");
+  expect(container.textContent).toContain("尾号 …576f");
+  expect(container.textContent).not.toContain("未返回昵称");
+  expect(container.textContent).not.toContain("飞书个人用户");
+  expectMemberClean();
+
+  // 即使旧版 Hub 返回占位名「飞书个人用户」，前端也过滤回退为已有团队名
+  mockMember({
+    caps: memberCaps({ scope_confirmed: true }),
+    state: "connected",
+    binding: { user_id: "u_li", open_id: "ou_li_576f", feishu_name: "飞书个人用户", bound_at: 1, updated_at: 1 },
+  });
+  await act(async () => root.render(<TeamFeishuSection hub={memberHubOf()} spaceId="sp_team" key="placeholder" />));
+  await flush();
+  await flush();
+
+  expect(container.textContent).toContain("李四");
+  expect(container.textContent).not.toContain("未返回昵称");
+  expect(container.textContent).not.toContain("飞书个人用户");
+});

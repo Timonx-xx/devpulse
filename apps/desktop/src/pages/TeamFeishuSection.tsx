@@ -159,6 +159,15 @@ function tailOfId(raw?: string | null, len = 4): string | null {
   return s.slice(-len);
 }
 
+/** 清洗飞书昵称：过滤空串、占位名「飞书个人用户」及原始 open_id，未拿到时不展示吓人报错文案。 */
+function cleanFeishuDisplayName(raw?: string | null): string | null {
+  const s = (raw ?? "").trim();
+  if (!s || s === "飞书个人用户" || s.startsWith("ou_") || s.startsWith("飞书用户(ou_")) {
+    return null;
+  }
+  return s;
+}
+
 function isLocalOrHttpUrl(raw: string): boolean {
   const s = raw.trim().toLowerCase();
   if (!s) return true;
@@ -367,9 +376,13 @@ export function TeamFeishuSection({
         if (ev.payload.binding) setMyBinding(ev.payload.binding);
         setPairCode(null);
         setOauthError(null);
+        const boundName =
+          cleanFeishuDisplayName(ev.payload.binding?.feishu_name) ??
+          hub?.user?.display_name?.trim() ??
+          null;
         toast(
           "已绑定你的飞书",
-          ev.payload.binding?.feishu_name ? `已绑定：${ev.payload.binding.feishu_name}` : undefined,
+          boundName ? `已绑定：${boundName}` : undefined,
           "success",
         );
         window.dispatchEvent(new CustomEvent("dp-hub-feishu-updated"));
@@ -434,7 +447,11 @@ export function TeamFeishuSection({
       setOauthFlow(null);
       setManualOAuthCode("");
       setPairCode(null);
-      toast("已绑定你的飞书", binding.feishu_name, "success");
+      toast(
+        "已绑定你的飞书",
+        cleanFeishuDisplayName(binding.feishu_name) ?? hub?.user?.display_name?.trim() ?? undefined,
+        "success",
+      );
       window.dispatchEvent(new CustomEvent("dp-hub-feishu-updated"));
     } catch (e) {
       const classified = classifyFeishuOAuthError(e);
@@ -804,6 +821,11 @@ export function TeamFeishuSection({
   // 「等待发布」由下方带直达按钮的提示卡说明，这里不重复
   const botProblem = botStatus?.state === "not_ready" ? null : botProblemText(botStatus);
   const myIdTail = myBinding ? tailOfId(myBinding.open_id, 4) : null;
+  const myFeishuDisplayName =
+    cleanFeishuDisplayName(myIdentity?.real_feishu_name) ??
+    cleanFeishuDisplayName(myBinding?.feishu_name) ??
+    (hub?.user?.display_name?.trim() || null) ??
+    "已绑定";
 
   const renderQrCreatePanel = (isReplace: boolean) => (
     <Row
@@ -941,7 +963,7 @@ export function TeamFeishuSection({
         {myBinding ? (
           <>
             <span className={"dot " + (myIdentity?.collision_with ? "dot-warn" : "dot-ok")} />
-            <b>{myIdentity?.real_feishu_name || myBinding.feishu_name || "飞书未返回昵称"}</b>
+            <b>{myFeishuDisplayName}</b>
             {myIdTail && <span className="pill">尾号 …{myIdTail}</span>}
             {myIdentity?.collision_with && <span className="pill team-st-warn">疑似绑错</span>}
             <button type="button" className="link danger" disabled={memberBusy} onClick={unbindMyFeishu}>
