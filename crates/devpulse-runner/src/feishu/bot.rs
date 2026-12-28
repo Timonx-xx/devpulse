@@ -16,7 +16,7 @@ use devpulse_feishu::api::{
 };
 use devpulse_feishu::card::{
     CardOut, CardTemplate, analysis_result_card, approval_card, card_callback_response,
-    demo_card, demo_done_card, task_result_card, verify_confirmed_card, verify_ping_card, welcome_ping_card,
+    demo_card, demo_done_card, need_agent_card, task_result_card, verify_confirmed_card, verify_ping_card, welcome_ping_card,
 };
 use devpulse_feishu::{analysis_needs_more_info, is_confirm_execute_reply, is_direct_execute_prompt, strip_direct_execute_prefix};
 use devpulse_feishu::register::{
@@ -1668,6 +1668,38 @@ impl FeishuBotService {
                 let _ = api.send_card(&msg.place, Some(&msg.message_id), &card).await;
                 return;
             }
+            let current_engine = self
+                .lock_store()
+                .current_session(&tid)
+                .ok()
+                .map(|s| s.engine);
+            let readiness = self
+                .engine
+                .inspect_agent_readiness(current_engine.as_deref(), false)
+                .await;
+            let chosen_agent = if readiness.selected_ready {
+                readiness.selected_agent.clone()
+            } else {
+                readiness.recommended_agent.clone()
+            };
+            let Some(chosen_agent) = chosen_agent else {
+                let task_title = self
+                    .lock_store()
+                    .get_task(&tid)
+                    .map(|t| t.title)
+                    .unwrap_or_else(|_| make_task_title(&clean_prompt));
+                let card = need_agent_card(&task_title, cfg.owner_name.as_deref(), &readiness.summary);
+                let _ = api.send_card(&msg.place, Some(&msg.message_id), &card).await;
+                self.engine.emit_public(EngineEvent::AgentSetupRequired {
+                    source: "feishu_personal".into(),
+                    title: task_title,
+                    reason: readiness.summary,
+                    capsule_no: None,
+                    dispatch_id: None,
+                    installed_unready: readiness.installed_unready.into_iter().map(|a| a.name).collect(),
+                });
+                return;
+            };
             let phase = if is_owner && (prev == FeishuTaskPhase::Execution || is_confirm_execute_reply(&clean_prompt)) {
                 FeishuTaskPhase::Execution
             } else {
@@ -1711,6 +1743,7 @@ impl FeishuBotService {
                     DispatchInput {
                         text: enriched_prompt,
                         intent: Some("auto".into()),
+                        agent: Some(chosen_agent),
                         read_only,
                         ..Default::default()
                     },
@@ -1757,6 +1790,23 @@ impl FeishuBotService {
         };
         let read_only = phase == FeishuTaskPhase::Analysis;
         let task_title = make_task_title(&clean_prompt);
+
+        // 先复用发现与登录检测确认本机存在已就绪 Agent，未就绪时不创建失败任务、先发引导卡并唤起桌面端入口
+        let readiness = self.engine.inspect_agent_readiness(None, false).await;
+        let Some(chosen_agent) = readiness.recommended_agent.clone() else {
+            let card = need_agent_card(&task_title, cfg.owner_name.as_deref(), &readiness.summary);
+            let _ = api.send_card(&msg.place, Some(&msg.message_id), &card).await;
+            self.engine.emit_public(EngineEvent::AgentSetupRequired {
+                source: "feishu_personal".into(),
+                title: task_title,
+                reason: readiness.summary,
+                capsule_no: None,
+                dispatch_id: None,
+                installed_unready: readiness.installed_unready.into_iter().map(|a| a.name).collect(),
+            });
+            return;
+        };
+
         let progress_card = CardOut {
             title: Some(if read_only {
                 format!("只读分析中 · {task_title}")
@@ -1781,7 +1831,7 @@ impl FeishuBotService {
             in_place: false,
             base_ref: None,
             source: Some(devpulse_core::model::TaskSource::feishu(msg.sender_name.as_deref(), msg.place.name.as_deref())),
-            engine: None,
+            engine: Some(chosen_agent.clone()),
         };
 
         match self
@@ -1790,6 +1840,7 @@ impl FeishuBotService {
                 new_task,
                 DispatchInput {
                     text: enriched_prompt,
+                    agent: Some(chosen_agent),
                     read_only,
                     ..Default::default()
                 },
@@ -1976,13 +2027,35 @@ impl FeishuBotService {
             let svc_api = api.clone();
             let place = btn.place.clone();
             let card_mid = btn.card_message_id.clone();
+            let task_title = btn.task_title.clone();
+            let current_agent = btn.agent.clone();
             tokio::spawn(async move {
+                let readiness = engine.inspect_agent_readiness(current_agent.as_deref(), false).await;
+                let chosen = if readiness.selected_ready {
+                    readiness.selected_agent.clone()
+                } else {
+                    readiness.recommended_agent.clone()
+                };
+                let Some(chosen_agent) = chosen else {
+                    let guide = need_agent_card(&task_title, None, &readiness.summary);
+                    let _ = svc_api.update_card(&place, &card_mid, &guide).await;
+                    engine.emit_public(EngineEvent::AgentSetupRequired {
+                        source: "feishu_personal".into(),
+                        title: task_title,
+                        reason: readiness.summary,
+                        capsule_no: None,
+                        dispatch_id: None,
+                        installed_unready: readiness.installed_unready.into_iter().map(|a| a.name).collect(),
+                    });
+                    return;
+                };
                 if let Err(e) = engine
                     .dispatch(
                         &tid,
                         DispatchInput {
                             text: "用户已通过飞书卡片确认分析方案，现在进入执行阶段：请按确认方案修改代码并完成验证。".into(),
                             intent: Some("auto".into()),
+                            agent: Some(chosen_agent),
                             read_only: false,
                             ..Default::default()
                         },

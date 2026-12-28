@@ -897,6 +897,69 @@ pub fn cancelled_capsule_card(
     }
 }
 
+/// 需先绑定 Agent 提示卡（Orange，用于个人/团队直接飞书派活：不创建失败任务，先引导打开桌面端绑定并登录 Agent）。
+pub fn need_agent_card(
+    title: &str,
+    executor_name: Option<&str>,
+    reason: &str,
+) -> CardOut {
+    let who = executor_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|n| format!("**{n}** "))
+        .unwrap_or_default();
+    let detail = reason.trim();
+    let body = if detail.is_empty() {
+        format!(
+            "{who}本机暂未检测到已就绪的 Agent，本次任务尚未启动。\n\n请打开本机 **DevPulse 桌面端 →「设置 → Agent」** 启用并登录任意已安装的 Agent（如 Codex、Claude Code、Gemini CLI、OpenCode 等）后，再重新发送消息。"
+        )
+    } else {
+        format!(
+            "{who}本机暂未检测到已就绪的 Agent，本次任务尚未启动。\n\n{detail}\n\n<font color='grey'>请打开本机 DevPulse 桌面端 →「设置 → Agent」启用并完成登录后，再重新发送消息。</font>"
+        )
+    };
+    CardOut {
+        title: Some(format!("需先绑定 Agent · {}", truncate_title(title, 38))),
+        template: CardTemplate::Orange,
+        markdown: body,
+        buttons: Vec::new(),
+        muted: false,
+    }
+}
+
+/// 认领胶囊/待认领池但本机暂无已就绪 Agent 提示卡（Orange，保留认领态，提供「已就绪，开始分析 / 释放回池 / 取消提单」按钮）。
+#[allow(clippy::too_many_arguments)]
+pub fn capsule_need_agent_card(
+    capsule_no: i64,
+    claimer_name: &str,
+    title: &str,
+    reason: &str,
+    start_analyze_token: String,
+    return_pool_token: String,
+    cancel_token: String,
+) -> CardOut {
+    let detail = if reason.trim().is_empty() {
+        format!("{claimer_name} 本机暂未检测到已就绪的 Agent（需在 DevPulse 桌面端「设置 → Agent」启用并登录任意 CLI）。")
+    } else {
+        reason.trim().to_string()
+    };
+    let md = format!(
+        "**{}**\n\n{detail}\n\n<font color='grey'>已保留 {claimer_name} 的认领状态，暂未启动分析。请在 DevPulse 桌面端「设置 → Agent」绑定并登录后点击「已就绪，开始分析」，或将任务释放回待认领池。</font>",
+        truncate_title(title, 64)
+    );
+    CardOut {
+        title: Some(format!("需先绑定 Agent · #H-{capsule_no} · {claimer_name}")),
+        template: CardTemplate::Orange,
+        markdown: md,
+        buttons: vec![
+            CardButton { label: "已就绪，开始分析".into(), style: ButtonStyle::Primary, token: start_analyze_token },
+            CardButton { label: "释放回池".into(), style: ButtonStyle::Default, token: return_pool_token },
+            CardButton { label: "取消提单".into(), style: ButtonStyle::Default, token: cancel_token },
+        ],
+        muted: false,
+    }
+}
+
 /// 构造审批请求卡片（橙色头 + 允许/拒绝按钮）。
 pub fn approval_card(
     task_title: &str,
@@ -1097,5 +1160,27 @@ mod tests {
         assert_eq!(jo["header"]["template"], "green");
         assert!(ok_card.buttons.is_empty());
         assert!(ok_card.markdown.contains("张三"));
+
+        let na = need_agent_card("修复登录异常", Some("小博"), "本机暂未启用任何 Agent");
+        let jna = build_card_value(&na, &place);
+        assert_eq!(jna["header"]["template"], "orange");
+        assert!(na.title.as_deref().unwrap().contains("需先绑定 Agent"));
+        assert!(na.markdown.contains("设置 → Agent"));
+
+        let cna = capsule_need_agent_card(
+            18,
+            "小博",
+            "结算页白屏",
+            "本机已安装 Claude Code，但尚未登录",
+            "hca_start".into(),
+            "hca_pool".into(),
+            "hca_cancel".into(),
+        );
+        let jcna = build_card_value(&cna, &place);
+        assert_eq!(jcna["header"]["template"], "orange");
+        assert_eq!(cna.buttons.len(), 3);
+        assert_eq!(cna.buttons[0].label, "已就绪，开始分析");
+        assert_eq!(cna.buttons[1].label, "释放回池");
+        assert!(cna.markdown.contains("已保留 小博 的认领状态"));
     }
 }

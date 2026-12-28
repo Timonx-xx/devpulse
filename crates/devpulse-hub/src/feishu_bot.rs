@@ -17,9 +17,10 @@ use devpulse_feishu::api::{
 };
 use devpulse_feishu::card::{
     CardOut, CardTemplate, analysis_result_card_with_release, analyzing_card, approval_card,
-    cancelled_capsule_card, card_callback_response, claimed_idle_card, directed_intake_card_with_group,
-    done_capsule_card, executing_capsule_card, failed_capsule_card, hold_card, pool_intake_card_with_group,
-    demo_card, demo_done_card, task_result_card, verify_confirmed_card, verify_ping_card,
+    cancelled_capsule_card, capsule_need_agent_card, card_callback_response, claimed_idle_card,
+    directed_intake_card_with_group, done_capsule_card, executing_capsule_card, failed_capsule_card,
+    hold_card, need_agent_card, pool_intake_card_with_group, demo_card, demo_done_card,
+    task_result_card, verify_confirmed_card, verify_ping_card,
 };
 use devpulse_feishu::{analysis_needs_more_info, is_confirm_execute_reply, is_direct_execute_prompt, strip_direct_execute_prefix};
 use devpulse_feishu::register::{
@@ -41,6 +42,7 @@ const PAIR_FAIL_WINDOW_MS: i64 = 10 * 60_000;
 const PAIR_FAIL_LIMIT: u32 = 5;
 const VERIFY_TTL_MS: i64 = 5 * 60 * 1000;
 const NAME_BACKFILL_COOLDOWN: Duration = Duration::from_secs(60);
+const AGENT_READINESS_TTL: Duration = Duration::from_secs(180);
 
 struct PendingHubVerifyPing {
     ping_id: String,
@@ -66,6 +68,8 @@ struct HubBotInner {
     pending_verifies: HashMap<String, PendingHubVerifyPing>,
     last_verified_at: Option<i64>,
     name_backfill_cooldown: HashMap<String, Instant>,
+    /// 各成员在线设备最近回报的本机 Agent 就绪态：`user_id -> (device_id -> (ready, updated_at))`。
+    device_agent_readiness: HashMap<String, HashMap<String, (bool, Instant)>>,
 }
 
 /// 挂载在 `Hub` 上的中心长连接状态机。
@@ -93,6 +97,7 @@ impl HubFeishuBot {
                 pending_verifies: HashMap::new(),
                 last_verified_at: None,
                 name_backfill_cooldown: HashMap::new(),
+                device_agent_readiness: HashMap::new(),
             })),
         }
     }
@@ -129,6 +134,34 @@ impl HubFeishuBot {
             g.name_backfill_cooldown.insert(oid.to_string(), Instant::now());
         }
         due
+    }
+
+    /// 记录成员某台在线桌面端回报的本机 Agent 就绪态（仅驻留内存，不改库表结构）。
+    pub fn record_device_agent_readiness(&self, user_id: &str, device_id: &str, ready: bool) {
+        let uid = user_id.trim();
+        let dev = device_id.trim();
+        if uid.is_empty() || dev.is_empty() {
+            return;
+        }
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.device_agent_readiness
+            .entry(uid.to_string())
+            .or_default()
+            .insert(dev.to_string(), (ready, Instant::now()));
+    }
+
+    /// 判定目标成员已知的活跃在线设备是否均无已就绪 Agent（无活跃记录时返回 `false`，交由桌面端上线自检）。
+    pub fn user_known_no_ready_agent(&self, user_id: &str) -> bool {
+        let uid = user_id.trim();
+        if uid.is_empty() {
+            return false;
+        }
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(devs) = g.device_agent_readiness.get_mut(uid) else {
+            return false;
+        };
+        devs.retain(|_, (_, at)| at.elapsed() <= AGENT_READINESS_TTL);
+        !devs.is_empty() && devs.values().all(|(ready, _)| !*ready)
     }
 
     #[cfg(test)]
@@ -777,6 +810,9 @@ pub async fn reconnect(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult 
 pub struct PendingQuery {
     #[serde(default)]
     pub device: Option<String>,
+    /// 桌面端随轮询附带的本机 Agent 就绪标记（`1`/`true` 或 `0`/`false`），供 Hub 在飞书卡片侧前置提示。
+    #[serde(default)]
+    pub agent_ready: Option<String>,
 }
 
 /// 执行设备超过该时长没有报到，就把派活标记为「设备失联」。
@@ -1174,6 +1210,14 @@ pub async fn pending_dispatches(
 ) -> ApiResult {
     let db = hub.db();
     let user = hub.auth_db(&db, &headers)?;
+    if let (Some(dev), Some(raw_ready)) = (q.device.as_deref(), q.agent_ready.as_deref()) {
+        let norm = raw_ready.trim().to_ascii_lowercase();
+        if matches!(norm.as_str(), "1" | "true" | "yes") {
+            hub.bot.record_device_agent_readiness(&user.id, dev, true);
+        } else if matches!(norm.as_str(), "0" | "false" | "no") {
+            hub.bot.record_device_agent_readiness(&user.id, dev, false);
+        }
+    }
     let mut st = db.prepare(
         "SELECT d.id, d.sender_open_id, d.sender_name, d.chat_id, d.chat_type,
                 COALESCE(NULLIF(d.chat_name, ''), NULLIF(fc.chat_name, '')),
@@ -1482,6 +1526,7 @@ pub async fn report_result(
     let norm_status = match req.status.as_str() {
         "completed" => "completed",
         "failed" => "failed",
+        "need_agent" => "need_agent",
         "stopping" => "stopping",
         "interrupted" => "interrupted",
         "cancelled" | "stopped" => "cancelled",
@@ -1508,6 +1553,7 @@ pub async fn report_result(
         linked_capsule_meta,
         release_tok_for_s5,
         failed_tokens,
+        need_agent_tokens,
         capsule_sync_notify,
     ) = {
         let mut conn = hub.db();
@@ -1569,7 +1615,7 @@ pub async fn report_result(
         if current == "queued" && !is_stopping && !is_stopped_or_cancelled {
             return Err(ApiError(StatusCode::CONFLICT, "请先领取派活任务再回报结果".into()));
         }
-        if matches!(current.as_str(), "cancelled" | "completed" | "failed" | "interrupted")
+        if matches!(current.as_str(), "cancelled" | "completed" | "failed" | "need_agent" | "interrupted")
             || (current == "awaiting_confirm" && is_analysis_done)
             || (current == "stopping" && (is_stopping || is_analysis_done))
         {
@@ -1657,6 +1703,7 @@ pub async fn report_result(
         // 同步更新 feishu_capsule_cards 阶段、版本号、胶囊终态与胶囊按钮令牌
         let mut release_tok_s5: Option<String> = None;
         let mut failed_toks: Option<(String, String)> = None;
+        let mut need_agent_toks: Option<(String, String, String)> = None;
         let mut linked_cap_meta: Option<(i64, String, Option<String>)> = None;
         let mut done_cap_notify: Option<(Option<String>, Vec<(String, i64)>)> = None;
         if let Some(ref cid) = linked_capsule_id {
@@ -1703,6 +1750,26 @@ pub async fn report_result(
                          WHERE capsule_id=?3",
                         params![next_rev, now, cid],
                     )?;
+                } else if norm_status == "need_agent" {
+                    tx.execute(
+                        "UPDATE feishu_capsule_cards
+                         SET card_stage='need_agent', card_revision=?1, active_dispatch_id=NULL, updated_at=?2
+                         WHERE capsule_id=?3",
+                        params![next_rev, now, cid],
+                    )?;
+                    let toks = issue_capsule_card_tokens_in_tx(
+                        &tx,
+                        cid,
+                        next_rev,
+                        &["start_analyze", "return_pool", "cancel_intake"],
+                    )?;
+                    if let (Some(st), Some(pt), Some(ct)) = (
+                        toks.get("start_analyze").cloned(),
+                        toks.get("return_pool").cloned(),
+                        toks.get("cancel_intake").cloned(),
+                    ) {
+                        need_agent_toks = Some((st, pt, ct));
+                    }
                 } else if norm_status == "failed" {
                     tx.execute(
                         "UPDATE feishu_capsule_cards
@@ -1820,6 +1887,7 @@ pub async fn report_result(
             linked_cap_meta,
             release_tok_s5,
             failed_toks,
+            need_agent_toks,
             cap_notify,
         )
     };
@@ -1932,8 +2000,8 @@ pub async fn report_result(
             kind: ChatKind::parse(&chat_type),
             name: None,
         };
-        let card = match (norm_status, linked_capsule_meta.as_ref(), failed_tokens) {
-            ("completed", Some((cap_no, proj_name, source_url)), _) => done_capsule_card(
+        let card = match (norm_status, linked_capsule_meta.as_ref(), failed_tokens, need_agent_tokens) {
+            ("completed", Some((cap_no, proj_name, source_url)), _, _) => done_capsule_card(
                 *cap_no,
                 &user_display_name,
                 req.project_name.as_deref().or((!proj_name.is_empty()).then_some(proj_name.as_str())),
@@ -1942,7 +2010,21 @@ pub async fn report_result(
                 &req.summary,
                 source_url.as_deref(),
             ),
-            ("failed", Some((cap_no, _, _)), Some((retry_tok, pool_tok))) => failed_capsule_card(
+            ("need_agent", Some((cap_no, _, _)), _, Some((start_tok, pool_tok, cancel_tok))) => capsule_need_agent_card(
+                *cap_no,
+                &user_display_name,
+                &fallback_title,
+                &req.summary,
+                start_tok,
+                pool_tok,
+                cancel_tok,
+            ),
+            ("need_agent", _, _, _) => need_agent_card(
+                &fallback_title,
+                Some(&user_display_name),
+                &req.summary,
+            ),
+            ("failed", Some((cap_no, _, _)), Some((retry_tok, pool_tok)), _) => failed_capsule_card(
                 *cap_no,
                 &user_display_name,
                 &fallback_title,
@@ -1950,12 +2032,12 @@ pub async fn report_result(
                 retry_tok,
                 pool_tok,
             ),
-            ("stopping", Some((cap_no, _, _)), _) => stopping_capsule_card(
+            ("stopping", Some((cap_no, _, _)), _, _) => stopping_capsule_card(
                 *cap_no,
                 &user_display_name,
                 &fallback_title,
             ),
-            ("stopping", None, _) => CardOut {
+            ("stopping", None, _, _) => CardOut {
                 title: Some(format!("终止中 · {}", truncate_preview(&fallback_title, 44))),
                 template: CardTemplate::Grey,
                 markdown: format!(
@@ -1964,7 +2046,7 @@ pub async fn report_result(
                 buttons: Vec::new(),
                 muted: true,
             },
-            ("interrupted" | "cancelled", Some((cap_no, proj_name, _)), _) => cancelled_capsule_card(
+            ("interrupted" | "cancelled", Some((cap_no, proj_name, _)), _, _) => cancelled_capsule_card(
                 *cap_no,
                 req.project_name.as_deref().unwrap_or(proj_name.as_str()),
                 &fallback_title,
@@ -3201,6 +3283,35 @@ async fn dispatch_to_team_member(
         }
     }
 
+    // 目标成员在线桌面端均回报本机无已就绪 Agent：先发引导卡并唤醒其桌面端绑定入口，不入队失败派活
+    if hub.bot.user_known_no_ready_agent(target_uid) {
+        let title_preview = truncate_preview(&prompt, 48);
+        let card = need_agent_card(
+            &title_preview,
+            Some(target_name),
+            &format!("{target_name} 的在线 DevPulse 桌面端暂未检测到已启用并登录的 Agent。"),
+        );
+        let _ = api.send_card(&msg.place, Some(&msg.message_id), &card).await;
+        let seq = {
+            let db = hub.db();
+            push_event(
+                &db,
+                target_uid,
+                "feishu-bot",
+                "feishu_need_agent",
+                &msg.message_id,
+                &format!("飞书任务需先绑定 Agent：{title_preview}"),
+                "本机暂无已就绪 Agent，请前往「设置 → Agent」启用并登录任意 CLI 后重试。",
+            )
+            .ok()
+            .flatten()
+        };
+        if let Some(s) = seq {
+            hub.stream.notify_user_event(target_uid, s);
+        }
+        return;
+    }
+
     let _ = api.add_glance_reaction(&msg.message_id).await;
 
     let dispatch_id = new_id();
@@ -4227,6 +4338,15 @@ pub(crate) fn render_capsule_card_snapshot(
             toks.get("return_pool").cloned().unwrap_or_else(|| random_token("hca")),
             toks.get("cancel_intake").cloned().unwrap_or_else(|| random_token("hca")),
         ),
+        "need_agent" => capsule_need_agent_card(
+            cap_no,
+            &claimer,
+            &title,
+            "",
+            toks.get("start_analyze").cloned().unwrap_or_else(|| random_token("hca")),
+            toks.get("return_pool").cloned().unwrap_or_else(|| random_token("hca")),
+            toks.get("cancel_intake").cloned().unwrap_or_else(|| random_token("hca")),
+        ),
         "analyzing" => analyzing_card(
             cap_no,
             &claimer,
@@ -4972,25 +5092,65 @@ async fn handle_capsule_card_action(
                 );
 
                 if action_kind == "claim_analyze" {
-                    let did = create_analysis_dispatch(&tx, &u.id, &mut user_events)?;
-                    tx.execute(
-                        "UPDATE feishu_capsule_cards
-                         SET card_stage='analyzing', card_revision=?1, active_dispatch_id=?2, updated_at=?3
-                         WHERE capsule_id=?4",
-                        params![next_rev, did, now, capsule_id],
-                    )
-                    .map_err(|e| e.to_string())?;
-                    let toks = issue_capsule_card_tokens_in_tx(&tx, &capsule_id, next_rev, &["cancel_intake", "return_pool"])
+                    if hub.bot.user_known_no_ready_agent(&u.id) {
+                        tx.execute(
+                            "UPDATE feishu_capsule_cards
+                             SET card_stage='need_agent', card_revision=?1, active_dispatch_id=NULL, updated_at=?2
+                             WHERE capsule_id=?3",
+                            params![next_rev, now, capsule_id],
+                        )
                         .map_err(|e| e.to_string())?;
-                    let card = analyzing_card(
-                        cap_no,
-                        &u.display_name,
-                        &cap_title,
-                        &format!("等待 {} 的桌面端上线领取并执行只读分析（不修改任何文件）…", u.display_name),
-                        toks["cancel_intake"].clone(),
-                        toks["return_pool"].clone(),
-                    );
-                    ("success", "已认领并启动只读分析".into(), card)
+                        let toks = issue_capsule_card_tokens_in_tx(
+                            &tx,
+                            &capsule_id,
+                            next_rev,
+                            &["start_analyze", "return_pool", "cancel_intake"],
+                        )
+                        .map_err(|e| e.to_string())?;
+                        if let Some(seq) = push_event(
+                            &tx,
+                            &u.id,
+                            "feishu-bot",
+                            "feishu_need_agent",
+                            &capsule_id,
+                            &format!("认领 #H-{cap_no} 需先绑定 Agent"),
+                            &truncate_preview(&cap_title, 120),
+                        )
+                        .map_err(|e| e.to_string())?
+                        {
+                            user_events.push((u.id.clone(), seq));
+                        }
+                        let card = capsule_need_agent_card(
+                            cap_no,
+                            &u.display_name,
+                            &cap_title,
+                            "",
+                            toks["start_analyze"].clone(),
+                            toks["return_pool"].clone(),
+                            toks["cancel_intake"].clone(),
+                        );
+                        ("warning", "已认领，请先在桌面端绑定并登录 Agent".into(), card)
+                    } else {
+                        let did = create_analysis_dispatch(&tx, &u.id, &mut user_events)?;
+                        tx.execute(
+                            "UPDATE feishu_capsule_cards
+                             SET card_stage='analyzing', card_revision=?1, active_dispatch_id=?2, updated_at=?3
+                             WHERE capsule_id=?4",
+                            params![next_rev, did, now, capsule_id],
+                        )
+                        .map_err(|e| e.to_string())?;
+                        let toks = issue_capsule_card_tokens_in_tx(&tx, &capsule_id, next_rev, &["cancel_intake", "return_pool"])
+                            .map_err(|e| e.to_string())?;
+                        let card = analyzing_card(
+                            cap_no,
+                            &u.display_name,
+                            &cap_title,
+                            &format!("等待 {} 的桌面端上线领取并执行只读分析（不修改任何文件）…", u.display_name),
+                            toks["cancel_intake"].clone(),
+                            toks["return_pool"].clone(),
+                        );
+                        ("success", "已认领并启动只读分析".into(), card)
+                    }
                 } else {
                     tx.execute(
                         "UPDATE feishu_capsule_cards
@@ -5069,25 +5229,65 @@ async fn handle_capsule_card_action(
                 );
 
                 if action_kind == "accept_analyze" {
-                    let did = create_analysis_dispatch(&tx, &u.id, &mut user_events)?;
-                    tx.execute(
-                        "UPDATE feishu_capsule_cards
-                         SET card_stage='analyzing', card_revision=?1, active_dispatch_id=?2, updated_at=?3
-                         WHERE capsule_id=?4",
-                        params![next_rev, did, now, capsule_id],
-                    )
-                    .map_err(|e| e.to_string())?;
-                    let toks = issue_capsule_card_tokens_in_tx(&tx, &capsule_id, next_rev, &["cancel_intake", "return_pool"])
+                    if hub.bot.user_known_no_ready_agent(&u.id) {
+                        tx.execute(
+                            "UPDATE feishu_capsule_cards
+                             SET card_stage='need_agent', card_revision=?1, active_dispatch_id=NULL, updated_at=?2
+                             WHERE capsule_id=?3",
+                            params![next_rev, now, capsule_id],
+                        )
                         .map_err(|e| e.to_string())?;
-                    let card = analyzing_card(
-                        cap_no,
-                        &u.display_name,
-                        &cap_title,
-                        &format!("等待 {} 的桌面端上线领取并执行只读分析（不修改任何文件）…", u.display_name),
-                        toks["cancel_intake"].clone(),
-                        toks["return_pool"].clone(),
-                    );
-                    ("success", "已接手并启动只读分析".into(), card)
+                        let toks = issue_capsule_card_tokens_in_tx(
+                            &tx,
+                            &capsule_id,
+                            next_rev,
+                            &["start_analyze", "return_pool", "cancel_intake"],
+                        )
+                        .map_err(|e| e.to_string())?;
+                        if let Some(seq) = push_event(
+                            &tx,
+                            &u.id,
+                            "feishu-bot",
+                            "feishu_need_agent",
+                            &capsule_id,
+                            &format!("接手 #H-{cap_no} 需先绑定 Agent"),
+                            &truncate_preview(&cap_title, 120),
+                        )
+                        .map_err(|e| e.to_string())?
+                        {
+                            user_events.push((u.id.clone(), seq));
+                        }
+                        let card = capsule_need_agent_card(
+                            cap_no,
+                            &u.display_name,
+                            &cap_title,
+                            "",
+                            toks["start_analyze"].clone(),
+                            toks["return_pool"].clone(),
+                            toks["cancel_intake"].clone(),
+                        );
+                        ("warning", "已接手，请先在桌面端绑定并登录 Agent".into(), card)
+                    } else {
+                        let did = create_analysis_dispatch(&tx, &u.id, &mut user_events)?;
+                        tx.execute(
+                            "UPDATE feishu_capsule_cards
+                             SET card_stage='analyzing', card_revision=?1, active_dispatch_id=?2, updated_at=?3
+                             WHERE capsule_id=?4",
+                            params![next_rev, did, now, capsule_id],
+                        )
+                        .map_err(|e| e.to_string())?;
+                        let toks = issue_capsule_card_tokens_in_tx(&tx, &capsule_id, next_rev, &["cancel_intake", "return_pool"])
+                            .map_err(|e| e.to_string())?;
+                        let card = analyzing_card(
+                            cap_no,
+                            &u.display_name,
+                            &cap_title,
+                            &format!("等待 {} 的桌面端上线领取并执行只读分析（不修改任何文件）…", u.display_name),
+                            toks["cancel_intake"].clone(),
+                            toks["return_pool"].clone(),
+                        );
+                        ("success", "已接手并启动只读分析".into(), card)
+                    }
                 } else {
                     tx.execute(
                         "UPDATE feishu_capsule_cards
@@ -5128,25 +5328,65 @@ async fn handle_capsule_card_action(
                 }
                 let u = bound_user.as_ref().unwrap();
                 consume_current_rev(&tx)?;
-                let did = create_analysis_dispatch(&tx, &u.id, &mut user_events)?;
-                tx.execute(
-                    "UPDATE feishu_capsule_cards
-                     SET card_stage='analyzing', card_revision=?1, active_dispatch_id=?2, updated_at=?3
-                     WHERE capsule_id=?4",
-                    params![next_rev, did, now, capsule_id],
-                )
-                .map_err(|e| e.to_string())?;
-                let toks = issue_capsule_card_tokens_in_tx(&tx, &capsule_id, next_rev, &["cancel_intake", "return_pool"])
+                if hub.bot.user_known_no_ready_agent(&u.id) {
+                    tx.execute(
+                        "UPDATE feishu_capsule_cards
+                         SET card_stage='need_agent', card_revision=?1, active_dispatch_id=NULL, updated_at=?2
+                         WHERE capsule_id=?3",
+                        params![next_rev, now, capsule_id],
+                    )
                     .map_err(|e| e.to_string())?;
-                let card = analyzing_card(
-                    cap_no,
-                    &u.display_name,
-                    &cap_title,
-                    &format!("等待 {} 的桌面端上线领取并执行只读分析（不修改任何文件）…", u.display_name),
-                    toks["cancel_intake"].clone(),
-                    toks["return_pool"].clone(),
-                );
-                ("success", "已启动只读分析".into(), card)
+                    let toks = issue_capsule_card_tokens_in_tx(
+                        &tx,
+                        &capsule_id,
+                        next_rev,
+                        &["start_analyze", "return_pool", "cancel_intake"],
+                    )
+                    .map_err(|e| e.to_string())?;
+                    if let Some(seq) = push_event(
+                        &tx,
+                        &u.id,
+                        "feishu-bot",
+                        "feishu_need_agent",
+                        &capsule_id,
+                        &format!("启动 #H-{cap_no} 分析需先绑定 Agent"),
+                        &truncate_preview(&cap_title, 120),
+                    )
+                    .map_err(|e| e.to_string())?
+                    {
+                        user_events.push((u.id.clone(), seq));
+                    }
+                    let card = capsule_need_agent_card(
+                        cap_no,
+                        &u.display_name,
+                        &cap_title,
+                        "",
+                        toks["start_analyze"].clone(),
+                        toks["return_pool"].clone(),
+                        toks["cancel_intake"].clone(),
+                    );
+                    ("warning", "请先在桌面端绑定并登录至少一个 Agent".into(), card)
+                } else {
+                    let did = create_analysis_dispatch(&tx, &u.id, &mut user_events)?;
+                    tx.execute(
+                        "UPDATE feishu_capsule_cards
+                         SET card_stage='analyzing', card_revision=?1, active_dispatch_id=?2, updated_at=?3
+                         WHERE capsule_id=?4",
+                        params![next_rev, did, now, capsule_id],
+                    )
+                    .map_err(|e| e.to_string())?;
+                    let toks = issue_capsule_card_tokens_in_tx(&tx, &capsule_id, next_rev, &["cancel_intake", "return_pool"])
+                        .map_err(|e| e.to_string())?;
+                    let card = analyzing_card(
+                        cap_no,
+                        &u.display_name,
+                        &cap_title,
+                        &format!("等待 {} 的桌面端上线领取并执行只读分析（不修改任何文件）…", u.display_name),
+                        toks["cancel_intake"].clone(),
+                        toks["return_pool"].clone(),
+                    );
+                    ("success", "已启动只读分析".into(), card)
+                }
             }
             "return_pool" => {
                 let allowed = if card_stage == "directed_open" {
@@ -6618,7 +6858,7 @@ mod tests {
 
         let pend2 = pending_dispatches(State(hub.clone()), bob_h.clone(), axum::extract::Query(Default::default())).await.unwrap();
         assert_eq!(pend2["decided_approvals"][0]["decision"], "accept");
-        let pend_as = |dev: &str| pending_dispatches(State(hub.clone()), bob_h.clone(), axum::extract::Query(PendingQuery { device: Some(dev.into()) }));
+        let pend_as = |dev: &str| pending_dispatches(State(hub.clone()), bob_h.clone(), axum::extract::Query(PendingQuery { device: Some(dev.into()), ..Default::default() }));
         assert_eq!(pend_as("mac-2").await.unwrap()["decided_approvals"].as_array().unwrap().len(), 0, "不交给没在执行的设备");
         assert_eq!(pend_as("mac-1").await.unwrap()["decided_approvals"].as_array().unwrap().len(), 1);
         let ack = || ack_approval(
@@ -6929,7 +7169,7 @@ mod tests {
             }
         };
         let pending = |dev: &str| {
-            let (hub, h, q) = (hub.clone(), bob_h.clone(), PendingQuery { device: Some(dev.into()) });
+            let (hub, h, q) = (hub.clone(), bob_h.clone(), PendingQuery { device: Some(dev.into()), ..Default::default() });
             async move { pending_dispatches(State(hub), h, axum::extract::Query(q)).await.unwrap()["dispatches"].as_array().unwrap().len() }
         };
         let _ = claim("mac").await.unwrap();
@@ -10010,5 +10250,124 @@ mod tests {
         assert_eq!(v["probe"]["ok"], false);
         assert!(v["probe"]["fix_url"].is_null(), "非管理员不应看到应用后台入口");
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn claim_analyze_and_report_need_agent_prompt_bind_instead_of_failing() {
+        let (hub, _admin_h, bob_h) = make_hub_with_members();
+        let now = now_ms();
+        {
+            let db = hub.db();
+            db.execute(
+                "INSERT INTO hub_projects(id, name, slug, visibility, created_by, created_at, updated_at)
+                 VALUES ('p_na', '演示项目', 'demo-na', 'team', 'u_admin', ?1, ?1)",
+                [now],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT OR REPLACE INTO feishu_member_bindings(user_id, open_id, feishu_name, bound_at, updated_at)
+                 VALUES ('u_bob', 'ou_bob', '小博', ?1, ?1)",
+                [now],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO capsules(id, no, project_id, from_user, title, body, status, created_at, updated_at)
+                 VALUES ('cap_na1', 42, 'p_na', 'u_admin', '登录按钮无响应', '点击无反应', 'pool', ?1, ?1)",
+                [now],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO feishu_capsule_cards
+                 (capsule_id, project_id, chat_id, chat_type, source_message_id, card_message_id,
+                  reporter_open_id, reporter_name, card_stage, card_revision, updated_at)
+                 VALUES ('cap_na1', 'p_na', 'oc_g1', 'group', 'om_src', 'om_card', 'ou_admin', '管理员', 'pool', 1, ?1)",
+                [now],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO feishu_capsule_card_tokens(token, capsule_id, card_revision, action_kind, created_at)
+                 VALUES ('tok_claim_na', 'cap_na1', 1, 'claim_analyze', ?1)",
+                [now],
+            )
+            .unwrap();
+        }
+
+        // 1) Bob 的在线桌面端通过 pending_dispatches 上报 agent_ready=0
+        let _ = pending_dispatches(
+            State(hub.clone()),
+            bob_h.clone(),
+            axum::extract::Query(PendingQuery {
+                device: Some("dev-bob-1".into()),
+                agent_ready: Some("0".into()),
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(hub.bot.user_known_no_ready_agent("u_bob"));
+
+        // 2) Bob 在飞书卡片点击「认领并分析」：应成功认领并直接返回 orange 需绑定 Agent 卡，不创建失败派活
+        let api = FeishuBotApi::with_base("cli_t", "s", Brand::Feishu, "http://127.0.0.1:1");
+        let resp = handle_hub_card_action(
+            &hub,
+            &api,
+            InboundCardAction {
+                event_id: "ev_na_1".into(),
+                operator_open_id: "ou_bob".into(),
+                operator_name: Some("小博".into()),
+                token: "tok_claim_na".into(),
+                place: ChatPlace { id: "oc_g1".into(), kind: ChatKind::Group, name: None },
+                message_id: "om_card".into(),
+            },
+        )
+        .await
+        .expect("card callback response");
+        assert_eq!(resp["toast"]["type"], "warning");
+        assert!(resp["toast"]["content"].as_str().unwrap().contains("Agent"));
+        assert_eq!(resp["card"]["data"]["header"]["template"], "orange");
+        {
+            let db = hub.db();
+            let stage: String = db
+                .query_row("SELECT card_stage FROM feishu_capsule_cards WHERE capsule_id='cap_na1'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(stage, "need_agent");
+            let disp_cnt: i64 = db
+                .query_row("SELECT COUNT(*) FROM feishu_dispatches WHERE capsule_id='cap_na1'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(disp_cnt, 0, "本机无已就绪 Agent 时不应创建失败派活");
+            let ev_cnt: i64 = db
+                .query_row("SELECT COUNT(*) FROM events WHERE user_id='u_bob' AND kind='feishu_need_agent'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(ev_cnt, 1, "应向认领人桌面端推送绑定 Agent 提醒事件");
+        }
+
+        // 3) 离线入队的派活在桌面端上线领取后回报 status=need_agent，同样收敛为 need_agent 卡而非 failed
+        {
+            let db = hub.db();
+            db.execute(
+                "INSERT INTO feishu_dispatches
+                 (id, target_user_id, sender_open_id, chat_id, chat_type, message_id, mode, prompt, capsule_id, status, created_at, updated_at)
+                 VALUES ('d_na2', 'u_bob', 'ou_admin', 'oc_g1', 'group', 'om_src', 'analysis', '分析一下', 'cap_na1', 'running', ?1, ?1)",
+                [now],
+            )
+            .unwrap();
+        }
+        let res = report_result(
+            State(hub.clone()),
+            bob_h.clone(),
+            Path("d_na2".into()),
+            Json(DispatchResultReq {
+                status: "need_agent".into(),
+                task_id: None,
+                task_title: Some("登录按钮无响应".into()),
+                project_name: Some("演示项目".into()),
+                branch: None,
+                agent: None,
+                summary: "本机暂无已启用并登录的 Agent".into(),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(res["status"], "need_agent");
     }
 }
