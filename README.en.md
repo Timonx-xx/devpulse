@@ -65,7 +65,7 @@ It does not provide models or resell quota. Solo use needs no server. Teams can 
 
 - 21 built-in agent definitions plus custom ACP or CLI agents. Codex, Claude Code and Grok use native drivers; the others connect through ACP.
 - For WorkBuddy Code, select **CodeBuddy** (`codebuddy --acp`). Sign in locally and verify that your CLI supports this flag.
-- Run a task in an isolated Git worktree, directly in the project folder, or in a scratch session.
+- Run tasks in an isolated Git worktree by default, directly in the project folder, or in a scratch session. Binding a local repository immediately preflights worktree readiness (Git/worktree support, lock files, path permissions, free disk space) to pick the default mode, with a second safeguard check at task creation; if worktrees are unavailable, DevPulse automatically falls back to in-place editing without failing the turn, clearly displays the active mode, fallback reason, and branch-protection notice (including protected branches), and lets you re-check to restore worktree isolation once fixed.
 - Send follow-ups, steer a running turn, approve commands, or stop. Switching agents keeps the workspace and starts a fresh agent session.
 - Review diffs before committing. Suspected secret files are excluded by default. Pushing is a separate step and force push is disabled.
 
