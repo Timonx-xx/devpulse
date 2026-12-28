@@ -1214,12 +1214,12 @@ pub async fn delete_binding(State(hub): State<Hub>, headers: HeaderMap) -> ApiRe
 
 fn generate_six_digit_code() -> Result<String, ApiError> {
     let mut raw = [0u8; 4];
-    getrandom::fill(&mut raw).map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "生成绑定码失败".into()))?;
+    getrandom::fill(&mut raw).map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "生成绑定口令失败".into()))?;
     let n = u32::from_be_bytes(raw) % 1_000_000;
     Ok(format!("{n:06}"))
 }
 
-/// 成员自助生成 6 位团队机器人绑定码（在飞书单聊发送「绑定 <6位码>」即可零配置绑定本人 open_id）。
+/// 成员自助生成 6 位团队机器人绑定口令（在飞书单聊发送「绑定 <6位口令>」即可零配置绑定本人 open_id）。
 pub async fn pair_start(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
     let now = now_ms();
     let expires_at = now + BIND_CODE_TTL_MS;
@@ -1245,7 +1245,7 @@ pub async fn pair_start(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult
                 break;
             }
         }
-        let code = chosen.ok_or_else(|| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "生成唯一绑定码失败，请重试".into()))?;
+        let code = chosen.ok_or_else(|| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "生成唯一绑定口令失败，请重试".into()))?;
         tx.execute(
             "INSERT INTO feishu_member_bind_codes(user_id,code,expires_at,created_at) VALUES (?1,?2,?3,?4)
              ON CONFLICT(user_id) DO UPDATE SET code=excluded.code, expires_at=excluded.expires_at, created_at=excluded.created_at",

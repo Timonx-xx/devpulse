@@ -825,7 +825,7 @@ pub async fn verify_send(State(hub): State<Hub>, headers: HeaderMap) -> ApiResul
             .optional()?;
         let oid = oid
             .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| bad("你尚未绑定团队飞书账号，请先在上方通过 6 位绑定码绑定后再发送验证消息"))?;
+            .ok_or_else(|| bad("你尚未绑定团队飞书账号，请先在上方通过 6 位绑定口令绑定后再发送验证消息"))?;
         (user.id, oid)
     };
 
@@ -2181,7 +2181,7 @@ async fn handle_hub_message(hub: &Hub, api: &FeishuBotApi, msg: InboundMessage) 
 
     let lower = trimmed.to_ascii_lowercase();
 
-    // 1. 一级系统指令优先（/help · 绑定码 · /pool · /tasks）
+    // 1. 一级系统指令优先（/help · 绑定口令 · /pool · /tasks）
     if matches!(lower.as_str(), "/help" | "help" | "帮助") {
         if mark_received() == 0 {
             return;
@@ -2194,7 +2194,7 @@ async fn handle_hub_message(hub: &Hub, api: &FeishuBotApi, msg: InboundMessage) 
                 "- **群聊 `@机器人 @某成员`（定向指派，绝不回落自己）**：写入飞书多维表并生成待该成员点按钮接手的卡片",
                 "- **引用回复卡片**：原提单人（免绑定账号）/ 处理人 / 项目成员可引用提单卡补充说明；分析卡仅执行人本人可确认改代码，路人引用一律拦截",
                 "- **单聊直接发消息**：派活给你自己已绑定飞书的 DevPulse 桌面端（默认先只读分析定位）",
-                "- **绑定本人团队身份**：在 DevPulse 桌面端进入「团队 → 飞书」或「设置 → 飞书绑定」点击 OAuth 授权，或生成 6 位绑定码后单聊发送 `绑定 <6位码>`",
+                "- **绑定本人团队身份**：在 DevPulse 桌面端进入「团队 → 飞书」或「设置 → 飞书」，获取 6 位绑定口令后单聊发送 `绑定 <6位口令>`（也可在高级设置中使用浏览器授权）",
                 "- **查询待办与池项**：`/pool` 或 `/tasks`（支持未绑定提单人查询本人所提单据）",
             ]
             .join("\n"),
@@ -2333,7 +2333,7 @@ async fn handle_hub_message(hub: &Hub, api: &FeishuBotApi, msg: InboundMessage) 
         let card = CardOut {
             title: Some("尚未绑定团队飞书账号".into()),
             template: CardTemplate::Orange,
-            markdown: "未找到已绑定该飞书账号的 DevPulse 团队成员。请在 DevPulse 桌面端进入「**团队 → 飞书**」或「**设置 → 飞书绑定**」完成本人飞书身份绑定（支持 OAuth 扫码授权，或生成 6 位绑定码后单聊发送 `绑定 <6位码>`；未绑定也可使用 `#项目名 提单 问题描述` 免账号提单）。".into(),
+            markdown: "未找到已绑定该飞书账号的 DevPulse 团队成员。请在 DevPulse 桌面端进入「**团队 → 飞书**」或「**设置 → 飞书**」完成本人飞书身份绑定（获取 6 位绑定口令后单聊发送 `绑定 <6位口令>`，也可在高级设置中使用浏览器授权；未绑定也可使用 `#项目名 提单 问题描述` 免账号提单）。".into(),
             ..Default::default()
         };
         let _ = api.send_card(&msg.place, Some(&msg.message_id), &card).await;
@@ -5920,9 +5920,9 @@ fn parse_member_bind_command(raw: &str) -> Option<String> {
 async fn handle_member_bind_code(hub: &Hub, api: &FeishuBotApi, msg: &InboundMessage, code: &str) {
     if msg.place.kind != ChatKind::Dm {
         let card = CardOut {
-            title: Some("请改用单聊发送绑定码".into()),
+            title: Some("请改用单聊发送绑定口令".into()),
             template: CardTemplate::Orange,
-            markdown: "为避免泄露绑定口令，请点击机器人头像发起**单聊**，发送 `绑定 <6位码>` 完成本人飞书身份绑定。".into(),
+            markdown: "为避免泄露绑定口令，请点击机器人头像发起**单聊**，发送 `绑定 <6位口令>` 完成本人飞书身份绑定。".into(),
             ..Default::default()
         };
         let _ = api.send_card(&msg.place, Some(&msg.message_id), &card).await;
@@ -5948,9 +5948,9 @@ async fn handle_member_bind_code(hub: &Hub, api: &FeishuBotApi, msg: &InboundMes
     };
     if throttled {
         let card = CardOut {
-            title: Some("绑定码尝试次数过多".into()),
+            title: Some("绑定口令尝试次数过多".into()),
             template: CardTemplate::Orange,
-            markdown: "10 分钟内失败次数已达上限，请稍后再试或在 DevPulse 桌面端改用 OAuth 授权绑定。".into(),
+            markdown: "10 分钟内失败次数已达上限，请稍后再试或在 DevPulse 桌面端改用浏览器授权绑定。".into(),
             ..Default::default()
         };
         let _ = api.send_card(&msg.place, Some(&msg.message_id), &card).await;
@@ -5983,9 +5983,9 @@ async fn handle_member_bind_code(hub: &Hub, api: &FeishuBotApi, msg: &InboundMes
             }
         }
         let card = CardOut {
-            title: Some("绑定码无效或已过期".into()),
+            title: Some("绑定口令无效或已过期".into()),
             template: CardTemplate::Orange,
-            markdown: "请回到 DevPulse 桌面端「**团队 → 飞书**」或「**设置 → 飞书绑定**」重新生成 6 位绑定码后再发给我。".into(),
+            markdown: "请回到 DevPulse 桌面端「**团队 → 飞书**」或「**设置 → 飞书**」重新获取 6 位绑定口令后再发给我。".into(),
             ..Default::default()
         };
         let _ = api.send_card(&msg.place, Some(&msg.message_id), &card).await;
@@ -6018,7 +6018,7 @@ async fn handle_member_bind_code(hub: &Hub, api: &FeishuBotApi, msg: &InboundMes
             )
             .map_err(|e| e.to_string())?;
         if !still_valid {
-            return Err("绑定码已失效或已被使用，请重新生成".into());
+            return Err("绑定口令已失效或已被使用，请重新获取".into());
         }
         let binding = upsert_member_binding_in_tx(&tx, &target_uid, sender_oid, None, None, &feishu_name, None)
             .map_err(|e| e.1)?;
@@ -7145,7 +7145,7 @@ mod tests {
         let pending_before = pending_dispatches(State(hub.clone()), member_h.clone(), axum::extract::Query(Default::default())).await.unwrap();
         assert!(pending_before["dispatches"].as_array().unwrap().is_empty());
 
-        // 2. 普通成员在界面生成 6 位绑定码，GET /api/feishu/oauth/binding 可见 pending_pair
+        // 2. 普通成员在界面获取 6 位绑定口令，GET /api/feishu/oauth/binding 可见 pending_pair
         let started = crate::feishu::pair_start(State(hub.clone()), member_h.clone()).await.unwrap();
         let code = started["code"].as_str().unwrap().to_string();
         assert_eq!(code.len(), 6);
@@ -7153,7 +7153,7 @@ mod tests {
         assert!(st_before["binding"].is_null());
         assert_eq!(st_before["pending_pair"]["code"], code);
 
-        // 3. 在群里发绑定码被拒绝，要求单聊
+        // 3. 在群里发绑定口令被拒绝，要求单聊（文案统一使用「绑定口令」）
         handle_hub_message(
             &hub,
             &api,
@@ -7174,7 +7174,41 @@ mod tests {
             },
         )
         .await;
-        assert!(cards.lock().unwrap().last().unwrap().contains("单聊"));
+        {
+            let last = cards.lock().unwrap().last().unwrap().clone();
+            assert!(last.contains("单聊"));
+            assert!(last.contains("绑定口令"));
+            assert!(!last.contains("绑定码"));
+        }
+
+        // 3b. 单聊发送无效口令，回复卡片统一使用「绑定口令」且不残留旧词
+        let invalid_code = if code == "000000" { "999999" } else { "000000" };
+        handle_hub_message(
+            &hub,
+            &api,
+            InboundMessage {
+                event_id: "ev_pair_bad".into(),
+                message_id: "om_pair_bad".into(),
+                parent_id: None,
+                place: ChatPlace { id: "oc_dm_li".into(), kind: ChatKind::Dm, name: None },
+                sender_open_id: "ou_li_001".into(),
+                sender_name: Some("李飞书".into()),
+                sender_type: "user".into(),
+                from_self: false,
+                text: format!("绑定 {invalid_code}"),
+                mentions_bot: false,
+                reply_to_bot: false,
+                other_mentions: vec![],
+                create_time_ms: now_ms(),
+            },
+        )
+        .await;
+        {
+            let last = cards.lock().unwrap().last().unwrap().clone();
+            assert!(last.contains("绑定口令无效或已过期"));
+            assert!(!last.contains("绑定码"));
+            assert!(!last.contains("飞书绑定"));
+        }
 
         // 4. 在单聊发送「绑定 <code>」完成绑定
         handle_hub_message(
@@ -7215,7 +7249,7 @@ mod tests {
         }
         assert!(saw_contacts_sig);
 
-        // 5. 另一成员生成绑定码，但同一飞书账号重复绑定被拒绝
+        // 5. 另一成员获取绑定口令，但同一飞书账号重复绑定被拒绝
         let other_code = crate::feishu::pair_start(State(hub.clone()), other_h.clone()).await.unwrap()["code"]
             .as_str()
             .unwrap()
