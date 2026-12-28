@@ -15,7 +15,9 @@ import {
 import { actions, activeTeamOf, scopedProjectsOf, toast, toastError, useStore } from "../store";
 import { Dialog } from "../components/Dialog";
 import { Icon } from "../components/Icon";
-import { FeishuCollabTip } from "../components/FeishuCollabTip";
+import { FeishuDocProbeField, type ProbeState } from "../components/FeishuDocProbeField";
+import { FeishuGapCard } from "../components/FeishuGapCard";
+import { setFeishuFlow } from "../feishuFlow";
 import { FeishuLogo } from "../components/SourceBadge";
 import { confirmDialog } from "../components/Modals";
 import { RequirementSplitPanel } from "../components/RequirementSplitPanel";
@@ -352,6 +354,10 @@ export function FeishuPage({ initialProject, mentions, itemId }: { initialProjec
   };
 
   const configured = !!cfg?.app_id && !!cfg?.has_app_secret;
+  const openFeishuSetup = () => {
+    setFeishuFlow("personal", "active");
+    actions.go({ kind: "settings", pane: "feishu" });
+  };
   const curProject = useMemo(() => projects.find((p) => p.id === pid) ?? null, [projects, pid]);
   // 团队飞书源由 Hub 统一同步，不在本机个人 OAuth 绑定列表中
   const teamSource = !!activeTeam?.connected && !!curProject?.hub_project_id && bindings.length === 0;
@@ -406,27 +412,14 @@ export function FeishuPage({ initialProject, mentions, itemId }: { initialProjec
               <button className="btn small primary" onClick={() => actions.go({ kind: "docs", projectId: pid })}>共享知识库</button>
             </div>
           )}
-          {!teamSource && !configured && (
-        <div className="banner warn feishu-banner" data-testid="feishu-personal-warn-banner">
-          <Icon name="alert" />
-          <span className="banner-t">
-            {activeTeam?.connected
-              ? "本机还没设置飞书文档。团队的飞书文档和评论 @ 提及已自动同步到「协作胶囊」，也可以在本机单独设置。"
-              : "还差一步：先在「设置 → 飞书」设置好读取文档的飞书应用，再同步文档和评论。"}
-          </span>
-          {activeTeam?.connected && (
-            <button className="btn small" onClick={() => actions.go({ kind: "capsules" })}>查看协作胶囊</button>
+          {!teamSource && cfg && !configured && (
+            <FeishuGapCard step="手机扫码创建你的机器人" onContinue={openFeishuSetup}>
+              {activeTeam?.connected && <button className="btn small" onClick={() => actions.go({ kind: "capsules" })}>团队的在协作胶囊里看</button>}
+            </FeishuGapCard>
           )}
-          <button className="btn small primary" onClick={() => actions.go({ kind: "settings", pane: "feishu" })}>前往配置</button>
-        </div>
-      )}
-      {!teamSource && configured && !cfg?.identity && (
-        <div className="banner warn feishu-banner">
-          <Icon name="link" />
-          <span className="banner-t">授权飞书账号后可查看提到你或指派给你的条目。</span>
-          <button className="btn small" onClick={() => actions.go({ kind: "settings", pane: "feishu" })}>去授权</button>
-        </div>
-      )}
+          {!teamSource && configured && !cfg?.identity && (
+            <FeishuGapCard step="发一句口令认出你的账号" onContinue={openFeishuSetup} />
+          )}
 
       {!pid ? (
         <div className="center muted">请先在「新任务」中添加本地项目。</div>
@@ -754,11 +747,16 @@ function BindingDialog({
   const [pollEnabled, setPollEnabled] = useState(editing?.poll_enabled ?? true);
   const [busy, setBusy] = useState(false);
   const [botName, setBotName] = useState<string | null>(null);
+  const [scopesJson, setScopesJson] = useState<unknown>(null);
+  const [probe, setProbe] = useState<ProbeState>("idle");
 
   useEffect(() => {
     if (editing || !docAppId) return;
     api.feishuBotConfig()
-      .then((c) => setBotName(c.app_id === docAppId ? c.status.bot_name : null))
+      .then((c) => {
+        setBotName(c.app_id === docAppId ? c.status.bot_name : null);
+        setScopesJson(c.manual_guide?.scopes_import_json ?? null);
+      })
       .catch(() => {});
   }, [docAppId]);
 
@@ -780,29 +778,34 @@ function BindingDialog({
 
   return (
     <Dialog
-      title={editing ? `文档设置：${editing.title}` : "绑定项目飞书文档"}
+      title={editing ? `文档设置：${editing.title}` : "关联飞书表格或文档"}
       onClose={onClose}
       actions={
         <>
           <button className="btn" onClick={onClose}>取消</button>
-          <button className="btn primary" disabled={busy || (!editing && !url.trim())} onClick={submit}>
-            {busy ? "保存中…" : editing ? "保存" : "绑定并同步"}
+          <button className="btn primary" disabled={busy || (!editing && (!url.trim() || probe === "checking"))} onClick={submit}>
+            {busy ? "保存中…" : editing ? "保存" : probe === "ok" ? "确认关联" : probe === "blocked" ? "仍然关联" : "关联并同步"}
           </button>
         </>
       }
     >
-      {!editing && <FeishuCollabTip botName={botName} fallback="你在「设置 → 飞书」里使用的飞书应用" />}
       {!editing && (
-        <label className="field">
-          飞书文档链接（多维表格将同步所有子表）
-          <input
-            className="input"
-            autoFocus
-            value={url}
-            onChange={(e) => setUrl(e.target.value)}
-            placeholder="https://xxx.feishu.cn/base/... 或 /docx/... /sheets/... /wiki/..."
-          />
-        </label>
+        <FeishuDocProbeField
+          autoFocus
+          value={url}
+          onChange={setUrl}
+          botName={botName}
+          fallback="你在「设置 → 飞书」里使用的机器人"
+          probe={(u) => api.feishuProbeDocUrl(u)}
+          onState={(st, p) => {
+            setProbe(st);
+            if (p?.title && !title.trim()) setTitle(p.title);
+            if (p?.ok && ["docx", "doc"].includes(p.doc_type)) setKind("doc");
+          }}
+          canOpenConsole
+          scopesJson={scopesJson}
+          onRescan={() => { onClose(); actions.go({ kind: "settings", pane: "feishu" }); }}
+        />
       )}
       <label className="field">
         默认用途（按子表名称识别缺陷或需求）

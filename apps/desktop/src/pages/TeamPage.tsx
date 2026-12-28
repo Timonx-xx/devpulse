@@ -47,7 +47,7 @@ import { TeamBackup } from "./TeamBackup";
 import { StoreSection } from "./StoreSection";
 import { TeamActivityFeed } from "../components/TeamActivityFeed";
 import type { ActivityScope } from "../activityFeed";
-import { FeishuCollabTip } from "../components/FeishuCollabTip";
+import { FeishuDocProbeField, type ProbeState } from "../components/FeishuDocProbeField";
 import { TeamFeishuSection } from "./TeamFeishuSection";
 
 export { startCapsuleFromTask } from "./CapsulesPage";
@@ -2295,6 +2295,7 @@ function TeamHome({
           spaceId={spaceId}
           project={feishuModalProj}
           canManage={isAdmin || feishuModalProj.my_role === "maintainer"}
+          isAdmin={isAdmin}
           onClose={() => setFeishuModalProj(null)}
         />
       )}
@@ -2636,11 +2637,14 @@ export function ProjectFeishuBindingsDialog({
   spaceId,
   project,
   canManage,
+  isAdmin = false,
   onClose,
 }: {
   spaceId: string;
   project: HubProject;
   canManage: boolean;
+  /** 团队管理员才看得到飞书后台入口。 */
+  isAdmin?: boolean;
   onClose: () => void;
 }) {
   const [bindings, setBindings] = useState<HubFeishuBinding[]>([]);
@@ -2658,11 +2662,13 @@ export function ProjectFeishuBindingsDialog({
   const [busy, setBusy] = useState(false);
   const [syncingId, setSyncingId] = useState<string | null>(null);
   const [botName, setBotName] = useState<string | null>(null);
+  const [scopesJson, setScopesJson] = useState<unknown>(null);
+  const [probe, setProbe] = useState<ProbeState>("idle");
 
   useEffect(() => {
     if (!canManage) return;
     api.hub("GET", "/api/feishu/bot/status", undefined, spaceId)
-      .then((r) => setBotName(r?.status?.bot_name ?? null))
+      .then((r) => { setBotName(r?.status?.bot_name ?? null); setScopesJson(r?.manual_guide?.scopes_import_json ?? null); })
       .catch(() => {});
   }, [spaceId, canManage]);
 
@@ -2880,17 +2886,20 @@ export function ProjectFeishuBindingsDialog({
 
       {canManage && (
         <div className="card" style={{ padding: 12, marginBottom: 12 }}>
-          <FeishuCollabTip botName={botName} fallback="团队机器人" />
+          <FeishuDocProbeField
+            value={docUrl}
+            onChange={setDocUrl}
+            botName={botName}
+            fallback="团队机器人"
+            probe={async (url) => (await api.hub("POST", "/api/feishu/probe-doc", { url, project_id: project.id }, spaceId))?.probe ?? null}
+            onState={(st, p) => {
+              setProbe(st);
+              if (p?.ok && ["docx", "doc"].includes(p.doc_type)) setKind("doc");
+            }}
+            canOpenConsole={isAdmin}
+            scopesJson={scopesJson}
+          />
           <div className="team-form-grid">
-            <label className="field">
-              <span>飞书文档 / 多维表链接</span>
-              <input
-                className="input"
-                value={docUrl}
-                onChange={(e) => setDocUrl(e.target.value)}
-                placeholder="https://xxx.feishu.cn/base/... 或 /docx/... 或 /wiki/..."
-              />
-            </label>
             <label className="field">
               <span>类型</span>
               <Select
@@ -2997,8 +3006,8 @@ export function ProjectFeishuBindingsDialog({
               将认领和完成状态同步到飞书（需多维表格写权限）
             </label>
             <div className="spacer" />
-            <button className="btn primary small" disabled={busy || !docUrl.trim()} onClick={addBinding}>
-              <Icon name="plus" size={13} />绑定飞书源
+            <button className="btn primary small" disabled={busy || !docUrl.trim() || probe === "checking"} onClick={addBinding}>
+              <Icon name="plus" size={13} />{probe === "ok" ? "确认关联" : probe === "blocked" ? "仍然关联" : "绑定飞书源"}
             </button>
           </div>
         </div>
