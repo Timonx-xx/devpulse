@@ -1,5 +1,11 @@
 # 变更记录
 
+## devpulse：设置关于页新增一键打开新手入门手册入口并全量更新手册截图与飞书三路径指南（v0.2.122）（Hub 同步：无需升级 Hub，Schema 仍为 v9，纯桌面端与文档更新）
+
+- **Hub 同步说明（无需升级 Hub · Schema 仍为 v9 · 无需改库迁移）**：本次为纯桌面端 UI 与在线新手手册更新，不涉及 `devpulse-hub`、`devpulse-core` 或 `devpulse-runner` 任何改动；团队 Hub 若已升级至 `v0.2.121`（或按需升级）则本次无需再次升级或重启。
+- **1. 应用内一键打开新手入门手册（`SettingsPage.tsx`）**：在「设置 → 关于」新增「使用帮助 → 新手图文入门手册」分组与「打开新手入门手册」主按钮，点击通过 `@tauri-apps/plugin-opener` 在系统默认浏览器打开 `https://timonx-xx.github.io/devpulse/`；补充 `beginner_manual_entry.test.tsx` 回归单测（前端 78 文件 371/371 全通过，`tsc -b && vite build` 通过）。
+- **2. 新手图文入门手册旧图全量替换与飞书三路径扩写（`gh-pages`）**：基于合入 `v0.2.120`（飞书设置 UI 错位修复）与 `v0.2.121`（去默认 Agent）后的最新界面，全量重拍脱敏 Retina 截图并优化为 WebP，替换概览页、快速上手向导、Agent、新任务、任务详情、代码与分支、知识库、全部设置子页、关于页、反馈诊断弹窗、项目飞书源弹窗与第 13 章异常自检态等旧版截图；第 7 章着重扩写为个人（2 步）/ 团队普通成员（2 步）/ 团队管理员（3 步）手把手逐步图文版，同步图注与目录锚点并完成 GitHub Pages 在线验证。
+
 ## devpulse：去掉默认 Agent 并补齐全链路及飞书认领前置绑定引导（v0.2.121）（Hub 同步：需同步升级 Hub，升级顺序不限，Schema 仍为 v9，无需改库迁移）
 
 - **Hub 同步说明（需同步升级 Hub · 升级顺序不限 · Schema 仍为 v9 · 无需改库迁移）**：`devpulse-hub` 新增 `GET /api/feishu/dispatches/pending` 可选 `agent_ready` 在线就绪态追踪（纯内存，不改表结构）、`POST /api/feishu/dispatches/{id}/result` 的 `need_agent` 状态、胶囊卡片 `need_agent` 阶段与 `feishu_need_agent` 桌面端事件，并在 `/api/health` 的 `features` 中声明 `agent_readiness_guard`。团队部署需同步升级 Hub 以在飞书卡片侧即时展示「需先绑定 Agent」橙色引导卡与「已就绪，开始分析 / 释放回池 / 取消提单」按钮；未升级旧版 Hub 时桌面端亦自动降级送达友好绑定提示，不丢弃通知、不崩溃。

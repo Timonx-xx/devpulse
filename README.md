@@ -22,7 +22,7 @@
 | 你需要什么 | 直达入口 | 说明 |
 | --- | --- | --- |
 | **Windows 桌面安装包** | [前往 Releases 下载最新 x64 安装包](https://github.com/Timonx-xx/devpulse/releases/latest) | 下载 `DevPulse_<版本>_x64-setup.exe`，无需管理员权限；macOS 可[从源码运行](#从源码运行) |
-| **新手图文入门手册** | [在线阅读图文手册（含真实截图）](https://timonx-xx.github.io/devpulse/) | 面向零门槛同事：安装向导、连 Agent、胶囊协作、飞书提单、需求拆解与偏离检测、常见问题 |
+| **新手图文入门手册** | [在线阅读图文手册（含真实截图）](https://timonx-xx.github.io/devpulse/) | 面向零门槛同事：安装向导、连 Agent、飞书个人/成员/管理员三路径绑定、胶囊协作、需求拆解与偏离检测；桌面端「设置 → 关于」也可一键打开 |
 | **团队中心（Hub，可选）** | [Releases 原生二进制](https://github.com/Timonx-xx/devpulse/releases/latest) · [部署指南](docs/hub-deploy.md) | 个人使用无需部署；团队支持免 Docker 静态二进制（`x86_64` / `aarch64`）与 Docker / GHCR 镜像 |
 | **版本更新记录** | [近期版本速览](CHANGELOG.md) · [完整变更明细](docs/CHANGELOG.md) | 团队升级请留意每版是否标注「先升 Hub 再升桌面端」 |
 

@@ -6,7 +6,7 @@ covers: ["README.md", "apps/desktop/src/pilot.ts", "apps/desktop/src/components/
 
 # 首装引导
 
-> 带真实界面截图的零门槛版见 **[DevPulse 新手图文入门手册（在线版）](https://timonx-xx.github.io/devpulse/)**。
+> 带真实界面截图的零门槛版见 **[DevPulse 新手图文入门手册（在线版）](https://timonx-xx.github.io/devpulse/)**，也可在桌面端 **设置 → 关于 → 打开新手入门手册** 一键直达。
 
 按顺序做完即可开始派活。首次打开应用时，新任务页顶部会自动显示 **4 步「首装就绪检查」**（Git 环境 → 执行 Agent → 项目/工作区 → 首次成功派活），卡在哪一步会直接给出中文排查建议与一键操作。个人使用不必部署团队中心；飞书绑定放在最后。
 

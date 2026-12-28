@@ -22,7 +22,7 @@ A local-first desktop workbench for dispatching coding agents, picking up ticket
 | What you need | Link | Notes |
 | --- | --- | --- |
 | **Windows Desktop Installer** | [Download latest x64 setup from Releases](https://github.com/Timonx-xx/devpulse/releases/latest) | Grab `DevPulse_<ver>_x64-setup.exe` (no admin rights needed); macOS can [run from source](#run-from-source) |
-| **Beginner's Visual Guide** | [Read online guide (Chinese, with screenshots)](https://timonx-xx.github.io/devpulse/) | Walkthrough for installation, agent setup, capsules, Feishu tickets, requirement splitting & drift detection |
+| **Beginner's Visual Guide** | [Read online guide (Chinese, with screenshots)](https://timonx-xx.github.io/devpulse/) | Step-by-step walkthrough for setup, agents, Feishu 3-path onboarding (personal / member / admin), capsules, requirement splitting & drift detection; also one-click accessible via **Settings → About** |
 | **Team Hub (Optional)** | [Native Linux binaries on Releases](https://github.com/Timonx-xx/devpulse/releases/latest) · [Deploy guide](docs/hub-deploy.md) | Solo use needs no server; teams can run static binaries (`x86_64` / `aarch64`) or Docker / GHCR images |
 | **Changelog** | [Release highlights](CHANGELOG.md) · [Full changelog](docs/CHANGELOG.md) | Check whether a release requires upgrading the Hub before desktop clients |
 
