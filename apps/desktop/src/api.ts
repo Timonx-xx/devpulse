@@ -599,14 +599,61 @@ export interface NewTaskHighlight {
   end_offset?: number;
   color?: string;
 }
+/** 独立工作区（git worktree）单维度预检明细（仅本机）。 */
+export interface WorktreePreflightCheck {
+  id: "worktree_support" | "lock_files" | "permissions" | "disk_space" | string;
+  label: string;
+  ok: boolean;
+  detail: string;
+  raw_error?: string | null;
+}
+
+/** 绑定目录与建任务兜底的独立工作区预检报告（仅本机）。 */
+export interface WorktreePreflight {
+  supported: boolean;
+  recommended_mode: "worktree" | "in_place" | "scratch_dir" | "empty_dir";
+  reason?: string | null;
+  raw_error?: string | null;
+  suggestions?: string[];
+  checks?: WorktreePreflightCheck[];
+  current_branch?: string | null;
+  protected_branch?: boolean;
+  branch_protection_notice?: string | null;
+  checked_at: number;
+}
+
+/** 会话由隔离工作区自动降级为直接改原目录时的显性说明（仅本机）。 */
+export interface WorkspaceFallbackInfo {
+  source: "bind_preflight" | "task_preflight" | "runtime_fallback" | string;
+  reason: string;
+  raw_error?: string | null;
+  branch?: string | null;
+  protected_branch?: boolean;
+  branch_protection_notice: string;
+  occurred_at: number;
+}
+
 /** 分叉来源：首条消息沿用其 Agent 模型与强度 */
 export interface TaskFork { source_task_id: string; source_title: string; source_engine: string; model: string | null; effort: string | null }
-export interface TaskDetail { source?: TaskSource | null; fork?: TaskFork | null; task: Task; sessions: Session[]; turns: Turn[]; items: TurnItem[]; usage: TurnUsage[] }
+export interface TaskDetail {
+  source?: TaskSource | null;
+  fork?: TaskFork | null;
+  workspace_fallback?: WorkspaceFallbackInfo | null;
+  task: Task;
+  sessions: Session[];
+  turns: Turn[];
+  items: TurnItem[];
+  usage: TurnUsage[];
+}
 export interface ProjectView {
   id: string; space_id: string; name: string; remote_url: string | null;
   hub_project_id?: string | null;
   hub_slug?: string | null;
   created_at: number; updated_at: number; rev: number; local_path: string | null;
+  /** 绑定目录预检决定的本机默认工作区模式 */
+  default_workspace_mode?: "worktree" | "in_place" | null;
+  /** 最近一次独立工作区预检报告 */
+  worktree_preflight?: WorktreePreflight | null;
   /** 与其同属一个项目的团队项目 ID（仅项目列表返回） */
   group_id?: string | null;
   /** 已并入本项目的旧项目 ID（仅项目列表返回） */
@@ -2753,6 +2800,7 @@ export const api = {
   listProjects: () => invoke<ProjectView[]>("list_projects"),
   addProject: (path: string, spaceId?: string | null) => invoke<ProjectView>("add_project", { path, spaceId: spaceId ?? null }),
   bindProjectPath: (projectId: string, path: string) => invoke<ProjectView>("bind_project_path", { projectId, path }),
+  recheckProjectWorktree: (projectId: string) => invoke<ProjectView>("recheck_project_worktree", { projectId }),
   unbindProjectPath: (projectId: string) => invoke<ProjectView>("unbind_project_path", { projectId }),
   removeProject: (id: string) => invoke<void>("remove_project", { id }),
   projectDocs: (id: string, extraProjectIds?: string[], envKey?: string | null) =>

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { memberWorkNotice } from "../memberWork";
+import { notifyProjectBindResult } from "../workspaceMode";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
@@ -1193,9 +1194,9 @@ function TeamHome({
         toast("你不在该项目成员列表中", "加入项目后再绑定本地代码目录", "warn");
         return;
       }
-      await api.bindProjectPath(local.id, dir);
+      const bound = await api.bindProjectPath(local.id, dir);
       await actions.refreshProjects();
-      toast("已绑定本地代码目录", `${hp.name} → ${dir}`, "success");
+      notifyProjectBindResult(bound, { action: "bind" });
     } catch (e) {
       toastError(e, "绑定目录失败");
     }

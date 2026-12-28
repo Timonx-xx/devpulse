@@ -2958,7 +2958,10 @@ impl HubDispatchBridge {
                     project_id: resolved_proj.as_ref().map(|p| p.project.id.clone()),
                     space_id: Some(space_owned.clone()),
                     scratch: resolved_proj.is_none(),
-                    in_place: false,
+                    in_place: resolved_proj
+                        .as_ref()
+                        .and_then(|p| p.default_workspace_mode)
+                        == Some(devpulse_core::model::WorkspaceMode::InPlace),
                     base_ref: None,
                     source: Some(devpulse_core::model::TaskSource::feishu(
                         Some(source_sender.as_str()),

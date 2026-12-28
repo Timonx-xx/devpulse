@@ -9,6 +9,7 @@ import { clock, useNow } from "../time";
 import { Avatar } from "./Status";
 import { FeishuLogo } from "./SourceBadge";
 import { Icon } from "./Icon";
+import { workspaceModeLabel } from "../workspaceMode";
 
 export function ProjectDot({ id }: { id: string | null }) {
   if (!id) return null;
@@ -82,7 +83,16 @@ export function SessionInfo({ detail, project, close }: { detail: TaskDetail; pr
       <Line icon={<Icon name="device" />}>{devices[s.exec_device] || (local ? "本机" : "其他设备")}</Line>
       <Line icon={task.project_id ? <span className="si-d"><ProjectDot id={task.project_id} /></span> : <Icon name="circle" />}>{project}</Line>
       <Line icon={<Icon name="branch" />} title={s.branch ?? undefined}>{s.branch ?? "无分支"}</Line>
-      {MODE[s.workspace_mode] && <Line icon={<Icon name="folder" />}>{MODE[s.workspace_mode]}</Line>}
+      {MODE[s.workspace_mode] && (
+        <Line icon={<Icon name="folder" />} title={detail.workspace_fallback?.reason ?? undefined}>
+          {workspaceModeLabel(s.workspace_mode, !!detail.workspace_fallback)}
+        </Line>
+      )}
+      {detail.workspace_fallback && (
+        <Line icon={<Icon name="shield" />} title={detail.workspace_fallback.branch_protection_notice}>
+          <small>{detail.workspace_fallback.reason}</small>
+        </Line>
+      )}
     </section>
     <section><h3>上下文</h3>
       <Line icon={<Icon name="cpu" />}>{bill?.model || <small>模型未上报</small>}</Line>

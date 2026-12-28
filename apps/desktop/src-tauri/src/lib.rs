@@ -852,6 +852,21 @@ fn list_projects(st: State<'_, AppState>) -> CmdResult<Vec<ProjectView>> {
     store(&st).list_projects().map_err(err)
 }
 
+/// 绑定目录或新增项目时立即执行独立工作区预检并写入默认工作区模式。
+fn apply_bind_worktree_preflight(
+    engine: &Engine,
+    project_id: &str,
+    root: &std::path::Path,
+) -> CmdResult<ProjectView> {
+    let preflight = engine.preflight_worktree(root);
+    engine
+        .store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .set_project_worktree_preflight(project_id, &preflight)
+        .map_err(err)
+}
+
 #[tauri::command]
 async fn add_project(st: State<'_, AppState>, path: String, space_id: Option<String>) -> CmdResult<ProjectView> {
     let engine = st.engine.clone();
@@ -882,7 +897,7 @@ async fn add_project(st: State<'_, AppState>, path: String, space_id: Option<Str
                 let _ = project::scaffold_docs(&root, &name);
             }
         }
-        Ok(view)
+        apply_bind_worktree_preflight(&engine, &view.project.id, &root)
     })
     .await
     .map_err(err)?
@@ -902,10 +917,19 @@ async fn bind_project_path(st: State<'_, AppState>, project_id: String, path: St
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .bind_project_checkout(&project_id, &root.to_string_lossy())
-            .map_err(err)
+            .map_err(err)?;
+        apply_bind_worktree_preflight(&engine, &project_id, &root)
     })
     .await
     .map_err(err)?
+}
+
+#[tauri::command]
+async fn recheck_project_worktree(st: State<'_, AppState>, project_id: String) -> CmdResult<ProjectView> {
+    let engine = st.engine.clone();
+    tauri::async_runtime::spawn_blocking(move || engine.recheck_project_worktree(&project_id).map_err(err))
+        .await
+        .map_err(err)?
 }
 
 #[tauri::command]
@@ -4034,6 +4058,7 @@ pub fn run() {
             list_projects,
             add_project,
             bind_project_path,
+            recheck_project_worktree,
             unbind_project_path,
             remove_project,
             project_docs,
@@ -4522,5 +4547,53 @@ mod tests {
         assert_eq!(linked[0].project_name, "示例项目");
         assert_eq!(linked[0].badges, vec!["本地", "团队"]);
         assert!(linked[0].enforced);
+    }
+
+    #[test]
+    fn bind_preflight_sets_default_mode_on_lock_and_restores_on_recheck() {
+        use std::sync::{Arc, Mutex};
+        use devpulse_core::model::WorkspaceMode;
+        use devpulse_runner::Engine;
+
+        let dir = std::env::temp_dir().join(format!("dp-desktop-preflight-{}", devpulse_core::ids::new_id()));
+        let repo = dir.join("demo-repo");
+        let data = dir.join("data");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        git::run(&repo, &["init", "-b", "feat"]).unwrap();
+        git::run(&repo, &["config", "user.name", "Tester"]).unwrap();
+        git::run(&repo, &["config", "user.email", "tester@example.com"]).unwrap();
+        std::fs::write(repo.join("README.md"), "ok\n").unwrap();
+        git::run(&repo, &["add", "."]).unwrap();
+        git::run(&repo, &["commit", "-q", "-m", "chore: init"]).unwrap();
+
+        let lock_file = repo.join(".git").join("index.lock");
+        std::fs::write(&lock_file, b"lock").unwrap();
+
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let engine = Engine::new(store.clone(), data, Arc::new(|_| {}));
+        let pid = store
+            .lock()
+            .unwrap()
+            .add_project("demo-repo", &repo.to_string_lossy(), None)
+            .unwrap()
+            .project
+            .id;
+
+        let bound = super::apply_bind_worktree_preflight(&engine, &pid, &repo).unwrap();
+        assert_eq!(bound.default_workspace_mode, Some(WorkspaceMode::InPlace));
+        let pf = bound.worktree_preflight.expect("绑定即产出预检结果");
+        assert!(!pf.supported);
+        assert!(pf.reason.as_deref().unwrap_or("").contains("index.lock"));
+        assert_eq!(pf.current_branch.as_deref(), Some("feat"));
+        assert!(pf.branch_protection_notice.as_deref().unwrap_or("").contains("分支保护提醒"));
+
+        // 清理锁文件后重新检测 -> 默认模式恢复为 worktree
+        std::fs::remove_file(&lock_file).unwrap();
+        let rechecked = engine.recheck_project_worktree(&pid).unwrap();
+        assert_eq!(rechecked.default_workspace_mode, Some(WorkspaceMode::Worktree));
+        assert!(rechecked.worktree_preflight.as_ref().is_some_and(|p| p.supported));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

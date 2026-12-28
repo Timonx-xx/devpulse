@@ -31,8 +31,10 @@ import { KbContextBill, type L2ExpandedItem } from "../components/KbContextBill"
 import { AgentPicker, ModelPicker, useAgentModel } from "../components/ModelPicker";
 import { clock, fmtTok, useNow } from "../time";
 import { Icon } from "../components/Icon";
+import { RawReason } from "../components/RawReason";
 import { Menu, MenuItem } from "../components/Menu";
 import { Toolbar } from "../components/Toolbar";
+import { branchProtectionNotice } from "../workspaceMode";
 
 const TOOLISH = new Set(["command", "tool_call", "file_change", "reasoning"]);
 
@@ -427,6 +429,28 @@ export function TaskPage({ taskId }: { taskId: string }) {
           <Icon name="device" size={14} />
           <span>{devices[session.exec_device] ?? (foreign ? "其他设备" : "本机")} · {task.scratch ? "临时会话" : project?.name ?? "独立任务"}</span>
         </div>
+        {!foreign && !task.scratch && (session.workspace_mode === "worktree" || session.workspace_mode === "in_place") && (
+          <span
+            className={
+              "pill ws-mode-pill" +
+              (session.workspace_mode === "in_place" && detail.workspace_fallback ? " warn" : "")
+            }
+            data-testid="task-workspace-mode-pill"
+            title={
+              detail.workspace_fallback
+                ? `${detail.workspace_fallback.reason} — ${detail.workspace_fallback.branch_protection_notice}`
+                : session.workspace_mode === "worktree"
+                  ? `独立隔离工作区${session.branch ? `（${session.branch}）` : ""}`
+                  : `直接改原项目目录${session.branch ? `（${session.branch}）` : ""}`
+            }
+          >
+            {session.workspace_mode === "worktree"
+              ? "隔离工作区"
+              : detail.workspace_fallback
+                ? "直接改原目录 · 已降级"
+                : "直接改原目录"}
+          </span>
+        )}
         <div className="spacer" data-tauri-drag-region />
         {!foreign && activeOrPreparing && (
           <button
@@ -497,6 +521,39 @@ export function TaskPage({ taskId }: { taskId: string }) {
             disabled={foreign}
           />
         )}
+        {!foreign && session.workspace_mode === "in_place" && detail.workspace_fallback && (
+          <div className="banner warn ws-fallback-banner" data-testid="task-workspace-fallback-banner" role="status">
+            <Icon name="shield" size={15} />
+            <div className="ws-fallback-body">
+              <div className="ws-fallback-head">
+                <strong>当前模式：直接改原项目目录（已自动降级）</strong>
+                {(detail.workspace_fallback.branch || session.branch) && (
+                  <code className="ws-branch-tag">{detail.workspace_fallback.branch || session.branch}</code>
+                )}
+                {detail.workspace_fallback.protected_branch && <span className="pill warn">受保护分支</span>}
+              </div>
+              <div className="ws-fallback-reason">{detail.workspace_fallback.reason}</div>
+              <div className="ws-fallback-guard">{detail.workspace_fallback.branch_protection_notice}</div>
+              {detail.workspace_fallback.raw_error && <RawReason lines={[detail.workspace_fallback.raw_error]} />}
+            </div>
+          </div>
+        )}
+        {!foreign && session.workspace_mode === "in_place" && !detail.workspace_fallback && (() => {
+          const guard = branchProtectionNotice(session.branch);
+          return (
+            <div className="banner info small ws-fallback-banner" data-testid="task-inplace-guard-banner" role="status">
+              <Icon name="shield" size={14} />
+              <div className="ws-fallback-body">
+                <div className="ws-fallback-head">
+                  <strong>当前模式：直接改原项目目录</strong>
+                  {session.branch && <code className="ws-branch-tag">{session.branch}</code>}
+                  {guard.protectedBranch && <span className="pill warn">受保护分支</span>}
+                </div>
+                <div className="ws-fallback-guard">{guard.notice}</div>
+              </div>
+            </div>
+          );
+        })()}
         {capsuleSync && (
           <div
             className={"banner " + (capsuleSync.status === "synced" ? "info" : "warn")}
@@ -1667,6 +1724,23 @@ function ItemView({
           <div className="banner warn small">
             <Icon name="clock" size={14} />
             <span className="banner-t">{p.text}</span>
+          </div>
+        );
+      }
+      if (p.type === "workspace_fallback") {
+        return (
+          <div className="banner warn small ws-fallback-notice" data-testid="turn-workspace-fallback-notice" role="status">
+            <Icon name="shield" size={14} />
+            <div className="ws-fallback-body">
+              <div className="ws-fallback-head">
+                <strong>已自动降级为「直接改原项目目录」</strong>
+                {p.branch && <code className="ws-branch-tag">{p.branch}</code>}
+                {p.protected_branch && <span className="pill warn">受保护分支</span>}
+              </div>
+              {p.reason && <div className="ws-fallback-reason">{p.reason}</div>}
+              {p.branch_protection_notice && <div className="ws-fallback-guard">{p.branch_protection_notice}</div>}
+              {p.raw_error && <RawReason lines={[String(p.raw_error)]} />}
+            </div>
           </div>
         );
       }

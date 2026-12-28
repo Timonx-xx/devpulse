@@ -33,6 +33,7 @@ import { AgentsSection } from "./AgentsSection";
 import { ConnectorsSection } from "./ConnectorsSection";
 import { EnvCheckPage } from "./EnvCheckPage";
 import { addProjectFlow } from "./NewTaskPage";
+import { notifyProjectBindResult } from "../workspaceMode";
 import { FeishuDocsSettings, FeishuSection } from "./FeishuSection";
 import { SyncSection } from "./SyncSection";
 
@@ -1072,15 +1073,35 @@ function Projects() {
   const teamProjects = projects.filter((p) => !!p.hub_project_id);
   const localProjects = projects.filter((p) => !p.hub_project_id);
 
+  const [recheckingId, setRecheckingId] = useState<string | null>(null);
+
   const bindCheckout = async (id: string, name: string) => {
     const dir = await open({ directory: true, multiple: false, title: `为「${name}」选择本地目录` });
     if (!dir || Array.isArray(dir)) return;
     try {
-      await api.bindProjectPath(id, dir);
+      const bound = await api.bindProjectPath(id, dir);
       await actions.refreshProjects();
-      toast("已绑定本地代码目录", `${name} → ${dir}`, "success");
+      notifyProjectBindResult(bound, { action: "bind" });
     } catch (e) {
       toastError(e, "绑定目录失败");
+    }
+  };
+
+  const recheckCheckoutWorktree = async (id: string, name: string) => {
+    setRecheckingId(id);
+    try {
+      const updated = await api.recheckProjectWorktree(id);
+      await actions.refreshProjects();
+      const pf = updated.worktree_preflight;
+      if (pf && !pf.supported) {
+        toast("独立工作区仍不可用", `${name}：${pf.reason ?? "继续默认直接改原目录"}`, "warn");
+      } else {
+        toast("独立工作区可用", `${name} 默认已恢复为隔离工作区`, "success");
+      }
+    } catch (e) {
+      toastError(e, "重新检测独立工作区失败");
+    } finally {
+      setRecheckingId(null);
     }
   };
 
@@ -1112,11 +1133,22 @@ function Projects() {
               key={p.id}
               label={`${p.name}${spaceName(p.space_id) ? ` · ${spaceName(p.space_id)}` : ""}`}
               desc={
-                <span className="clip" title={p.local_path ?? p.remote_url ?? undefined}>
-                  {p.local_path ? `本地目录：${p.local_path}` : "未绑定本地目录"}
+                <span className="clip" title={p.worktree_preflight?.reason ?? p.local_path ?? p.remote_url ?? undefined}>
+                  {p.local_path
+                    ? `本地目录：${p.local_path}${p.default_workspace_mode === "in_place" ? " · 默认直接改原目录" : ""}`
+                    : "未绑定本地目录"}
                 </span>
               }
             >
+              {p.local_path && p.default_workspace_mode === "in_place" && (
+                <button
+                  className="btn small"
+                  disabled={recheckingId === p.id}
+                  onClick={() => void recheckCheckoutWorktree(p.id, p.name)}
+                >
+                  {recheckingId === p.id ? "检测中…" : "重检隔离区"}
+                </button>
+              )}
               <button className="btn small" onClick={() => bindCheckout(p.id, p.name)}>
                 {p.local_path ? "更换目录…" : "绑定本地目录…"}
               </button>
@@ -1129,7 +1161,26 @@ function Projects() {
       )}
       <Group title={teamProjects.length ? "个人项目" : undefined} note="移除只取消登记，不会删除任何文件。">
         {localProjects.map((p) => (
-          <Row key={p.id} label={p.name} desc={<span className="clip" title={p.remote_url ?? undefined}>{p.local_path ?? "本机没有检出"}</span>}>
+          <Row
+            key={p.id}
+            label={p.name}
+            desc={
+              <span className="clip" title={p.worktree_preflight?.reason ?? p.remote_url ?? undefined}>
+                {p.local_path
+                  ? `${p.local_path}${p.default_workspace_mode === "in_place" ? " · 默认直接改原目录" : ""}`
+                  : "本机没有检出"}
+              </span>
+            }
+          >
+            {p.local_path && p.default_workspace_mode === "in_place" && (
+              <button
+                className="btn small"
+                disabled={recheckingId === p.id}
+                onClick={() => void recheckCheckoutWorktree(p.id, p.name)}
+              >
+                {recheckingId === p.id ? "检测中…" : "重检隔离区"}
+              </button>
+            )}
             <button className="link danger" onClick={async () => {
               if (await confirmDialog(`移除项目 ${p.name}`, <p>只从 DevPulse 移除登记，不删除任何文件。</p>, { danger: true, okText: "移除" })) {
                 try { await api.removeProject(p.id); await actions.refreshProjects(); } catch (e) { toastError(e); }

@@ -8,6 +8,7 @@ import { api, errText, timeAgo, type AgentOverrideScope, type AgentProbe, type C
 import { actions, activeSpaceOf, activeTeamOf, getState, scopedProjectsOf, scopedTasksOf, toast, toastError, useStore } from "../store";
 import { ReadyLine } from "../components/ReadyLine";
 import { Icon } from "../components/Icon";
+import { RawReason } from "../components/RawReason";
 import { openFeedbackDialog } from "../components/FeedbackDialog";
 import { HumanErrorCard } from "../components/PilotChecklist";
 import { OnboardingWizard } from "../components/OnboardingWizard";
@@ -35,6 +36,7 @@ import {
   type SampleTaskTemplate,
 } from "../onboarding";
 import { computeNewTaskCanvasLayout, selectContinuableTasks, type NewTaskCanvasLayout } from "../newTaskLayout";
+import { branchProtectionNotice, notifyProjectBindResult, preflightRawLines } from "../workspaceMode";
 
 // 探测结果只缓存「已就绪」；未就绪的结论随时可能过期，每次进入都重新探测
 let probeCache: CodexProbe | null = null;
@@ -60,10 +62,10 @@ export async function addProjectFlow(
     const p = await api.addProject(dir, activeSpace?.id ?? null);
     await actions.refreshProjects();
     if (settings?.auto_scaffold_kb) {
-      toast("已添加项目", `${p.name}（已检查项目模板）`, "success");
+      notifyProjectBindResult(p, { action: "add", suffix: "已检查项目模板" });
       return p.id;
     }
-    toast("已添加项目", p.name, "success");
+    notifyProjectBindResult(p, { action: "add" });
     if (opts?.skipScaffoldPrompt) return p.id;
     const ds = await api.projectDocs(p.id).catch(() => null);
     if (ds && !ds.has_kb_dirs) {
@@ -343,17 +345,54 @@ export function NewTaskPage({
 
   const selectedProject = useMemo(() => projects.find((p) => p.id === projectId) ?? null, [projects, projectId]);
   const hasLocalRepo = !!selectedProject?.local_path;
+  const selectedPreflight = selectedProject?.worktree_preflight ?? null;
+  const worktreeDegraded = hasLocalRepo && (
+    selectedProject?.default_workspace_mode === "in_place" ||
+    (!!selectedPreflight && !selectedPreflight.supported)
+  );
+  const [recheckingWorktree, setRecheckingWorktree] = useState(false);
+  const lastBoundDefaultRef = useRef<string>("");
+
+  // 切换项目、绑定目录或重检预检后，自动同步默认工作方式（不覆盖同一状态下的手动切换）
+  useEffect(() => {
+    if (!selectedProject) return;
+    const key = `${selectedProject.id}|${selectedProject.local_path ?? ""}|${selectedProject.default_workspace_mode ?? ""}|${selectedProject.worktree_preflight?.checked_at ?? ""}`;
+    if (lastBoundDefaultRef.current === key) return;
+    lastBoundDefaultRef.current = key;
+    setInPlace(selectedProject.default_workspace_mode === "in_place");
+  }, [selectedProject]);
 
   const bindOptionalCheckout = async () => {
     if (!selectedProject) return;
     const dir = await open({ directory: true, multiple: false, title: `为「${selectedProject.name}」选择本地目录` });
     if (!dir || Array.isArray(dir)) return;
     try {
-      await api.bindProjectPath(selectedProject.id, dir);
+      const bound = await api.bindProjectPath(selectedProject.id, dir);
       await actions.refreshProjects();
-      toast("已绑定本地代码目录", `${selectedProject.name} → ${dir}`, "success");
+      notifyProjectBindResult(bound, { action: "bind" });
     } catch (e) {
       toastError(e, "绑定目录失败");
+    }
+  };
+
+  const recheckSelectedWorktree = async () => {
+    if (!selectedProject || !hasLocalRepo || recheckingWorktree) return;
+    setRecheckingWorktree(true);
+    try {
+      const updated = await api.recheckProjectWorktree(selectedProject.id);
+      await actions.refreshProjects();
+      const pf = updated.worktree_preflight;
+      if (pf && !pf.supported) {
+        setInPlace(true);
+        toast("独立工作区仍不可用", pf.reason ?? "继续默认使用「直接改原项目目录」", "warn");
+      } else {
+        setInPlace(false);
+        toast("独立工作区已恢复可用", `${updated.name} 已切回「独立副本（推荐）」`, "success");
+      }
+    } catch (e) {
+      toastError(e, "重新检测独立工作区失败");
+    } finally {
+      setRecheckingWorktree(false);
     }
   };
 
@@ -1128,6 +1167,52 @@ export function NewTaskPage({
           </div>
         )}
         {scratch && <p className="nt-note">随便聊聊不会改动项目代码，关闭后自动清理；需要保留时可随时转为正式任务。</p>}
+        {!scratch && hasLocalRepo && worktreeDegraded && (
+          <div className="banner warn ws-mode-banner" data-testid="nt-worktree-fallback-banner" role="status">
+            <Icon name="shield" size={15} />
+            <div className="ws-fallback-body">
+              <div className="ws-fallback-head">
+                <strong>当前工作方式：直接改原项目目录（独立工作区不可用，已自动降级）</strong>
+                {selectedPreflight?.current_branch && (
+                  <code className="ws-branch-tag">{selectedPreflight.current_branch}</code>
+                )}
+                {selectedPreflight?.protected_branch && <span className="pill warn">受保护分支</span>}
+              </div>
+              <div className="ws-fallback-reason">
+                {selectedPreflight?.reason ?? "当前目录暂不支持建立独立工作区，任务将直接在原项目目录运行。"}
+              </div>
+              <div className="ws-fallback-guard">
+                {selectedPreflight?.branch_protection_notice ?? branchProtectionNotice(selectedPreflight?.current_branch).notice}
+              </div>
+              <RawReason lines={preflightRawLines(selectedPreflight)} />
+            </div>
+            <button
+              type="button"
+              className="btn small"
+              data-testid="nt-recheck-worktree"
+              disabled={recheckingWorktree}
+              onClick={() => void recheckSelectedWorktree()}
+            >
+              {recheckingWorktree ? <><span className="spin" />检测中…</> : "重新检测"}
+            </button>
+          </div>
+        )}
+        {!scratch && hasLocalRepo && !worktreeDegraded && inPlace && (
+          <div className="banner info small ws-mode-banner" data-testid="nt-inplace-branch-banner" role="status">
+            <Icon name="shield" size={14} />
+            <div className="ws-fallback-body">
+              <div className="ws-fallback-head">
+                <strong>当前工作方式：直接改原项目目录</strong>
+                {selectedPreflight?.current_branch && (
+                  <code className="ws-branch-tag">{selectedPreflight.current_branch}</code>
+                )}
+              </div>
+              <div className="ws-fallback-guard">
+                {selectedPreflight?.branch_protection_notice ?? branchProtectionNotice(selectedPreflight?.current_branch).notice}
+              </div>
+            </div>
+          </div>
+        )}
         <div className={"nt-card glass" + (att.over ? " over" : "")}>
           <AttachStrip list={att.list} onRemove={att.remove} />
           <textarea
@@ -1144,12 +1229,24 @@ export function NewTaskPage({
           {((!scratch && hasLocalRepo && inPlace) || readOnly || scratch || (!scratch && reqDraft)) && (
             <div className="nt-active-flags" data-testid="nt-active-flags">
               {!scratch && hasLocalRepo && inPlace && (
-                <span className="nt-flag-chip">
+                <span className={"nt-flag-chip" + (worktreeDegraded ? " warn" : "")}>
                   <Icon name="branch" size={12} />
-                  <span>直接改当前目录</span>
-                  <button type="button" className="nt-flag-x" aria-label="恢复独立副本" onClick={() => setInPlace(false)}>
-                    <Icon name="x" size={10} />
-                  </button>
+                  <span>{worktreeDegraded ? "直接改原目录（已自动降级）" : "直接改当前目录"}</span>
+                  {worktreeDegraded ? (
+                    <button
+                      type="button"
+                      className="nt-flag-x"
+                      aria-label="重新检测独立副本"
+                      title="重新检测独立工作区"
+                      onClick={() => void recheckSelectedWorktree()}
+                    >
+                      <Icon name="refresh" size={10} />
+                    </button>
+                  ) : (
+                    <button type="button" className="nt-flag-x" aria-label="恢复独立副本" onClick={() => setInPlace(false)}>
+                      <Icon name="x" size={10} />
+                    </button>
+                  )}
                 </span>
               )}
               {readOnly && (

@@ -1844,14 +1844,15 @@ export function RestorePanel({
         capsuleId && spaceId
           ? { ...source, capsule_id: capsuleId, capsule_no: capsuleNo, space_id: spaceId }
           : source;
+      const preferInPlace = targetHasRepo && targetProject.default_workspace_mode === "in_place";
       const d = await api.createTask(
         {
           source: effectiveSource,
           title: `#${tagPrefix}-${capsuleNo} ${title}`,
           project_id: targetProject.id,
           scratch: false,
-          in_place: false,
-          base_ref: targetHasRepo ? preview.plan.matched_ref : null,
+          in_place: preferInPlace,
+          base_ref: targetHasRepo && !preferInPlace ? preview.plan.matched_ref : null,
         },
         preview.prompt,
       );

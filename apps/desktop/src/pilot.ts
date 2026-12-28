@@ -329,13 +329,20 @@ export function humanizePilotError(
 
   // 5. Git worktree 其他错误（分支占用/权限等）
   if (low.includes("worktree") || low.includes("already checked out") || low.includes("工作区")) {
+    const firstLine = cleanRaw
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find((l) => l.length > 0);
+    const detailSuffix = firstLine ? `原始报错：${firstLine.slice(0, 140)}` : "";
     return {
       category: "git_worktree",
       title: "创建隔离工作区失败",
-      summary: "Git 无法在当前仓库建立独立工作目录（可能是仓库锁文件残留、路径权限不足或磁盘空间不足）。",
+      summary: detailSuffix
+        ? `Git 无法在当前仓库建立独立工作目录（${detailSuffix}）。`
+        : "Git 无法在当前仓库建立独立工作目录（可能是仓库锁文件残留、路径权限不足或磁盘空间不足）。",
       steps: [
-        "可以先在输入框下方切换为「直接改项目目录」继续派活",
-        "或检查仓库内是否有残留的 .git/index.lock、确认数据盘有足够空间",
+        "系统通常会自动降级为「直接改原项目目录」并保留分支保护提示；若当前未降级，可点下方按钮切换后继续",
+        "如需恢复独立工作区，请检查仓库锁文件（如 .git/index.lock）、目录权限与磁盘余量后重新检测",
       ],
       action: "use_in_place",
       raw: cleanRaw,
