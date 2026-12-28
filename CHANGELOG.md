@@ -4,6 +4,12 @@
 
 ## 近期重点版本速览
 
+### [v0.2.125](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.125)（纯桌面端 UI 复审小修与巡检门禁加固 · 无需升级 Hub）
+- **弹窗层级与表单间距收口**：深色弹窗内「交接说明」（`.capsule-body`）与快捷键列表卡（`.shortcuts-list`）统一升级为 `--bg-raised` + `--border-default` 清晰分层；清零提单弹窗网格容器（`.cap-form-row` / `.cap-title-row`）内字段外边距，全部表单组间距统一精确为 16px。
+- **分隔线与飞书左栏对齐修复**：菜单分隔线（`.menu hr`）与快捷键行分隔线（`.shortcut-row`）由 `--bg-control` 改用 `--border-subtle`，消除深色近黑线条；恢复飞书页左栏顶部容器底部内边距（`.feishu-nav .kb-top`）与列表上留白，消除蓝边贴线并与右栏分隔线精确齐平。
+- **环境自检与控件高度规范**：环境自检存在「需注意」告警项时顶部状态灯改亮警示色并提示项数；新任务页内嵌下拉高度收敛至 32px，全站标准控件高度严格落入 24/28/32px 阶梯。
+- **巡检门禁与文档同步**：`pnpm test:visual` 改为深浅主题分批隔离、禁用无头 GPU 拼接伪影，并在截图前实测校验 `dataset.theme` 与页面亮度、收紧控件高度门禁至 24/28/32px；`docs/plan-ui-polish-opus.md` 补全 `Button`、`Tag`、骨架屏与多设备链路图未完范围；同步重拍 80 张双尺寸证据包、README 配图与在线新手手册 57 张界面截图。
+
 ### [v0.2.124](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.124)（纯桌面端 UI 质感二三期补齐与审核瑕疵修复 · 无需升级 Hub）
 - **组件与表单一致性**：新增统一 `Tag`（20px 等高五档语义色）、`Button`（24/28/32px）、`SkeletonList`（200ms 延迟显影）与 `EmptyState` 组件；全仓 11 处原生 `<select>` 全部替换为自定义双主题 `Select`，静态门禁强制原生 `<select>` 清零。
 - **深色层级、分隔线与文案修复**：修复深色弹窗内卡片与底色融合的问题；消除知识库与飞书页顶栏双线、修正深色设置表单分隔线；胶囊表单与详情去掉「第二层/第三层」内部术语并统一弹窗表单间距为 16px；修正新任务页「未选择 Agent」文案。

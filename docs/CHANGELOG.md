@@ -1,5 +1,17 @@
 # 变更记录
 
+## devpulse：v0.2.124 双复审小修清单全部收口（v0.2.125）（Hub 同步：无需升级 Hub，Schema 仍为 v9，纯桌面端）
+
+- **Hub 同步说明（无需升级 Hub · Schema 仍为 v9 · 无需改库迁移）**：本次为纯桌面端样式、测试门禁与文档收口，不涉及 `devpulse-hub`、`devpulse-core`、`devpulse-runner`、`devpulse-feishu` 或数据库 Schema 改动；团队部署无需升级或重启 Hub。
+- **1. 深色弹窗层级补齐**：为深色弹窗内的「交接说明」（`.capsule-body`）与快捷键列表卡（`.shortcuts-list`）补齐 `--bg-raised`（`#282b33`）与 `1px solid var(--border-default)` 描边，消除与弹窗底色 `#23252c` 融合问题。
+- **2. 分隔线令牌统一与飞书左栏贴线修复**：
+  - 菜单 `.menu hr` 与快捷键弹窗 `.shortcut-row` 分隔线由 `--bg-control` 改用 `--border-subtle`，消除深色近黑分隔线。
+  - 修复 v0.2.124 引入的飞书页左栏贴线：为 `.feishu-nav .kb-top` 单独设置 `padding: 6px 12px`、`.feishu-nav .kb-list` 设置 `padding-top: 8px`，按钮与分隔线留白 6px、卡片与分隔线留白 8px，且左栏分隔线与右栏 `.feishu-filters` 分隔线像素级对齐（均在 y=89px）。
+- **3. 提单弹窗组间距严格统一 16px**：`.dialog-b` 组间距规则纳入 `.cap-form-row` / `.cap-title-row` / `.cap-preview-box` / `.banner`，清零网格容器内 `.field` 旧 12px 外边距并设网格行距 16px，移除 `CapsulesPage.tsx` 顶部内联 `marginBottom: 8`；实测所有表单组间距严格为 16px。
+- **4. 环境自检警示态与 32px 控件高度收敛**：环境自检存在「需注意」项时顶部状态灯改用警示色（`dot-w`）并展示「X 项需注意」提示（全部正常时保持无彩色标签）；新任务页 `.hero .select` 高度由 34px 收敛为 32px。
+- **5. 巡检工具防主题串味与门禁加固**：`apps/desktop/tests/visual/run.mjs` 改为深浅主题分批执行、同步设置 `prefers-color-scheme` 并加 `--disable-gpu` / `Page.bringToFront`，截图前强制校验 `dataset.theme` 与页面实际背景亮度，同时将控件高度门禁严格收紧为 `24/28/32px`（移除 34px 豁免）；新增设计系统静态门禁与环境自检警示态回归单测。
+- **6. 方案文档诚实补全与手册同步**：`docs/plan-ui-polish-opus.md` 补齐 `Button` 未接入业务页、`Tag` 仅迁胶囊/团队未迁任务页、`SkeletonList` 仅接知识库及多设备链路图边界未完项；重拍 1240×800 与 1920×1040 共 80 张双主题证据包、README 4 张配图与在线新手手册 57 张界面截图。
+
 ## devpulse：UI 质感优化二三期补齐与审核未通过项修复（v0.2.124）（Hub 同步：无需升级 Hub，Schema 仍为 v9，纯桌面端）
 
 - **Hub 同步说明（无需升级 Hub · Schema 仍为 v9 · 无需改库迁移）**：本次为纯桌面端前端组件与界面交互优化，不涉及 `devpulse-hub`、`devpulse-core`、`devpulse-runner`、`devpulse-feishu` 或数据库 Schema 改动；团队部署无需升级或重启 Hub。
