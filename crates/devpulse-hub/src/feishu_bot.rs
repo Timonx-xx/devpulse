@@ -3449,7 +3449,12 @@ pub(crate) async fn handle_hub_card_action(hub: &Hub, api: &FeishuBotApi, action
         let mut g = hub.bot.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(item) = g.pending_verifies.get_mut(&action.token) {
             if item.confirmed_at.is_some() {
-                return Some(card_callback_response("info", "双向验证已完成，无需重复点击", None));
+                let done_card = verify_confirmed_card(&item.bot_name, item.confirmed_by.as_deref());
+                return Some(card_callback_response(
+                    "info",
+                    "双向验证已完成，无需重复点击",
+                    Some((&done_card, &action.place)),
+                ));
             }
             if item.expires_at <= now {
                 return Some(card_callback_response("warning", "验证卡片已过期，请在桌面端重新发送测试", None));
@@ -3462,9 +3467,7 @@ pub(crate) async fn handle_hub_card_action(hub: &Hub, api: &FeishuBotApi, action
             let hit = (
                 item.user_id.clone(),
                 item.bot_name.clone(),
-                item.message_id.clone(),
                 item.ping_id.clone(),
-                now,
                 action.operator_name.clone(),
             );
             g.last_verified_at = Some(now);
@@ -3473,9 +3476,9 @@ pub(crate) async fn handle_hub_card_action(hub: &Hub, api: &FeishuBotApi, action
             None
         }
     };
-    if let Some((user_id, bot_name, mid, ping_id, _confirmed_at, confirmed_by)) = verify_hit {
+    if let Some((user_id, bot_name, ping_id, confirmed_by)) = verify_hit {
+        // 改卡必须随回调响应返回：响应前调用 PATCH 改卡会被飞书用原卡片还原，按钮看起来没有变化。
         let done_card = verify_confirmed_card(&bot_name, confirmed_by.as_deref());
-        let _ = api.update_card(&action.place, &mid, &done_card).await;
         let seq = {
             let db = hub.db();
             push_event(
@@ -3492,7 +3495,11 @@ pub(crate) async fn handle_hub_card_action(hub: &Hub, api: &FeishuBotApi, action
         if let Some(Some(seq)) = seq {
             hub.stream.notify_user_event(&user_id, seq);
         }
-        return Some(card_callback_response("success", "双向验证已通过，桌面端已收到回执", None));
+        return Some(card_callback_response(
+            "success",
+            "双向验证已通过，桌面端已收到回执",
+            Some((&done_card, &action.place)),
+        ));
     }
 
     let row: Option<(String, String, String, String, String, String, String, Option<String>, bool)> = {
@@ -9176,7 +9183,7 @@ mod tests {
         .expect("toast");
         assert!(deny.to_string().contains("本人"));
 
-        // 本人点击通过并原位改卡
+        // 本人点击通过，新卡片随回调响应返回且不再带按钮
         let ok = handle_hub_card_action(
             &hub,
             &api,
@@ -9192,8 +9199,30 @@ mod tests {
         .await
         .expect("toast");
         assert!(ok.to_string().contains("双向验证已通过"));
-        assert_eq!(patched.load(Ordering::SeqCst), 1);
+        assert!(deny.get("card").is_none(), "他人点击不得改卡");
+        assert_eq!(ok["card"]["type"], "raw");
+        assert_eq!(ok["card"]["data"]["header"]["template"], "green");
+        assert!(!ok["card"].to_string().contains(&token), "确认后卡片不应再带按钮");
+        assert_eq!(patched.load(Ordering::SeqCst), 0, "响应前 PATCH 会被飞书还原，不应调用");
         assert!(hub.bot.inner.lock().unwrap().last_verified_at.is_some());
+
+        // 重复点击（如另一台设备仍显示旧卡片）同样返回已确认卡片
+        let again = handle_hub_card_action(
+            &hub,
+            &api,
+            InboundCardAction {
+                event_id: "ev_3".into(),
+                operator_open_id: "ou_u1".into(),
+                operator_name: Some("张三".into()),
+                message_id: "om_verify_1".into(),
+                place: ChatPlace { kind: ChatKind::Dm, id: "ou_u1".into(), name: None },
+                token: token.clone(),
+            },
+        )
+        .await
+        .expect("toast");
+        assert_eq!(again["toast"]["type"], "info");
+        assert_eq!(again["card"], ok["card"]);
 
         srv.abort();
         let _ = srv.await;

@@ -1719,7 +1719,12 @@ impl FeishuBotService {
             let mut rt = self.lock_rt();
             if let Some(item) = rt.pending_verifies.get_mut(&action.token) {
                 if item.confirmed_at.is_some() {
-                    return Some(card_callback_response("info", "双向验证已完成，无需重复点击", None));
+                    let done_card = verify_confirmed_card(&item.bot_name, item.confirmed_by.as_deref());
+                    return Some(card_callback_response(
+                        "info",
+                        "双向验证已完成，无需重复点击",
+                        Some((&done_card, &action.place)),
+                    ));
                 }
                 if item.expires_at <= now {
                     return Some(card_callback_response("warning", "验证卡片已过期，请在桌面端重新发送测试", None));
@@ -1746,8 +1751,8 @@ impl FeishuBotService {
             let _ = self
                 .lock_store()
                 .meta_set(META_BOT_VERIFIED_AT, Some(&confirmed_at.to_string()));
+            // 改卡必须随回调响应返回：响应前调用 PATCH 改卡会被飞书用原卡片还原，按钮看起来没有变化。
             let done_card = verify_confirmed_card(&bot_name, confirmed_by.as_deref());
-            let _ = api.update_card(&action.place, &mid, &done_card).await;
             self.emit_verify(FeishuVerifyPingView {
                 ping_id: Some(ping_id),
                 message_id: Some(mid),
@@ -1758,7 +1763,11 @@ impl FeishuBotService {
                 confirmed_by,
                 last_verified_at: Some(confirmed_at),
             });
-            return Some(card_callback_response("success", "双向验证已通过，桌面端已收到回执", None));
+            return Some(card_callback_response(
+                "success",
+                "双向验证已通过，桌面端已收到回执",
+                Some((&done_card, &action.place)),
+            ));
         }
 
         // 1. 优先检查是否为只读分析确认卡片的「开始执行 / 取消」按钮
@@ -2188,6 +2197,52 @@ mod tests {
         assert_eq!(resolve_project(&list, None, Some("p2")).unwrap().unwrap().project.id, "p2");
         assert!(resolve_project(&list, Some("remote-only"), None).is_err());
         assert!(resolve_project(&list, Some("demo"), None).is_err());
+    }
+
+    #[tokio::test]
+    async fn personal_verify_click_returns_confirmed_card_without_buttons() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let engine = Engine::new(Arc::new(Mutex::new(store)), dir.path().to_path_buf(), Arc::new(|_| {}));
+        let svc = FeishuBotService::new(engine, Arc::new(SecretVault::new(dir.path().to_path_buf())));
+        let api = FeishuBotApi::with_base("cli_p", "sec_p", Brand::Feishu, "http://127.0.0.1:9");
+        let now = now_ms();
+        svc.lock_rt().pending_verifies.insert(
+            "pverify_1".into(),
+            PendingVerifyPing {
+                ping_id: "ping_1".into(),
+                owner_open_id: "ou_owner".into(),
+                message_id: "om_v".into(),
+                bot_name: "个人助手".into(),
+                sent_at: now,
+                expires_at: now + VERIFY_TTL_MS,
+                confirmed_at: None,
+                confirmed_by: None,
+            },
+        );
+        let click = |who: &str| InboundCardAction {
+            event_id: "ev_v".into(),
+            operator_open_id: who.into(),
+            operator_name: Some("张三".into()),
+            message_id: "om_v".into(),
+            place: ChatPlace { id: "ou_owner".into(), kind: ChatKind::Dm, name: None },
+            token: "pverify_1".into(),
+        };
+
+        let deny = svc.handle_card_action(&api, click("ou_other")).await.unwrap();
+        assert_eq!(deny["toast"]["type"], "warning");
+        assert!(deny.get("card").is_none());
+
+        let ok = svc.handle_card_action(&api, click("ou_owner")).await.unwrap();
+        assert_eq!(ok["toast"]["type"], "success");
+        assert_eq!(ok["card"]["type"], "raw");
+        assert_eq!(ok["card"]["data"]["header"]["template"], "green");
+        assert!(!ok["card"].to_string().contains("pverify_1"), "确认后卡片不应再带按钮");
+        assert_eq!(svc.verify_ping_status(Some("ping_1")).status, "confirmed");
+
+        let again = svc.handle_card_action(&api, click("ou_owner")).await.unwrap();
+        assert_eq!(again["toast"]["type"], "info");
+        assert_eq!(again["card"], ok["card"]);
     }
 
     #[tokio::test]
