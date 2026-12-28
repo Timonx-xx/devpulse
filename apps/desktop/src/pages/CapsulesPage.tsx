@@ -1427,7 +1427,7 @@ function NewCapsuleDialog({
       }
     >
       {connected && (
-        <div className="row-flex" style={{ marginBottom: 10 }}>
+        <div className="row-flex" style={{ marginBottom: 8 }}>
           <div className="seg">
             <button className={targetMode === "team" ? "on" : ""} onClick={() => { setModeTouched(true); setTargetMode("team"); }}>发送到团队</button>
             <button className={targetMode === "local" ? "on" : ""} onClick={() => { setModeTouched(true); setTargetMode("local"); }}>仅存本机</button>
@@ -1436,7 +1436,7 @@ function NewCapsuleDialog({
       )}
 
       {targetMode === "team" && hubProjects.length === 0 && (
-        <div className="banner warn" style={{ marginBottom: 10 }}>
+        <div className="banner warn" style={{ marginBottom: 8 }}>
           <Icon name="alert" />
           <span className="banner-t">请联系管理员创建团队项目，或改为保存本机快照。</span>
         </div>
@@ -2175,7 +2175,7 @@ export function RestorePanel({
             </div>
           )}
           {restoreFailure && (
-            <div style={{ marginBottom: 10 }}>
+            <div style={{ marginBottom: 8 }}>
               <div className="small muted" style={{ marginBottom: 4 }}>
                 失败步骤：<b>{restoreFailure.step}</b>
               </div>
@@ -2204,7 +2204,7 @@ export function RestorePanel({
             </div>
           )}
           {preflightConflict && (
-            <div className="banner warn" role="alert" style={{ flexDirection: "column", alignItems: "stretch", gap: 8, marginBottom: 10 }}>
+            <div className="banner warn" role="alert" style={{ flexDirection: "column", alignItems: "stretch", gap: 8, marginBottom: 8 }}>
               <div className="row-flex" style={{ gap: 6 }}>
                 <Icon name="alert" size={15} />
                 <b>
@@ -2287,7 +2287,7 @@ export function RestorePanel({
             </div>
           )}
           {reminderText && (
-            <div className="banner info small" style={{ flexDirection: "column", alignItems: "stretch", gap: 6, marginBottom: 10 }}>
+            <div className="banner info small" style={{ flexDirection: "column", alignItems: "stretch", gap: 6, marginBottom: 8 }}>
               <div className="row-flex">
                 <Icon name="relay" size={14} />
                 <b>已取消恢复 · 建议发给发起方的提醒</b>

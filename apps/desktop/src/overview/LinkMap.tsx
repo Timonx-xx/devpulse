@@ -99,7 +99,7 @@ export function LinkMap({
   const repos = projects.map(p => ({ ...p, list: byProject.get(p.id) ?? [] }))
     .sort((a,b) => score(b.list) - score(a.list) || (b.list[0]?.last_activity_at ?? 0) - (a.list[0]?.last_activity_at ?? 0)).slice(0,4);
   const count = Math.max(1, repos.length);
-  const height = Math.max(276, 65 * Math.max(count, sources.length));
+  const height = Math.max(showMultiDeviceSync ? 236 : 212, 62 * Math.max(count, sources.length));
   const pos = (i: number, n: number) => 50 + (i - (n - 1) / 2) * Math.min(100/n, 80*100/height);
   const edge = (i: number, n: number, left: boolean, list: Task[]) => {
     const y = pos(i,n);

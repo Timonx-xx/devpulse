@@ -3000,7 +3000,7 @@ export function ProjectFeishuBindingsDialog({
               </div>
             </>
           )}
-          <div className="row-flex" style={{ marginTop: 10 }}>
+          <div className="row-flex" style={{ marginTop: 8 }}>
             <label className="small">
               <input type="checkbox" checked={writeback} onChange={(e) => setWriteback(e.target.checked)} />{" "}
               将认领和完成状态同步到飞书（需多维表格写权限）
@@ -3043,7 +3043,7 @@ export function ProjectFeishuBindingsDialog({
 
             return (
               <div key={b.id} className="team-proj-item" style={{ flexDirection: "column", alignItems: "stretch", gap: 8 }}>
-                <div className="row-flex" style={{ gap: 10, alignItems: "center" }}>
+                <div className="row-flex" style={{ gap: 8, alignItems: "center" }}>
                   <div className="team-proj-main">
                     <div className="team-proj-head">
                       <Icon name="file" size={14} />
@@ -3107,7 +3107,7 @@ export function ProjectFeishuBindingsDialog({
                 </div>
 
                 {isEditing && canManage && (
-                  <div className="card" style={{ padding: 10 }}>
+                  <div className="card" style={{ padding: 8 }}>
                     <div className="row-flex" style={{ marginBottom: 8 }}>
                       <b className="small">提单分组语义与字段映射（绑定自动识别，可随时修改）</b>
                       <div className="spacer" />
@@ -3124,7 +3124,7 @@ export function ProjectFeishuBindingsDialog({
                     {detection && (
                       <div
                         className="inline-advice"
-                        style={{ marginBottom: 8, padding: "6px 10px" }}
+                        style={{ marginBottom: 8, padding: "6px 8px" }}
                       >
                         <span className="banner-t small">
                           <b>{detectedSemanticLabel(detection)}</b>
@@ -3296,7 +3296,7 @@ export function ProjectFeishuBindingsDialog({
                         />
                       </label>
                     </div>
-                    <div className="row-flex" style={{ marginTop: 10 }}>
+                    <div className="row-flex" style={{ marginTop: 8 }}>
                       <span className="muted small">识别不确定或版本冲突时绝不乱填，以空分组兜底且不阻塞提单。</span>
                       <div className="spacer" />
                       <button type="button" className="btn small" onClick={() => setEditingId(null)}>取消</button>
@@ -3513,7 +3513,7 @@ function ProjectEnvsDialog({
         </>
       }
     >
-      <p className="muted small" style={{ marginBottom: 10 }}>
+      <p className="muted small" style={{ marginBottom: 8 }}>
         每环境对应一个独立分支；多环境共用同一分支发布时保留单行即可。仅激活 2 个及以上环境时，知识库页才显示环境切换器。
       </p>
 
@@ -3548,7 +3548,7 @@ function ProjectEnvsDialog({
           )}
 
           {rows.length === 0 ? (
-            <div className="empty" style={{ padding: "18px 12px" }}>
+            <div className="empty" style={{ padding: "16px 12px" }}>
               <span>当前为单快照模式（未启用多环境隔离）</span>
               <span className="muted small">
                 {canManage

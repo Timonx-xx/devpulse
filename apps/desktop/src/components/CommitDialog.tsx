@@ -161,7 +161,7 @@ export function PushConfirmDialog({
         </div>
       ) : null}
       {error && (
-        <div className="banner danger small" style={{ marginTop: 10 }}>
+        <div className="banner danger small" style={{ marginTop: 8 }}>
           <Icon name="alert" size={14} />
           <span className="banner-t">{error}</span>
         </div>
@@ -772,7 +772,7 @@ export function CommitDialog({
       }
     >
       {error && (
-        <div className="banner danger small" style={{ marginBottom: 10 }}>
+        <div className="banner danger small" style={{ marginBottom: 8 }}>
           <Icon name="alert" size={14} />
           <span className="banner-t">{error}</span>
         </div>

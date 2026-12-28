@@ -1004,7 +1004,7 @@ function TeamKbDialog({
         </>
       }
     >
-      <p className="muted small" style={{ marginBottom: 10 }}>
+      <p className="muted small" style={{ marginBottom: 8 }}>
         团队公共层对全团队成员只读可见，自动同步到本地镜像并参与派活注入与 AI 问答；系统会自动拦截疑似密钥内容。
       </p>
       <div className="team-form-grid">

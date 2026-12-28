@@ -255,7 +255,7 @@ function Banner() {
               </span>
             )}
           </div>
-          <p className="muted small" style={{ marginBottom: 10 }}>
+          <p className="muted small" style={{ marginBottom: 8 }}>
             自动更新仅替换应用程序本身，静默安装后自动重启，本地数据目录、任务记录与配置保持不变。
           </p>
           {!latest.asset && (

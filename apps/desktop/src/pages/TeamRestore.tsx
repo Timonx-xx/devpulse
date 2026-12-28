@@ -58,7 +58,7 @@ export function TeamRestore({ spaceId, onDone }: { spaceId: string; onDone?: () 
         先部署一个全新的空白 Hub，再用本机的备份快照、.dp-recovery 文件和恢复口令重建。
         旧服务器仍能运行时，请改用换服务器迁移，数据更完整。共享中心、审计日志和大附件不在备份中。
       </p>
-      <div style={{ display: "grid", gap: 10, maxWidth: 420 }}>
+      <div style={{ display: "grid", gap: 8, maxWidth: 420 }}>
         <input className="input" aria-label="新 Hub 地址" placeholder="新 Hub 地址，如 https://hub.example.com" value={url} disabled={busy} onChange={(e) => setUrl(e.target.value)} />
         <input className="input" type="password" autoComplete="off" aria-label="新 Hub 初始化口令" placeholder="新 Hub 初始化口令（没有设置则留空）" value={setup} disabled={busy} onChange={(e) => setSetup(e.target.value)} />
         <input className="input" type="password" autoComplete="off" aria-label="备份恢复口令" placeholder="备份恢复口令" value={password} disabled={busy} onChange={(e) => setPassword(e.target.value)} />

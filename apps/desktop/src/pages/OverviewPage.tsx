@@ -31,15 +31,15 @@ export function OverviewPage() {
   const today = (() => { const d = new Date(); return `${d.getMonth() + 1}月${d.getDate()}日 周${"日一二三四五六"[d.getDay()]}`; })();
   return (
     <div className="page">
-      <Toolbar />
+      <Toolbar title="概览">
+        <span className="ctool-date">{today}</span>
+        <div className="spacer" />
+        <div className="seg" role="tablist" aria-label="概览视图">
+          {VIEWS.map(([k, label]) => <button key={k} role="tab" aria-selected={view === k} className={view === k ? "on" : ""} onClick={() => setView(k)}>{label}</button>)}
+        </div>
+      </Toolbar>
       <div className="page-body">
         <div className="ov">
-          <header className="ov-h">
-            <div><h1>概览</h1><span>{today}</span></div>
-            <div className="seg" role="tablist" aria-label="概览视图">
-              {VIEWS.map(([k, label]) => <button key={k} role="tab" aria-selected={view === k} className={view === k ? "on" : ""} onClick={() => setView(k)}>{label}</button>)}
-            </div>
-          </header>
           {view === "live" ? (
             <LiveView />
           ) : view === "usage" ? (

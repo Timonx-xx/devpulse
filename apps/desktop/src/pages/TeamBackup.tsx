@@ -86,7 +86,7 @@ export function TeamBackup({
         <p className="muted small">{init
           ? "设置至少 12 个字符的口令，再选择新文件保存加密恢复材料。请将文件和口令分开离线保管，丢失任一项都无法通过此方式恢复。"
           : "输入恢复口令，选择本团队的 .dp-recovery 文件。本机验证最新快照，不重建 Hub。"}</p>
-        <div style={{ display: "grid", gap: 10, maxWidth: 420 }}>
+        <div style={{ display: "grid", gap: 8, maxWidth: 420 }}>
           <input type="password" autoComplete="off" className="input" aria-label="恢复口令" placeholder="恢复口令" value={password} disabled={busy} onChange={e => setPassword(e.target.value)} />
           {init && <input type="password" autoComplete="off" className="input" aria-label="再次输入口令" placeholder="再次输入口令" value={again} disabled={busy} onChange={e => setAgain(e.target.value)} />}
           <button className="btn primary" disabled={busy || [...password.trim()].length < 12 || (init && password !== again)}
@@ -97,7 +97,7 @@ export function TeamBackup({
     </>}
     <TeamRestore spaceId={spaceId} onDone={load} />
     <p role="status">{busy ? "正在处理，请稍候…" : message}</p>
-    <hr style={{ margin: "18px 0", border: 0, borderTop: "1px solid var(--border-subtle)" }} />
+    <hr style={{ margin: "16px 0", border: 0, borderTop: "1px solid var(--border-subtle)" }} />
     <div className="mig-backup-compare">
       <div className="team-bar">
         <strong>换服务器迁移 vs 多端加密备份范围</strong>
@@ -107,7 +107,7 @@ export function TeamBackup({
           </button>
         )}
       </div>
-      <ul className="muted small" style={{ margin: "8px 0 0", paddingLeft: 18, lineHeight: 1.65 }}>
+      <ul className="muted small" style={{ margin: "8px 0 0", paddingLeft: 16, lineHeight: 1.65 }}>
         <li>
           <b>换服务器完整迁移向导（推荐日常搬迁）</b>：由超级管理员冻结旧中心并导出加密 <code>.dpmig</code>，完整覆盖团队/成员（含密码哈希）、项目、知识库、胶囊与<b>全部加密附件对象</b>、共享中心、飞书加密配置/绑定与多端备份密钥材料，自动断开旧中心飞书机器人连接并在新中心重连。
         </li>

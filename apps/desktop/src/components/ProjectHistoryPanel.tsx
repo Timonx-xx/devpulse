@@ -892,7 +892,7 @@ export function ProjectHistoryPanel({
             </>
           }
         >
-          <p className="muted small" style={{ marginBottom: 10 }}>
+          <p className="muted small" style={{ marginBottom: 8 }}>
             {diffModal.commit.subject} — {diffModal.commit.author}
             {diffModal.commit.author_email ? ` <${diffModal.commit.author_email}>` : ""} · {fmtDateTime(diffModal.commit.committed_at)}
           </p>
@@ -1215,7 +1215,7 @@ function EndMappingDialog({
         ))}
       </div>
 
-      <div style={{ marginTop: 10 }}>
+      <div style={{ marginTop: 8 }}>
         <button className="btn small" disabled={busy} onClick={addRow}>
           <Icon name="plus" size={12} />
           添加端
@@ -1635,13 +1635,13 @@ function HistorySummaryDialog({
         </div>
       )}
       {streamErr && (
-        <div className="banner warn" style={{ marginTop: 10 }}>
+        <div className="banner warn" style={{ marginTop: 8 }}>
           <Icon name="alert" size={14} />
           <span>{streamErr}</span>
         </div>
       )}
       {writtenPath && (
-        <div className="banner ok" style={{ marginTop: 10 }}>
+        <div className="banner ok" style={{ marginTop: 8 }}>
           <Icon name="checkCircle" size={14} />
           <span>
             已写入知识库（分类：参考文档）：<code>{writtenPath}</code>

@@ -151,7 +151,7 @@ export function TeamStoragePanel({ spaceId }: { spaceId: string }) {
         </div>
 
         {usage.warning_triggered && (
-          <div className="banner warn" role="alert" data-testid="storage-watermark-warn" style={{ margin: "10px 0 6px" }}>
+          <div className="banner warn" role="alert" data-testid="storage-watermark-warn" style={{ margin: "8px 0 6px" }}>
             <Icon name="alert" />
             <span className="banner-t">
               <b>存储水位告警</b>：当前已用 {usage.usage_percent}%（{formatBytesHuman(usage.used_bytes)} / {formatBytesHuman(policy.max_team_bytes)}），已达到告警阈值 {policy.warn_percent}%，请及时清理大附件胶囊或调高团队配额。

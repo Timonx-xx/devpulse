@@ -554,7 +554,7 @@ export function RequirementSplitPanel({
         <p>
           确认保存并分发这 <b>{cleanItems.length}</b> 条需求？原文全文和本地代码不会上传到团队中心。
         </p>
-        <ul className="small muted" style={{ margin: "4px 0 0 18px", padding: 0 }}>
+        <ul className="small muted" style={{ margin: "4px 0 0 16px", padding: 0 }}>
           {writeBitable && bitableName ? (
             <li>同步写入飞书多维表：<b>{bitableName}</b>{writebackEnabled ? "（开启状态回写）" : ""}</li>
           ) : (
@@ -908,7 +908,7 @@ export function RequirementSplitPanel({
           {/* ③ 人工确认闸（可编辑 / 删改 / 合并条目，未确认不落库不分发） */}
           {drafts.length > 0 && (
             <section className="req-card req-gate-card">
-              <div className="banner warn" style={{ marginBottom: 10 }}>
+              <div className="banner warn" style={{ marginBottom: 8 }}>
                 <Icon name="shield" />
                 <span className="banner-t">
                   请核对 <b>{drafts.length}</b> 条草稿，确认后才会保存、写入飞书或发送胶囊。
@@ -1149,7 +1149,7 @@ export function RequirementSplitPanel({
                   <label className="req-field">
                     <span>目标飞书多维表</span>
                     <div className="row-flex">
-                      <label className="small" style={{ display: "flex", alignItems: "center", gap: 5, whiteSpace: "nowrap" }}>
+                      <label className="small" style={{ display: "flex", alignItems: "center", gap: 4, whiteSpace: "nowrap" }}>
                         <input
                           type="checkbox"
                           checked={writeBitable}

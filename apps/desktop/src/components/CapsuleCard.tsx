@@ -402,7 +402,7 @@ export function CapsuleContextCard({
             {(conclusion?.acceptance?.length ?? 0) > 0 && (
               <div className="cap-block">
                 <div className="cap-block-l">验收要点</div>
-                <ul className="small" style={{ margin: "4px 0 0 18px", padding: 0 }}>
+                <ul className="small" style={{ margin: "4px 0 0 16px", padding: 0 }}>
                   {conclusion!.acceptance!.map((ac, i) => <li key={i}>{ac}</li>)}
                 </ul>
               </div>
