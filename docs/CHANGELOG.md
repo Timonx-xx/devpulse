@@ -1,5 +1,13 @@
 # 变更记录
 
+## devpulse：修复飞书设置三项 UI 排版与控件样式错位（v0.2.120）（Hub 同步：无需升级 Hub，Schema 仍为 v9，纯桌面端 UI 修复）
+
+- **Hub 同步说明（无需升级 Hub · Schema 仍为 v9 · 无需改库迁移）**：本次为纯桌面端样式与布局修复，不涉及 `devpulse-hub`、`devpulse-core` 或 `devpulse-runner` 任何改动；团队部署的 Hub 无需升级或重启，直接升级桌面端即可生效。
+- **1. 团队机器人配置摘要左对齐两列网格（`TeamFeishuAdvanced.tsx` / `styles.css`）**：将「配置摘要」改为堆叠行（`<Row stack>`），`.feishu-status-pills` 由右对齐换行流式布局改为 `repeat(2, minmax(0, 1fr))` 左对齐等宽网格（560px 以下自动单列），4 枚状态标签（App ID / App Secret / Verification Token / Encrypt Key）严格列对齐、消除参差与第二行悬空。
+- **2. 飞书向导按钮旁提示去按钮感（`styles.css` / `TeamFeishuSection.tsx`）**：将 `.fw-whisper`（含「点一下，用手机扫」「点一下复制」「选全部成员，再发布」等）由强调色描边胶囊改为透明无边框纯文本提示（`pointer-events: none; user-select: none`），并将管理员第 2 步提示顺移至按钮组右侧。
+- **3. 「飞书（国内版）」下拉框样式与等高对齐（`styles.css`）**：为 `.feishu-secret-row` 内的 `.select:not(.block)` 补齐 32px 高度、`--bg-raised` 填充、`1px --border-strong` 边框、悬停/聚焦/展开/禁用双主题状态及 14×14 下拉箭头（展开 180° 翻转），并与机器人名称输入框 32px 像素级等高对齐。
+- **4. 回归测试与双主题实机核对**：补齐 `design_system_gate.test.ts`、`team_feishu.test.tsx` 与 `feishu_personal.test.tsx` 断言（76 文件 366/366 全绿、`tsc -b && vite build` 通过），在浅/深双主题真实浏览器渲染核对并同步更新 `gh-pages` 新手手册截图。
+
 ## devpulse：飞书绑定简化 P1 全部落地（v0.2.119）（Hub 同步：需同步升级 Hub，升级顺序不限，Schema 仍为 v9，无需改库迁移）
 
 - **Hub 同步说明（需同步升级 Hub · 升级顺序不限 · Schema 仍为 v9 · 无需改库迁移）**：Hub 新增管理员向导实时进度 `POST /api/feishu/bot/onboarding` 与单文档核验 `POST /api/feishu/probe-doc`，机器人进群、退群会即时通知桌面端，绑定卡片改为口语文案。Hub 未升级时桌面端仍可用：「开放给同事」退回手动确认，文档核验跳过但不阻断关联。
