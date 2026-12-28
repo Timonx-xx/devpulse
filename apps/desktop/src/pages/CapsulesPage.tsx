@@ -1430,7 +1430,7 @@ function NewCapsuleDialog({
       }
     >
       {connected && (
-        <div className="row-flex" style={{ marginBottom: 8 }}>
+        <div className="row-flex">
           <div className="seg">
             <button className={targetMode === "team" ? "on" : ""} onClick={() => { setModeTouched(true); setTargetMode("team"); }}>发送到团队</button>
             <button className={targetMode === "local" ? "on" : ""} onClick={() => { setModeTouched(true); setTargetMode("local"); }}>仅存本机</button>
@@ -1439,13 +1439,13 @@ function NewCapsuleDialog({
       )}
 
       {targetMode === "team" && hubProjects.length === 0 && (
-        <div className="banner warn" style={{ marginBottom: 8 }}>
+        <div className="banner warn">
           <Icon name="alert" />
           <span className="banner-t">请联系管理员创建团队项目，或改为保存本机快照。</span>
         </div>
       )}
 
-      <div className={targetMode === "team" ? "cap-form-row" : ""}>
+      <div className={targetMode === "team" ? "cap-form-row" : "cap-form-row single"}>
         {targetMode === "team" && hubProjects.length > 0 && (
           <div className="field">
             团队项目（必选）

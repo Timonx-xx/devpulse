@@ -446,6 +446,7 @@ export function EnvCheckPage({ onNavigatePane }: { onNavigatePane?: (pane: strin
 
   const levels = [agentCheck.level, modelCheck.level, hubCheck.level, feishuCheck.level, dirCheck.level];
   const okCount = levels.filter((l) => l === "ok").length;
+  const warnCount = levels.filter((l) => l === "warn").length;
   const errCount = levels.filter((l) => l === "error").length;
 
   return (
@@ -453,11 +454,15 @@ export function EnvCheckPage({ onNavigatePane }: { onNavigatePane?: (pane: strin
       <div className="ec-hero">
         <div>
           <div className="ec-hero-title">
-            <span className={"dot " + (errCount > 0 ? "dot-bad" : "dot-ok")} />
+            <span className={"dot " + (errCount > 0 ? "dot-bad" : warnCount > 0 ? "dot-w" : "dot-ok")} />
             <b>环境自检中心</b>
             {errCount > 0 ? (
               <span className="pill team-st-warn">
                 {okCount} / 5 项正常 · {errCount} 项待修复
+              </span>
+            ) : warnCount > 0 ? (
+              <span className="pill team-st-warn">
+                {okCount} / 5 项正常 · {warnCount} 项需注意
               </span>
             ) : (
               <span className="muted small">{okCount} / 5 项正常</span>

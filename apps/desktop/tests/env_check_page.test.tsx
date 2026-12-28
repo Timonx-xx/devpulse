@@ -528,6 +528,8 @@ test("Windows 环境自检检测到 core.longpaths 未开启时展示提醒并�
   await flush();
 
   expect(container.textContent).toContain("未开启 Windows 长路径（core.longpaths）");
+  expect(container.querySelector(".ec-hero-title .dot")?.className).toContain("dot-w");
+  expect(container.textContent).toContain("1 项需注意");
   const btn = container.querySelector('[data-testid="ec-enable-longpaths-btn"]') as HTMLButtonElement;
   expect(btn).not.toBeNull();
   await act(async () => btn.click());
@@ -536,4 +538,5 @@ test("Windows 环境自检检测到 core.longpaths 未开启时展示提醒并�
   expect(api.gitEnableLongpaths).toHaveBeenCalledTimes(1);
   expect(container.textContent).toContain("已开启 core.longpaths");
   expect(container.querySelector('[data-testid="ec-longpaths-box"]')).toBeNull();
+  expect(container.querySelector(".ec-hero-title .dot")?.className).toContain("dot-ok");
 });
