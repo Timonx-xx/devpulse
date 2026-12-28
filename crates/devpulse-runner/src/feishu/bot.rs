@@ -1,5 +1,5 @@
 //! 个人版飞书机器人本地长连接派活服务：
-//! - 扫码一步创建自建应用（无需手填凭据与公网回调 URL）+ 手动建应用备用（6 位认领码）
+//! - 扫码一步创建自建应用（无需手填凭据与公网回调 URL）+ 手动建应用备用（6 位绑定口令）
 //! - 本机直连飞书 WebSocket 长连接收事件与卡片按钮回调
 //! - 群聊（@机器人 / 引用回复机器人）与单聊派活到本地 `Engine`，支持 `#项目名`、`/new`、`/stop`、`/projects`、`/tasks`、`/help`
 //! - 受理加 `GLANCE`（👀）表情回应，回合完成/失败/审批全走飞书卡片 JSON 2.0（超长围栏安全分片、原位改卡）
@@ -336,7 +336,7 @@ impl FeishuBotService {
             .meta_get(META_BOT_OWNER_OPEN_ID)
             .map_err(|e| e.to_string())?
             .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| "尚未绑定个人飞书账号，请先扫码建应用或在高级设置中用 6 位认领码完成绑定".to_string())?;
+            .ok_or_else(|| "尚未绑定个人飞书账号，请先扫码创建机器人或用 6 位绑定口令完成绑定".to_string())?;
         let bot_name = self
             .status()
             .bot_name
@@ -687,10 +687,10 @@ impl FeishuBotService {
         self.lock_rt().qr_session = None;
     }
 
-    /// 手动建应用路径：生成一个 6 位数字认领码（仅存内存，1 小时有效，输错 5 次锁定）。
+    /// 手动建应用路径：生成一个 6 位数字绑定口令（仅存内存，1 小时有效，输错 5 次锁定）。
     pub fn generate_pairing_code(&self) -> Result<PairingCodeView, String> {
         let mut bytes = [0u8; 4];
-        getrandom::fill(&mut bytes).map_err(|e| format!("生成认领码失败：{e}"))?;
+        getrandom::fill(&mut bytes).map_err(|e| format!("生成绑定口令失败：{e}"))?;
         let n = u32::from_le_bytes(bytes) % 1_000_000;
         let code = format!("{n:06}");
         let expires_at = now_ms() + PAIR_TTL_MS;
@@ -1259,7 +1259,7 @@ impl FeishuBotService {
                 let card = CardOut {
                     title: Some("尚未绑定应用主人".into()),
                     template: CardTemplate::Orange,
-                    markdown: "请先在 DevPulse 桌面端「设置 → 飞书派活」生成 6 位认领码，并在单聊回复 `pair <6位码>` 完成主人绑定。".into(),
+                    markdown: "请先在 DevPulse 桌面端「设置 → 飞书」获取 6 位绑定口令，并在单聊回复 `pair <6位口令>` 完成绑定。".into(),
                     ..Default::default()
                 };
                 let _ = api.send_card(&msg.place, Some(&msg.message_id), &card).await;
@@ -1269,7 +1269,7 @@ impl FeishuBotService {
                 let card = CardOut {
                     title: Some("无权派发任务".into()),
                     template: CardTemplate::Grey,
-                    markdown: "当前机器人仅允许已绑定的应用主人派活。如需允许群内同事派活，请在 DevPulse「设置 → 飞书派活」开启「允许其他成员派活」。".into(),
+                    markdown: "当前机器人仅允许已绑定的应用主人派活。如需允许群内同事派活，请在 DevPulse「设置 → 飞书」开启「允许其他成员派活」。".into(),
                     muted: true,
                     ..Default::default()
                 };
@@ -1412,13 +1412,13 @@ impl FeishuBotService {
         let outcome = {
             let mut rt = self.lock_rt();
             match rt.pairing.as_mut() {
-                None => Err("当前没有有效的认领码，请在 DevPulse「设置 → 飞书派活」生成认领码。".into()),
+                None => Err("当前没有有效的绑定口令，请在 DevPulse「设置 → 飞书」获取绑定口令。".into()),
                 Some(p) if now_ms() > p.expires_at => {
                     rt.pairing = None;
-                    Err("认领码已过期，请在桌面端重新生成。".into())
+                    Err("绑定口令已过期，请在桌面端重新获取。".into())
                 }
                 Some(p) if p.failures >= 5 => {
-                    Err("认领码已因多次输入错误被锁定，请在桌面端重新生成。".into())
+                    Err("绑定口令已因多次输入错误被锁定，请在桌面端重新获取。".into())
                 }
                 Some(p) if p.code == code.trim() => {
                     rt.pairing = None;
@@ -1426,7 +1426,7 @@ impl FeishuBotService {
                 }
                 Some(p) => {
                     p.failures += 1;
-                    Err(format!("认领码不正确（剩余 {} 次尝试机会）。", 5u32.saturating_sub(p.failures)))
+                    Err(format!("绑定口令不正确（剩余 {} 次尝试机会）。", 5u32.saturating_sub(p.failures)))
                 }
             }
         };

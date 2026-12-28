@@ -63,8 +63,8 @@ covers:
 
 ```mermaid
 flowchart TD
-    In["飞书入站消息 im.message.receive_v1<br/>(过滤 from_self / >24h过期 / 群内未@且非回复机器人)"] --> Cmd{"一级：系统指令?<br/>(/help · 绑定码 · /pool · /tasks)"}
-    Cmd -- "是" --> CmdRun["执行系统指令<br/>(群发绑定码拦截改单聊; /pool 支持免绑查本群/本人所提单)"]
+    In["飞书入站消息 im.message.receive_v1<br/>(过滤 from_self / >24h过期 / 群内未@且非回复机器人)"] --> Cmd{"一级：系统指令?<br/>(/help · 绑定口令 · /pool · /tasks)"}
+    Cmd -- "是" --> CmdRun["执行系统指令<br/>(群发绑定口令拦截改单聊; /pool 支持免绑查本群/本人所提单)"]
     Cmd -- "否" --> Mode{"运行架构模式?"}
 
     Mode -- "个人版 (devpulse-runner · 无池)" --> Personal["个人本机直派 (维持单机零中心)<br/>默认 Analysis 只读 · 补齐 allow_others 发起人可停与引用验权"]

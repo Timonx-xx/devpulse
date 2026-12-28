@@ -116,7 +116,7 @@ pub fn default_not_migrated_items() -> Vec<MigrationNotMigratedItem> {
         },
         MigrationNotMigratedItem {
             key: "ephemeral_auth".into(),
-            label: "临时登录限流计数、OAuth state 与一次性绑定码".into(),
+            label: "临时登录限流计数、OAuth state 与一次性绑定口令".into(),
             reason: "短生命周期运行态，导入新中心时自动清空重置".into(),
         },
         MigrationNotMigratedItem {

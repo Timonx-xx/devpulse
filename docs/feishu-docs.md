@@ -16,7 +16,7 @@ covers: ["crates/devpulse-feishu/src/lib.rs", "crates/devpulse-core/src/feishu.r
 2. 用手机飞书扫描本地生成的离线 SVG 二维码，一步完成自建应用创建并自动申请最小权限集合（不申请全量群消息 `im:message.group_msg`）、长连接事件（`im.message.receive_v1`、`im.chat.member.bot.added_v1`、`im.chat.member.bot.deleted_v1`）与卡片回调（`card.action.trigger`）。
 3. 扫码完成后 DevPulse 自动将 `App Secret` 加密写入 `.feishu-vault.enc`（ChaCha20-Poly1305 + Unix `0600`），绑定扫码人为主人并立即建立本机 WebSocket 长连接；连上后机器人会发首条欢迎卡片。
 4. **拉群使用（可选，单聊免配置）**：扫码创建的企业自建应用默认「可用范围」仅创建者本人，单聊可直接使用，但机器人拉不进群。需要拉群时点「想拉进飞书群？」并依次完成：① 点击直达链接前往开放平台「版本管理与发布」将可用范围改为全部成员或指定部门并发布版本；② 把机器人拉入目标飞书群；③ 在群里 `@机器人 /help` 测试。若拉群或发消息失败，错误提示会直接指出疑似可用范围未开放并附上开放平台直达链接。
-5. 若所在企业受限或使用 Lark 国际版，可点「展开高级设置」复制批量导入权限 JSON，填入 `App ID / App Secret`，保存后点「获取绑定口令」（内存暂存、1 小时有效、错 5 次锁定），在单聊发送 `pair <6位码>` 完成认领。
+5. 若所在企业受限或使用 Lark 国际版，可点「展开高级设置」复制批量导入权限 JSON，填入 `App ID / App Secret`，保存后点「获取绑定口令」（内存暂存、1 小时有效、错 5 次锁定），在单聊发送 `pair <6位口令>` 完成绑定。
 
 ### 0.2 团队版（Hub 中心长连接）
 连接 `devpulse-hub` 后，管理员在 **「团队 → 飞书配置」** 或 **「设置 → 飞书」** 中：

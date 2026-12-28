@@ -1320,7 +1320,7 @@ pub fn humanize_feishu_oauth_error(raw: &str) -> String {
         || low.contains("redirect url")
         || trimmed.contains("重定向")
     {
-        return "飞书返回错误 20029（重定向 URL 未配置）：请管理员前往飞书开放平台「安全设置 → 重定向 URL」添加 http://127.0.0.1:17879/feishu/oauth/callback 并保存后重试，或直接使用「绑定码」免配置完成绑定。".into();
+        return "飞书返回错误 20029（重定向 URL 未配置）：请管理员前往飞书开放平台「安全设置 → 重定向 URL」添加 http://127.0.0.1:17879/feishu/oauth/callback 并保存后重试，或直接使用「绑定口令」免配置完成绑定。".into();
     }
     if low.contains("20003")
         || low.contains("20006")
@@ -1358,7 +1358,7 @@ pub fn humanize_feishu_oauth_error(raw: &str) -> String {
         return format!("网络异常导致飞书授权失败（{trimmed}）：请检查本机与飞书或团队中心的网络连接及代理设置后重试。");
     }
     if trimmed.is_empty() {
-        "飞书授权未完成，请重试或改用绑定码。".into()
+        "飞书授权未完成，请重试或改用绑定口令。".into()
     } else {
         format!("飞书授权未完成：{trimmed}")
     }
@@ -3590,7 +3590,7 @@ fn humanizes_feishu_oauth_20029_scope_and_network_errors() {
     let e20029 = humanize_feishu_oauth_error("error=20029 redirect_uri invalid");
     assert!(e20029.contains("20029"));
     assert!(e20029.contains("http://127.0.0.1:17879/feishu/oauth/callback"));
-    assert!(e20029.contains("绑定码"));
+    assert!(e20029.contains("绑定口令"));
 
     let scope = humanize_feishu_oauth_error("access_denied: user not in app availability scope");
     assert!(scope.contains("可用范围"));
