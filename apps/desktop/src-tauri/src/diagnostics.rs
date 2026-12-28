@@ -1092,6 +1092,10 @@ impl DiagnosticsRecorder {
                     self.log(level, "notify", &format!("task={} {title}", short_id(task_id)));
                 }
             }
+            EngineEvent::AgentSetupRequired { source, title, reason, .. } => {
+                self.record_transition("agent", source, "need_agent", Some(title));
+                self.log("warn", "agent", &format!("{title}: {reason}"));
+            }
             EngineEvent::EngineStatus { running, message } => {
                 let st = if *running { "running" } else { "idle" };
                 self.record_transition("engine", "local", st, message.as_deref());
@@ -1357,7 +1361,10 @@ pub async fn collect_snapshot_internal(
     let default_agent_str = settings
         .default_agent
         .clone()
-        .unwrap_or_else(|| devpulse_core::model::DEFAULT_ENGINE.to_string());
+        .filter(|s| !s.trim().is_empty() && discovered.iter().any(|a| a.id == *s && a.enabled))
+        .or_else(|| discovered.iter().find(|a| a.enabled && a.found).map(|a| a.id.clone()))
+        .or_else(|| discovered.iter().find(|a| a.enabled).map(|a| a.id.clone()))
+        .unwrap_or_default();
     let (resolved_default_model, resolved_default_effort) = {
         let store = st.engine.store();
         let s = store.lock().unwrap_or_else(|e| e.into_inner());
@@ -2738,11 +2745,13 @@ pub async fn env_self_check(
     let active_dir = st.engine.data_dir();
     let from_env = st.from_env;
     let settings = st.engine.settings();
+    let enabled_agents = st.engine.agents_list();
     let default_agent = settings
         .default_agent
         .clone()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "codex".to_string());
+        .filter(|s| !s.trim().is_empty() && enabled_agents.iter().any(|a| a.id == *s && a.enabled))
+        .or_else(|| enabled_agents.iter().find(|a| a.enabled).map(|a| a.id.clone()))
+        .unwrap_or_default();
 
     let local_projects: Vec<(String, String, String)> = {
         let store = st.engine.store();

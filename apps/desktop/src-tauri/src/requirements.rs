@@ -135,7 +135,9 @@ pub async fn req_decompose_start(
         let _ = app.emit("dp-req-decompose", ev);
     });
     let agent = req.agent.trim().to_lowercase();
-    let agent = if agent.is_empty() { "codex".to_string() } else { agent };
+    if agent.is_empty() {
+        return Err("请先选择已就绪的 Agent 后再拆解需求".into());
+    }
     let model_out = if agent == "codex" {
         req.model.clone().filter(|m| !m.trim().is_empty())
     } else {

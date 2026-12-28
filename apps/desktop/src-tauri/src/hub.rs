@@ -2177,6 +2177,30 @@ impl HubStreamManager {
         if matches!(kind, "feishu_dispatch" | "feishu_approval_decision") {
             self.dispatch_bridge.wake();
         }
+        if kind == "feishu_need_agent" {
+            let ev_title = ev
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("飞书任务需先绑定 Agent")
+                .to_string();
+            let ev_body = ev
+                .get("body")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("本机暂无已就绪的 Agent，请前往「设置 → Agent」启用并登录任意 CLI。")
+                .to_string();
+            self.engine.emit_public(EngineEvent::AgentSetupRequired {
+                source: "feishu_team".into(),
+                title: ev_title,
+                reason: ev_body,
+                capsule_no: None,
+                dispatch_id: ev.get("ref_id").and_then(Value::as_str).map(str::to_string),
+                installed_unready: Vec::new(),
+            });
+        }
         if emit_toast {
             let _ = self.app.emit(
                 "dp-hub-event",
@@ -2583,9 +2607,18 @@ impl HubDispatchBridge {
     }
 
     async fn poll_space(self: &Arc<Self>, space_id: &str, url: &str, token: &str, device_id: &str) {
+        let ready_opt = match self.engine.has_ready_agent_fast() {
+            Some(v) => Some(v),
+            None => Some(!self.engine.inspect_agent_readiness(None, false).await.ready_agents.is_empty()),
+        };
+        let ready_q = match ready_opt {
+            Some(true) => "&agent_ready=1",
+            Some(false) => "&agent_ready=0",
+            None => "",
+        };
         let Ok(resp) = self
             .hub
-            .request(url, token, "GET", &format!("/api/feishu/dispatches/pending?device={device_id}"), None)
+            .request(url, token, "GET", &format!("/api/feishu/dispatches/pending?device={device_id}{ready_q}"), None)
             .await
         else {
             return;
@@ -2909,6 +2942,50 @@ impl HubDispatchBridge {
             let bridge = self.clone();
             let space_owned = space_id.to_string();
             tokio::spawn(async move {
+                let preferred_agent = if can_reuse {
+                    parent_task_id.as_deref().and_then(|tid| {
+                        bridge
+                            .engine
+                            .store()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .current_session(tid)
+                            .ok()
+                            .map(|s| s.engine)
+                    })
+                } else {
+                    None
+                };
+                let readiness = bridge
+                    .engine
+                    .inspect_agent_readiness(preferred_agent.as_deref(), false)
+                    .await;
+                let chosen_agent = if readiness.selected_ready {
+                    readiness.selected_agent.clone()
+                } else {
+                    readiness.recommended_agent.clone()
+                };
+                let Some(chosen_agent) = chosen_agent else {
+                    bridge.pending_cancels.lock().unwrap_or_else(|e| e.into_inner()).remove(&did);
+                    bridge.inflight_dispatches.lock().unwrap_or_else(|e| e.into_inner()).remove(&inflight_key);
+                    let body = json!({
+                        "status": "need_agent",
+                        "task_title": title_preview,
+                        "project_name": proj_name,
+                        "summary": readiness.summary,
+                    });
+                    bridge.report(&space_owned, &did, "result", body, true);
+                    bridge.engine.emit_public(EngineEvent::AgentSetupRequired {
+                        source: "feishu_team".into(),
+                        title: title_preview,
+                        reason: readiness.summary,
+                        capsule_no: None,
+                        dispatch_id: Some(did),
+                        installed_unready: readiness.installed_unready.into_iter().map(|a| a.name).collect(),
+                    });
+                    return;
+                };
+
                 if can_reuse && let Some(tid) = parent_task_id {
                     bridge.awaiting_confirm.lock().unwrap_or_else(|e| e.into_inner()).remove(&tid);
                     bridge.active.lock().unwrap_or_else(|e| e.into_inner()).insert(
@@ -2939,6 +3016,7 @@ impl HubDispatchBridge {
                             DispatchInput {
                                 text: full_prompt,
                                 intent: Some("auto".into()),
+                                agent: Some(chosen_agent),
                                 read_only,
                                 ..Default::default()
                             },
@@ -2967,7 +3045,7 @@ impl HubDispatchBridge {
                         Some(source_sender.as_str()),
                         chat_name.as_deref(),
                     )),
-                    engine: None,
+                    engine: Some(chosen_agent.clone()),
                 };
                 match bridge
                     .engine
@@ -2975,6 +3053,7 @@ impl HubDispatchBridge {
                         new_task,
                         DispatchInput {
                             text: full_prompt,
+                            agent: Some(chosen_agent),
                             read_only,
                             ..Default::default()
                         },

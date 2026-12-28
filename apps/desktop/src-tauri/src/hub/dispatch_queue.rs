@@ -178,7 +178,14 @@ impl HubDispatchBridge {
                     self.db().hub_dispatch_report_done(&r.id)
                 }
                 Delivery::Rejected(e) => {
-                    warn("dispatch", &format!("团队中心拒绝派活回报 dispatch={} op={}：{e}", r.dispatch_id, r.op));
+                    // 兼容旧版 Hub（尚未支持 status="need_agent"）：降级改用 status="failed" 送达同一条绑定提示，不丢弃卡片更新
+                    if r.op == "result" && r.payload.get("status").and_then(Value::as_str) == Some("need_agent") {
+                        let mut fallback = r.payload.clone();
+                        fallback["status"] = json!("failed");
+                        let _ = self.hub.deliver_report(&url, &token, &path, &fallback).await;
+                    } else {
+                        warn("dispatch", &format!("团队中心拒绝派活回报 dispatch={} op={}：{e}", r.dispatch_id, r.op));
+                    }
                     self.db().hub_dispatch_report_done(&r.id)
                 }
                 Delivery::RetryDispatch(e) => {

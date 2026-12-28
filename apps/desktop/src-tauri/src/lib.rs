@@ -307,8 +307,31 @@ async fn storage_migrate(
 }
 
 #[tauri::command]
-async fn codex_probe() -> codex::CodexProbe {
-    codex::probe().await
+async fn codex_probe(st: State<'_, AppState>) -> CmdResult<codex::CodexProbe> {
+    let p = codex::probe().await;
+    let ap = agents::AgentProbe {
+        id: "codex".into(),
+        name: "Codex".into(),
+        driver: agents::DriverKind::CodexAppServer,
+        found: p.found,
+        ok: p.found && p.app_server_ok && p.logged_in,
+        state: p.state,
+        binary_path: p.binary_path.clone(),
+        version: p.version.clone(),
+        account_summary: match (p.account_type.as_deref(), p.plan_type.as_deref()) {
+            (Some("chatgpt"), Some(plan)) => Some(format!("ChatGPT {plan}")),
+            (Some("chatgpt"), None) => Some("ChatGPT".into()),
+            (Some(t), _) if t != "none" => Some(t.to_string()),
+            _ => None,
+        },
+        protocol_info: p.app_server_ok.then(|| "codex app-server JSON-RPC".into()),
+        error: p.error.clone(),
+        elapsed_ms: p.elapsed_ms,
+        ..Default::default()
+    };
+    st.engine.record_probe_cache(ap);
+    st.hub_bridge.wake();
+    Ok(p)
 }
 
 #[tauri::command]
@@ -548,22 +571,44 @@ async fn reveal_agent_conflict_paths(
 
 #[tauri::command]
 fn agents_save(st: State<'_, AppState>, config: agents::AgentConfig) -> CmdResult<Vec<agents::AgentConfig>> {
-    st.engine.agents_save(config).map_err(err)
+    let res = st.engine.agents_save(config).map_err(err)?;
+    st.hub_bridge.wake();
+    Ok(res)
 }
 
 #[tauri::command]
 fn agents_toggle(st: State<'_, AppState>, id: String, enabled: bool) -> CmdResult<Vec<agents::AgentConfig>> {
-    st.engine.agents_toggle(&id, enabled).map_err(err)
+    let res = st.engine.agents_toggle(&id, enabled).map_err(err)?;
+    st.hub_bridge.wake();
+    Ok(res)
 }
 
 #[tauri::command]
 fn agents_remove(st: State<'_, AppState>, id: String) -> CmdResult<Vec<agents::AgentConfig>> {
-    st.engine.agents_remove(&id).map_err(err)
+    let res = st.engine.agents_remove(&id).map_err(err)?;
+    st.hub_bridge.wake();
+    Ok(res)
 }
 
 #[tauri::command]
 async fn agents_enable_detected(st: State<'_, AppState>) -> CmdResult<Vec<agents::AgentDiscovery>> {
-    st.engine.agents_enable_detected().await.map_err(err)
+    let res = st.engine.agents_enable_detected().await.map_err(err)?;
+    st.hub_bridge.wake();
+    Ok(res)
+}
+
+#[tauri::command]
+async fn agents_readiness_check(
+    st: State<'_, AppState>,
+    agent_id: Option<String>,
+    refresh: Option<bool>,
+) -> CmdResult<agents::AgentReadinessReport> {
+    let report = st
+        .engine
+        .inspect_agent_readiness(agent_id.as_deref(), refresh.unwrap_or(false))
+        .await;
+    st.hub_bridge.wake();
+    Ok(report)
 }
 
 #[derive(Clone, Serialize)]
@@ -594,7 +639,8 @@ async fn agent_probe(
     relax_timeout: Option<bool>,
 ) -> CmdResult<agents::AgentProbe> {
     let pid = probe_id.clone();
-    st.engine
+    let res = st
+        .engine
         .agent_probe_with_progress(&agent_id, relax_timeout.unwrap_or(false), move |ev| {
             let _ = app.emit(
                 "dp-agent-probe-stage",
@@ -611,7 +657,9 @@ async fn agent_probe(
             );
         })
         .await
-        .map_err(err)
+        .map_err(err)?;
+    st.hub_bridge.wake();
+    Ok(res)
 }
 
 #[tauri::command]
@@ -1315,8 +1363,14 @@ async fn kb_plan(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_lowercase)
-        .or_else(|| st.engine.settings().default_agent)
-        .unwrap_or_else(|| "codex".to_string());
+        .or_else(|| {
+            st.engine
+                .agents_list()
+                .into_iter()
+                .find(|a| a.enabled)
+                .map(|a| a.id)
+        })
+        .unwrap_or_default();
     let agent_tier = {
         let s = store(&st);
         agents::resolve_config(&s, &agent_id)
@@ -1731,7 +1785,9 @@ async fn project_history_summarize_start(
         let _ = app.emit("dp-history-summary", ev);
     });
     let agent = req.agent.trim().to_lowercase();
-    let agent = if agent.is_empty() { "codex".to_string() } else { agent };
+    if agent.is_empty() {
+        return Err("请先选择已就绪的 Agent 后再生成演进总结".into());
+    }
     let model_out = if agent == "codex" { req.model.clone().filter(|m| !m.trim().is_empty()) } else { None };
     let summary_id = qa_svc
         .start_custom(
@@ -3615,12 +3671,18 @@ fn task_read_result_page(
 // ---------------------------------------------------------------- 启动
 
 fn on_engine_event(app: &tauri::AppHandle, e: EngineEvent) {
-    if let EngineEvent::Notify { title, body, additions, deletions, .. } = &e {
-        let sys_title = match (additions, deletions) {
-            (Some(a), Some(d)) if *a > 0 || *d > 0 => format!("{title} · +{a} -{d}"),
-            _ => title.clone(),
-        };
-        notify::send_system_notification(app, &sys_title, body);
+    match &e {
+        EngineEvent::Notify { title, body, additions, deletions, .. } => {
+            let sys_title = match (additions, deletions) {
+                (Some(a), Some(d)) if *a > 0 || *d > 0 => format!("{title} · +{a} -{d}"),
+                _ => title.clone(),
+            };
+            notify::send_system_notification(app, &sys_title, body);
+        }
+        EngineEvent::AgentSetupRequired { title, reason, .. } => {
+            notify::send_system_notification(app, &format!("需先绑定 Agent · {title}"), reason);
+        }
+        _ => {}
     }
     let _ = app.emit("dp-event", e);
 }
@@ -4047,6 +4109,7 @@ pub fn run() {
             agents_toggle,
             agents_remove,
             agents_enable_detected,
+            agents_readiness_check,
             agent_probe,
             acp_adaptive_status,
             acp_reset_adaptive_defaults,
