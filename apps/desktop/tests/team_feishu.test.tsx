@@ -52,12 +52,15 @@ afterEach(async () => {
   vi.clearAllMocks();
 });
 
+/** 设计文档 3.5 零黑话门禁：默认界面不得出现的内部机制词。 */
+const JARGON = /WebSocket|长连接|首帧|取令牌|tenant_access_token|open_id|OAuth|redirect_uri|重定向|20029|认领码|绑定码|Outbox|协作者/i;
+
 const flush = () => act(async () => {
   await Promise.resolve();
   await Promise.resolve();
 });
 
-test("普通成员在团队飞书页可见本人绑定入口，支持生成绑定码、发起 OAuth 及解绑", async () => {
+test("普通成员在团队飞书页可见本人绑定入口，支持获取绑定口令、浏览器授权及解绑", async () => {
   let bound: any = null;
   vi.mocked(api.hub).mockImplementation(async (method, path) => {
     if (method === "GET" && path === "/api/feishu/capabilities") {
@@ -148,12 +151,12 @@ test("普通成员在团队飞书页可见本人绑定入口，支持生成绑�
   await flush();
 
   // 1. 普通成员可见本人身份绑定区，初始未绑定
-  expect(container.textContent).toContain("我的飞书账号");
+  expect(container.textContent).toContain("绑定我的飞书");
   expect(container.textContent).toContain("未绑定");
 
-  // 2. 点击生成绑定码 -> 显示「绑定 246810」
+  // 2. 获取绑定口令 -> 显示「绑定 246810」
   const pairBtn = [...container.querySelectorAll("button")].find((b) =>
-    b.textContent?.includes("生成绑定码"),
+    b.textContent?.includes("获取绑定口令"),
   )!;
   await act(async () => {
     pairBtn.click();
@@ -171,7 +174,7 @@ test("普通成员在团队飞书页可见本人绑定入口，支持生成绑�
   await flush();
 
   const oauthBtn = [...container.querySelectorAll("button")].find((b) =>
-    b.textContent?.includes("授权并绑定"),
+    b.textContent?.includes("浏览器授权"),
   )!;
   await act(async () => {
     oauthBtn.click();
@@ -179,14 +182,14 @@ test("普通成员在团队飞书页可见本人绑定入口，支持生成绑�
   await flush();
   expect(api.hubFeishuOAuthStart).toHaveBeenCalledWith("sp_team");
 
-  const codeInput = container.querySelector<HTMLInputElement>('input[aria-label="飞书 OAuth 回调链接或授权码"]')!;
+  const codeInput = container.querySelector<HTMLInputElement>('input[aria-label="飞书授权返回链接或授权码"]')!;
   await act(async () => {
     const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
     setter.call(codeInput, "http://127.0.0.1:17879/feishu/oauth/callback?code=c1&state=st_1");
     codeInput.dispatchEvent(new Event("input", { bubbles: true }));
   });
   const submitBtn = [...container.querySelectorAll("button")].find((b) =>
-    b.textContent?.includes("提交授权码"),
+    b.textContent === "提交",
   )!;
   await act(async () => {
     submitBtn.click();
@@ -281,14 +284,17 @@ test("团队已绑定应用后不常驻扫码创建，展示已绑定应用卡�
 
   // 1. 已绑定时展示已绑定应用卡，不再常驻「扫码创建并绑定」
   expect(container.querySelector('[data-testid="team-feishu-bound-card"]')).not.toBeNull();
-  expect(container.textContent).toContain("AppID 尾号 …d4e5f6");
-  expect(container.textContent).toContain("清单 0 / 2");
+  expect(container.textContent).toContain("待对成员开放");
+  expect(container.textContent).toContain("还差一步：让同事也能用这个机器人");
   expect(container.textContent).not.toContain("扫码创建并绑定");
-  // 未确认回调时成员侧给出 20029 降级提示并默认推荐绑定码
-  expect(container.textContent).toContain("通过机器人绑定码（推荐 · 零配置）");
-  expect(container.textContent).toContain("需管理员先配重定向 URL");
+  // 浏览器授权不再是必做项，默认界面不出现内部机制词
+  expect(container.textContent).toContain("获取绑定口令");
+  expect(container.textContent).not.toMatch(JARGON);
 
-  // 2. 管理员点击「我已配置重定向 URL」同步 Hub 后，OAuth 状态变为可用
+  // 2. 浏览器授权开关收在高级设置，确认后同步 Hub
+  const advBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "展开高级设置")!;
+  await act(async () => advBtn.click());
+  expect(container.textContent).toContain("尾号 …d4e5f6");
   const confirmOauthBtn = [...container.querySelectorAll("button")].find((b) =>
     b.textContent?.includes("我已配置重定向 URL"),
   )!;
@@ -302,39 +308,39 @@ test("团队已绑定应用后不常驻扫码创建，展示已绑定应用卡�
     { oauth_redirect_confirmed: true },
     "sp_team",
   );
-  expect(container.textContent).toContain("OAuth 可用");
-  expect(container.textContent).toContain("清单 1 / 2");
+  expect(container.textContent).toContain("不方便发口令时，可在浏览器里授权绑定");
 
   // 3. 管理员点击修改显示名，提示不修改飞书侧应用名
   const renameBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "修改显示名")!;
   await act(async () => {
     renameBtn.click();
   });
-  expect(container.textContent).toContain("不会修改飞书开放平台侧的应用名");
+  expect(container.textContent).toContain("飞书里的机器人名不变");
 
   // 4. 替换应用收进危险区并需二次确认
   const dangerToggle = [...container.querySelectorAll("button")].find((b) => b.textContent?.includes("展开危险操作"))!;
   await act(async () => {
     dangerToggle.click();
   });
-  const replaceBtn = [...container.querySelectorAll("button")].find((b) => b.textContent?.includes("替换团队飞书应用"))!;
+  const replaceBtn = [...container.querySelectorAll("button")].find((b) => b.textContent?.includes("替换团队机器人"))!;
   await act(async () => {
     replaceBtn.click();
   });
   await flush();
   expect(confirmDialog).toHaveBeenCalledWith(
-    expect.stringContaining("替换团队飞书应用"),
+    expect.stringContaining("替换团队机器人"),
     expect.anything(),
     expect.objectContaining({ danger: true }),
   );
-  expect(container.textContent).toContain("扫码创建替换应用");
+  expect(container.textContent).toContain("扫码创建并替换");
 });
 
 test("飞书 OAuth 授权失败清晰区分 20029、可用范围仅创建者与网络异常", async () => {
   const { classifyFeishuOAuthError } = await import("../src/pages/TeamFeishuSection");
   const e20029 = classifyFeishuOAuthError("error 20029: redirect_uri not configured");
   expect(e20029.kind).toBe("redirect_20029");
-  expect(e20029.detail).toContain("http://127.0.0.1:17879/feishu/oauth/callback");
+  expect(e20029.title + e20029.detail).not.toMatch(JARGON);
+  expect(e20029.detail).toContain("绑定口令");
 
   const eScope = classifyFeishuOAuthError("access_denied: user not in app availability scope");
   expect(eScope.kind).toBe("scope");
@@ -345,7 +351,7 @@ test("飞书 OAuth 授权失败清晰区分 20029、可用范围仅创建者与�
   expect(eNet.title).toContain("网络异常");
 });
 
-test("团队飞书机器人重连全过程展示连接阶段、已连接时间与失败人话原因/错误码/重试倒计时，与未启动语义分离", async () => {
+test("团队飞书机器人重连全过程只说人话：接通中、失败原因与重试倒计时、已连接时间，与未启动语义分离", async () => {
   vi.useFakeTimers();
   try {
     const now = new Date("2026-12-26T13:10:00+08:00").getTime();
@@ -505,7 +511,7 @@ test("团队飞书机器人重连全过程展示连接阶段、已连接时间�
     await flush();
     expect(container.textContent).toContain("未启动");
 
-    // 点击「重连」-> 立刻展示「连接中（取令牌）」与三阶段进度，绝不再显示「未启动」
+    // 点击「重连」-> 立刻展示接通中，不暴露内部阶段
     const reconnectBtn = [...container.querySelectorAll("button")].find((b) =>
       b.textContent?.includes("重连"),
     )!;
@@ -513,9 +519,8 @@ test("团队飞书机器人重连全过程展示连接阶段、已连接时间�
       reconnectBtn.click();
     });
     await flush();
-    expect(container.textContent).toContain("连接中（取令牌）");
-    expect(container.textContent).toContain("建长连接");
-    expect(container.textContent).toContain("等首帧");
+    expect(container.textContent).toContain("正在接通飞书…");
+    expect(container.textContent).not.toMatch(JARGON);
     expect(container.textContent).not.toContain("未启动");
 
     // 轮询推进到 dial_ws
@@ -523,7 +528,7 @@ test("团队飞书机器人重连全过程展示连接阶段、已连接时间�
       vi.advanceTimersByTime(850);
     });
     await flush();
-    expect(container.textContent).toContain("连接中（建长连接）");
+    expect(container.textContent).toContain("正在接通飞书…");
 
     // 轮询推进到 failed -> 展示连接失败、人话原因、错误码与自动重试倒计时
     await act(async () => {
@@ -532,6 +537,9 @@ test("团队飞书机器人重连全过程展示连接阶段、已连接时间�
     await flush();
     expect(container.textContent).toContain("连接失败");
     expect(container.textContent).toContain("连接飞书服务器超时");
+    expect(container.textContent).not.toContain("错误码：TIMEOUT");
+    const rawBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "查看原因")!;
+    await act(async () => rawBtn.click());
     expect(container.textContent).toContain("错误码：TIMEOUT");
     expect(container.textContent).toContain("秒后自动重试");
     expect(container.textContent).not.toContain("未启动");
@@ -636,4 +644,91 @@ test("成员飞书账号实名与团队名不一致且撞名其他成员时展�
   expect(text).toContain("尾号 …0097");
   expect(text).toContain("疑似绑错");
   expect(text).toContain("与你的团队显示名「成员乙」不一致，且与团队成员「成员甲」同名");
+});
+
+const memberHubOf = (role = "member") => ({
+  space_id: "sp_team", team_id: "t_1", name: "研发组", url: "https://hub.example.com", connected: true,
+  user: { id: "u_li", username: "li", display_name: "李四", role }, require_commit_hook: false,
+});
+const memberCaps = (over = {}) => ({
+  mode: "configured", app_id_configured: true, oauth_configured: true, callback_configured: false, signature_enforced: false,
+  callback_path: "/api/feishu/events/callback", ws_enabled: true, brand: "feishu", app_id_tail: "d4e5f6",
+  oauth_redirect_confirmed: false, scope_confirmed: false, ...over,
+});
+function mockMember(st: { caps: any; state: string; binding?: any; verify?: any }) {
+  vi.mocked(api.hub).mockImplementation(async (method, path) => {
+    if (path === "/api/feishu/capabilities") return { feishu: st.caps };
+    if (path === "/api/feishu/bot/status")
+      return {
+        status: {
+          state: st.state, bot_name: "团队助手", brand: "feishu",
+          reason: st.state === "connected" ? null : "飞书尚未开启长连接或应用版本未发布",
+          last_send_error: "拉群失败，可用范围未开放：https://open.feishu.cn/app/cli_x/version（230013）",
+        },
+      };
+    if (path === "/api/feishu/oauth/binding") return { binding: st.binding ?? null, pending_pair: null };
+    if (path.startsWith("/api/feishu/bot/verify/status")) return st.verify ?? { status: "idle" };
+    if (path === "/api/feishu/bot/verify/send") throw "发消息失败，可用范围未开放：https://open.feishu.cn/app/cli_x/version（230013）";
+    throw new Error(`普通成员不应请求 ${method} ${path}`);
+  });
+}
+/** 角色隔离门禁：成员页面不出现管理员配置、体检、发布清单与飞书后台链接。 */
+function expectMemberClean() {
+  expect(container.innerHTML).not.toMatch(/open\.(feishu|larksuite)\./);
+  expect(container.textContent).not.toMatch(/飞书后台|开放平台|高级设置|接入进度|重新检查|扫码创建|App ID|危险操作|可用范围/);
+  expect(container.textContent).not.toMatch(JARGON);
+  expect(container.querySelector('[data-testid="feishu-pipeline"], .feishu-guide-stack, [data-testid="team-feishu-bound-card"]')).toBeNull();
+}
+
+test("机器人未就绪时普通成员只看等待卡，管理员配好后自动解锁", async () => {
+  vi.useFakeTimers();
+  try {
+    const st = { caps: memberCaps({ mode: "disabled", oauth_configured: false, app_id_configured: false }), state: "disconnected" };
+    mockMember(st);
+    await act(async () => root.render(<TeamFeishuSection hub={memberHubOf()} spaceId="sp_team" />));
+    await flush();
+    expect(container.querySelector('[data-testid="team-feishu-waiting-card"]')).not.toBeNull();
+    expect(container.textContent).toContain("复制提醒发给管理员");
+    expectMemberClean();
+
+    // 已创建但还没发布：仍是等待卡，不把后端原因甩给成员
+    st.caps = memberCaps();
+    st.state = "not_ready";
+    await act(async () => void (await vi.advanceTimersByTimeAsync(5100)));
+    expect(container.textContent).toContain("暂时不在线");
+    expectMemberClean();
+
+    st.state = "connected";
+    await act(async () => void (await vi.advanceTimersByTimeAsync(5100)));
+    expect(container.querySelector('[data-testid="team-feishu-waiting-card"]')).toBeNull();
+    expect(container.textContent).toContain("获取绑定口令");
+    expect(container.textContent).toContain("请提醒管理员完成机器人发布");
+    expectMemberClean();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("已绑定的普通成员只看身份与收发测试，不把同事的测试结果当成自己的", async () => {
+  mockMember({
+    caps: memberCaps({ scope_confirmed: true }),
+    state: "connected",
+    binding: { user_id: "u_li", open_id: "ou_li_4c18", feishu_name: "李四", bound_at: 1, updated_at: 1 },
+    verify: { status: "confirmed", ping_id: null, confirmed_at: null, last_verified_at: 1000 },
+  });
+  await act(async () => root.render(<TeamFeishuSection hub={memberHubOf()} spaceId="sp_team" />));
+  await flush();
+  await flush();
+  expect(container.textContent).toContain("李四");
+  expect(container.textContent).toContain("收发测试");
+  expect(container.textContent).not.toContain("飞书收发正常");
+  expectMemberClean();
+  // 不触发管理员体检
+  expect(vi.mocked(api.hub).mock.calls.some(([, p]) => p.includes("diagnostics"))).toBe(false);
+
+  // 发送被拒时也不泄露后台链接
+  await act(async () => (container.querySelector('[data-testid="fp-verify-send-btn"]') as HTMLButtonElement).click());
+  await flush();
+  expect(container.textContent).toContain("请提醒管理员");
+  expect(container.innerHTML).not.toContain("open.feishu.cn");
 });

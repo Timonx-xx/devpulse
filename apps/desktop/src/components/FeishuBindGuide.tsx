@@ -1,7 +1,15 @@
+import { useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { timeAgo, type BotStatusSnapshot, type FeishuBrand } from "../api";
 import { toast, toastError } from "../store";
+import {
+  FEISHU_NOT_READY_TEXT,
+  FEISHU_NOT_VISIBLE_FIX,
+  FEISHU_NOT_VISIBLE_TEXT,
+  botRawReasons,
+} from "../feishuText";
 import { Icon } from "./Icon";
+import { RawReason } from "./RawReason";
 
 export const DEFAULT_FEISHU_OAUTH_REDIRECT = "http://127.0.0.1:17879/feishu/oauth/callback";
 
@@ -35,22 +43,20 @@ export interface FeishuBindGuideProps {
   botName?: string | null;
   bound: boolean;
   justBound?: boolean;
-  isAdmin?: boolean;
+  /** 个人版：机器人已接通且认得主人，单聊可直接使用。 */
+  chatReady?: boolean;
   status?: BotStatusSnapshot | null;
   scopeConfirmed?: boolean;
-  oauthRedirectConfirmed?: boolean;
   confirmBusy?: boolean;
   onToggleScopeConfirmed?: (next: boolean) => void;
-  onToggleOauthRedirectConfirmed?: (next: boolean) => void;
   onCopy?: (text: string, label: string) => void;
 }
 
 /**
- * 个人与团队共用的飞书绑定下一步清单 + 拉群/发消息失败可用范围排查提示。
- *
- * 扫码创建的企业自建应用默认「可用范围」仅创建者本人，且未配置本地 OAuth 重定向 URL；
- * 本组件将「配置可用范围并发布」与「添加重定向 URL http://127.0.0.1:17879/feishu/oauth/callback」
- * 一并列为必做步骤，并支持管理员同步确认状态到 Hub。
+ * 绑定后的下一步提示（个人版与团队管理员共用；团队普通成员不渲染本组件）：
+ * - 个人版：单聊免配置即可用，仅在想拉群时才展开开放步骤；
+ * - 团队版：唯一必做是对成员开放并发布，浏览器授权保留在高级设置，不计入必做；
+ * - 发消息 / 拉群被拒或未发布时，单独浮出一张修复卡。
  */
 export function FeishuBindGuide({
   scope,
@@ -59,171 +65,166 @@ export function FeishuBindGuide({
   botName,
   bound,
   justBound = false,
-  isAdmin = true,
+  chatReady = false,
   status,
   scopeConfirmed = false,
-  oauthRedirectConfirmed = false,
   confirmBusy = false,
   onToggleScopeConfirmed,
-  onToggleOauthRedirectConfirmed,
   onCopy,
 }: FeishuBindGuideProps) {
+  const [showGroup, setShowGroup] = useState(false);
   const consoleUrl = feishuConsoleVersionUrl(brand, appId);
-  const securityUrl = feishuConsoleSecurityUrl(brand, appId);
-  const platformLabel = brand === "lark" ? "Lark 开放平台" : "飞书开放平台";
   const botLabel = botName?.trim() || (scope === "team" ? "团队机器人" : "机器人");
 
   const sendError = status?.last_send_error?.trim() || "";
   const connReason = status?.reason?.trim() || "";
-  const showAvailabilityAlert =
-    Boolean(sendError) ||
-    status?.state === "not_ready" ||
-    isFeishuAvailabilityError(connReason);
-  const alertDetail = sendError || connReason;
+  const notReady = status?.state === "not_ready";
+  const notVisible = isFeishuAvailabilityError(sendError) || isFeishuAvailabilityError(connReason);
+  const showAlert = Boolean(sendError) || notReady || notVisible;
 
-  if (!bound && !showAvailabilityAlert) return null;
+  if (!bound && !showAlert) return null;
 
-  const openTarget = (url: string, label: string) => {
-    openUrl(url).catch((e) => toastError(e, `打开${label}失败`));
+  const openConsole = () => {
+    openUrl(consoleUrl).catch((e) => toastError(e, "打开飞书后台失败"));
   };
 
-  const copyText = async (text: string, label: string) => {
+  const copyLink = async () => {
+    const label = "飞书后台链接";
     if (onCopy) {
-      onCopy(text, label);
+      onCopy(consoleUrl, label);
       return;
     }
     try {
-      await navigator.clipboard.writeText(text);
+      await navigator.clipboard.writeText(consoleUrl);
       toast("已复制", label, "success");
     } catch (e) {
       toastError(e, "复制失败");
     }
   };
 
-  const checklistDone = (scopeConfirmed ? 1 : 0) + (oauthRedirectConfirmed ? 1 : 0);
+  const consoleActions = (primary: boolean) => (
+    <>
+      <button type="button" className={"btn small" + (primary ? " primary" : "")} onClick={openConsole}>
+        <Icon name="external" size={13} />打开飞书后台去开放并发布
+      </button>
+      <button type="button" className="btn small" onClick={copyLink}>
+        <Icon name="copy" size={13} />复制后台链接
+      </button>
+    </>
+  );
+
+  const publishStep = (
+    <p className="feishu-step-desc">
+      在飞书后台点「创建版本」，把「可用范围」改成全部成员或所在部门，再点「发布」。
+    </p>
+  );
+
+  const groupStep = (
+    <li>
+      <div className="feishu-step-title">
+        <b>把机器人拉进飞书群</b>
+      </div>
+      <p className="feishu-step-desc">
+        在目标群的「群设置 → 群机器人 → 添加机器人」里添加「{botLabel}」，再发送「@{botLabel} /help」，收到回复即可使用。
+      </p>
+    </li>
+  );
 
   return (
     <div className="feishu-guide-stack">
-      {showAvailabilityAlert && (
+      {showAlert && (
         <div className="feishu-scope-alert" role="alert">
           <div className="feishu-scope-alert-h">
             <Icon name="alert" size={15} />
-            <b>{sendError ? "发消息/拉群失败 · 疑似应用「可用范围」未开放" : "机器人未就绪 · 疑似应用「可用范围」未开放或未发布版本"}</b>
+            <b>
+              {notReady
+                ? FEISHU_NOT_READY_TEXT
+                : notVisible
+                  ? FEISHU_NOT_VISIBLE_TEXT
+                  : "机器人最近一条消息没有发出去"}
+            </b>
             {sendError && status?.last_send_error_at && (
               <span className="small muted">{timeAgo(status.last_send_error_at)}</span>
             )}
           </div>
           <p className="feishu-scope-alert-p">
-            扫码创建的企业自建应用默认仅创建者本人可用，会导致机器人拉不进群或发消息被拒。请前往{platformLabel}将「可用范围」改为<b>全部成员</b>或<b>指定部门</b>并<b>发布版本</b>，生效后再重试拉群或发消息。
+            {notReady || notVisible ? FEISHU_NOT_VISIBLE_FIX : "请先重试一次；仍不行时，检查机器人是否还在群里、是否已在飞书后台发布。"}
           </p>
-          {alertDetail && <div className="feishu-scope-alert-detail">{alertDetail}</div>}
-          <div className="feishu-guide-actions">
-            <button type="button" className="btn small primary" onClick={() => openTarget(consoleUrl, platformLabel)}>
-              <Icon name="external" size={13} />前往{platformLabel}修改可用范围
-            </button>
-            <button type="button" className="btn small" onClick={() => copyText(consoleUrl, `${platformLabel}可用范围直达链接`)}>
-              <Icon name="copy" size={13} />复制直达链接
-            </button>
-          </div>
+          <div className="feishu-guide-actions">{consoleActions(true)}</div>
+          <RawReason lines={[...new Set([sendError, ...botRawReasons(status)].filter(Boolean))]} />
         </div>
       )}
 
-      {bound && (
+      {bound && scope === "personal" && (
         <div className={"feishu-next-card" + (justBound ? " fresh" : "")}>
-          <div className="feishu-next-h">
-            <Icon name="checkCircle" size={15} />
-            <b>{justBound ? "绑定成功 · 必做完成清单" : "应用配置清单（必做项）"}</b>
-            <span className={"pill " + (checklistDone === 2 ? "team-st-ok" : "team-st-warn")}>
-              {scope === "team" ? `清单进度 ${checklistDone} / 2` : justBound ? "请完成以下必做配置" : "扫码应用需补全以下配置"}
-            </span>
+          <div className={"feishu-next-h" + (chatReady ? "" : " todo")}>
+            <Icon name={chatReady ? "checkCircle" : "clock"} size={15} />
+            <b>{chatReady ? "单聊现已可用" : "机器人已创建，接通并认出你的账号后即可单聊"}</b>
           </div>
           <p className="feishu-next-lead">
-            扫码创建的企业自建应用默认仅创建者可用且未配本地 OAuth 回调，请按顺序完成以下必做步骤。
+            {chatReady
+              ? `在飞书里直接给「${botLabel}」发消息就能派活，不需要再做其他设置。`
+              : "单聊不需要去飞书后台做任何设置。"}
           </p>
+          <div className="feishu-guide-actions">
+            <button
+              type="button"
+              className="btn small"
+              aria-expanded={showGroup}
+              onClick={() => setShowGroup((v) => !v)}
+            >
+              {showGroup ? "收起群聊设置" : "想拉进飞书群？"}
+            </button>
+          </div>
+          {showGroup && (
+            <ol className="feishu-next-steps">
+              <li>
+                <div className="feishu-step-title">
+                  <b>在飞书后台开放并发布</b>
+                </div>
+                {publishStep}
+                <div className="feishu-guide-actions">{consoleActions(true)}</div>
+              </li>
+              {groupStep}
+            </ol>
+          )}
+        </div>
+      )}
+
+      {bound && scope === "team" && (
+        <div className={"feishu-next-card" + (justBound ? " fresh" : "")}>
+          <div className={"feishu-next-h" + (scopeConfirmed ? "" : " todo")}>
+            <Icon name={scopeConfirmed ? "checkCircle" : "alert"} size={15} />
+            <b>{scopeConfirmed ? "团队成员现在可以绑定了" : "还差一步：让同事也能用这个机器人"}</b>
+          </div>
           <ol className="feishu-next-steps">
             <li>
               <div className="feishu-step-title">
-                <b>必做 1：设置应用可用范围并发布版本</b>
+                <b>对团队成员开放并发布版本</b>
                 <span className={"pill " + (scopeConfirmed ? "team-st-ok" : "team-st-warn")}>
-                  {scopeConfirmed ? "已确认" : "待确认"}
+                  {scopeConfirmed ? "已完成" : "待完成"}
                 </span>
-                {scope === "team" && !isAdmin && <span className="pill">需管理员操作</span>}
               </div>
-              <p className="feishu-step-desc">
-                在「版本管理与发布」创建版本，将可用范围改为全部成员或指定部门后发布（否则其他成员授权和拉群都会失败）。
-              </p>
+              {!scopeConfirmed && (
+                <p className="feishu-step-desc">刚创建的机器人只有你本人能看见，开放后同事才能搜到它、把它拉进群。</p>
+              )}
+              {publishStep}
               <div className="feishu-guide-actions">
-                <button type="button" className="btn small primary" onClick={() => openTarget(consoleUrl, `${platformLabel}版本管理`)}>
-                  <Icon name="external" size={13} />打开{platformLabel}修改可用范围
-                </button>
-                <button type="button" className="btn small" onClick={() => copyText(consoleUrl, `${platformLabel}可用范围直达链接`)}>
-                  <Icon name="copy" size={13} />复制直达链接
-                </button>
-                {scope === "team" && isAdmin && onToggleScopeConfirmed && (
+                {consoleActions(!scopeConfirmed)}
+                {onToggleScopeConfirmed && (
                   <button
                     type="button"
-                    className={"btn small" + (scopeConfirmed ? "" : " primary")}
+                    className="btn small"
                     disabled={confirmBusy}
                     onClick={() => onToggleScopeConfirmed(!scopeConfirmed)}
                   >
-                    {scopeConfirmed ? "取消已开放标记" : "我已开放并发布"}
+                    {scopeConfirmed ? "改回未发布" : "我已开放并发布"}
                   </button>
                 )}
               </div>
             </li>
-            <li>
-              <div className="feishu-step-title">
-                <b>必做 2：添加 OAuth 重定向 URL（启用成员浏览器授权）</b>
-                <span className={"pill " + (oauthRedirectConfirmed ? "team-st-ok" : "team-st-warn")}>
-                  {oauthRedirectConfirmed ? "已确认可用" : "未确认（成员默认走绑定码）"}
-                </span>
-                {scope === "team" && !isAdmin && <span className="pill">需管理员操作</span>}
-              </div>
-              <p className="feishu-step-desc">
-                前往{platformLabel}「安全设置 → 重定向 URL」添加以下地址并保存（未配置会导致成员授权遇到 20029 报错）：
-              </p>
-              <div className="feishu-guide-actions">
-                <code className="feishu-url-inline" title={DEFAULT_FEISHU_OAUTH_REDIRECT}>{DEFAULT_FEISHU_OAUTH_REDIRECT}</code>
-                <button type="button" className="btn small" onClick={() => copyText(DEFAULT_FEISHU_OAUTH_REDIRECT, "OAuth 重定向 URL")}>
-                  <Icon name="copy" size={13} />复制重定向 URL
-                </button>
-                <button type="button" className="btn small" onClick={() => openTarget(securityUrl, `${platformLabel}安全设置`)}>
-                  <Icon name="external" size={13} />直达「安全设置」
-                </button>
-                {scope === "team" && isAdmin && onToggleOauthRedirectConfirmed && (
-                  <button
-                    type="button"
-                    className={"btn small" + (oauthRedirectConfirmed ? "" : " primary")}
-                    disabled={confirmBusy}
-                    onClick={() => onToggleOauthRedirectConfirmed(!oauthRedirectConfirmed)}
-                  >
-                    {oauthRedirectConfirmed ? "取消已配置标记" : "我已配置重定向 URL"}
-                  </button>
-                )}
-              </div>
-            </li>
-            <li>
-              <div className="feishu-step-title">
-                <b>把机器人拉入群并 @机器人 测试</b>
-              </div>
-              <p className="feishu-step-desc">
-                在目标群的「群设置 → 群机器人 → 添加机器人」中添加「{botLabel}」，再发送
-                {scope === "team"
-                  ? `「@${botLabel} #项目名 提单 问题描述」或「@${botLabel} /help」测试。`
-                  : `「@${botLabel} /help」，收到回复即可使用。`}
-              </p>
-            </li>
+            {groupStep}
           </ol>
-          <div className="feishu-next-foot">
-            <Icon name="alert" size={13} />
-            <span>
-              若拉群失败、成员授权报权限不足或 20029，多半是<b>可用范围未开放发布</b>或<b>未添加重定向 URL</b>，点此{" "}
-              <button type="button" className="link" onClick={() => openTarget(consoleUrl, platformLabel)}>
-                前往{platformLabel}核对
-              </button>
-              。
-            </span>
-          </div>
         </div>
       )}
     </div>
