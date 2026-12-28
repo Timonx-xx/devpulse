@@ -85,6 +85,18 @@ pub enum EngineEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         deletions: Option<i64>,
     },
+    /// 派活/飞书触发但本机暂无已就绪 Agent，通知桌面端弹出绑定入口。
+    AgentSetupRequired {
+        source: String,
+        title: String,
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        capsule_no: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dispatch_id: Option<String>,
+        #[serde(default)]
+        installed_unready: Vec<String>,
+    },
     EngineStatus { running: bool, message: Option<String> },
 }
 
@@ -824,6 +836,7 @@ pub struct Engine {
     claude_sessions: Arc<tokio::sync::Mutex<HashMap<String, Arc<stream_cli::PersistentClaudeSession>>>>,
     claude_idle_timers: Arc<Mutex<HashMap<String, tokio::task::JoinHandle<()>>>>,
     upgrading_agents: Arc<Mutex<HashSet<String>>>,
+    probe_cache: Mutex<HashMap<String, (agents::AgentProbe, std::time::Instant)>>,
     profile_cache: Arc<agents::discovery_cache::AgentProfileCache>,
     jobs: jobs::JobTracker,
 }
@@ -875,6 +888,7 @@ impl Engine {
             claude_sessions: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             claude_idle_timers: Arc::new(Mutex::new(HashMap::new())),
             upgrading_agents: Arc::new(Mutex::new(HashSet::new())),
+            probe_cache: Mutex::new(HashMap::new()),
             profile_cache: Arc::new(agents::discovery_cache::AgentProfileCache::new()),
         });
         let weak = Arc::downgrade(&engine);
@@ -1792,11 +1806,14 @@ impl Engine {
         let id = cfg.id.trim().to_lowercase();
         let list = agents::upsert_config(&mut lock(&self.store), cfg).map_err(EngineError::Invalid)?;
         lock(&self.models).remove(&id);
+        lock(&self.probe_cache).remove(&id);
         Ok(list)
     }
 
     pub fn agents_toggle(&self, id: &str, enabled: bool) -> Result<Vec<AgentConfig>> {
+        let key = id.trim().to_lowercase();
         let list = agents::set_enabled(&mut lock(&self.store), id, enabled).map_err(EngineError::Invalid)?;
+        lock(&self.probe_cache).remove(&key);
         Ok(list)
     }
 
@@ -1804,6 +1821,7 @@ impl Engine {
         let key = id.trim().to_lowercase();
         let list = agents::remove_custom(&mut lock(&self.store), &key).map_err(EngineError::Invalid)?;
         lock(&self.models).remove(&key);
+        lock(&self.probe_cache).remove(&key);
         Ok(list)
     }
 
@@ -1818,7 +1836,116 @@ impl Engine {
                 }
             }
         }
+        lock(&self.probe_cache).clear();
         Ok(self.agents_scan().await)
+    }
+
+    /// 写入单条 Agent 探活缓存（供 codex_probe 等外部入口复用同一套就绪判定缓存）。
+    pub fn record_probe_cache(&self, probe: agents::AgentProbe) {
+        let key = probe.id.trim().to_lowercase();
+        if key.is_empty() {
+            return;
+        }
+        lock(&self.probe_cache).insert(key, (probe, std::time::Instant::now()));
+    }
+
+    fn get_cached_probe(&self, id: &str) -> Option<agents::AgentProbe> {
+        let key = id.trim().to_lowercase();
+        let guard = lock(&self.probe_cache);
+        let (probe, at) = guard.get(&key)?;
+        let ttl = if probe.ok || probe.state == agents::ProbeState::Ready {
+            Duration::from_secs(120)
+        } else {
+            Duration::from_secs(15)
+        };
+        if at.elapsed() <= ttl {
+            Some(probe.clone())
+        } else {
+            None
+        }
+    }
+
+    /// 复用现有发现缓存与登录/连通检测，评估当前选中 Agent 及本机所有已启用 Agent 的就绪状态。
+    pub async fn inspect_agent_readiness(
+        &self,
+        selected: Option<&str>,
+        force_refresh: bool,
+    ) -> agents::AgentReadinessReport {
+        if force_refresh {
+            lock(&self.probe_cache).clear();
+        }
+        let discoveries = self.agents_scan_cached(force_refresh).await;
+
+        let selected_norm = selected
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+
+        let mut probes: HashMap<String, agents::AgentProbe> = HashMap::new();
+        let mut to_probe: Vec<String> = Vec::new();
+        for d in &discoveries {
+            let need = d.found && (d.enabled || selected_norm.as_deref() == Some(d.id.as_str()));
+            if !need {
+                continue;
+            }
+            if !force_refresh
+                && let Some(cached) = self.get_cached_probe(&d.id)
+            {
+                probes.insert(d.id.clone(), cached);
+            } else {
+                to_probe.push(d.id.clone());
+            }
+        }
+
+        if !to_probe.is_empty() {
+            let timeouts = self.settings().acp_timeouts();
+            let data_dir = self.data_dir();
+            let mut set = tokio::task::JoinSet::new();
+            for id in to_probe {
+                let cfg = agents::resolve_config(&lock(&self.store), &id);
+                let dir = data_dir.clone();
+                if let Some(cfg) = cfg {
+                    set.spawn(async move {
+                        let p = agents::probe_agent_with_options(&cfg, timeouts, false, Some(&dir), |_| {}).await;
+                        (id, p)
+                    });
+                }
+            }
+            while let Some(res) = set.join_next().await {
+                if let Ok((id, probe)) = res {
+                    self.record_probe_cache(probe.clone());
+                    probes.insert(id, probe);
+                }
+            }
+        }
+
+        agents::build_readiness_report(selected_norm.as_deref(), &discoveries, &probes)
+    }
+
+    /// 非阻塞快速判断本机是否已知存在就绪 Agent（用于向 Hub 汇报在线设备就绪状态；未知时返回 `None`）。
+    pub fn has_ready_agent_fast(&self) -> Option<bool> {
+        let configs = self.agents_list();
+        let enabled: Vec<_> = configs.into_iter().filter(|c| c.enabled).collect();
+        if enabled.is_empty() {
+            return Some(false);
+        }
+        let cached_disc = agents::discovery_cache::hydrate_discoveries_from_cache(&lock(&self.store), enabled.clone());
+        if let Some(ref discs) = cached_disc {
+            let any_enabled_found = discs.iter().any(|d| d.enabled && d.found);
+            if !any_enabled_found {
+                return Some(false);
+            }
+            let mut all_known = true;
+            for d in discs.iter().filter(|d| d.enabled && d.found) {
+                match self.get_cached_probe(&d.id) {
+                    Some(p) if p.ok || p.state == agents::ProbeState::Ready => return Some(true),
+                    Some(_) => {}
+                    None => all_known = false,
+                }
+            }
+            return if all_known { Some(false) } else { None };
+        }
+        None
     }
 
     pub async fn agent_probe(&self, id: &str) -> Result<agents::AgentProbe> {
@@ -1842,6 +1969,7 @@ impl Engine {
         if cfg.driver == DriverKind::Acp {
             self.persist_acp_startup_history();
         }
+        self.record_probe_cache(probe.clone());
         Ok(probe)
     }
 
@@ -1940,26 +2068,13 @@ impl Engine {
 
         let res = agents::version::upgrade_agent(&cfg).await.map_err(EngineError::Invalid)?;
         lock(&self.models).remove(&key);
+        lock(&self.probe_cache).remove(&key);
         Ok(res)
-    }
-
-    /// 选定默认 Agent：优先设置页指定，其次首个已启用 Agent，最后回退 `codex`。
-    fn resolve_default_agent(&self) -> String {
-        let list = self.agents_list();
-        if let Some(pref) = self.settings().default_agent.filter(|s| !s.trim().is_empty())
-            && list.iter().any(|a| a.id == pref && a.enabled)
-        {
-            return pref;
-        }
-        list.into_iter()
-            .find(|a| a.enabled)
-            .map(|a| a.id)
-            .unwrap_or_else(|| DEFAULT_ENGINE.to_string())
     }
 
     // ------------------------------------------------------------ 任务入口
 
-    /// 新建任务并派发首轮。
+    /// 新建任务并派发首轮（不再提供默认 codex 回退；调用方必须显式指定已就绪的 Agent）。
     pub async fn create_task(self: &Arc<Self>, input: NewTask, first: impl Into<DispatchInput>) -> Result<TaskDetail> {
         let mut first: DispatchInput = first.into();
         if first.text.trim().is_empty() {
@@ -1976,7 +2091,9 @@ impl Engine {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_lowercase)
-            .unwrap_or_else(|| self.resolve_default_agent());
+            .ok_or_else(|| {
+                EngineError::Invalid("尚未选择执行 Agent，请先在「设置 → Agent」启用并登录至少一个已就绪的 Agent 后再派活".into())
+            })?;
         input.engine = Some(chosen_agent.clone());
         first.agent = Some(chosen_agent);
 
@@ -5638,10 +5755,12 @@ impl Engine {
         self.jobs.settle_session(sess_id);
     }
 
-    /// 指定 Agent 当前可用的模型；`refresh` 时重新拉取。
+    /// 指定 Agent 当前可用的模型；`refresh` 时重新拉取。未选择 Agent 时直接返回空列表。
     pub async fn agent_models(self: &Arc<Self>, agent_id: &str, refresh: bool) -> Result<Vec<catalog::ModelInfo>> {
         let key = agent_id.trim().to_lowercase();
-        let key = if key.is_empty() { DEFAULT_ENGINE.to_string() } else { key };
+        if key.is_empty() {
+            return Ok(Vec::new());
+        }
         if !refresh
             && let Some(m) = lock(&self.models).get(&key).cloned()
         {
@@ -11378,6 +11497,36 @@ print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "re
         assert_eq!(next_detail.sessions[0].workspace_mode, WorkspaceMode::Worktree);
         assert!(next_detail.workspace_fallback.is_none());
         assert!(next_detail.sessions[0].branch.as_deref().unwrap_or("").starts_with("devpulse/"));
+
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn create_task_rejects_missing_engine_without_defaulting_to_codex() {
+        let dir = std::env::temp_dir().join(format!("dp-no-default-agent-{}", devpulse_core::ids::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let engine = Engine::new(store.clone(), dir.clone(), Arc::new(|_| {}));
+
+        assert!(engine.agents_list().is_empty(), "全新初始化不应默认启用 codex");
+        assert_eq!(engine.has_ready_agent_fast(), Some(false));
+
+        let err = engine
+            .create_task(
+                NewTask {
+                    title: Some("未选 Agent 任务".into()),
+                    scratch: true,
+                    engine: None,
+                    ..Default::default()
+                },
+                "帮我排查报错".to_string(),
+            )
+            .await
+            .expect_err("未指定 engine 时必须拒绝而非回退 codex");
+        let msg = err.to_string();
+        assert!(msg.contains("Agent"), "错误应明确引导选择/绑定 Agent，实际：{msg}");
+        assert!(lock(&store).list_tasks().unwrap().is_empty(), "未选 Agent 时不应落盘失败任务");
 
         engine.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);

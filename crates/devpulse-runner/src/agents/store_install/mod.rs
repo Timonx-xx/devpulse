@@ -581,6 +581,7 @@ mod tests {
                 metadata: mk_meta(),
             })
         };
+        crate::agents::set_enabled(&mut db, "codex", true).unwrap();
         let backend = InMemoryConnectorKeyring::default();
         let preview = run(&mut db, &backend, Request::Preview { package: mk_pkg() }).unwrap();
         assert!(preview["target"].as_str().unwrap().contains("DevPulse · codex · devpulse-win-b27"));

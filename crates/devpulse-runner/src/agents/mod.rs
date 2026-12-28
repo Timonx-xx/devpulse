@@ -25,12 +25,12 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use devpulse_core::model::{DEFAULT_ENGINE, valid_engine_id};
+use devpulse_core::model::valid_engine_id;
 use devpulse_core::{Store, StoreError};
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
 
-use crate::codex::ProbeState;
+pub use crate::codex::ProbeState;
 use crate::catalog::{Effort, ModelInfo};
 use crate::codex;
 use crate::env::{apply_agent_proxy_env_std, find_tool_with_extras, quiet_std, tool_path};
@@ -751,6 +751,305 @@ pub struct AgentProbe {
     pub diagnostics: Option<acp::ProbeDiagnostics>,
 }
 
+/// 已就绪（已启用 + 已安装 + 登录/连通检测通过）的 Agent 摘要。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReadyAgentSummary {
+    pub id: String,
+    pub name: String,
+    pub vendor: String,
+    pub version: Option<String>,
+    pub account_summary: Option<String>,
+}
+
+/// 本机已发现但暂未就绪的 Agent 摘要（未启用 / 未登录 / 状态未确认）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UnreadyAgentSummary {
+    pub id: String,
+    pub name: String,
+    pub vendor: String,
+    pub enabled: bool,
+    pub found: bool,
+    pub state: ProbeState,
+    pub reason: String,
+    pub install_hint: String,
+    pub login_hint: String,
+}
+
+/// 派活前的 Agent 就绪状态汇总（统一复用现有发现缓存与登录/连通探活结果）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentReadinessReport {
+    pub selected_agent: Option<String>,
+    pub selected_ready: bool,
+    pub selected_name: Option<String>,
+    pub selected_enabled: bool,
+    pub selected_found: bool,
+    pub selected_state: Option<ProbeState>,
+    pub selected_reason: Option<String>,
+    pub selected_install_hint: Option<String>,
+    pub selected_login_hint: Option<String>,
+    pub ready_agents: Vec<ReadyAgentSummary>,
+    pub installed_unready: Vec<UnreadyAgentSummary>,
+    pub recommended_agent: Option<String>,
+    pub summary: String,
+}
+
+/// 基于现有发现列表与登录/连通探活结果，计算统一、无默认 codex 回退的就绪报告。
+pub fn build_readiness_report(
+    selected: Option<&str>,
+    discoveries: &[AgentDiscovery],
+    probes: &HashMap<String, AgentProbe>,
+) -> AgentReadinessReport {
+    let selected_norm = selected
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+
+    let mut ready_agents = Vec::new();
+    let mut installed_unready = Vec::new();
+
+    for d in discoveries {
+        let probe = probes.get(&d.id);
+        let is_ready = d.enabled
+            && d.found
+            && probe.is_some_and(|p| p.ok || p.state == ProbeState::Ready);
+        if is_ready {
+            ready_agents.push(ReadyAgentSummary {
+                id: d.id.clone(),
+                name: d.name.clone(),
+                vendor: d.vendor.clone(),
+                version: probe.and_then(|p| p.version.clone()).or_else(|| d.version.clone()),
+                account_summary: probe.and_then(|p| p.account_summary.clone()),
+            });
+        } else if d.found {
+            let (state, reason) = if !d.enabled {
+                (
+                    probe.map(|p| p.state).unwrap_or(ProbeState::Unavailable),
+                    format!("{} 已安装，但尚未在 DevPulse 中启用", d.name),
+                )
+            } else if let Some(p) = probe {
+                match p.state {
+                    ProbeState::NotLoggedIn => (
+                        ProbeState::NotLoggedIn,
+                        p.error
+                            .clone()
+                            .unwrap_or_else(|| format!("{} 尚未登录，请先执行 {}", d.name, d.login_hint)),
+                    ),
+                    ProbeState::NotFound => (
+                        ProbeState::NotFound,
+                        p.error
+                            .clone()
+                            .unwrap_or_else(|| format!("未检测到 {}（{}）", d.name, d.install_hint)),
+                    ),
+                    ProbeState::Unavailable => (
+                        ProbeState::Unavailable,
+                        p.error
+                            .clone()
+                            .unwrap_or_else(|| format!("{} 连通或登录状态未确认，请先检测", d.name)),
+                    ),
+                    ProbeState::Ready => (ProbeState::Ready, String::new()),
+                }
+            } else {
+                (
+                    ProbeState::Unavailable,
+                    format!("{} 登录状态未确认，请先检测", d.name),
+                )
+            };
+            installed_unready.push(UnreadyAgentSummary {
+                id: d.id.clone(),
+                name: d.name.clone(),
+                vendor: d.vendor.clone(),
+                enabled: d.enabled,
+                found: d.found,
+                state,
+                reason,
+                install_hint: d.install_hint.clone(),
+                login_hint: d.login_hint.clone(),
+            });
+        }
+    }
+
+    let ready_names: Vec<&str> = ready_agents.iter().map(|a| a.name.as_str()).collect();
+    let ready_hint_suffix = if ready_names.is_empty() {
+        String::new()
+    } else {
+        format!("（本机已就绪：{}）", ready_names.join("、"))
+    };
+
+    let recommended_agent = selected_norm
+        .as_deref()
+        .filter(|sid| ready_agents.iter().any(|r| r.id == *sid))
+        .map(str::to_string)
+        .or_else(|| ready_agents.first().map(|r| r.id.clone()));
+
+    let (
+        selected_ready,
+        selected_name,
+        selected_enabled,
+        selected_found,
+        selected_state,
+        selected_reason,
+        selected_install_hint,
+        selected_login_hint,
+        summary,
+    ) = if let Some(ref sid) = selected_norm {
+        let disc = discoveries.iter().find(|d| d.id == *sid);
+        let spec = builtin_spec(sid);
+        let name = disc
+            .map(|d| d.name.clone())
+            .or_else(|| spec.map(|s| s.name.to_string()))
+            .unwrap_or_else(|| sid.clone());
+        let install_hint = disc
+            .map(|d| d.install_hint.clone())
+            .or_else(|| spec.map(|s| s.install_hint.to_string()));
+        let login_hint = disc
+            .map(|d| d.login_hint.clone())
+            .or_else(|| spec.map(|s| s.login_hint.to_string()));
+        let enabled = disc.is_some_and(|d| d.enabled);
+        let found = disc.is_some_and(|d| d.found);
+        let probe = probes.get(sid);
+
+        if ready_agents.iter().any(|r| r.id == *sid) {
+            (
+                true,
+                Some(name.clone()),
+                true,
+                true,
+                Some(ProbeState::Ready),
+                None,
+                install_hint,
+                login_hint,
+                format!("{name} 已就绪"),
+            )
+        } else if !found {
+            let reason = format!(
+                "当前所选 {name} 尚未安装，请先安装或切换其他已就绪 Agent{ready_hint_suffix}"
+            );
+            (
+                false,
+                Some(name),
+                enabled,
+                false,
+                Some(ProbeState::NotFound),
+                Some(reason.clone()),
+                install_hint,
+                login_hint,
+                reason,
+            )
+        } else if !enabled {
+            let reason = format!(
+                "当前所选 {name} 已安装但尚未在 DevPulse 中启用，请前往「设置 → Agent」启用{ready_hint_suffix}"
+            );
+            (
+                false,
+                Some(name),
+                false,
+                true,
+                probe.map(|p| p.state).or(Some(ProbeState::Unavailable)),
+                Some(reason.clone()),
+                install_hint,
+                login_hint,
+                reason,
+            )
+        } else if let Some(p) = probe {
+            let reason = match p.state {
+                ProbeState::NotLoggedIn => format!(
+                    "当前所选 {name} 尚未登录（{}），请先完成登录或切换其他已就绪 Agent{ready_hint_suffix}",
+                    login_hint.as_deref().unwrap_or("请在终端登录")
+                ),
+                ProbeState::NotFound => format!(
+                    "未检测到 {name}，请先安装或切换其他已就绪 Agent{ready_hint_suffix}"
+                ),
+                ProbeState::Unavailable => {
+                    let detail = p
+                        .error
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("连通或登录状态未确认");
+                    format!("当前所选 {name} 暂未就绪：{detail}{ready_hint_suffix}")
+                }
+                ProbeState::Ready => format!("{name} 已就绪"),
+            };
+            (
+                false,
+                Some(name),
+                true,
+                true,
+                Some(p.state),
+                Some(reason.clone()),
+                install_hint,
+                login_hint,
+                reason,
+            )
+        } else {
+            let reason = format!(
+                "当前所选 {name} 登录状态未确认，请先检测或切换其他已就绪 Agent{ready_hint_suffix}"
+            );
+            (
+                false,
+                Some(name),
+                true,
+                true,
+                Some(ProbeState::Unavailable),
+                Some(reason.clone()),
+                install_hint,
+                login_hint,
+                reason,
+            )
+        }
+    } else if !ready_agents.is_empty() {
+        let sum = format!("请先选择执行 Agent（本机已就绪：{}）", ready_names.join("、"));
+        (false, None, false, false, None, Some(sum.clone()), None, None, sum)
+    } else if !installed_unready.is_empty() {
+        let not_logged: Vec<&str> = installed_unready
+            .iter()
+            .filter(|a| a.enabled && a.state == ProbeState::NotLoggedIn)
+            .map(|a| a.name.as_str())
+            .collect();
+        let disabled: Vec<&str> = installed_unready
+            .iter()
+            .filter(|a| !a.enabled)
+            .map(|a| a.name.as_str())
+            .collect();
+        let sum = if !not_logged.is_empty() {
+            format!(
+                "已启用 {}，但尚未完成登录；请前往「设置 → Agent」完成登录后再派活。",
+                not_logged.join("、")
+            )
+        } else if !disabled.is_empty() {
+            format!(
+                "本机已检测到 {}，但尚未启用；请前往「设置 → Agent」启用并确认登录。",
+                disabled.join("、")
+            )
+        } else {
+            let names: Vec<&str> = installed_unready.iter().map(|a| a.name.as_str()).collect();
+            format!(
+                "本机已安装 {}，但连通或登录状态尚未就绪；请前往「设置 → Agent」检测并完成登录。",
+                names.join("、")
+            )
+        };
+        (false, None, false, false, None, Some(sum.clone()), None, None, sum)
+    } else {
+        let sum = "本机暂未检测到已安装的 AI Agent，请前往「设置 → Agent」安装并登录任意 Agent（如 Codex、Claude Code、Gemini CLI、OpenCode 等）。".to_string();
+        (false, None, false, false, None, Some(sum.clone()), None, None, sum)
+    };
+
+    AgentReadinessReport {
+        selected_agent: selected_norm,
+        selected_ready,
+        selected_name,
+        selected_enabled,
+        selected_found,
+        selected_state,
+        selected_reason,
+        selected_install_hint,
+        selected_login_hint,
+        ready_agents,
+        installed_unready,
+        recommended_agent,
+        summary,
+    }
+}
+
 pub const AGENT_PROBE_LOG_FILENAME: &str = "agent-probe.log";
 const MAX_PROBE_LOG_BYTES: u64 = 1024 * 1024;
 const KEEP_PROBE_LOG_BYTES: usize = 256 * 1024;
@@ -849,7 +1148,7 @@ pub fn read_probe_log_tail(data_dir: &Path, max_bytes: usize) -> Result<(String,
     Ok((display, text))
 }
 
-/// 读取已保存的 Agent 配置列表；首次使用时默认启用 `codex`（向后兼容旧版行为）。
+/// 读取已保存的 Agent 配置列表；首次使用未配置时返回空列表（不再默认启用 codex）。
 pub fn load_configs(store: &Store) -> Vec<AgentConfig> {
     let saved: Option<Vec<AgentConfig>> = store
         .meta_get(CONFIG_META_KEY)
@@ -872,10 +1171,7 @@ pub fn load_configs(store: &Store) -> Vec<AgentConfig> {
             }
             list
         }
-        _ => {
-            let codex_spec = builtin_spec(DEFAULT_ENGINE).expect("codex builtin");
-            vec![AgentConfig::from_builtin(codex_spec, true)]
-        }
+        _ => Vec::new(),
     }
 }
 
@@ -2078,9 +2374,7 @@ mod tests {
     fn config_crud_and_defaults_work() {
         let mut store = Store::open_in_memory().unwrap();
         let initial = load_configs(&store);
-        assert_eq!(initial.len(), 1);
-        assert_eq!(initial[0].id, "codex");
-        assert!(initial[0].enabled);
+        assert!(initial.is_empty(), "首次使用不应默认启用任何 Agent");
 
         // 启用内置 claude 与 antigravity
         let list = set_enabled(&mut store, "claude", true).unwrap();
@@ -2230,5 +2524,76 @@ mod tests {
         let s = sum.unwrap();
         assert!(!s.contains("test@example.com"));
         assert!(s.contains("Free"));
+    }
+
+    #[test]
+    fn readiness_report_never_falls_back_to_codex_and_guides_ready_agents() {
+        let mk_disc = |id: &str, name: &str, enabled: bool, found: bool| AgentDiscovery {
+            id: id.into(),
+            name: name.into(),
+            vendor: "Vendor".into(),
+            driver: DriverKind::Acp,
+            driver_label: "ACP".into(),
+            explorer_tier: ExplorerTier::NativeExplorer,
+            builtin: true,
+            enabled,
+            found,
+            binary_path: found.then(|| format!("/usr/local/bin/{id}")),
+            command: None,
+            args: Vec::new(),
+            version: found.then(|| "1.0.0".into()),
+            install_hint: format!("install {id}"),
+            login_hint: format!("{id} login"),
+            default_model: None,
+            default_effort: None,
+            custom_models: Vec::new(),
+        };
+        let mk_probe = |id: &str, name: &str, state: ProbeState| AgentProbe {
+            id: id.into(),
+            name: name.into(),
+            driver: DriverKind::Acp,
+            found: state != ProbeState::NotFound,
+            ok: state == ProbeState::Ready,
+            state,
+            ..Default::default()
+        };
+
+        // 1) 无任何安装 Agent：recommended_agent 必须为 None，不回退 codex
+        let discs_empty = vec![
+            mk_disc("codex", "Codex", false, false),
+            mk_disc("claude", "Claude Code", false, false),
+        ];
+        let r_empty = build_readiness_report(None, &discs_empty, &HashMap::new());
+        assert!(!r_empty.selected_ready);
+        assert!(r_empty.ready_agents.is_empty());
+        assert!(r_empty.recommended_agent.is_none());
+        assert!(r_empty.summary.contains("设置 → Agent"));
+
+        // 2) 未装 Codex 但 Claude 已启用并登录：未选择时引导选 Claude；选了未装的 Codex 时拒绝并推荐 Claude
+        let discs = vec![
+            mk_disc("codex", "Codex", true, false),
+            mk_disc("claude", "Claude Code", true, true),
+            mk_disc("gemini", "Gemini CLI", true, true),
+        ];
+        let mut probes = HashMap::new();
+        probes.insert("claude".into(), mk_probe("claude", "Claude Code", ProbeState::Ready));
+        probes.insert("gemini".into(), mk_probe("gemini", "Gemini CLI", ProbeState::NotLoggedIn));
+
+        let r_none = build_readiness_report(None, &discs, &probes);
+        assert!(!r_none.selected_ready);
+        assert_eq!(r_none.recommended_agent.as_deref(), Some("claude"));
+        assert_eq!(r_none.ready_agents.len(), 1);
+        assert_eq!(r_none.installed_unready.len(), 1);
+        assert_eq!(r_none.installed_unready[0].id, "gemini");
+
+        let r_codex = build_readiness_report(Some("codex"), &discs, &probes);
+        assert!(!r_codex.selected_ready);
+        assert_eq!(r_codex.selected_state, Some(ProbeState::NotFound));
+        assert_eq!(r_codex.recommended_agent.as_deref(), Some("claude"));
+        assert!(r_codex.summary.contains("Claude Code"));
+
+        let r_claude = build_readiness_report(Some("claude"), &discs, &probes);
+        assert!(r_claude.selected_ready);
+        assert_eq!(r_claude.recommended_agent.as_deref(), Some("claude"));
     }
 }

@@ -369,7 +369,9 @@ impl KbQaService {
             return Err(format!("项目目录不存在：{}", req.project_root.display()));
         }
         let agent = req.agent.trim().to_lowercase();
-        let agent = if agent.is_empty() { "codex".to_string() } else { agent };
+        if agent.is_empty() {
+            return Err("请先选择已就绪的 Agent 后再提问".into());
+        }
         if !matches!(agent.as_str(), "codex" | "claude" | "opencode" | "gemini") {
             return Err(format!("不支持的 Agent：{agent}"));
         }
@@ -575,7 +577,9 @@ impl KbQaService {
             return Err(format!("项目目录不存在：{}", req.project_root.display()));
         }
         let agent = req.agent.trim().to_lowercase();
-        let agent = if agent.is_empty() { "codex".to_string() } else { agent };
+        if agent.is_empty() {
+            return Err("请先选择已就绪的 Agent 后再执行".into());
+        }
         if !matches!(agent.as_str(), "codex" | "claude" | "opencode" | "gemini") {
             return Err(format!("不支持的 Agent：{agent}"));
         }
@@ -694,7 +698,23 @@ impl KbQaService {
         let started = std::time::Instant::now();
         let timeout_ms = timeout_ms.unwrap_or(5_000).clamp(2_000, 60_000);
         let agent = agent_id.trim().to_ascii_lowercase();
-        let agent = if agent.is_empty() { "codex".to_string() } else { agent };
+        if agent.is_empty() {
+            return AgentConnectivityResult {
+                ok: false,
+                agent_id: String::new(),
+                agent_name: "未选择 Agent".into(),
+                model: model.filter(|m| !m.trim().is_empty()),
+                elapsed_ms: 0,
+                timed_out: false,
+                reply_preview: None,
+                mode: "none".into(),
+                summary: "请先绑定并选择一个已就绪的 Agent".into(),
+                error: Some("尚未选择或绑定任何 Agent，请先前往「设置 → Agent」启用并登录".into()),
+                fix_hint: Some("请在「设置 → Agent」启用并登录至少一个已安装的 Agent 后再试。".into()),
+                fix_action: Some("open_agents".into()),
+                checked_at: ids::now_ms(),
+            };
+        }
         let agent_name = self
             .engine
             .agents_list()

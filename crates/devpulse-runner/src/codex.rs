@@ -133,7 +133,7 @@ pub fn locate() -> Option<CodexBinary> {
 }
 
 /// 探测结论。「没探测成」与「确实未登录」必须分开：前者应自动重试，不能让用户去登录。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ProbeState {
     Ready,

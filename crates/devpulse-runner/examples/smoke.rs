@@ -40,7 +40,7 @@ async fn main() {
         let txt = root.join("口令 表.txt");
         std::fs::write(&txt, "口令：qingzhu-9034\n").unwrap();
         let input = DispatchInput { text: "只回复一行：图片的主色调，以及附件文本里的口令。".into(), attachments: vec![img.path, txt.to_string_lossy().into_owned()], ..Default::default() };
-        let d = engine.create_task(NewTask { project_id: Some(p.project.id.clone()), ..Default::default() }, input).await.expect("create_task");
+        let d = engine.create_task(NewTask { project_id: Some(p.project.id.clone()), engine: Some("codex".into()), ..Default::default() }, input).await.expect("create_task");
         wait_turn(&mut rx, &engine).await;
         // 改回默认模型后再追问一轮
         engine.save_settings(&Default::default()).unwrap();
@@ -58,7 +58,7 @@ async fn main() {
     }
     if kb {
         let d = engine
-            .create_task(NewTask { project_id: Some(p.project.id.clone()), ..Default::default() }, "不要读取任何文件、不要运行命令，直接回复：本项目约定的问候语是什么？".to_string())
+            .create_task(NewTask { project_id: Some(p.project.id.clone()), engine: Some("codex".into()), ..Default::default() }, "不要读取任何文件、不要运行命令，直接回复：本项目约定的问候语是什么？".to_string())
             .await
             .expect("create_task");
         wait_turn(&mut rx, &engine).await;
@@ -69,7 +69,7 @@ async fn main() {
         return;
     }
     let detail = engine
-        .create_task(NewTask { project_id: Some(p.project.id.clone()), ..Default::default() }, "在仓库根目录创建 hello.txt，内容为一行 hi。不要提交。完成后用一句话回复。".to_string())
+        .create_task(NewTask { project_id: Some(p.project.id.clone()), engine: Some("codex".into()), ..Default::default() }, "在仓库根目录创建 hello.txt，内容为一行 hi。不要提交。完成后用一句话回复。".to_string())
         .await
         .expect("create_task");
     let task_id = detail.task.id.clone();
