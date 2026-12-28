@@ -1536,7 +1536,8 @@ pub struct CommitInfo {
     pub refs: Vec<String>,
 }
 
-/// 提交列表（拓扑序，含父提交，供前端绘制提交图）。`rev` 为空时取当前 HEAD、全部分支与标签；
+/// 提交列表（严格按提交时间倒序，同一时刻子提交在前；含父提交，供前端绘制提交图）。
+/// 时钟偏差时父提交可能排在子提交之前，绘图方须能处理。`rev` 为空时取当前 HEAD、全部分支与标签；
 /// `sessions` 为假时略去会话分支。只看分支与标签，不含工具写在其他命名空间下的内部引用。
 pub fn log(repo: &Path, rev: Option<&str>, limit: usize, sessions: bool) -> Result<Vec<CommitInfo>> {
     log_inner(repo, rev, limit, sessions, false)
@@ -1818,7 +1819,7 @@ pub fn task_report(repo: &Path, base: &str) -> Result<TaskReport> {
 fn log_inner(repo: &Path, rev: Option<&str>, limit: usize, sessions: bool, no_merges: bool) -> Result<Vec<CommitInfo>> {
     let n = format!("-n{}", limit.clamp(1, 2000));
     let hide: Vec<(String, String)> = SESSION_PREFIXES.iter().map(|p| (format!("--exclude={p}*"), format!("--exclude=*/{p}*"))).collect();
-    let mut args = vec!["log", "--topo-order", "--decorate-refs=refs/heads", "--decorate-refs=refs/remotes", "--decorate-refs=refs/tags", "--format=%H%x09%P%x09%an%x09%ct%x09%D%x09%s", &n];
+    let mut args = vec!["log", "--date-order", "--decorate-refs=refs/heads", "--decorate-refs=refs/remotes", "--decorate-refs=refs/tags", "--format=%H%x09%P%x09%an%x09%ct%x09%D%x09%s", &n];
     if no_merges {
         args.push("--no-merges");
     }
@@ -1839,7 +1840,7 @@ fn log_inner(repo: &Path, rev: Option<&str>, limit: usize, sessions: bool, no_me
         }
     }
     let out = run(repo, &args)?;
-    Ok(out
+    let mut commits: Vec<CommitInfo> = out
         .lines()
         .filter_map(|line| {
             let p: Vec<&str> = line.splitn(6, '\t').collect();
@@ -1853,7 +1854,10 @@ fn log_inner(repo: &Path, rev: Option<&str>, limit: usize, sessions: bool, no_me
                 subject: p[5].to_string(),
             })
         })
-        .collect())
+        .collect();
+    // --date-order 仍保证子先父后，遇时钟偏差会打乱时间；稳定排序后同一时刻保留子先父后。
+    commits.sort_by_key(|c| std::cmp::Reverse(c.committed_at));
+    Ok(commits)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2566,6 +2570,49 @@ mod tests {
         run(p, &["add", "."]).unwrap();
         run(p, &["commit", "-qm", "init"]).unwrap();
         d
+    }
+
+    /// 以指定提交时间（作者时间故意取反向值）创建空提交。
+    fn commit_at(p: &Path, subject: &str, secs: i64) {
+        let ok = std::process::Command::new("git")
+            .current_dir(p)
+            .args(["commit", "-q", "--allow-empty", "-m", subject])
+            .env("GIT_COMMITTER_DATE", format!("{secs} +0000"))
+            .env("GIT_AUTHOR_DATE", format!("{} +0000", 4_000_000_000 - secs))
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "创建提交失败：{subject}");
+    }
+
+    #[test]
+    fn log_is_strictly_ordered_by_commit_time_across_branches_and_clock_skew() {
+        const DAY: i64 = 86_400;
+        // 晚于 init 提交，避免与真实时钟交错
+        let t0 = 2_500_000_000;
+        let repo = init_repo();
+        let p = repo.path();
+        run(p, &["checkout", "-qb", "feat/a"]).unwrap();
+        commit_at(p, "a1", t0);
+        commit_at(p, "a2", t0 + 2 * DAY);
+        run(p, &["checkout", "-q", "main"]).unwrap();
+        commit_at(p, "m1", t0 + DAY);
+        commit_at(p, "m2", t0 + 3 * DAY);
+        let subjects = |limit| -> Vec<String> {
+            log(p, None, limit, true).unwrap().into_iter().map(|c| c.subject).collect()
+        };
+        assert_eq!(subjects(10), ["m2", "a2", "m1", "a1", "init"], "并行分支按提交时间交错，不按分支成段");
+        assert_eq!(subjects(2), ["m2", "a2"], "截断时保留最新提交");
+
+        // 同一时刻：子提交在父提交之前
+        commit_at(p, "m3", t0 + 3 * DAY);
+        assert_eq!(subjects(3), ["m3", "m2", "a2"]);
+
+        // 时钟偏差：子提交时间早于父提交，仍严格按提交时间排
+        commit_at(p, "skew", t0 + DAY + 60);
+        assert_eq!(subjects(10), ["m3", "m2", "a2", "skew", "m1", "a1", "init"]);
+        let all = log(p, None, 10, true).unwrap();
+        assert!(all.windows(2).all(|w| w[0].committed_at >= w[1].committed_at));
     }
 
     #[test]

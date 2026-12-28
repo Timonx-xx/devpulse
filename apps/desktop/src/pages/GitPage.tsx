@@ -25,14 +25,23 @@ const LANE_W = 15;
 const ROW_H = 34;
 const DAY_H = 30;
 
-interface GraphRow { lane: number; before: (string | null)[]; after: (string | null)[]; parentLanes: number[] }
+/** nextLanes：本行向下连出的车道（父提交；时钟偏差下也可能是排在下方的子提交）。 */
+interface GraphRow { lane: number; before: (string | null)[]; after: (string | null)[]; nextLanes: number[] }
 
-/** 计算提交图车道（拓扑序输入）。 */
-function computeGraph(commits: CommitInfo[]): { rows: GraphRow[]; width: number } {
+/**
+ * 计算提交图车道，行序与列表一致（提交时间倒序）。
+ * 每条父子连线都从靠上的一行引向靠下的一行；父提交因时钟偏差排在子提交上方时，改由父提交向下连到子提交。
+ */
+export function computeGraph(commits: CommitInfo[]): { rows: GraphRow[]; width: number } {
   let lanes: (string | null)[] = [];
   const rows: GraphRow[] = [];
   let max = 1;
-  for (const c of commits) {
+  const rowOf = new Map(commits.map((c, i) => [c.hash, i]));
+  const childrenBelow = new Map<string, string[]>();
+  commits.forEach((c, i) => c.parents.forEach((p) => {
+    if ((rowOf.get(p) ?? Infinity) < i) childrenBelow.set(p, [...(childrenBelow.get(p) ?? []), c.hash]);
+  }));
+  for (const [row, c] of commits.entries()) {
     const before = lanes.slice();
     let lane = lanes.indexOf(c.hash);
     if (lane < 0) {
@@ -42,11 +51,12 @@ function computeGraph(commits: CommitInfo[]): { rows: GraphRow[]; width: number 
     }
     // 其他等待同一提交的车道在此汇合
     lanes = lanes.map((h, i) => (h === c.hash && i !== lane ? null : h));
-    const parentLanes: number[] = [];
-    c.parents.forEach((p, idx) => {
+    const nextLanes: number[] = [];
+    const next = [...c.parents.filter((p) => (rowOf.get(p) ?? Infinity) > row), ...(childrenBelow.get(c.hash) ?? [])];
+    next.forEach((p, idx) => {
       if (idx === 0) {
         lanes[lane] = p;
-        parentLanes.push(lane);
+        nextLanes.push(lane);
       } else {
         let l = lanes.indexOf(p);
         if (l < 0) {
@@ -54,13 +64,13 @@ function computeGraph(commits: CommitInfo[]): { rows: GraphRow[]; width: number 
           if (l < 0) l = lanes.length;
           lanes[l] = p;
         }
-        parentLanes.push(l);
+        nextLanes.push(l);
       }
     });
-    if (c.parents.length === 0) lanes[lane] = null;
+    if (next.length === 0) lanes[lane] = null;
     while (lanes.length && lanes[lanes.length - 1] === null) lanes.pop();
     max = Math.max(max, before.length, lanes.length, lane + 1);
-    rows.push({ lane, before, after: lanes.slice(), parentLanes });
+    rows.push({ lane, before, after: lanes.slice(), nextLanes });
   }
   return { rows, width: Math.min(max, 12) * LANE_W + 8 };
 }
@@ -75,8 +85,8 @@ function GraphCell({ row, width, head, merge }: { row: GraphRow; width: number; 
       {row.before.map((h, i) => h && (i !== row.lane && h === row.before[row.lane]
         ? <path key={"b" + i} d={`M${x(i)} 0C${x(i)} ${mid} ${me} ${mid * 0.3} ${me} ${mid}`} {...stroke(i)} />
         : <path key={"b" + i} d={`M${x(i)} 0V${mid}`} {...stroke(i)} />))}
-      {row.after.map((h, i) => h && (!row.parentLanes.includes(i) || (i !== row.lane && row.before[i] === h)) ? <path key={"a" + i} d={`M${x(i)} ${mid}V${ROW_H}`} {...stroke(i)} /> : null)}
-      {row.parentLanes.map((l, i) => <path key={"p" + i} d={l === row.lane ? `M${me} ${mid}V${ROW_H}` : `M${me} ${mid}C${me} ${ROW_H * 0.86} ${x(l)} ${mid} ${x(l)} ${ROW_H}`} {...stroke(l)} />)}
+      {row.after.map((h, i) => h && (!row.nextLanes.includes(i) || (i !== row.lane && row.before[i] === h)) ? <path key={"a" + i} d={`M${x(i)} ${mid}V${ROW_H}`} {...stroke(i)} /> : null)}
+      {row.nextLanes.map((l, i) => <path key={"p" + i} d={l === row.lane ? `M${me} ${mid}V${ROW_H}` : `M${me} ${mid}C${me} ${ROW_H * 0.86} ${x(l)} ${mid} ${x(l)} ${ROW_H}`} {...stroke(l)} />)}
       {head && <circle cx={me} cy={mid} r={8} fill={color} opacity={0.22} />}
       <circle cx={me} cy={mid} r={merge ? 3.4 : 4.6} fill={merge ? "var(--bg-canvas)" : color} stroke={merge ? color : "var(--bg-canvas)"} strokeWidth={merge ? 1.8 : 1.6} />
     </svg>
