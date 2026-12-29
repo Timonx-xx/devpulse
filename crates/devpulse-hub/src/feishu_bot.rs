@@ -1502,8 +1502,10 @@ pub async fn report_result(
     State(hub): State<Hub>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    Json(req): Json<DispatchResultReq>,
+    Json(mut req): Json<DispatchResultReq>,
 ) -> ApiResult {
+    // 服务端入库与发卡前二次脱敏敏感凭据（与桌面端出站脱敏构成双重纵深防御）。
+    req.summary = devpulse_core::sanitize::scan_and_redact_text(&req.summary).redacted;
     // 护栏暂停、异常中断与恢复执行都不是终态：保留派活与胶囊关联，只有明确的取消才取消单据。
     // 旧桌面端对护栏暂停也只会发 `interrupted`，因此它同样按中断挂起处理。
     match req.status.as_str() {
@@ -2160,7 +2162,8 @@ async fn report_hold(
         if status != "running" {
             return Ok(Json(json!({"ok":true, "ignored":status})));
         }
-        let note = devpulse_core::capsule::build_short_result_summary(&req.summary, devpulse_core::capsule::MAX_CONCLUSION_CHARS);
+        let sanitized_summary = devpulse_core::sanitize::scan_and_redact_text(&req.summary).redacted;
+        let note = devpulse_core::capsule::build_short_result_summary(&sanitized_summary, devpulse_core::capsule::MAX_CONCLUSION_CHARS);
         tx.execute(
             "UPDATE feishu_dispatches
              SET hold_reason=?1, hold_note=?2, task_id=COALESCE(?3, task_id), task_title=COALESCE(?4, task_title), updated_at=?5
@@ -2291,8 +2294,9 @@ pub async fn post_approval(
     State(hub): State<Hub>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    Json(req): Json<DispatchApprovalReq>,
+    Json(mut req): Json<DispatchApprovalReq>,
 ) -> ApiResult {
+    req.action_desc = devpulse_core::sanitize::scan_and_redact_text(&req.action_desc).redacted;
     let (user_id, authorized_open_id, chat_id, chat_type, message_id, task_title) = {
         let db = hub.db();
         let user = hub.auth_db(&db, &headers)?;

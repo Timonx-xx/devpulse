@@ -6138,6 +6138,60 @@ mod tests {
         assert!(page1["text"].as_str().unwrap().contains("已修复超时问题"));
     }
 
+    #[tokio::test]
+    async fn dispatch_result_redacts_secrets_before_storing_full_and_action_summary() {
+        let h = hub();
+        let alice = seed(&h, "alice", "member");
+        let now = now_ms();
+        h.db().execute(
+            "INSERT INTO feishu_dispatches
+             (id, target_user_id, sender_open_id, chat_id, chat_type, message_id, mode, prompt, status, created_at, updated_at)
+             VALUES ('disp-redact','alice','ou_sender','oc_1','group','om_red','analysis','排查连接','running',?1,?1)",
+            [now],
+        ).unwrap();
+
+        let raw_reply = format!(
+            "已完成根因分析：\n数据库连接串 postgres://svc:TopSecret99@10.0.0.5:5432/prod 报错。\nAPI Key: sk-proj-999988887777666655554444\n-----BEGIN RSA PRIVATE KEY-----\nABC123SECRETKEYDATA\n-----END RSA PRIVATE KEY-----\n{}",
+            "详细排查步骤说明。".repeat(40)
+        );
+        let _ = feishu_bot::report_result(
+            State(h.clone()),
+            alice.clone(),
+            Path("disp-redact".into()),
+            Json(feishu_bot::DispatchResultReq {
+                status: "analysis_ready".into(),
+                task_id: Some("task-red".into()),
+                task_title: Some("排查数据库连接".into()),
+                project_name: Some("orders".into()),
+                branch: Some("main".into()),
+                agent: Some("codex".into()),
+                summary: raw_reply,
+            }),
+        )
+        .await
+        .unwrap();
+
+        let (stored_summary, stored_full): (String, Option<String>) = h.db().query_row(
+            "SELECT result_summary, result_full FROM feishu_dispatches WHERE id='disp-redact'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        let full = stored_full.expect("长回复应写入 result_full");
+        let action_sum: String = h.db().query_row(
+            "SELECT summary FROM feishu_dispatch_actions WHERE dispatch_id='disp-redact'",
+            [],
+            |r| r.get(0),
+        ).unwrap();
+
+        for text in [&stored_summary, &full, &action_sum] {
+            assert!(!text.contains("TopSecret99"), "DSN 密码泄露: {text}");
+            assert!(!text.contains("sk-proj-999988887777666655554444"), "API Key 泄露: {text}");
+            assert!(!text.contains("ABC123SECRETKEYDATA"), "PEM 私钥泄露: {text}");
+        }
+        assert!(full.contains("[REDACTED]"));
+        assert!(full.contains("[REDACTED:PEM_KEY]"));
+        assert!(full.contains("已完成根因分析"));
+    }
 
     #[tokio::test]
     async fn v1_legacy_capsule_in_db_projects_read_only_without_mutating_row() {

@@ -51,6 +51,7 @@ pub(super) fn turn_summary(detail: Option<&TaskDetail>, turn: &Turn, latest_repl
 
 pub(super) fn result_body(status: &str, task_id: &str, detail: Option<&TaskDetail>, project: Option<&str>, summary: &str) -> Value {
     let sess = detail.and_then(|d| d.sessions.last());
+    let redacted_summary = devpulse_core::sanitize::scan_and_redact_text(summary).redacted;
     json!({
         "status": status,
         "task_id": task_id,
@@ -58,7 +59,7 @@ pub(super) fn result_body(status: &str, task_id: &str, detail: Option<&TaskDetai
         "project_name": project,
         "branch": sess.and_then(|s| s.branch.clone()),
         "agent": sess.map(|s| s.engine.clone()),
-        "summary": summary,
+        "summary": redacted_summary,
     })
 }
 
@@ -418,4 +419,26 @@ async fn results_survive_outage_and_restart_and_lost_claim_is_reclaimed() {
 
     srv.abort();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn result_body_and_sanitize_payload_redact_secrets() {
+    let raw = "定位完成，配置文件存在泄漏：\nDATABASE_URL=postgres://admin:s3cr3tPass@db.internal:5432/app\napi_key=sk-ant-1234567890abcdefghijklmnop\n-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC\n-----END PRIVATE KEY-----\n其余正常分析说明保留。";
+    let body = result_body("analysis_ready", "t-1", None, Some("demo"), raw);
+    let summary = body["summary"].as_str().unwrap();
+    assert!(!summary.contains("s3cr3tPass"), "{summary}");
+    assert!(!summary.contains("sk-ant-1234567890abcdefghijklmnop"), "{summary}");
+    assert!(!summary.contains("MIIEvQIBADAN"), "{summary}");
+    assert!(summary.contains("[REDACTED]"), "{summary}");
+    assert!(summary.contains("[REDACTED:PEM_KEY]"), "{summary}");
+    assert!(summary.contains("其余正常分析说明保留"), "{summary}");
+
+    let mut approval = json!({
+        "approval_id": "ap-1",
+        "action_desc": "执行命令 curl -H 'Authorization: Bearer ghp_1234567890abcdefghij123456' https://api.example.com"
+    });
+    sanitize_payload(&mut approval);
+    let desc = approval["action_desc"].as_str().unwrap();
+    assert!(!desc.contains("ghp_1234567890abcdefghij123456"), "{desc}");
+    assert!(desc.contains("[REDACTED]"), "{desc}");
 }

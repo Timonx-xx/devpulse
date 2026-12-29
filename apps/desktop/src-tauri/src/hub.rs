@@ -607,6 +607,12 @@ fn sanitize_payload(body: &mut Value) {
         if let Some(Value::String(remote)) = item.pointer_mut("/context/project/remote_url") {
             *remote = devpulse_core::remote::sanitize_remote(remote);
         }
+        if let Some(Value::String(summary)) = item.get_mut("summary") {
+            *summary = devpulse_core::sanitize::scan_and_redact_text(summary).redacted;
+        }
+        if let Some(Value::String(action_desc)) = item.get_mut("action_desc") {
+            *action_desc = devpulse_core::sanitize::scan_and_redact_text(action_desc).redacted;
+        }
     }
     clean(body);
     if let Some(tasks) = body.get_mut("tasks").and_then(Value::as_array_mut) {
