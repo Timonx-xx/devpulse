@@ -167,6 +167,7 @@ export function SearchPanel({ source, onClose }: { source?: SearchSource; onClos
     return () => { if (!document.activeElement || document.activeElement === document.body) prev?.focus?.({ preventScroll: true }); };
   }, []);
   // 挂在窗口上：焦点落在筛选器或按钮上时方向键与 Esc 仍然可用（下拉菜单打开时由菜单先处理）
+  const [filtersOpen, setFiltersOpen] = useState<boolean | null>(null);
   const onKey = (e: KeyboardEvent) => {
     if (e.isComposing) return;
     if (e.key === "Escape") { e.preventDefault(); onClose(); return; }
@@ -245,9 +246,10 @@ export function SearchPanel({ source, onClose }: { source?: SearchSource; onClos
   };
 
   const mac = detectIsMac(document.documentElement.dataset.os === "mac" ? "macos" : document.documentElement.dataset.os);
+  const dirty = JSON.stringify({ ...f, source: "" }) !== JSON.stringify(NO_FILTERS);
+  const showFilters = filtersOpen ?? dirty;   // 带着筛选条件打开时直接展开
   const engines = [...new Set(hits.map((h) => h.engine).filter((x): x is string => !!x))];
   const machines = [...new Set(hits.map((h) => h.device).filter((x): x is string => !!x))];
-  const dirty = JSON.stringify({ ...f, source: "" }) !== JSON.stringify(NO_FILTERS);
 
   return createPortal(
     <div className="scrim sp-scrim" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
@@ -256,12 +258,13 @@ export function SearchPanel({ source, onClose }: { source?: SearchSource; onClos
           <Icon name="search" size={17} />
           <input ref={input} value={query} onChange={(e) => { setQuery(e.target.value); setPicked(null); }} placeholder="搜索任务、项目、分支、Agent、胶囊或文档" aria-label="全局搜索"
             role="combobox" aria-expanded="true" aria-controls="sp-list" aria-activedescendant={current ? "sp-" + current.key : undefined} spellCheck={false} />
+          {mac && <button className={"btn icon ghost sp-more-f" + (showFilters ? " on" : "")} title="筛选" aria-label="筛选" aria-expanded={showFilters} onClick={() => setFiltersOpen(!showFilters)}><Icon name="sliders" />{dirty && <i className="dot nl-unread" />}</button>}
           {query && <button className="btn icon ghost" aria-label="清空" onClick={() => { setQuery(""); input.current?.focus(); }}><Icon name="x" size={14} /></button>}
         </div>
         <div className="sp-tabs" role="group" aria-label="来源">
           {[{ key: "" as const, label: "全部" }, ...SOURCES].map((s) => <button key={s.key} className={f.source === s.key ? "on" : ""} aria-pressed={f.source === s.key} onClick={() => { setPicked(null); patch({ source: s.key }); }}>{s.label}</button>)}
         </div>
-        <div className="sp-f">
+        {(!mac || showFilters) && <div className="sp-f">
           <Select label="项目" icon="folder" value={f.project} onChange={(project) => patch({ project })} options={[{ value: "", label: "全部项目" }, ...projectOptions(projects)]} />
           <Select label="Agent" value={f.agent} onChange={(agent) => patch({ agent })} options={[{ value: "", label: "全部 Agent" }, ...engines.map((e) => ({ value: e, label: agentDisplayName(e, agents) }))]} />
           <Select label="环境" icon="device" value={f.device} onChange={(device) => patch({ device })} options={[{ value: "", label: "全部环境" }, ...machines.map((d) => ({ value: d, label: deviceName(d) }))]} />
@@ -271,7 +274,7 @@ export function SearchPanel({ source, onClose }: { source?: SearchSource; onClos
           <label title="等你处理的任务、你收发的胶囊、@你或指派给你的飞书事项、你上架的条目"><input type="checkbox" checked={f.mine} onChange={(e) => patch({ mine: e.target.checked })} />只看与我相关</label>
           <label><input type="checkbox" checked={f.archived} onChange={(e) => patch({ archived: e.target.checked })} />包含已归档</label>
           {dirty && <button className="link small" onClick={() => patch({ ...NO_FILTERS, source: f.source })}>清除筛选</button>}
-        </div>
+        </div>}
         <div className="sp-b">
           <div ref={list} id="sp-list" className="sp-list" role="listbox" aria-label="搜索结果">
             {feishuCmd && (

@@ -9,6 +9,7 @@ import { api, errText, timeAgo, type AgentOverrideScope, type AgentProbe, type A
 import { actions, activeSpaceOf, activeTeamOf, getState, scopedProjectsOf, scopedTasksOf, toast, toastError, useStore } from "../store";
 import { ReadyLine } from "../components/ReadyLine";
 import { Icon } from "../components/Icon";
+import { isMacUi } from "../macos";
 import { RawReason } from "../components/RawReason";
 import { openFeedbackDialog } from "../components/FeedbackDialog";
 import { HumanErrorCard } from "../components/PilotChecklist";
@@ -1306,7 +1307,7 @@ export function NewTaskPage({
           <textarea
             className="nt-prompt"
             autoFocus
-            placeholder="描述要开发、调试或规划的任务，⌘/Ctrl + Enter 开始"
+            placeholder={`描述要开发、调试或规划的任务，${isMacUi() ? "⌘↩" : "⌘/Ctrl + Enter"} 开始`}
             value={prompt}
             onPaste={att.onPaste}
             onChange={(e) => setPrompt(e.target.value)}

@@ -13,6 +13,7 @@ import {
 import { actions, toast, toastError } from "../store";
 import { ATTR_LABEL, CAT_LABEL } from "../kbLabels";
 import { Icon } from "./Icon";
+import { isMacUi } from "../macos";
 import { Markdown } from "./Markdown";
 import { MethodTag } from "./MethodTag";
 import { ModelPicker, useAgentModel, modelName, type ModelChoice } from "./ModelPicker";
@@ -940,7 +941,7 @@ export function KbQaPanel({
             ref={inputRef}
             className="kbqa-input"
             rows={2}
-            placeholder="问项目概览、架构或任意问题（⌘/Ctrl + Enter 发送）"
+            placeholder={`问项目概览、架构或任意问题（${isMacUi() ? "⌘↩" : "⌘/Ctrl + Enter"} 发送）`}
             value={question}
             onChange={(e) => setQuestion(e.target.value)}
             onKeyDown={(e) => {
@@ -970,7 +971,7 @@ export function KbQaPanel({
             ) : (
               <button
                 className="btn primary send"
-                title="发送（⌘/Ctrl + Enter）"
+                title={`发送（${isMacUi() ? "⌘↩" : "⌘/Ctrl + Enter"}）`}
                 aria-label="发送问题"
                 disabled={!question.trim() || agentUnavailable}
                 onClick={() => ask()}

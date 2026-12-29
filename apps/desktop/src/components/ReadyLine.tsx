@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
+import { isMacUi } from "../macos";
 import { Icon } from "./Icon";
 
 /** 新任务页就绪行：在哪个目录、哪个分支、Agent 能不能用。任务总在本机执行，不写设备名。 */
@@ -69,7 +70,8 @@ export function ReadyLine({
           )}
         </span>
       ) : null}
-      {ready !== null ? (
+      {/* macOS：选没选 Agent 看输入框左下角即可，这里只在选中后出问题时提示 */}
+      {isMacUi() && (ready || agentName.startsWith("未选择")) ? null : ready !== null ? (
         <span className="nt-seg">
           <i className={"nt-dot" + (ready ? "" : " off")} />
           {!ready && agentName.startsWith("未选择") ? agentName : `${agentName} ${ready ? "已就绪" : "未就绪"}`}
