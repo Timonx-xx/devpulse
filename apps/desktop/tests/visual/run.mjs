@@ -3,16 +3,18 @@
  * 双主题界面巡检：固定数据、固定时间渲染主要界面，输出截图与字号、控件高度清单。
  * 只在测试时由 Vite 插件注入桩代码，src/ 与正式产物不受影响。
  *
- *   pnpm test:visual [--out <目录>] [--only new,task] [--size 1240x800] [--dpr 1] [--os windows|mac] [--set manual]
+ *   pnpm test:visual [--out <目录>] [--only new,task] [--size 1240x800] [--dpr 1] [--os windows|mac] [--engine chrome|webkit] [--set manual]
  *
+ * --engine webkit 在真实 WKWebView 中渲染（仅 macOS，需 Xcode 命令行工具），默认 --os mac。
  * --set manual 改拍新手手册与 README 配图（虚构的完整演示数据，仅浅色）。
  *
  * 任一界面崩溃、字号非整数或同屏字号超过上限时以非零状态退出。需要本机 Google Chrome（或设 CHROME_BIN）。
  */
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import react from "@vitejs/plugin-react";
 import { createServer } from "vite";
@@ -32,11 +34,12 @@ const arg = (name, fallback) => {
 const outDir = path.resolve(arg("out", path.join(os.tmpdir(), "devpulse-visual")));
 const [width, height] = arg("size", "1240x800").split("x").map(Number);
 const dpr = Number(arg("dpr", "1"));
-const osName = arg("os", "windows");
+const engine = arg("engine", "chrome");
+const osName = arg("os", engine === "webkit" ? "mac" : "windows");
 const only = arg("only", "")?.split(",").filter(Boolean);
 
 const text = (label) => `[...document.querySelectorAll("button")].filter(b => b.textContent.trim().includes(${JSON.stringify(label)})).at(-1)?.click()`;
-const key = (k) => `window.dispatchEvent(new KeyboardEvent("keydown", { key: ${JSON.stringify(k)}, ctrlKey: true, bubbles: true }))`;
+const key = (k) => `window.dispatchEvent(new KeyboardEvent("keydown", { key: ${JSON.stringify(k)}, ${osName === "mac" ? "metaKey" : "ctrlKey"}: true, bubbles: true }))`;
 const pane = (p) => ({ kind: "settings", pane: p });
 const isManual = arg("set", "") === "manual";
 const FIXED_NOW = isManual ? Date.UTC(2026, 11, 29, 8, 0, 0) : Date.UTC(2026, 0, 15, 2, 0, 0);
@@ -107,7 +110,7 @@ const MEASURE = `(() => {
   return {
     fonts: brief(fonts), heights: brief(heights), stdHeights: brief(stdHeights),
     theme: document.documentElement.dataset.theme || "",
-    bgRgb: getComputedStyle(document.body).backgroundColor,
+    bgRgb: getComputedStyle(document.querySelector(".content") || document.body).backgroundColor,
     browseSelCount: browseSel.length,
     browseSelStrokes,
     firstTaskY: Math.round(rows[0]?.getBoundingClientRect().top ?? 0),
@@ -153,6 +156,45 @@ class Tab {
   }
 }
 
+/** 真实 WKWebView 标签页，与 Tab 提供同样的 eval / close。 */
+class WebKitTab {
+  static start() {
+    const bin = path.join(os.tmpdir(), "devpulse-visual-webkit");
+    execFileSync("xcrun", ["swiftc", "-O", "-swift-version", "5", path.join(HERE, "webkit.swift"), "-o", bin], { stdio: "inherit" });
+    const proc = spawn(bin, [], { stdio: ["pipe", "pipe", "inherit"] });
+    const pending = new Map();
+    let seq = 0;
+    readline.createInterface({ input: proc.stdout }).on("line", (line) => {
+      const m = JSON.parse(line);
+      const p = pending.get(m.id);
+      pending.delete(m.id);
+      m.error ? p?.bad(new Error(m.error)) : p?.ok(m.value);
+    });
+    proc.once("exit", (code, signal) => {
+      for (const p of pending.values()) p.bad(new Error(`WKWebView 进程提前退出（${signal ?? code}）`));
+      pending.clear();
+    });
+    WebKitTab.proc = proc;
+    WebKitTab.call = (op, tab, params = {}) => new Promise((ok, bad) => {
+      const id = ++seq;
+      pending.set(id, { ok, bad });
+      proc.stdin.write(`${JSON.stringify({ id, op, tab, ...params })}\n`);
+    });
+  }
+  static count = 0;
+  static async open(url, theme, script) {
+    const tab = new WebKitTab();
+    tab.id = ++WebKitTab.count;
+    // 屏幕外的窗口会暂停动画，过渡与入场动画会停在首帧，因此直接关闭
+    const still = `{ const s = document.createElement("style"); s.textContent = "*,*::before,*::after{transition:none!important;animation:none!important}"; document.documentElement.append(s); }`;
+    await WebKitTab.call("open", tab.id, { url, width, height, dark: theme === "dark", script: script + still });
+    return tab;
+  }
+  eval(src) { return WebKitTab.call("eval", this.id, { src }); }
+  shot(file) { return WebKitTab.call("shot", this.id, { path: file, dpr }); }
+  close() { return WebKitTab.call("close", this.id).catch(() => {}); }
+}
+
 const fixtures = JSON.stringify(buildFixtures(FIXED_NOW));
 const mock = fs.readFileSync(path.join(HERE, "mock.js"), "utf8");
 const server = await createServer({
@@ -173,49 +215,62 @@ const server = await createServer({
 await server.listen();
 const base = `http://127.0.0.1:${server.httpServer.address().port}/`;
 
-const profile = fs.mkdtempSync(path.join(os.tmpdir(), "devpulse-visual-chrome-"));
-const chrome = spawn(CHROME, ["--headless=new", "--disable-gpu", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--hide-scrollbars", "--force-color-profile=srgb"], { stdio: ["ignore", "ignore", "pipe"] });
-const port = await new Promise((ok, bad) => {
-  let log = "";
-  chrome.stderr.on("data", (d) => { log += d; const m = log.match(/127\.0\.0\.1:(\d+)\/devtools/); if (m) ok(Number(m[1])); });
-  chrome.on("error", bad);
-  setTimeout(() => bad(new Error("Chrome 未能启动")), 20000).unref();
-});
+let profile, chrome, port;
+if (engine === "webkit") {
+  WebKitTab.start();
+} else {
+  profile = fs.mkdtempSync(path.join(os.tmpdir(), "devpulse-visual-chrome-"));
+  chrome = spawn(CHROME, ["--headless=new", "--disable-gpu", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--hide-scrollbars", "--force-color-profile=srgb"], { stdio: ["ignore", "ignore", "pipe"] });
+  port = await new Promise((ok, bad) => {
+    let log = "";
+    chrome.stderr.on("data", (d) => { log += d; const m = log.match(/127\.0\.0\.1:(\d+)\/devtools/); if (m) ok(Number(m[1])); });
+    chrome.on("error", bad);
+    setTimeout(() => bad(new Error("Chrome 未能启动")), 20000).unref();
+  });
+}
 
 fs.mkdirSync(outDir, { recursive: true });
 const report = {};
 const failures = [];
 
 async function capture(theme, [name, view, action, scene = {}]) {
-  const tab = await Tab.open(port);
-  try {
-    await tab.send("Page.enable");
-    await tab.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: dpr, mobile: false });
-    await tab.send("Emulation.setEmulatedMedia", {
-      features: [
-        { name: "prefers-reduced-motion", value: "reduce" },
-        { name: "prefers-color-scheme", value: theme },
-      ],
-    });
-    await tab.send("Emulation.setUserAgentOverride", { userAgent: osName === "mac" ? "Mozilla/5.0 (Macintosh) Chrome/140" : "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/140", platform: osName === "mac" ? "MacIntel" : "Win32" });
-    await tab.send("Page.addScriptToEvaluateOnNewDocument", { source: `
+  const boot = `
       window.__OS = ${JSON.stringify(osName === "mac" ? "macos" : "windows")};
       ${manual ? "localStorage.clear();" : ""}
       localStorage.setItem("dp.theme", ${JSON.stringify(theme)});
       localStorage.setItem("dp.activeSpaceId", ${JSON.stringify(scene.space ?? "sp-team")});
       for (const [k, v] of Object.entries(${JSON.stringify(scene.ls ?? {})})) localStorage.setItem(k, v);
       window.__OV = ${JSON.stringify(manual ? { cmd: { ...manual.cmd, ...scene.cmd }, hub: { ...manual.hub, ...scene.hub } } : { cmd: scene.cmd ?? {}, hub: scene.hub ?? {} })};
-      { const Real = Date, now = ${FIXED_NOW}; window.Date = class extends Real { constructor(...a) { a.length ? super(...a) : super(now); } static now() { return now; } }; }` });
-    await tab.send("Page.navigate", { url: base });
+      { const Real = Date, now = ${FIXED_NOW}; window.Date = class extends Real { constructor(...a) { a.length ? super(...a) : super(now); } static now() { return now; } }; }`;
+  const tab = engine === "webkit" ? await WebKitTab.open(base, theme, boot) : await Tab.open(port);
+  try {
+    if (engine !== "webkit") {
+      await tab.send("Page.enable");
+      await tab.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: dpr, mobile: false });
+      await tab.send("Emulation.setEmulatedMedia", {
+        features: [
+          { name: "prefers-reduced-motion", value: "reduce" },
+          { name: "prefers-color-scheme", value: theme },
+        ],
+      });
+      await tab.send("Emulation.setUserAgentOverride", { userAgent: osName === "mac" ? "Mozilla/5.0 (Macintosh) Chrome/140" : "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/140", platform: osName === "mac" ? "MacIntel" : "Win32" });
+      await tab.send("Page.addScriptToEvaluateOnNewDocument", { source: boot });
+      await tab.send("Page.navigate", { url: base });
+    }
     for (let i = 0; i < 100 && !(await tab.eval("!!window.__go && !!document.querySelector('.side')").catch(() => false)); i++) await sleep(100);
     await sleep(400);
     await tab.eval(`window.__go(${JSON.stringify(view)})`);
     await sleep(900);
     for (const step of [action ?? []].flat()) { await tab.eval(step); await sleep(600); }
     const m = await tab.eval(MEASURE);
-    await tab.send("Page.bringToFront");
-    const shot = await tab.send("Page.captureScreenshot", { format: "png", fromSurface: true });
-    fs.writeFileSync(path.join(outDir, `${name}-${theme}.png`), Buffer.from(shot.data, "base64"));
+    const file = path.join(outDir, `${name}-${theme}.png`);
+    if (engine === "webkit") {
+      await tab.shot(file);
+    } else {
+      await tab.send("Page.bringToFront");
+      const shot = await tab.send("Page.captureScreenshot", { format: "png", fromSurface: true });
+      fs.writeFileSync(file, Buffer.from(shot.data, "base64"));
+    }
     if (m.fatal) failures.push(`${name}/${theme}: 进入兜底页`);
     if (m.overflowX) failures.push(`${name}/${theme}: 横向溢出`);
     if (m.browseSelStrokes?.length) failures.push(`${name}/${theme}: 浏览/导航列表选中项仍带描边 ${m.browseSelStrokes.join(", ")}`);
@@ -262,11 +317,12 @@ try {
     await Promise.all((manual ? [0] : [0, 1, 2, 3]).map(async () => { while (jobs.length) await capture(...jobs.shift()); }));
   }
 } finally {
-  const gone = new Promise((ok) => chrome.once("exit", ok));
-  chrome.kill();
+  const proc = chrome ?? WebKitTab.proc;
+  const gone = new Promise((ok) => proc.once("exit", ok));
+  proc.kill();
   await gone;
   await server.close();
-  fs.rmSync(profile, { recursive: true, force: true, maxRetries: 5 });
+  if (profile) fs.rmSync(profile, { recursive: true, force: true, maxRetries: 5 });
 }
 
 fs.writeFileSync(path.join(outDir, "report.json"), JSON.stringify(report, null, 2));
