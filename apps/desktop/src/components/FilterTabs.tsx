@@ -24,7 +24,12 @@ export function FilterTabs<K extends string>({ label, value, items, onChange, hi
     return () => ro.disconnect();
   }, []);
   useEffect(() => {
-    ref.current?.querySelector(".on")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    // 只横向滚动页签条；scrollIntoView 会连带把整页滚到页签处
+    const el = ref.current, on = el?.querySelector<HTMLElement>(".on");
+    if (!el || !on) return;
+    const box = el.getBoundingClientRect(), r = on.getBoundingClientRect(), pad = 38;
+    if (r.left < box.left + pad) el.scrollLeft += r.left - box.left - pad;
+    else if (r.right > box.right - pad) el.scrollLeft += r.right - box.right + pad;
   }, [value]);
   const page = (dir: 1 | -1) => ref.current?.scrollBy({ left: dir * ref.current.clientWidth * 0.7, behavior: "smooth" });
   return (

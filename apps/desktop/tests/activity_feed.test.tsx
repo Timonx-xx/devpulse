@@ -229,6 +229,13 @@ describe("activityFeed noise reduction", () => {
     expect(el.textContent).toContain("旧内容");
   });
 
+  it("页签出现时不把整页滚动到动态区", async () => {
+    const into = vi.spyOn(Element.prototype, "scrollIntoView").mockImplementation(() => {});
+    await act(async () => root.render(<TeamActivityFeed items={[]} scope="all" onScopeChange={() => {}} />));
+    expect(into).not.toHaveBeenCalled();
+    into.mockRestore();
+  });
+
   it("摘要已写明操作者时不重复人名", () => {
     expect(activityByline("林工", "林工 已认领处理")).toBe("林工 已认领处理");
     expect(activityByline("小美", "指派给 林工")).toBe("小美 · 指派给 林工");
