@@ -2674,6 +2674,7 @@ mod tests {
                 mentions_bot: false,
                 reply_to_bot: true,
                 other_mentions: vec![],
+                segments: Vec::new(),
                 create_time_ms: now_ms(),
             },
         )
@@ -2701,6 +2702,7 @@ mod tests {
                 mentions_bot: false,
                 reply_to_bot: true,
                 other_mentions: vec![],
+                segments: Vec::new(),
                 create_time_ms: now_ms(),
             },
         )

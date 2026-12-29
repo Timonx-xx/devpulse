@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
+use crate::collab::MessageSegment;
 use crate::api::{FeishuApiError, FeishuBotApi, WsClientConfig};
 use crate::card::{card_callback_response, parse_button_callback_value};
 use crate::proto::{PbFrame, decode_frame, encode_frame};
@@ -48,6 +49,9 @@ pub struct InboundMessage {
     pub mentions_bot: bool,
     pub reply_to_bot: bool,
     pub other_mentions: Vec<MentionInfo>,
+    /// 按原文顺序切分的文字与 @，用于多人协作单拆分。
+    #[serde(default)]
+    pub segments: Vec<MessageSegment>,
     pub create_time_ms: i64,
 }
 
@@ -739,6 +743,7 @@ pub async fn parse_ws_payload_checked(api: &FeishuBotApi, payload: &[u8]) -> Res
             let msg_type = msg.get("message_type").and_then(Value::as_str).unwrap_or("text");
             let raw_content = msg.get("content").and_then(Value::as_str).unwrap_or("");
             let text = extract_message_text(msg_type, raw_content, &mentions, &bot_open_id);
+            let segments = message_segments(&raw_message_text(msg_type, raw_content), &mentions, &bot_open_id);
 
             let parent_id = msg
                 .get("parent_id")
@@ -771,6 +776,7 @@ pub async fn parse_ws_payload_checked(api: &FeishuBotApi, payload: &[u8]) -> Res
                 mentions_bot,
                 reply_to_bot,
                 other_mentions,
+                segments,
                 create_time_ms,
             })))
         }
@@ -849,6 +855,34 @@ pub async fn parse_ws_payload_checked(api: &FeishuBotApi, payload: &[u8]) -> Res
     }
 }
 
+/// 消息原文，@ 仍为占位符。
+fn raw_message_text(msg_type: &str, raw_content: &str) -> String {
+    let v: Value = serde_json::from_str(raw_content).unwrap_or(Value::Null);
+    match msg_type {
+        "text" => v.get("text").and_then(Value::as_str).unwrap_or("").to_string(),
+        "post" => extract_post_text(&v),
+        "interactive" => extract_interactive_text(&v),
+        "image" => "[图片]".into(),
+        "file" | "media" => {
+            let name = v.get("file_name").and_then(Value::as_str).unwrap_or("文件");
+            format!("[文件：{name}]")
+        }
+        _ => String::new(),
+    }
+}
+
+/// 按原文顺序切成文字与 @，去掉机器人自身的 @。
+fn message_segments(raw: &str, mentions: &[MentionInfo], bot_open_id: &str) -> Vec<MessageSegment> {
+    split_mentions(raw, mentions)
+        .into_iter()
+        .filter_map(|part| match part {
+            MentionPart::Text(t) => Some(MessageSegment::Text(crate::sanitize_feishu_text(t))),
+            MentionPart::Mention(m) if !bot_open_id.is_empty() && m.open_id == bot_open_id => None,
+            MentionPart::Mention(m) => Some(MessageSegment::Mention { open_id: m.open_id.clone(), name: m.name.clone() }),
+        })
+        .collect()
+}
+
 enum MentionPart<'a> {
     Text(&'a str),
     Mention(&'a MentionInfo),
@@ -900,18 +934,7 @@ pub fn extract_message_text(
     mentions: &[MentionInfo],
     bot_open_id: &str,
 ) -> String {
-    let v: Value = serde_json::from_str(raw_content).unwrap_or(Value::Null);
-    let mut text = match msg_type {
-        "text" => v.get("text").and_then(Value::as_str).unwrap_or("").to_string(),
-        "post" => extract_post_text(&v),
-        "interactive" => extract_interactive_text(&v),
-        "image" => "[图片]".into(),
-        "file" | "media" => {
-            let name = v.get("file_name").and_then(Value::as_str).unwrap_or("文件");
-            format!("[文件：{name}]")
-        }
-        _ => String::new(),
-    };
+    let mut text = raw_message_text(msg_type, raw_content);
 
     text = render_mentions(&text, mentions, |mn| bot_open_id.is_empty() || mn.open_id != bot_open_id);
 
@@ -1267,6 +1290,10 @@ mod tests {
         let content = json!({ "text": raw }).to_string();
         assert_eq!(extract_message_text("text", &content, &mentions, "ou_bot"), want);
         assert_eq!(extract_quoted_message_text("text", &content, &mentions).0, format!("@DevPulse {want}"));
+        let split = crate::collab::split_collab(&message_segments(&raw, &mentions, "ou_bot"), str::to_string);
+        assert_eq!(split.goal, "联调");
+        let got: Vec<_> = split.parts.iter().map(|p| (p.open_id.clone(), p.work.clone())).collect();
+        assert_eq!(got, (2..=12).map(|n| (format!("ou_{n}"), format!("任务{n}"))).collect::<Vec<_>>());
     }
 
     #[test]

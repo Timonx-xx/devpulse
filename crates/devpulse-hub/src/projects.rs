@@ -120,6 +120,9 @@ pub fn ensure_project_migrations(conn: &Connection) -> rusqlite::Result<()> {
             [],
         )?;
     }
+    if !table_has_column(conn, "hub_projects", "multi_assignee_enabled")? {
+        conn.execute("ALTER TABLE hub_projects ADD COLUMN multi_assignee_enabled INTEGER NOT NULL DEFAULT 1", [])?;
+    }
     if !table_has_column(conn, "hub_projects", "impact_policy")? {
         conn.execute(
             "ALTER TABLE hub_projects ADD COLUMN impact_policy TEXT NOT NULL DEFAULT 'manual' CHECK (impact_policy IN ('manual','rule_only','auto_on_intake'))",
@@ -505,6 +508,7 @@ fn project_row_json(r: &rusqlite::Row) -> rusqlite::Result<Value> {
         "commit_url_template": r.get::<_, Option<String>>(16)?,
         "allow_http_commit_url": r.get::<_, i64>(17)? != 0,
         "impact_policy": r.get::<_, String>(18)?,
+        "multi_assignee_enabled": r.get::<_, i64>(19)? != 0,
     }))
 }
 
@@ -518,7 +522,8 @@ SELECT p.id, p.slug, p.name, p.repo_key, p.sanitized_remote, p.visibility, p.dri
        (SELECT COUNT(*) FROM hub_project_env_branches e WHERE e.project_id=p.id AND e.state='active'),
        p.commit_url_template,
        p.allow_http_commit_url,
-       p.impact_policy
+       p.impact_policy,
+       p.multi_assignee_enabled
 FROM hub_projects p
 ";
 
@@ -702,6 +707,9 @@ pub struct UpdateProjectReq {
     pub drift_policy: Option<String>,
     #[serde(default)]
     pub allow_unpushed_patch: Option<bool>,
+    /// 群里 @多人时是否拆成协作单。
+    #[serde(default)]
+    pub multi_assignee_enabled: Option<bool>,
     #[serde(default)]
     pub archived: Option<bool>,
 }
@@ -793,6 +801,9 @@ pub async fn update_project(
         "UPDATE hub_projects SET name=?1, sanitized_remote=?2, repo_key=?3, visibility=?4, drift_policy=?5, allow_unpushed_patch=?6, archived_at=?7, updated_at=?8 WHERE id=?9",
         params![next_name, next_remote, next_rk, next_vis, next_drift, next_patch, next_arch, now, id],
     )?;
+    if let Some(on) = req.multi_assignee_enabled {
+        tx.execute("UPDATE hub_projects SET multi_assignee_enabled=?1 WHERE id=?2", params![on, id])?;
+    }
     let proj = tx.query_row(
         &format!("{PROJECT_SELECT_FOR_USER} WHERE p.id=?2"),
         params![actor.id, id],

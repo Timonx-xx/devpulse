@@ -1718,7 +1718,8 @@ pub async fn report_result(
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
                 .optional()?;
-            if let Some((cur_rev, cap_no, proj_name, source_url)) = has_card {
+            let may_complete = norm_status != "completed" || crate::collab::may_complete(&tx, cid, &user.id)?;
+            if let Some((cur_rev, cap_no, proj_name, source_url)) = has_card.filter(|_| may_complete) {
                 let next_rev = cur_rev + 1;
                 linked_cap_meta = Some((cap_no, proj_name, source_url));
                 tx.execute(
@@ -1784,7 +1785,7 @@ pub async fn report_result(
                 }
             }
             // 执行完成：无论是否有卡片行，都必须同步把关联胶囊状态收敛为 done 并入队多维表完成回写，杜绝三端状态分裂
-            if norm_status == "completed" {
+            if norm_status == "completed" && may_complete {
                 let cap_row: Option<(i64, String, String, String, Option<String>)> = tx
                     .query_row(
                         "SELECT no, from_user, title, status, project_id FROM capsules WHERE id=?1",
@@ -1851,6 +1852,12 @@ pub async fn report_result(
 
         let cap_notify = if is_stopped_or_cancelled
             && let Some(ref cid) = linked_capsule_id
+            && crate::collab::parent_of(&tx, cid)?.is_some()
+        {
+            // 停止只影响本机任务，子任务仍归负责人
+            Some((crate::collab::keep_after_stop(&tx, cid)?, Vec::new()))
+        } else if is_stopped_or_cancelled
+            && let Some(ref cid) = linked_capsule_id
         {
             sync_capsule_cancelled_in_tx(
                 &tx,
@@ -1916,7 +1923,7 @@ pub async fn report_result(
             }
             _ => fallback_title.clone(),
         };
-        let card = analysis_result_card_with_release(
+        let mut card = analysis_result_card_with_release(
             &title_with_no,
             req.project_name.as_deref(),
             req.branch.as_deref(),
@@ -1927,6 +1934,9 @@ pub async fn report_result(
             release_tok_for_s5,
             cancel_tok.clone(),
         );
+        if let Some(ref cid) = linked_capsule_id {
+            crate::collab::decorate_card(&hub.db(), cid, &mut card);
+        }
         let mut final_card_mid = reply_card_id.clone().unwrap_or_default();
         if let Some(api) = hub.bot.current_api() {
             let place = ChatPlace {
@@ -2000,7 +2010,19 @@ pub async fn report_result(
             kind: ChatKind::parse(&chat_type),
             name: None,
         };
-        let card = match (norm_status, linked_capsule_meta.as_ref(), failed_tokens, need_agent_tokens) {
+        // 子任务停止后仍归负责人，卡片回到「已认领待启动」
+        let kept = match linked_capsule_id.as_deref() {
+            Some(cid) if is_stopped_or_cancelled => {
+                let db = hub.db();
+                match crate::collab::parent_of(&db, cid) {
+                    Ok(Some(_)) => render_single_capsule_card(&db, cid).ok().flatten().map(|s| s.0),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let mut card = match (norm_status, linked_capsule_meta.as_ref(), failed_tokens, need_agent_tokens) {
+            _ if kept.is_some() => kept.unwrap_or_default(),
             ("completed", Some((cap_no, proj_name, source_url)), _, _) => done_capsule_card(
                 *cap_no,
                 &user_display_name,
@@ -2062,6 +2084,9 @@ pub async fn report_result(
                 &req.summary,
             ),
         };
+        if let Some(ref cid) = linked_capsule_id {
+            crate::collab::decorate_card(&hub.db(), cid, &mut card);
+        }
         let exceeds_single_card = card.markdown.len() > devpulse_feishu::card::MAX_CARD_MARKDOWN_BYTES;
         if !exceeds_single_card
             && let Some(card_mid) = reply_card_id.as_deref().filter(|s| !s.is_empty())
@@ -2421,7 +2446,7 @@ pub(crate) async fn handle_hub_message_for_test(hub: &Hub, api: &FeishuBotApi, m
     handle_hub_message(hub, api, msg).await;
 }
 
-async fn handle_hub_message(hub: &Hub, api: &FeishuBotApi, msg: InboundMessage) {
+async fn handle_hub_message(hub: &Hub, api: &FeishuBotApi, mut msg: InboundMessage) {
     if msg.from_self || now_ms().saturating_sub(msg.create_time_ms) > MAX_EVENT_AGE_MS {
         return;
     }
@@ -2520,6 +2545,7 @@ async fn handle_hub_message(hub: &Hub, api: &FeishuBotApi, msg: InboundMessage) 
                 "- **群聊只 `@机器人`（默认无主入池，不启动任何本机 Agent）**：`@机器人 #项目名 问题描述`（免背诵关键词，也兼容 `提单` / `报bug` / `需求` / `/intake`；自动写飞书多维表并生成带按钮的待认领卡）",
                 "- **群聊引用消息再 `@机器人` 提单**：自动按 `parent_id` 拉取被引用消息原文（文本/图片说明/发送人）以引用块拼进胶囊正文；提单正文较短或为空时自动取引用内容作标题；拉取失败不阻塞提单并在卡片注明",
                 "- **群聊 `@机器人 @某成员`（定向指派，绝不回落自己）**：写入飞书多维表并生成待该成员点按钮接手的卡片",
+                "- **群聊 `@机器人` 加多位成员（多人协作单，2-8 人）**：如 `@机器人 #项目名 支付重试 @成员甲 前端 @成员乙 后端`，自动拆成每人一个子任务，全部完成后需求才完成；写 `抄送 @某成员` 不会分到子任务",
                 "- **引用回复卡片**：原提单人（免绑定账号）/ 处理人 / 项目成员可引用提单卡补充说明；分析卡仅执行人本人可确认改代码，路人引用一律拦截",
                 "- **单聊直接发消息**：派活给你自己已绑定飞书的 DevPulse 桌面端（默认先只读分析定位）",
                 "- **绑定本人团队身份**：在 DevPulse 桌面端进入「团队 → 飞书」或「设置 → 飞书」，获取 6 位绑定口令后单聊发送 `绑定 <6位口令>`（也可在高级设置中使用浏览器授权）",
@@ -2559,9 +2585,74 @@ async fn handle_hub_message(hub: &Hub, api: &FeishuBotApi, msg: InboundMessage) 
         }
     }
 
+    // 2b. 群聊 @多人：拆成一个需求 + 每人一个子任务
+    let mut collab_notice: Option<String> = None;
+    let mut mentioned: Vec<&str> = msg.other_mentions.iter().map(|m| m.open_id.as_str()).filter(|s| !s.is_empty()).collect();
+    mentioned.sort_unstable();
+    mentioned.dedup();
+    if msg.place.kind == ChatKind::Group && mentioned.len() > 1 {
+        let text = strip_dispatch_prefix(&msg.text);
+        let mut intake = crate::feishu_sync::parse_default_group_intake(&text);
+        intake.text = strip_dispatch_prefix(&intake.text);
+        intake.project_hint = intake.project_hint.or_else(|| project_hint.clone());
+        let split = devpulse_feishu::collab::split_collab(&msg.segments, |s| {
+            let text = crate::feishu_sync::parse_default_group_intake(&strip_dispatch_prefix(s)).text;
+            strip_dispatch_prefix(&text)
+        });
+        let enabled = {
+            let db = hub.db();
+            match crate::feishu_sync::resolve_intake_project(
+                &db,
+                intake.project_hint.as_deref(),
+                Some(&msg.place.id),
+                &msg.sender_open_id,
+            ) {
+                Ok((pid, _)) => crate::collab::project_enabled(&db, &pid),
+                Err(_) => true,
+            }
+        };
+        let people = split.parts.len();
+        if people > 1 && !enabled {
+            collab_notice = Some(format!("该项目未开启多人协作单，其余 {} 人未生成子任务", people - 1));
+        } else if people > devpulse_feishu::collab::MAX_COLLAB_MEMBERS {
+            if already_seen() || mark_received() == 0 {
+                return;
+            }
+            let max = devpulse_feishu::collab::MAX_COLLAB_MEMBERS;
+            let card = CardOut {
+                title: Some(format!("一次最多拆给 {max} 人")),
+                template: CardTemplate::Orange,
+                markdown: format!(
+                    "本次 @ 了 {people} 位成员，没有写入多维表，也没有生成任何子任务。\n\n请拆成多条需求分别发送；只需知会的成员可写成 `抄送 @成员`。"
+                ),
+                ..Default::default()
+            };
+            let _ = api.send_card(&msg.place, Some(&msg.message_id), &card).await;
+            return;
+        } else if people > 1 {
+            // 以 @ 开头时解析会去掉人名，正文保留完整原文以免看不出谁负责什么
+            if text.trim_start().starts_with('@') {
+                intake.text = text.trim().to_string();
+            }
+            let notice = has_explicit_dispatch_prefix(&raw_prompt)
+                .then_some("多人协作单不会直接启动本机任务，请各成员接手后自行开始");
+            if !already_seen() && handle_intake_message(hub, api, &msg, &intake, Some(&split), notice).await {
+                mark_received();
+            }
+            return;
+        } else if let Some(only) = split.parts.first() {
+            // 去掉抄送后只剩一位负责人：按单人提单处理
+            let oid = only.open_id.clone();
+            let at = msg.other_mentions.iter().position(|m| m.open_id == oid);
+            if let Some(at) = at.filter(|i| *i > 0) {
+                msg.other_mentions[..=at].rotate_right(1);
+            }
+        }
+    }
+
     // 3. 显式提单指令（单聊或群聊）：走持久化提单流，成功后再确认去重事件，允许中断后重投
     if let Some(intake) = crate::feishu_sync::parse_intake_command(trimmed) {
-        if !already_seen() && handle_intake_message(hub, api, &msg, &intake).await {
+        if !already_seen() && handle_intake_message(hub, api, &msg, &intake, None, collab_notice.as_deref()).await {
             mark_received();
         }
         return;
@@ -2572,7 +2663,7 @@ async fn handle_hub_message(hub: &Hub, api: &FeishuBotApi, msg: InboundMessage) 
         // 4a. 群聊只 @机器人 不 @人 -> 一律默认入待认领池 + 写多维表 + 绝不启动任何本机 Agent
         if msg.other_mentions.is_empty() {
             let intake = crate::feishu_sync::parse_default_group_intake(trimmed);
-            if !already_seen() && handle_intake_message(hub, api, &msg, &intake).await {
+            if !already_seen() && handle_intake_message(hub, api, &msg, &intake, None, collab_notice.as_deref()).await {
                 mark_received();
             }
             return;
@@ -2596,7 +2687,7 @@ async fn handle_hub_message(hub: &Hub, api: &FeishuBotApi, msg: InboundMessage) 
         // 常规群内 @机器人 @某人（且目标项目已绑定飞书多维表，且非本人快捷自派或显式 /analyze·/fix）
         // -> 走有主定向指派（写多维表 + 建胶囊 + S2 定向待接手卡，不静默启动他人桌面端）
         if has_bitable && !is_self_mention && !is_explicit_fast {
-            if !already_seen() && handle_intake_message(hub, api, &msg, &intake_candidate).await {
+            if !already_seen() && handle_intake_message(hub, api, &msg, &intake_candidate, None, collab_notice.as_deref()).await {
                 mark_received();
             }
             return;
@@ -2695,11 +2786,12 @@ async fn handle_pool_query_command(hub: &Hub, api: &FeishuBotApi, msg: &InboundM
         Some((target_uid, target_name)) => {
             let db = hub.db();
             let st = db.prepare(
-                "SELECT c.no, c.title, c.status, hp.name
+                "SELECT c.no, c.title, c.status, hp.name, p0.no
                  FROM capsules c
                  LEFT JOIN hub_projects hp ON hp.id = c.project_id
+                 LEFT JOIN capsules p0 ON p0.id = c.parent_id
                  WHERE (c.to_user=?1 AND c.status IN ('open','accepted'))
-                    OR (c.status='pool' AND c.to_user IS NULL
+                    OR (c.status='pool' AND c.to_user IS NULL AND (c.parent_id IS NULL OR COALESCE(c.intended_assignee_open_id,'')='')
                         AND EXISTS(SELECT 1 FROM hub_projects p WHERE p.id=c.project_id AND p.archived_at IS NULL
                                    AND (p.visibility='team' OR EXISTS(SELECT 1 FROM hub_project_members m WHERE m.project_id=p.id AND m.user_id=?1))))
                  ORDER BY (c.to_user=?1) DESC, c.updated_at DESC LIMIT 8",
@@ -2719,7 +2811,8 @@ async fn handle_pool_query_command(hub: &Hub, api: &FeishuBotApi, msg: &InboundM
                                 "accepted" => "处理中",
                                 _ => status.as_str(),
                             };
-                            Ok(format!("- `#H-{no}` [{st_lbl}] {title}{p}"))
+                            let of = r.get::<_, Option<i64>>(4)?.map(|n| format!(" · 属于需求 H-{n}")).unwrap_or_default();
+                            Ok(format!("- `#H-{no}` [{st_lbl}] {title}{p}{of}"))
                         })
                         .ok()
                         .map(|it| it.filter_map(Result::ok).collect())
@@ -2738,9 +2831,10 @@ async fn handle_pool_query_command(hub: &Hub, api: &FeishuBotApi, msg: &InboundM
             // 免绑定提单人也可查本群或本人提交的单据进展
             let db = hub.db();
             let st = db.prepare(
-                "SELECT c.no, c.title, c.status, hp.name
+                "SELECT c.no, c.title, c.status, hp.name, p0.no
                  FROM capsules c
                  LEFT JOIN hub_projects hp ON hp.id = c.project_id
+                 LEFT JOIN capsules p0 ON p0.id = c.parent_id
                  LEFT JOIN feishu_capsule_cards fc ON fc.capsule_id = c.id
                  WHERE (c.reporter_open_id = ?1 OR (?2 != '' AND fc.chat_id = ?2))
                    AND c.status IN ('pool','open','accepted')
@@ -2766,7 +2860,8 @@ async fn handle_pool_query_command(hub: &Hub, api: &FeishuBotApi, msg: &InboundM
                                 "accepted" => "处理中",
                                 _ => status.as_str(),
                             };
-                            Ok(format!("- `#H-{no}` [{st_lbl}] {title}{p}"))
+                            let of = r.get::<_, Option<i64>>(4)?.map(|n| format!(" · 属于需求 H-{n}")).unwrap_or_default();
+                            Ok(format!("- `#H-{no}` [{st_lbl}] {title}{p}{of}"))
                         })
                         .ok()
                         .map(|it| it.filter_map(Result::ok).collect())
@@ -3145,6 +3240,7 @@ async fn handle_quoted_card_reply(
     };
     let actor_uid = bound_uid.as_deref().unwrap_or("feishu-reporter");
     let now = now_ms();
+    let mut holder_seqs: Vec<(String, i64)> = Vec::new();
     let notify_seq = {
         let mut conn = hub.db();
         let res: rusqlite::Result<Option<i64>> = (|| {
@@ -3171,6 +3267,20 @@ async fn handle_quoted_card_reply(
                  VALUES (?1,?2,?3,'comment',?4,?5,?6,?7)",
                 params![new_id(), cap_id, actor_uid, supplement, actor_name, caller_oid, now],
             )?;
+            // 补充在需求卡上：告知所有还没完成的子任务负责人
+            for holder in crate::collab::open_holders(&tx, &cap_id)? {
+                if let Some(s) = push_event(
+                    &tx,
+                    &holder,
+                    actor_uid,
+                    "capsule_comment",
+                    &cap_id,
+                    &format!("#H-{cap_no} 新补充说明"),
+                    &format!("{actor_name}：{cap_title}"),
+                )? {
+                    holder_seqs.push((holder, s));
+                }
+            }
             let seq = if let Some(ref target_u) = to_user {
                 push_event(
                     &tx,
@@ -3198,6 +3308,9 @@ async fn handle_quoted_card_reply(
 
     hub.notify_writeback();
 
+    for (uid, seq) in holder_seqs {
+        hub.stream.notify_user_event(&uid, seq);
+    }
     if let (Some(target_u), Some(seq)) = (to_user.as_deref(), notify_seq) {
         hub.stream.notify_user_event(target_u, seq);
     }
@@ -3447,6 +3560,19 @@ fn has_explicit_dispatch_prefix(raw: &str) -> bool {
     false
 }
 
+/// 去掉 `/new` 与 `/analyze`、`/fix` 等派活前缀，保留 `#项目` 与正文。
+fn strip_dispatch_prefix(raw: &str) -> String {
+    let mut rest = raw.trim();
+    loop {
+        let word = rest.split_whitespace().next().unwrap_or("");
+        if word.eq_ignore_ascii_case("/new") || (word.starts_with('/') && has_explicit_dispatch_prefix(word)) {
+            rest = rest[word.len()..].trim_start();
+        } else {
+            return rest.to_string();
+        }
+    }
+}
+
 fn strip_analyze_prefix(raw: &str) -> String {
     let trimmed = raw.trim();
     let low = trimmed.to_ascii_lowercase();
@@ -3622,6 +3748,8 @@ async fn handle_intake_message(
     api: &FeishuBotApi,
     msg: &InboundMessage,
     intake: &crate::feishu_sync::ParsedIntake,
+    collab: Option<&devpulse_feishu::collab::CollabSplit>,
+    extra_notice: Option<&str>,
 ) -> bool {
     let bound_name: Option<String> = {
         let db = hub.db();
@@ -3660,7 +3788,7 @@ async fn handle_intake_message(
         },
         ChatKind::Dm => None,
     };
-    let assignee = msg.other_mentions.first();
+    let assignee = msg.other_mentions.first().filter(|_| collab.is_none());
     let assignee_oid = assignee.map(|m| m.open_id.as_str());
     let assignee_name = assignee.map(|m| m.name.as_str());
     let chat_id_opt = (msg.place.kind == ChatKind::Group).then_some(msg.place.id.as_str());
@@ -3681,6 +3809,7 @@ async fn handle_intake_message(
         assignee_oid,
         assignee_name,
         quoted_ctx.as_ref(),
+        collab,
     )
     .await
     {
@@ -3703,6 +3832,23 @@ async fn handle_intake_message(
                 return true;
             }
             let _ = api.add_glance_reaction(&msg.message_id).await;
+            if outcome.collab {
+                {
+                    let db = hub.db();
+                    if let Some(ref cname) = resolved_chat_name {
+                        let _ = db.execute(
+                            "UPDATE feishu_capsule_cards SET chat_name=?1
+                             WHERE capsule_id IN (SELECT id FROM capsules WHERE id=?2 OR parent_id=?2)",
+                            params![cname, outcome.capsule_id],
+                        );
+                    }
+                    if let Some(n) = extra_notice {
+                        let _ = crate::collab::set_meta(&db, &outcome.capsule_id, "intake_notice", Some(json!(n)));
+                    }
+                }
+                crate::collab::send_pending_cards(hub, api, &outcome.capsule_id).await;
+                return true;
+            }
             let is_directed = outcome.intended_assignee_open_id.is_some();
             let assignee_display = outcome
                 .assigned_to_name
@@ -3767,6 +3913,7 @@ async fn handle_intake_message(
                 outcome.group_notice.as_deref(),
                 outcome.quote_notice.as_deref(),
             );
+            let card_notice = merge_card_notices(card_notice.as_deref(), extra_notice);
             let card = if is_directed {
                 directed_intake_card_with_group(
                     outcome.capsule_no,
@@ -3874,6 +4021,18 @@ async fn handle_intake_message(
                 template: CardTemplate::Orange,
                 markdown: format!(
                     "成员 **{assignee_name}** 不在私有项目 `{project_name}` 成员列表中，已按项目资产隔离策略拦截本次定向指派。"
+                ),
+                ..Default::default()
+            };
+            let _ = api.send_card(&msg.place, Some(&msg.message_id), &card).await;
+        }
+        Err(crate::feishu_sync::IntakeError::CollabRejected { project_name, reasons }) => {
+            let card = CardOut {
+                title: Some("未生成协作单".into()),
+                template: CardTemplate::Orange,
+                markdown: format!(
+                    "项目 `{project_name}` 的协作单包含无法参与的成员，本次没有写入多维表，也没有生成任何子任务：\n\n{}\n\n请先由项目维护者添加成员，或去掉这些成员后重发。",
+                    reasons.iter().map(|r| format!("- {r}")).collect::<Vec<_>>().join("\n")
                 ),
                 ..Default::default()
             };
@@ -4261,6 +4420,8 @@ fn render_capsule_card_for_active_dispatch(
             toks.get("cancel_intake").cloned().unwrap_or_else(|| random_token("hca")),
         )
     };
+    let mut card = card;
+    crate::collab::decorate_card(db, capsule_id, &mut card);
     Ok(Some((card, place, card_mid)))
 }
 
@@ -4304,7 +4465,21 @@ fn load_capsule_group_hints(
 pub(crate) fn render_capsule_card_snapshot(
     db: &rusqlite::Connection,
     capsule_id: &str,
-) -> rusqlite::Result<Option<(CardOut, ChatPlace, String, i64, String)>> {
+) -> rusqlite::Result<Option<crate::collab::CardSnapshot>> {
+    if crate::collab::is_parent(db, capsule_id)? {
+        return crate::collab::render_parent_card(db, capsule_id);
+    }
+    let mut snap = render_single_capsule_card(db, capsule_id)?;
+    if let Some((card, ..)) = snap.as_mut() {
+        crate::collab::decorate_card(db, capsule_id, card);
+    }
+    Ok(snap)
+}
+
+fn render_single_capsule_card(
+    db: &rusqlite::Connection,
+    capsule_id: &str,
+) -> rusqlite::Result<Option<crate::collab::CardSnapshot>> {
     #[allow(clippy::type_complexity)]
     let row: Option<(
         String,
@@ -4595,7 +4770,11 @@ pub(crate) async fn converge_stale_dispatches(hub: &Hub, stopping_ttl_ms: i64, r
             let _ = tx.execute("DELETE FROM feishu_dispatch_approvals WHERE dispatch_id=?1", [&did]);
             let _ = tx.execute("DELETE FROM feishu_dispatch_actions WHERE dispatch_id=?1", [&did]);
             if let Some(ref cid) = cap_id {
-                if let Ok(Some((pid, _no, notes))) = sync_capsule_cancelled_in_tx(
+                if matches!(crate::collab::parent_of(&tx, cid), Ok(Some(_))) {
+                    if let Ok(Some(p)) = crate::collab::keep_after_stop(&tx, cid) {
+                        notify_projects.push(p);
+                    }
+                } else if let Ok(Some((pid, _no, notes))) = sync_capsule_cancelled_in_tx(
                     &tx,
                     cid,
                     &tuid,
@@ -4799,7 +4978,27 @@ async fn handle_capsule_card_action(
             }
         }
     };
-    let (capsule_id, token_rev, action_kind, _consumed_at) = tok_row?;
+    let (capsule_id, token_rev, action_kind, consumed_at) = tok_row?;
+    let parent_snap = {
+        let db = hub.db();
+        if crate::collab::is_parent(&db, &capsule_id).unwrap_or(false) {
+            Some(crate::collab::render_parent_card(&db, &capsule_id).ok().flatten())
+        } else {
+            None
+        }
+    };
+    if let Some(snap) = parent_snap {
+        if consumed_at.is_none() && snap.as_ref().is_some_and(|s| s.3 == token_rev) {
+            let op_oid = action.operator_open_id.trim();
+            let name = action.operator_name.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("飞书成员");
+            return Some(crate::collab::handle_parent_card_action(hub, &capsule_id, &action_kind, op_oid, name));
+        }
+        return Some(card_callback_response(
+            "info",
+            "卡片状态已更新，已为你同步最新状态",
+            snap.as_ref().map(|(c, p, ..)| (c, p)),
+        ));
+    }
 
     enum ActionOutcome {
         Reject(&'static str, String),
@@ -4985,6 +5184,7 @@ async fn handle_capsule_card_action(
             name: None,
         };
         let next_rev = cur_rev + 1;
+        let is_subtask = crate::collab::parent_of(&tx, &capsule_id).map_err(|e| e.to_string())?.is_some();
         let mut user_events: Vec<(String, i64)> = Vec::new();
 
         let audit_card = |tx: &rusqlite::Transaction<'_>, act: &str, extra: (&str, &str)| {
@@ -5591,9 +5791,28 @@ async fn handle_capsule_card_action(
                 );
                 ("info", "已退回待认领池".into(), card)
             }
+            // 子任务负责人点停止：只停本机任务，子任务仍归本人
+            "cancel_intake"
+                if is_subtask
+                    && is_current_claimer
+                    && !is_reporter
+                    && !operator.is_team_admin()
+                    && matches!(card_stage.as_str(), "analyzing" | "executing") =>
+            {
+                consume_current_rev(&tx)?;
+                cancel_active_dispatch_in_tx(&tx, &mut user_events)?;
+                crate::collab::keep_after_stop(&tx, &capsule_id).map_err(|e| e.to_string())?;
+                audit_card(&tx, "feishu_dispatch.stop", ("role_label", "负责人"));
+                let snap = render_single_capsule_card(&tx, &capsule_id).map_err(|e| e.to_string())?;
+                let Some((card, ..)) = snap else {
+                    return Ok(ActionOutcome::Reject("warning", "该提单卡片不存在或已清理".into()));
+                };
+                ("info", "已停止本机任务，子任务仍由你处理".into(), card)
+            }
             "cancel_intake" => {
                 let is_admin = operator.is_team_admin();
                 let allowed = match card_stage.as_str() {
+                    _ if is_subtask => is_reporter || is_admin,
                     "pool" => is_reporter || is_admin,
                     "directed_open" => is_reporter || is_intended || is_admin,
                     // 已认领阶段严格仅限认领人、提单人或管理员，禁止普通项目维护者或无关成员越权取消/停止
@@ -5615,7 +5834,9 @@ async fn handle_capsule_card_action(
                         }),
                     );
                     tx.commit().map_err(|e| e.to_string())?;
-                    let msg = if card_stage == "pool" {
+                    let msg = if is_subtask {
+                        "仅提单人或管理员可取消子任务；不处理时请退回待认领池"
+                    } else if card_stage == "pool" {
                         "仅提单人或管理员可取消此提单"
                     } else {
                         "仅认领人、提单人或管理员可取消/停止该胶囊"
@@ -5686,6 +5907,8 @@ async fn handle_capsule_card_action(
             }
         };
 
+        let mut new_card = new_card;
+        crate::collab::decorate_card(&tx, &capsule_id, &mut new_card);
         tx.commit().map_err(|e| e.to_string())?;
         Ok(ActionOutcome::Applied {
             toast_type,
@@ -5900,6 +6123,7 @@ async fn handle_hub_confirm_action(hub: &Hub, api: &FeishuBotApi, action: Inboun
         role: "member".into(),
     });
     let mut cancel_role_label = "认领人";
+    let mut cancel_by_owner_side = false;
 
     if is_execute {
         if !is_target {
@@ -5967,6 +6191,7 @@ async fn handle_hub_confirm_action(hub: &Hub, api: &FeishuBotApi, action: Inboun
                 None,
             ));
         }
+        cancel_by_owner_side = is_reporter_or_sender || is_team_admin;
         cancel_role_label = if is_claimer {
             "认领人"
         } else if is_reporter_or_sender {
@@ -5986,6 +6211,12 @@ async fn handle_hub_confirm_action(hub: &Hub, api: &FeishuBotApi, action: Inboun
     if !is_execute {
         let actor_uid = operator.actor_uid().to_string();
         let actor_name = operator.display_name().to_string();
+        // 协作单子任务的负责人停止任务时，子任务仍归本人；提单人和管理员停止即取消子任务
+        let keep = cancel_role_label == "认领人"
+            && !cancel_by_owner_side
+            && linked_cap_id
+                .as_deref()
+                .is_some_and(|cid| matches!(crate::collab::parent_of(&hub.db(), cid), Ok(Some(_))));
         let outcome = {
             let mut conn = hub.db();
             let res: rusqlite::Result<(usize, Option<i64>, Option<(Option<String>, i64, Vec<(String, i64)>)>)> = (|| {
@@ -6011,7 +6242,10 @@ async fn handle_hub_confirm_action(hub: &Hub, api: &FeishuBotApi, action: Inboun
                     "飞书卡片已停止/取消任务",
                     &task_title,
                 )?;
-                let cap_sync = if let Some(ref cid) = linked_cap_id {
+                let cap_sync = if keep && let Some(ref cid) = linked_cap_id {
+                    crate::collab::keep_after_stop(&tx, cid)?;
+                    None
+                } else if let Some(ref cid) = linked_cap_id {
                     sync_capsule_cancelled_in_tx(
                         &tx,
                         cid,
@@ -6031,7 +6265,7 @@ async fn handle_hub_confirm_action(hub: &Hub, api: &FeishuBotApi, action: Inboun
                 let _ = crate::audit::log(
                     &tx,
                     &audit_actor,
-                    "capsule.cancel",
+                    if keep { "feishu_dispatch.stop" } else { "capsule.cancel" },
                     audit_target,
                     dispatch_project_id.as_deref().filter(|s| !s.is_empty()),
                     json!({
@@ -6083,7 +6317,13 @@ async fn handle_hub_confirm_action(hub: &Hub, api: &FeishuBotApi, action: Inboun
         }
         hub.notify_writeback();
 
-        let stopped_card = if let Some(ref cid) = linked_cap_id
+        let kept_card = match linked_cap_id.as_deref() {
+            Some(cid) if keep => render_capsule_card_snapshot(&hub.db(), cid).ok().flatten().map(|s| s.0),
+            _ => None,
+        };
+        let stopped_card = if let Some(card) = kept_card {
+            card
+        } else if let Some(ref cid) = linked_cap_id
             && let Ok(Some((cap_no, proj_name, cap_title))) = hub.db().query_row(
                 "SELECT c.no, COALESCE(hp.name, ''), c.title
                  FROM feishu_capsule_cards fc
@@ -6113,7 +6353,7 @@ async fn handle_hub_confirm_action(hub: &Hub, api: &FeishuBotApi, action: Inboun
         };
         return Some(card_callback_response(
             "info",
-            "已停止并取消任务",
+            if keep { "已停止本机任务，子任务仍由你处理" } else { "已停止并取消任务" },
             Some((&stopped_card, &action.place)),
         ));
     }
@@ -6313,7 +6553,7 @@ fn resolve_linked_capsule_id(
     for text in texts {
         if let Some(no) = extract_capsule_no(text) {
             let found: Option<(String, Option<String>)> = db
-                .query_row("SELECT id, project_id FROM capsules WHERE no=?1", [no], |r| {
+                .query_row("SELECT id, project_id FROM capsules WHERE no=?1 AND is_parent=0", [no], |r| {
                     Ok((r.get(0)?, r.get(1)?))
                 })
                 .optional()
@@ -6338,7 +6578,8 @@ fn resolve_dispatch_capsule_id(
     if let Some(pid) = parent_id.filter(|s| !s.is_empty()) {
         if let Ok(Some(cid)) = db
             .query_row(
-                "SELECT capsule_id FROM feishu_capsule_cards WHERE card_message_id=?1",
+                "SELECT fc.capsule_id FROM feishu_capsule_cards fc JOIN capsules c ON c.id=fc.capsule_id
+                 WHERE fc.card_message_id=?1 AND c.is_parent=0",
                 [pid],
                 |r| r.get::<_, String>(0),
             )
@@ -6359,7 +6600,7 @@ fn resolve_dispatch_capsule_id(
         let needle = format!("\"intake_card_message_id\":\"{pid}\"");
         if let Ok(Some(cid)) = db
             .query_row(
-                "SELECT id FROM capsules WHERE source_meta_json LIKE ?1 ORDER BY updated_at DESC LIMIT 1",
+                "SELECT id FROM capsules WHERE source_meta_json LIKE ?1 AND is_parent=0 ORDER BY updated_at DESC LIMIT 1",
                 [format!("%{needle}%")],
                 |r| r.get::<_, String>(0),
             )
@@ -6373,7 +6614,7 @@ fn resolve_dispatch_capsule_id(
 
 /// 在事务内同步将关联胶囊置为 `cancelled`，写入状态事件（含真实署名）并同步更新飞书主控卡阶段。
 /// `event_actor` 为写入 `events` 表时的触发方标识（飞书卡片操作传 `"feishu-bot"`，避免本人从飞书取消时被 `push_event` 去重吞掉导致桌面端重连/轮询收不到状态事件）。
-fn sync_capsule_cancelled_in_tx(
+pub(crate) fn sync_capsule_cancelled_in_tx(
     tx: &rusqlite::Transaction<'_>,
     capsule_id: &str,
     actor_uid: &str,
@@ -6858,6 +7099,7 @@ mod tests {
             mentions_bot: false,
             reply_to_bot: false,
             other_mentions: vec![],
+            segments: Vec::new(),
             create_time_ms: now_ms(),
         };
         handle_hub_message(&hub, &api, msg(1)).await;
@@ -6901,6 +7143,7 @@ mod tests {
                 open_id: "ou_bob".into(),
                 name: "小博".into(),
             }],
+            segments: Vec::new(),
             create_time_ms: now_ms(),
         };
         handle_hub_message(&hub, &api, msg).await;
@@ -7054,6 +7297,7 @@ mod tests {
                 mentions_bot: true,
                 reply_to_bot: false,
                 other_mentions: vec![MentionInfo { key: "@_u".into(), open_id: "ou_bob".into(), name: "小博".into() }],
+                segments: Vec::new(),
                 create_time_ms: now_ms(),
             },
         )
@@ -7086,6 +7330,7 @@ mod tests {
                 mentions_bot: true,
                 reply_to_bot: false,
                 other_mentions: vec![MentionInfo { key: "@_u".into(), open_id: "ou_bob".into(), name: "小博".into() }],
+                segments: Vec::new(),
                 create_time_ms: now_ms(),
             },
         )
@@ -7117,6 +7362,7 @@ mod tests {
                 mentions_bot: false,
                 reply_to_bot: false,
                 other_mentions: vec![],
+                segments: Vec::new(),
                 create_time_ms: now_ms(),
             },
         )
@@ -7145,6 +7391,7 @@ mod tests {
                 mentions_bot: false,
                 reply_to_bot: false,
                 other_mentions: vec![],
+                segments: Vec::new(),
                 create_time_ms: now_ms(),
             },
         )
@@ -7467,6 +7714,7 @@ mod tests {
                     open_id: "ou_bob".into(),
                     name: "小博".into(),
                 }],
+                segments: Vec::new(),
                 create_time_ms: now_ms(),
             },
         )
@@ -7750,6 +7998,7 @@ mod tests {
                 mentions_bot: true,
                 reply_to_bot: false,
                 other_mentions: vec![],
+                segments: Vec::new(),
                 create_time_ms: now_ms(),
             },
         )
@@ -7783,6 +8032,7 @@ mod tests {
                 mentions_bot: true,
                 reply_to_bot: false,
                 other_mentions: vec![],
+                segments: Vec::new(),
                 create_time_ms: now_ms(),
             },
         )
@@ -7812,6 +8062,7 @@ mod tests {
                 mentions_bot: false,
                 reply_to_bot: false,
                 other_mentions: vec![],
+                segments: Vec::new(),
                 create_time_ms: now_ms(),
             },
         )
@@ -7840,6 +8091,7 @@ mod tests {
                 mentions_bot: false,
                 reply_to_bot: false,
                 other_mentions: vec![],
+                segments: Vec::new(),
                 create_time_ms: now_ms(),
             },
         )
@@ -7883,6 +8135,7 @@ mod tests {
                 mentions_bot: false,
                 reply_to_bot: false,
                 other_mentions: vec![],
+                segments: Vec::new(),
                 create_time_ms: now_ms(),
             },
         )
@@ -7906,6 +8159,7 @@ mod tests {
                 mentions_bot: false,
                 reply_to_bot: false,
                 other_mentions: vec![],
+                segments: Vec::new(),
                 create_time_ms: now_ms(),
             },
         )
@@ -7936,6 +8190,7 @@ mod tests {
                 mentions_bot: false,
                 reply_to_bot: false,
                 other_mentions: vec![],
+                segments: Vec::new(),
                 create_time_ms: now_ms(),
             },
         )
@@ -8059,6 +8314,7 @@ mod tests {
                     mentions_bot: true,
                     reply_to_bot: false,
                     other_mentions: vec![],
+                    segments: Vec::new(),
                     create_time_ms: now_ms(),
                 },
             )
@@ -8111,6 +8367,7 @@ mod tests {
                     open_id: "ou_newbie".into(),
                     name: "新同事".into(),
                 }],
+                segments: Vec::new(),
                 create_time_ms: now_ms(),
             },
         )
@@ -8143,6 +8400,7 @@ mod tests {
                     open_id: "ou_outsider".into(),
                     name: "局外人".into(),
                 }],
+                segments: Vec::new(),
                 create_time_ms: now_ms(),
             },
         )
@@ -8176,6 +8434,7 @@ mod tests {
                 mentions_bot: false,
                 reply_to_bot: true,
                 other_mentions: vec![],
+                segments: Vec::new(),
                 create_time_ms: now_ms(),
             },
         )
@@ -8211,6 +8470,7 @@ mod tests {
                 mentions_bot: false,
                 reply_to_bot: true,
                 other_mentions: vec![],
+                segments: Vec::new(),
                 create_time_ms: now_ms(),
             },
         )
@@ -8259,6 +8519,7 @@ mod tests {
                 mentions_bot: false,
                 reply_to_bot: true,
                 other_mentions: vec![],
+                segments: Vec::new(),
                 create_time_ms: now_ms(),
             },
         )
@@ -8283,6 +8544,7 @@ mod tests {
                 mentions_bot: false,
                 reply_to_bot: true,
                 other_mentions: vec![],
+                segments: Vec::new(),
                 create_time_ms: now_ms(),
             },
         )
@@ -8309,6 +8571,7 @@ mod tests {
                 mentions_bot: false,
                 reply_to_bot: true,
                 other_mentions: vec![],
+                segments: Vec::new(),
                 create_time_ms: now_ms(),
             },
         )
@@ -8414,6 +8677,7 @@ mod tests {
                 mentions_bot: true,
                 reply_to_bot: false,
                 other_mentions: vec![MentionInfo { key: "@_u2".into(), open_id: "ou_bob".into(), name: "小博".into() }],
+                segments: Vec::new(),
                 create_time_ms: now_ms(),
             },
         )
@@ -8578,6 +8842,7 @@ mod tests {
                 mentions_bot: true,
                 reply_to_bot: false,
                 other_mentions: vec![MentionInfo { key: "@_u2".into(), open_id: "ou_unbound_colleague".into(), name: "外包老王".into() }],
+                segments: Vec::new(),
                 create_time_ms: now_ms(),
             },
         )
@@ -9161,6 +9426,7 @@ mod tests {
             mentions_bot: true,
             reply_to_bot: false,
             other_mentions: vec![],
+            segments: Vec::new(),
             create_time_ms: now_ms(),
         };
         handle_hub_message(&hub, &api, dirty_msg.clone()).await;
@@ -9220,6 +9486,7 @@ mod tests {
             mentions_bot: true,
             reply_to_bot: false,
             other_mentions: vec![],
+            segments: Vec::new(),
             create_time_ms: now_ms(),
         };
         handle_hub_message(&hub, &api, bound_msg).await;
@@ -10277,6 +10544,7 @@ mod tests {
                 other_mentions: vec![],
                 reply_to_bot: false,
                 from_self: false,
+                segments: Vec::new(),
                 create_time_ms: now_ms(),
             },
         )
@@ -10682,6 +10950,7 @@ mod tests {
             mentions_bot: true,
             reply_to_bot: false,
             other_mentions,
+            segments: Vec::new(),
             create_time_ms: now_ms(),
         };
 
@@ -10817,6 +11086,7 @@ mod tests {
                 mentions_bot: true,
                 reply_to_bot: true,
                 other_mentions: vec![],
+                segments: Vec::new(),
                 create_time_ms: now_ms(),
             },
         )

@@ -1681,7 +1681,7 @@ pub fn apply_source_items(
     apply_source_items_with_options(hub, project_id, binding_id, binding_title, app_token, items, false)
 }
 
-fn apply_source_items_with_options(
+pub(crate) fn apply_source_items_with_options(
     hub: &Hub,
     project_id: &str,
     binding_id: &str,
@@ -1777,6 +1777,18 @@ fn apply_source_items_with_options(
                 },
             )
             .optional()?;
+
+        if let Some((cap_id, cap_no, ..)) = &existing
+            && crate::collab::is_parent(&tx, cap_id)?
+        {
+            if crate::collab::apply_source(&tx, cap_id, item)? {
+                project_dirty = true;
+                summary.updated += 1;
+            }
+            summary.last_capsule_id = Some(cap_id.clone());
+            summary.last_capsule_no = Some(*cap_no);
+            continue;
+        }
 
         match existing {
             None => {
@@ -2829,7 +2841,7 @@ const READBACK_MISMATCH: &str = "回读核对不一致";
 
 /// 写入人员列后回读原记录，确认单元格里的 open_id 与写入的完全一致，返回回读到的记录。
 /// 必须用写入时的同一飞书应用回读：open_id 按应用隔离，其他应用（如 lark-cli）读到的值本来就不同。
-async fn verify_person_readback(
+pub(crate) async fn verify_person_readback(
     api: &FeishuBotApi,
     app_token: &str,
     table_id: &str,
@@ -3189,6 +3201,17 @@ pub(crate) fn enqueue_writeback_in_tx_with_lease(
     payload: Value,
     initial_lease_ms: i64,
 ) -> rusqlite::Result<bool> {
+    // 子任务没有自己的飞书记录：统一转为父胶囊汇总，由后台整体回写
+    if let Some(parent) = crate::collab::parent_of(tx, capsule_id)? {
+        if stage == "supplement" {
+            let role: String = tx.query_row("SELECT COALESCE(role_label,title) FROM capsules WHERE id=?1", [capsule_id], |r| r.get(0))?;
+            let mut payload = payload;
+            payload["text"] = json!(format!("{role}：{}", payload["text"].as_str().unwrap_or_default()));
+            return enqueue_writeback_in_tx(tx, &parent, stage, payload);
+        }
+        crate::collab::after_subtask_change(tx, &parent)?;
+        return Ok(true);
+    }
     let row: Option<(Option<String>, Option<String>)> = tx
         .query_row(
             "SELECT source_ref, source_meta_json FROM capsules WHERE id=?1",
@@ -3326,6 +3349,10 @@ pub(crate) fn enqueue_writeback_in_tx_with_lease(
              WHERE capsule_id=?1 AND stage IN ('claim','release','done','cancel')",
             [capsule_id],
         )?;
+    }
+
+    if stage == crate::collab::SYNC_STAGE {
+        tx.execute("DELETE FROM bitable_writeback_outbox WHERE capsule_id=?1 AND stage=?2", params![capsule_id, stage])?;
     }
 
     let id = new_id();
@@ -4095,6 +4122,9 @@ pub(crate) async fn drain_writeback_outbox_once(hub: &Hub, api: &FeishuBotApi) -
                             })
                         })
                 }
+                crate::collab::SYNC_STAGE => {
+                    crate::collab::perform_sync(hub, api, (&app_token, &table_id, &record_id), &capsule_id, &intake_config).await
+                }
                 other => Err(format!("未知回写阶段：{other}")),
             }
         };
@@ -4180,6 +4210,7 @@ pub fn spawn_writeback_worker(hub: Hub) {
             if frozen {
                 continue;
             }
+            crate::collab::settle(&hub).await;
             let Some(api) = hub.feishu_api() else {
                 continue;
             };
@@ -4355,6 +4386,7 @@ pub(crate) fn requeue_unbound_assignee_claims_in_tx(
             queued += 1;
         }
     }
+    queued += crate::collab::on_member_bound(tx, user_id, oid, display_name)?;
     Ok(queued)
 }
 
@@ -4385,6 +4417,27 @@ pub(crate) async fn sync_capsule_assignee_with_api(
     let direction = req.direction.trim();
     if !matches!(direction, "adopt_feishu" | "push_hub") {
         return Err(bad("direction 仅支持 adopt_feishu 或 push_hub"));
+    }
+    {
+        let mut conn = hub.db();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if crate::collab::parent_of(&tx, id)?.is_some() {
+            return Err(bad("子任务的负责人由需求单统一同步，请到需求单操作"));
+        }
+        if crate::collab::is_parent(&tx, id)? {
+            let u = hub.auth_db(&tx, headers)?;
+            crate::load_capsule_shared(&tx, id, &u, false)?;
+            if direction != "push_hub" {
+                return Err(bad("需求单包含多位负责人，仅支持把当前负责人回写到飞书"));
+            }
+            if !enqueue_writeback_in_tx(&tx, id, crate::collab::SYNC_STAGE, json!({}))? {
+                return Err(bad("该需求单未开启飞书多维表回写"));
+            }
+            tx.commit()?;
+            drop(conn);
+            hub.notify_writeback();
+            return Ok(Json(json!({"ok": true, "queued": true})));
+        }
     }
 
     let (actor, project_id, cap_no, cap_title, cur_to, cur_status, source_meta) = {
@@ -5216,6 +5269,9 @@ pub struct IntakeOutcome {
     pub replayed_from_window: bool,
     #[serde(default)]
     pub reporter_unbound: bool,
+    /// 拆成多人协作单时，`capsule_id` 指向父胶囊。
+    #[serde(default)]
+    pub collab: bool,
 }
 
 #[derive(Debug)]
@@ -5225,6 +5281,7 @@ pub enum IntakeError {
     NoBitableBinding { project_name: String },
     ReadOnlyFallback { project_name: String, form_url: String },
     AssigneeUnauthorized { project_name: String, assignee_name: String },
+    CollabRejected { project_name: String, reasons: Vec<String> },
     Failed(String),
 }
 
@@ -5279,6 +5336,7 @@ pub async fn create_intake_from_feishu_in_chat(
         assignee_open_id,
         assignee_name,
         None,
+        None,
     )
     .await
 }
@@ -5296,19 +5354,26 @@ pub async fn create_intake_from_feishu_in_chat_with_quote(
     assignee_open_id: Option<&str>,
     assignee_name: Option<&str>,
     quoted: Option<&QuotedIntakeContext>,
+    collab: Option<&devpulse_feishu::collab::CollabSplit>,
 ) -> Result<IntakeOutcome, IntakeError> {
     let clean_user_text = devpulse_feishu::sanitize_feishu_text(&parsed.text);
-    let composed = compose_quoted_intake(&clean_user_text, quoted);
-    if composed.description.trim().is_empty() {
+    let mut composed = compose_quoted_intake(&clean_user_text, quoted);
+    if let Some(split) = collab {
+        composed.title =
+            devpulse_feishu::clean_feishu_title(select_intake_title_source(&split.goal, composed.quote_plain.as_deref()), 72);
+    }
+    if composed.description.trim().is_empty() || (collab.is_some() && composed.title.trim().is_empty()) {
         return Err(IntakeError::MissingDescription);
     }
+    let collab_key = collab.map(devpulse_feishu::collab::CollabSplit::members_key);
 
     let fail = |e: devpulse_core::StoreError| IntakeError::Failed(e.to_string());
+    // 单人提单的指纹保持原样，升级前后重投同一条消息仍能命中
     let (operation, previous) = devpulse_core::store::bitable::Operation::begin(
         &hub.db(),
         &["intake", reporter_open_id],
         Some(message_id),
-        &(&parsed.project_hint, parsed.kind_hint, &composed.description, assignee_open_id),
+        &(&parsed.project_hint, parsed.kind_hint, &composed.description, collab_key.as_deref().or(assignee_open_id)),
     )
     .map_err(fail)?;
     if let Some(raw) = previous {
@@ -5356,6 +5421,30 @@ pub async fn create_intake_from_feishu_in_chat_with_quote(
                 project_name: pname,
                 assignee_name: uname,
             });
+        }
+
+        // 多人协作单：任何一人无权访问就整单拒绝，不写表也不建一半
+        let mut reasons = Vec::new();
+        for part in collab.map(|c| c.parts.as_slice()).unwrap_or_default() {
+            let member: Option<(String, String, bool)> = db
+                .query_row(
+                    "SELECT u.id, u.display_name, EXISTS(SELECT 1 FROM disabled_users d WHERE d.user_id=u.id)
+                     FROM feishu_member_bindings b JOIN users u ON u.id=b.user_id WHERE b.open_id=?1",
+                    [&part.open_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .map_err(|e| IntakeError::Failed(e.to_string()))?;
+            match member {
+                Some((_, name, true)) => reasons.push(format!("**{name}** 的团队账号已停用")),
+                Some((uid, name, _)) if !projects::can_access_project(&db, &uid, &pid).unwrap_or(false) => {
+                    reasons.push(format!("**{name}** 不在该项目成员中"));
+                }
+                _ => {}
+            }
+        }
+        if !reasons.is_empty() {
+            return Err(IntakeError::CollabRejected { project_name: pname, reasons });
         }
 
         let mut st = db
@@ -5409,7 +5498,8 @@ pub async fn create_intake_from_feishu_in_chat_with_quote(
                  WHERE c.project_id=?1
                    AND c.reporter_open_id=?2
                    AND c.title=?3
-                   AND c.status IN ('pool','open','accepted')
+                   AND ((?7 IS NULL AND c.is_parent=0 AND c.parent_id IS NULL AND c.status IN ('pool','open','accepted'))
+                        OR (c.status='tracking' AND json_extract(c.source_meta_json,'$.collab_key')=?7))
                    AND c.created_at >= ?4
                    AND COALESCE(c.intended_assignee_open_id, '') = COALESCE(?5, '')
                    AND substr(c.body, 1, length(?6)) = ?6
@@ -5418,7 +5508,7 @@ pub async fn create_intake_from_feishu_in_chat_with_quote(
                         OR substr(c.body, length(?6) + 1) LIKE char(10) || '[DevPulse:%')
                  ORDER BY c.created_at DESC
                  LIMIT 1",
-                params![project_id, reporter_open_id, title, cutoff, assignee_open_id, description],
+                params![project_id, reporter_open_id, title, cutoff, assignee_open_id, description, collab_key],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
             )
             .optional()
@@ -5462,6 +5552,7 @@ pub async fn create_intake_from_feishu_in_chat_with_quote(
                 replayed: true,
                 replayed_from_window: true,
                 reporter_unbound,
+                collab: collab.is_some(),
             };
             operation.finish(&hub.db(), &outcome).map_err(fail)?;
             return Ok(outcome);
@@ -5544,6 +5635,16 @@ pub async fn create_intake_from_feishu_in_chat_with_quote(
         } else if let Some(aname) = assignee_name.filter(|s| !s.is_empty()) {
             fields.insert(ass_col, json!(aname));
         }
+    }
+    // 协作单：人员列随建单直接写入全部成员；其他列型与只允许一人的列由建单后的整体回写处理
+    let mut collab_written: Vec<String> = Vec::new();
+    if let Some(split) = collab
+        && let Some((col, 11)) = hint.resolve_assignee_field(binding.intake_config.field_mapping.assignee.as_deref())
+    {
+        let single = hint.find_field(&col).and_then(|f| f.raw_property.as_ref()).and_then(|p| p.get("multiple")).and_then(Value::as_bool)
+            == Some(false);
+        collab_written = split.parts.iter().take(if single { 1 } else { usize::MAX }).map(|p| p.open_id.clone()).collect();
+        fields.insert(col, json!(collab_written.iter().map(|id| json!({"id": id})).collect::<Vec<_>>()));
     }
 
     // 解析版本/分组字段并按配置匹配既有选项、创建新选项或安全回退留空（不确定绝不乱填）
@@ -5733,19 +5834,35 @@ pub async fn create_intake_from_feishu_in_chat_with_quote(
         file_type: None,
     };
 
-    let summary = apply_source_items_with_options(
-        hub,
-        &project_id,
-        &binding.id,
-        &binding.title,
-        &app_token,
-        &[source_item],
-        true,
-    )
-    .map_err(|e| IntakeError::Failed(e.1))?;
-
-    let capsule_id = summary.last_capsule_id.unwrap_or_default();
-    let capsule_no = summary.last_capsule_no.unwrap_or(0);
+    // 协作单在写表后可能已被轮询抢先建单，此时直接沿用，避免按空负责人再同步一次
+    let polled: Option<(String, i64)> = if collab.is_some() {
+        hub.db()
+            .query_row(
+                "SELECT id, no FROM capsules WHERE project_id=?1 AND source_ref=?2",
+                params![project_id, source_item.source_ref],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| IntakeError::Failed(e.to_string()))?
+    } else {
+        None
+    };
+    let (capsule_id, capsule_no) = match polled {
+        Some(hit) => hit,
+        None => {
+            let summary = apply_source_items_with_options(
+                hub,
+                &project_id,
+                &binding.id,
+                &binding.title,
+                &app_token,
+                &[source_item],
+                true,
+            )
+            .map_err(|e| IntakeError::Failed(e.1))?;
+            (summary.last_capsule_id.unwrap_or_default(), summary.last_capsule_no.unwrap_or(0))
+        }
+    };
     let intended_oid = assignee_open_id.map(str::trim).filter(|s| !s.is_empty());
     let intended_name = assignee_name.map(str::trim).filter(|s| !s.is_empty());
     // 提单意图比绑定表用途更准：需求可能因缺少需求表而写进缺陷表
@@ -5826,6 +5943,36 @@ pub async fn create_intake_from_feishu_in_chat_with_quote(
             );
         }
     }
+    if let Some(split) = collab {
+        if capsule_id.is_empty() {
+            return Err(IntakeError::Failed("需求已写入多维表，但未能生成协作单，请重发一次".into()));
+        }
+        {
+            let mut conn = hub.db();
+            let mut run = || -> rusqlite::Result<()> {
+                let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                crate::collab::split_in_tx(
+                    &tx,
+                    &capsule_id,
+                    &crate::collab::Intake {
+                        split,
+                        chat_id,
+                        message_id,
+                        reporter_open_id,
+                        reporter_name: &effective_reporter_name,
+                        written: collab_written.clone(),
+                    },
+                )?;
+                if collab_written.len() < split.parts.len() {
+                    enqueue_writeback_in_tx(&tx, &capsule_id, crate::collab::SYNC_STAGE, json!({}))?;
+                }
+                tx.commit()
+            };
+            run().map_err(|e| IntakeError::Failed(format!("生成子任务失败：{e}")))?;
+        }
+        hub.stream.notify_capsule_project(&project_id, Some(format!("#H-{capsule_no}")), now_ms(), "feishu-sync");
+        hub.notify_writeback();
+    }
     let (assigned_to_name, capsule_status, assignee_unbound) = {
         let db = hub.db();
         let row: Option<(Option<String>, String)> = db
@@ -5867,6 +6014,7 @@ pub async fn create_intake_from_feishu_in_chat_with_quote(
         replayed: false,
         replayed_from_window: false,
         reporter_unbound,
+        collab: collab.is_some(),
     };
     operation.finish(&hub.db(), &outcome).map_err(fail)?;
     Ok(outcome)
@@ -6393,6 +6541,7 @@ mod tests {
             reply_to_bot: false,
             other_mentions: vec![],
             create_time_ms: now_ms(),
+            segments: Vec::new(),
         };
         crate::feishu_bot::handle_hub_message_for_test(&hub, &api, non_dev_msg.clone()).await;
         crate::feishu_bot::handle_hub_message_for_test(&hub, &api, non_dev_msg).await;

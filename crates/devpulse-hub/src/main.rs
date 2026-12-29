@@ -9,6 +9,7 @@
 mod attachment_store;
 mod audit;
 mod backup;
+mod collab;
 mod feishu;
 mod feishu_bot;
 mod feishu_sync;
@@ -39,7 +40,7 @@ pub(crate) fn replay_written_record(writes: &std::sync::Mutex<Vec<Value>>, rid: 
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 
 use password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString, rand_core::OsRng};
@@ -175,6 +176,8 @@ struct Hub {
     bot: feishu_bot::HubFeishuBot,
     stream: stream::StreamBus,
     writeback_notify: Arc<tokio::sync::Notify>,
+    /// 协作单通知已推送到的事件序号。
+    collab_cursor: Arc<AtomicI64>,
     next_prune: Arc<std::sync::atomic::AtomicI64>,
 }
 
@@ -318,6 +321,7 @@ pub(crate) fn run_all_migrations(
     patch_store::ensure_patch_migrations(conn).map_err(|e| format!("升级未推送 Patch 附件表失败：{e}"))?;
     attachment_store::ensure_attachment_migrations(conn).map_err(|e| format!("升级胶囊加密附件与治理策略表失败：{e}"))?;
     feishu_sync::ensure_m3_migrations(conn).map_err(|e| format!("升级飞书源头同步表失败：{e}"))?;
+    collab::ensure_migrations(conn).map_err(|e| format!("升级多人协作单字段失败：{e}"))?;
     // 须在 M3 之后：M3 可能重建 capsules 表
     ensure_capsule_category_column(conn).map_err(|e| format!("升级胶囊类别列失败：{e}"))?;
     feishu::ensure_feishu_intake_routing_migrations(conn).map_err(|e| format!("升级飞书群聊分流与卡片状态表失败：{e}"))?;
@@ -342,6 +346,7 @@ impl Hub {
         conn.pragma_update(None, "busy_timeout", 5000).map_err(|e| format!("设置 busy_timeout 失败：{e}"))?;
         upgrade::run(&mut conn, path, |conn| run_all_migrations(conn, path, &cipher))?;
         let read_pool = ReadPool::open(path)?;
+        let last_seq: i64 = conn.query_row("SELECT COALESCE(MAX(seq),0) FROM events", [], |r| r.get(0)).map_err(|e| e.to_string())?;
         let objects_dir = attachment_store::objects_dir_for_db(path);
         Ok(Self {
             db: Arc::new(Mutex::new(conn)),
@@ -352,6 +357,7 @@ impl Hub {
             bot: feishu_bot::HubFeishuBot::new(),
             stream: stream::StreamBus::new(),
             writeback_notify: Arc::new(tokio::sync::Notify::new()),
+            collab_cursor: Arc::new(AtomicI64::new(last_seq)),
         })
     }
 
@@ -554,7 +560,7 @@ fn create_user(hub: &Hub, req: &SetupReq, setup: bool) -> Result<Json<Value>, Ap
 }
 
 /// 本程序具备的可选能力，桌面端据此判断功能是否可用；新增能力时追加。
-const FEATURES: &[&str] = &["owner", "audit", "store", "store_mcp", "store_scan", "store_history", "store_layouts", "replica_backup", "backup_restore", "hub_migration", "feishu_intake_mapping", "dispatch_hold", "agent_readiness_guard"];
+const FEATURES: &[&str] = &["owner", "audit", "store", "store_mcp", "store_scan", "store_history", "store_layouts", "replica_backup", "backup_restore", "hub_migration", "feishu_intake_mapping", "dispatch_hold", "agent_readiness_guard", "capsule_subtasks"];
 
 /// 正在运行的程序由哪个提交构建；构建时没有传入则为空。它与部署目录里的源码版本可能不同。
 fn build_commit() -> Option<&'static str> {
@@ -1298,6 +1304,7 @@ fn capsule_row_mode(r: &rusqlite::Row, lite: bool, include_legacy: bool) -> rusq
                     "sender_name",
                     "chat_name",
                     "assignee_name",
+                    "intended_assignee_name",
                     "assignee_unbound",
                     "assignee_mismatch",
                     "feishu_assignee_name",
@@ -1363,6 +1370,9 @@ struct BoxQuery {
     limit: Option<i64>,
     #[serde(default)]
     offset: Option<i64>,
+    /// `tree`：发出的一个需求只占一行（父胶囊），收到的仍是子任务。不带时不返回父胶囊，兼容旧客户端。
+    #[serde(default)]
+    view: Option<String>,
 }
 
 fn parse_category(raw: Option<&str>) -> Result<Option<&'static str>, ApiError> {
@@ -1383,6 +1393,14 @@ async fn list_capsules(State(hub): State<Hub>, headers: HeaderMap, Query(q): Que
         .map(|k| format!(" AND c.category='{k}'"))
         .unwrap_or_default();
     let not_expired = format!("(c.expires_at IS NULL OR c.expires_at > ?3){category_clause}");
+    let collab_box = q.b.as_deref() == Some("collab");
+    let tree = collab_box || q.view.as_deref() == Some("tree");
+    let not_expired = match (tree, q.b.as_deref()) {
+        (true, Some("collab")) => format!("{not_expired} AND c.is_parent=1"),
+        (true, Some("outbox")) => format!("{not_expired} AND c.parent_id IS NULL"),
+        (true, Some("all")) => format!("{not_expired} AND (c.parent_id IS NULL OR c.to_user=?1)"),
+        _ => format!("{not_expired} AND c.is_parent=0"),
+    };
     let access_clause = "(c.project_id IS NULL OR EXISTS(SELECT 1 FROM hub_projects p WHERE p.id=c.project_id AND p.archived_at IS NULL AND (p.visibility='team' OR EXISTS(SELECT 1 FROM hub_project_members m WHERE m.project_id=p.id AND m.user_id=?1))))";
 
     let (v, total): (Vec<Value>, i64) = if q.b.as_deref() == Some("pool") {
@@ -1412,6 +1430,7 @@ async fn list_capsules(State(hub): State<Hub>, headers: HeaderMap, Query(q): Que
         let filter = match q.b.as_deref() {
             Some("outbox") => "c.from_user=?1",
             Some("all") => "(c.from_user=?1 OR c.to_user=?1)",
+            Some("collab") => "?1=?1",
             _ => "c.to_user=?1",
         };
         if let Some(pid) = q.project_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -1697,6 +1716,19 @@ fn load_capsule(db: &Connection, id: &str, user: &User) -> Result<Value, ApiErro
     load_capsule_opts(db, id, user, false)
 }
 
+/// 协作单的父子胶囊对有项目权限的成员都可见，便于互相了解进度；其余胶囊与 `load_capsule` 相同。
+/// 附件与未推送 Patch 不走这里，仍只限收发双方。
+fn load_capsule_shared(db: &Connection, id: &str, user: &User, include_legacy: bool) -> Result<Value, ApiError> {
+    if collab::is_collab(db, id)? {
+        let c = db.query_row(&format!("{CAPSULE_SELECT} WHERE c.id=?1"), [id], |r| capsule_row_with_legacy(r, include_legacy))?;
+        if projects::can_access_project(db, &user.id, c["project_id"].as_str().unwrap_or_default())? {
+            return Ok(c);
+        }
+        return Err(ApiError(StatusCode::FORBIDDEN, "你已不在该项目成员中，无权访问该项目胶囊".into()));
+    }
+    load_capsule_opts(db, id, user, include_legacy)
+}
+
 async fn get_capsule(
     State(hub): State<Hub>,
     headers: HeaderMap,
@@ -1705,17 +1737,19 @@ async fn get_capsule(
 ) -> ApiResult {
     let u = hub.auth(&headers)?;
     let db = hub.db();
-    let mut c = load_capsule_opts(&db, &id, &u, q.include_legacy.unwrap_or(false))?;
+    let mut c = load_capsule_shared(&db, &id, &u, q.include_legacy.unwrap_or(false))?;
     attach_capsule_permissions(&db, &u, &mut c);
     let mut st = db.prepare(
         "SELECT e.id,
                 COALESCE(NULLIF(e.actor_name, ''), CASE WHEN e.user_id='feishu-sync' THEN '飞书源同步' ELSE COALESCE(u.display_name,'已注销成员') END),
-                e.kind,e.body,e.created_at
-         FROM capsule_events e LEFT JOIN users u ON u.id=e.user_id WHERE e.capsule_id=?1 ORDER BY e.created_at",
+                e.kind,e.body,e.created_at,s.no,s.title
+         FROM capsule_events e LEFT JOIN users u ON u.id=e.user_id LEFT JOIN capsules s ON s.id=e.capsule_id AND s.parent_id=?1
+         WHERE e.capsule_id=?1 OR e.capsule_id IN (SELECT id FROM capsules WHERE parent_id=?1) ORDER BY e.created_at",
     )?;
     let events: Vec<Value> = st
         .query_map([&id], |r| {
-            Ok(json!({"id": r.get::<_, String>(0)?, "user_name": r.get::<_, String>(1)?, "kind": r.get::<_, String>(2)?, "body": r.get::<_, String>(3)?, "created_at": r.get::<_, i64>(4)?}))
+            Ok(json!({"id": r.get::<_, String>(0)?, "user_name": r.get::<_, String>(1)?, "kind": r.get::<_, String>(2)?, "body": r.get::<_, String>(3)?, "created_at": r.get::<_, i64>(4)?,
+                "subtask_no": r.get::<_, Option<i64>>(5)?, "subtask_title": r.get::<_, Option<String>>(6)?}))
         })?
         .collect::<Result<_, _>>()?;
     Ok(Json(json!({"capsule": c, "events": events})))
@@ -1761,7 +1795,7 @@ async fn claim_capsule_by_source(
         let mut st = db.prepare(
             "SELECT id, status, to_user, source_ref, source_meta_json
              FROM capsules
-             WHERE project_id=?1 AND status IN ('pool','open','accepted')
+             WHERE project_id=?1 AND status IN ('pool','open','accepted','tracking')
              ORDER BY updated_at DESC",
         )?;
         let rows: Vec<(String, String, Option<String>, Option<String>, Option<String>)> = st
@@ -1801,6 +1835,33 @@ async fn claim_capsule_by_source(
         return Ok(Json(json!({ "ok": true, "matched": false })));
     };
     let me = hub.auth(&headers)?;
+    // 命中协作单时转到本人的子任务；没有本人的子任务则只告知需求单，不代为认领
+    let (cap_id, cur_status, cur_to) = if cur_status == "tracking" {
+        let db = hub.db();
+        let mine: Option<(String, String, Option<String>)> = db
+            .query_row(
+                "SELECT c.id,c.status,c.to_user FROM capsules c
+                 WHERE c.parent_id=?1 AND ((c.to_user=?2 AND c.status IN ('open','accepted'))
+                    OR (c.status='pool' AND c.intended_assignee_open_id=(SELECT open_id FROM feishu_member_bindings WHERE user_id=?2)))
+                 ORDER BY c.subtask_seq LIMIT 1",
+                params![cap_id, me.id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        match mine {
+            Some(row) => row,
+            None => {
+                let (no, title): (i64, String) =
+                    db.query_row("SELECT no,title FROM capsules WHERE id=?1", [&cap_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                return Ok(Json(json!({
+                    "ok": true, "matched": false,
+                    "collab": {"id": cap_id, "no": no, "title": title, "subtasks": collab::subtasks_json(&db, &cap_id)?},
+                })));
+            }
+        }
+    } else {
+        (cap_id, cur_status, cur_to)
+    };
     match cur_status.as_str() {
         "pool" => {
             let Json(mut res) = claim_capsule(State(hub), headers, Path(cap_id)).await?;
@@ -1880,6 +1941,22 @@ async fn claim_capsule(State(hub): State<Hub>, headers: HeaderMap, Path(id): Pat
             db.commit()?;
             return Err(ApiError(StatusCode::FORBIDDEN, "无权认领该项目待认领池事项".into()));
         }
+        if collab::is_parent(&db, &id)? {
+            return Err(ApiError(StatusCode::CONFLICT, "需求单由多个子任务组成，请认领其中的子任务".into()));
+        }
+        if let Some((oid, name)) = collab::reserved_for(&db, &id)? {
+            let mine: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM feishu_member_bindings WHERE user_id=?1 AND open_id=?2)",
+                params![u.id, oid],
+                |r| r.get(0),
+            )?;
+            if !mine {
+                return Err(ApiError(
+                    StatusCode::CONFLICT,
+                    format!("已预留给 {}，请先由提单人或项目维护者退回待认领池", if name.is_empty() { "指定成员" } else { &name }),
+                ));
+            }
+        }
         let now = now_ms();
         let changed = db.execute(
             "UPDATE capsules SET to_user=?1, status='accepted', claimed_at=?2, updated_at=?2
@@ -1939,6 +2016,9 @@ async fn claim_capsule(State(hub): State<Hub>, headers: HeaderMap, Path(id): Pat
     if let Some(rev) = card_rev_opt {
         feishu_bot::spawn_sync_capsule_card_update(hub.clone(), id.clone(), rev);
     }
+    if capsule["parent_id"].is_string() {
+        hub.notify_writeback();
+    }
     let writeback = feishu_sync::maybe_writeback_claim(&hub, &id, &source_meta, &user.id, &user.display_name).await;
     if writeback.get("ok").and_then(Value::as_bool) == Some(true) {
         let _ = hub.db().execute(
@@ -1976,7 +2056,11 @@ async fn release_capsule(State(hub): State<Hub>, headers: HeaderMap, Path(id): P
         let Some(ref pid) = project_id else {
             return Err(bad("该胶囊未关联团队项目，无法释放回待认领池"));
         };
-        if !matches!(status.as_str(), "open" | "accepted") {
+        // 未接手的子任务（含预留给未绑定成员的）也可由提单人或本人退回，改为公开认领
+        let mut sub = json!({"id": id});
+        collab::decorate_json(&tx, &u, &mut sub)?;
+        let sub_release = sub["can_release"] == json!(true);
+        if !matches!(status.as_str(), "open" | "accepted") && !sub_release {
             return Err(ApiError(
                 StatusCode::CONFLICT,
                 "仅待接收或处理中的胶囊可释放回待认领池".into(),
@@ -1984,7 +2068,7 @@ async fn release_capsule(State(hub): State<Hub>, headers: HeaderMap, Path(id): P
         }
         let is_holder = to_user.as_deref() == Some(u.id.as_str());
         let can_manage = projects::can_manage_project(&tx, &u, pid)?;
-        if !is_holder && !can_manage {
+        if !is_holder && !can_manage && !sub_release {
             let _ = audit::log(
                 &tx,
                 &u,
@@ -2144,7 +2228,8 @@ async fn delete_capsule(State(hub): State<Hub>, headers: HeaderMap, Path(id): Pa
             ));
         }
 
-        let is_feishu_sourced = source_kind != "manual" && source_ref.as_deref().is_some_and(|s| !s.is_empty());
+        let is_feishu_sourced = source_kind == collab::SUBTASK_KIND
+            || (source_kind != "manual" && source_ref.as_deref().is_some_and(|s| !s.is_empty()));
         let now = now_ms();
         let (soft, card_rev, enqueued) = if is_feishu_sourced {
             let changed = tx.execute(
@@ -2290,7 +2375,8 @@ fn evaluate_capsule_cancel_permission(
     let is_claimer = to_user == Some(user.id.as_str());
     let is_reporter = is_capsule_reporter_in_db(db, &user.id, capsule_id, from_user, source_meta_json, reporter_open_id);
     let is_admin = user.role == "admin";
-    let allowed = if status == "pool" {
+    // 协作单的子任务负责人只能释放，否则会少一份交付而需求照样完成
+    let allowed = if status == "pool" || collab::is_collab(db, capsule_id).unwrap_or(true) {
         is_reporter || is_admin
     } else {
         is_claimer || is_reporter || is_admin
@@ -2315,7 +2401,7 @@ fn attach_capsule_permissions(db: &Connection, user: &User, cap: &mut Value) {
     let from_user = obj.get("from_user").and_then(Value::as_str).unwrap_or("");
     let to_user = obj.get("to_user").and_then(Value::as_str);
     let status = obj.get("status").and_then(Value::as_str).unwrap_or("");
-    let active = matches!(status, "pool" | "open" | "accepted");
+    let active = matches!(status, "pool" | "open" | "accepted" | "tracking");
     let can_cancel = if !active || id.is_empty() {
         false
     } else {
@@ -2342,6 +2428,9 @@ fn attach_capsule_permissions(db: &Connection, user: &User, cap: &mut Value) {
         .0
     };
     obj.insert("can_cancel".into(), json!(can_cancel));
+    if let Err(e) = collab::decorate_json(db, user, cap) {
+        eprintln!("[devpulse-hub] 读取协作单信息失败：{e}");
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -2433,13 +2522,40 @@ async fn cancel_capsule_inner(
                     "reason": "仅认领人、提单人或管理员可取消/停止",
                 }),
             );
+            let denied = if collab::is_collab(&tx, id)? {
+                "仅提单人或管理员可取消；子任务负责人请使用释放"
+            } else {
+                "仅认领人、提单人或管理员可取消/停止该胶囊"
+            };
             tx.commit()?;
             return Err(ApiError(
                 StatusCode::FORBIDDEN,
-                "仅认领人、提单人或管理员可取消/停止该胶囊".into(),
+                denied.into(),
             ));
         }
 
+        if status == "tracking" {
+            let notes = collab::cancel_whole(&tx, id, &u.id, &u.display_name, None)?;
+            if let Some(r) = reason.as_deref() {
+                tx.execute(
+                    "INSERT INTO capsule_events(id,capsule_id,user_id,kind,body,actor_name,created_at) VALUES (?1,?2,?3,'comment',?4,?5,?6)",
+                    params![new_id(), id, u.id, format!("取消原因：{r}"), u.display_name, now_ms()],
+                )?;
+            }
+            audit::log(&tx, &u, "capsule.collab_cancel", ("capsule", id), project_id.as_deref(), json!({"no": cap_no, "via": via}))?;
+            let mut c = tx.query_row(&format!("{CAPSULE_SELECT} WHERE c.id=?1"), [id], capsule_row)?;
+            attach_capsule_permissions(&tx, &u, &mut c);
+            tx.commit()?;
+            drop(conn);
+            for (uid, seq) in notes {
+                hub.stream.notify_user_event(&uid, seq);
+            }
+            if let Some(pid) = project_id {
+                hub.stream.notify_capsule_project(&pid, Some(format!("#H-{cap_no}")), now_ms(), &u.id);
+            }
+            hub.notify_writeback();
+            return Ok(Json(json!({ "ok": true, "capsule": c, "writeback_queued": true })));
+        }
         if !matches!(status.as_str(), "pool" | "open" | "accepted") {
             return Err(ApiError(
                 StatusCode::CONFLICT,
@@ -2564,8 +2680,30 @@ async fn capsule_status(State(hub): State<Hub>, headers: HeaderMap, Path(id): Pa
         if !["open", "accepted", "done", "declined"].contains(&req.status.as_str()) {
             return Err(bad("未知状态"));
         }
-        let c = load_capsule(&db, &id, &u)?;
+        let mut c = load_capsule_shared(&db, &id, &u, false)?;
+        collab::decorate_json(&db, &u, &mut c)?;
+        if c["is_parent"] == json!(true) {
+            if req.status != "open" {
+                return Err(ApiError(StatusCode::CONFLICT, "需求单在全部子任务完成后自动完成，不能直接修改状态".into()));
+            }
+            if c["can_reopen"] != json!(true) {
+                return Err(ApiError(StatusCode::CONFLICT, "请选择要重新打开的子任务".into()));
+            }
+            let now = now_ms();
+            let mut after = handover::After::default();
+            collab::reopen_whole(&db, &u, &id, now, &mut after)?;
+            db.commit()?;
+            drop(conn);
+            if let Some(pid) = c["project_id"].as_str() {
+                hub.stream.notify_capsule_project(pid, c["no"].as_i64().map(|n| format!("#H-{n}")), now, &u.id);
+            }
+            after.run(&hub, &u.id);
+            hub.notify_writeback();
+            return Ok(Json(json!({"ok": true, "status": "tracking", "writeback": {"attempted": false}})));
+        }
+        let is_subtask = c["parent_id"].is_string();
         let allowed = match (c["status"].as_str(), req.status.as_str()) {
+            (Some("done" | "cancelled"), "open") if is_subtask => c["can_reopen"] == json!(true),
             (Some("open"), "accepted" | "declined") | (Some("accepted"), "done") => c["to_user"] == u.id,
             (Some("done" | "declined" | "cancelled"), "open") => c["from_user"] == u.id,
             _ => false,
@@ -2675,6 +2813,7 @@ async fn capsule_status(State(hub): State<Hub>, headers: HeaderMap, Path(id): Pa
         let cap_no = c["no"].as_i64();
         let sm = c["source_meta"].clone();
         db.commit()?;
+        after.writeback |= is_subtask;
         (u.id, u.display_name, other, seq, pid, cap_no, sm, card_rev_opt, after)
     };
     after.run(&hub, &actor_id);
@@ -2732,8 +2871,9 @@ async fn retry_capsule_writeback(State(hub): State<Hub>, headers: HeaderMap, Pat
     let queued = {
         let db = hub.db();
         let u = hub.auth_db(&db, &headers)?;
-        load_capsule(&db, &id, &u)?;
-        feishu_sync::requeue_writebacks(&db, &id)?
+        load_capsule_shared(&db, &id, &u, false)?;
+        let target = collab::parent_of(&db, &id)?.unwrap_or_else(|| id.clone());
+        feishu_sync::requeue_writebacks(&db, &target)?
     };
     if queued == 0 {
         return Err(bad("没有待回写的内容，多维表可能已是最新状态"));
@@ -2755,7 +2895,7 @@ async fn capsule_comment(State(hub): State<Hub>, headers: HeaderMap, Path(id): P
     if body.is_empty() {
         return Err(bad("回复不能为空"));
     }
-    let c = load_capsule(&db, &id, &u)?;
+    let c = load_capsule_shared(&db, &id, &u, false)?;
     let now = now_ms();
     db.execute(
         "INSERT INTO capsule_events(id,capsule_id,user_id,kind,body,created_at) VALUES (?1,?2,?3,'comment',?4,?5)",
@@ -2769,7 +2909,8 @@ async fn capsule_comment(State(hub): State<Hub>, headers: HeaderMap, Path(id): P
         json!({ "actor_name": u.display_name, "text": body }),
     )?;
     let mut pushed = Vec::new();
-    for target in [c["to_user"].as_str(), c["from_user"].as_str()].into_iter().flatten() {
+    let holders = collab::open_holders(&db, &id)?;
+    for target in [c["to_user"].as_str(), c["from_user"].as_str()].into_iter().flatten().chain(holders.iter().map(String::as_str)) {
         if let Some(seq) = push_event(&db, target, &u.id, "capsule_comment", &id, &format!("#H-{} 新回复", c["no"]), &format!("{}：{body}", u.display_name))? {
             pushed.push((target.to_string(), seq));
         }
@@ -2796,6 +2937,9 @@ struct ActivityQuery {
     /// 类型筛选：`all` 或逗号分隔的 `capsule`/`claim`/`intake`/`pool`/`kb`。
     #[serde(default)]
     kind: Option<String>,
+    /// `tree`：同一协作需求折叠为一条；不带时按子任务逐条返回，兼容旧客户端。
+    #[serde(default)]
+    view: Option<String>,
 }
 
 /// 团队协作动态流：只汇总胶囊接力、待认领池认领、飞书提单与共享知识库沉淀等协作事件，
@@ -2843,10 +2987,11 @@ async fn team_activity(State(hub): State<Hub>, headers: HeaderMap, Query(q): Que
             "(c.project_id IS NULL AND (c.from_user=?1 OR c.to_user=?1)) OR EXISTS(SELECT 1 FROM hub_projects p WHERE p.id=c.project_id AND p.archived_at IS NULL AND (p.visibility='team' OR EXISTS(SELECT 1 FROM hub_project_members m WHERE m.project_id=p.id AND m.user_id=?1)))"
         };
         let cap_mine_clause = if scope_mine {
-            " AND (c.from_user=?1 OR c.to_user=?1 OR EXISTS(SELECT 1 FROM capsule_events ce WHERE ce.capsule_id=c.id AND ce.user_id=?1) OR (?4 <> '' AND (COALESCE(c.intended_assignee_open_id,'')=?4 OR COALESCE(json_extract(c.source_meta_json,'$.reporter_open_id'),'')=?4 OR COALESCE(json_extract(c.source_meta_json,'$.sender_open_id'),'')=?4)))"
+            " AND (c.from_user=?1 OR c.to_user=?1 OR EXISTS(SELECT 1 FROM capsules s WHERE s.parent_id=c.id AND s.to_user=?1) OR EXISTS(SELECT 1 FROM capsule_events ce WHERE ce.capsule_id=c.id AND ce.user_id=?1) OR (?4 <> '' AND (COALESCE(c.intended_assignee_open_id,'')=?4 OR COALESCE(json_extract(c.source_meta_json,'$.reporter_open_id'),'')=?4 OR COALESCE(json_extract(c.source_meta_json,'$.sender_open_id'),'')=?4)))"
         } else {
             ""
         };
+        let view_clause = if q.view.as_deref() == Some("tree") { "c.parent_id IS NULL" } else { "c.is_parent=0" };
         let cap_sql = format!(
             "SELECT c.id, c.no, c.title, c.status, c.source_kind, c.project_id, hp.name,
                     CASE WHEN c.from_user='feishu-sync' THEN '飞书源同步' ELSE COALESCE(fu.display_name,'已注销成员') END,
@@ -2858,7 +3003,7 @@ async fn team_activity(State(hub): State<Hub>, headers: HeaderMap, Query(q): Que
              LEFT JOIN users fu ON fu.id=c.from_user
              LEFT JOIN users tu ON tu.id=c.to_user
              LEFT JOIN hub_projects hp ON hp.id=c.project_id
-             WHERE ({cap_access}){cap_mine_clause}
+             WHERE ({cap_access}){cap_mine_clause} AND {view_clause}
              ORDER BY c.updated_at DESC LIMIT ?3"
         );
         let mut cap_st = db.prepare(&cap_sql)?;
@@ -2945,7 +3090,10 @@ async fn team_activity(State(hub): State<Hub>, headers: HeaderMap, Query(q): Que
         } else {
             cap_st.query_map(params![u.id, pid_arg, cap_fetch_limit], map_cap)?
         };
-        for (at, v) in rows.flatten() {
+        for (at, mut v) in rows.flatten() {
+            if v["status"] == "tracking" || collab::is_parent(&db, v["ref_id"].as_str().unwrap_or_default())? {
+                collab::decorate_activity(&db, &u, &mut v)?;
+            }
             if v["kind"].as_str().is_some_and(allow_kind) {
                 items.push((at, v));
             }
@@ -3304,6 +3452,7 @@ fn app(hub: Hub) -> Router {
         .route("/api/feishu/bot/register/cancel", post(feishu_bot::qr_register_cancel))
         .route("/api/feishu/bot/reconnect", post(feishu_bot::reconnect))
         .route("/api/feishu/bot/diagnostics", post(feishu_bot::diagnostics))
+        .route("/api/capsules/{id}/title", axum::routing::patch(collab::update_title))
         .route("/api/feishu/bot/onboarding", post(feishu_bot::onboarding))
         .route("/api/feishu/probe-doc", post(feishu_bot::probe_doc))
         .route("/api/feishu/bot/verify/send", post(feishu_bot::verify_send))
@@ -3862,7 +4011,7 @@ mod tests {
         let listed = list_capsules(
             State(h.clone()),
             receiver.clone(),
-            Query(BoxQuery { b: Some("inbox".into()), project_id: None, category: None, limit: Some(10), offset: Some(0) }),
+            Query(BoxQuery { b: Some("inbox".into()), project_id: None, category: None, limit: Some(10), offset: Some(0), view: None }),
         )
         .await
         .unwrap();
@@ -5852,6 +6001,7 @@ mod tests {
             State(h.clone()),
             bob.clone(),
             Query(ActivityQuery {
+                view: None,
                 project_id: Some("p1".into()),
                 limit: Some(5),
                 scope: Some("mine".into()),
@@ -5872,6 +6022,7 @@ mod tests {
             State(h.clone()),
             bob.clone(),
             Query(ActivityQuery {
+                view: None,
                 project_id: Some("p1".into()),
                 limit: Some(30),
                 scope: Some("all".into()),
@@ -5892,6 +6043,7 @@ mod tests {
             State(h.clone()),
             alice,
             Query(ActivityQuery {
+                view: None,
                 project_id: Some("p1".into()),
                 limit: Some(20),
                 scope: Some("all".into()),

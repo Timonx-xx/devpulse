@@ -159,6 +159,9 @@ fn assignee_available(tx: &Connection, uid: &str, project_id: Option<&str>) -> r
 pub(crate) fn reopen(tx: &rusqlite::Transaction<'_>, actor: &User, capsule_id: &str, now: i64, after: &mut After) -> Result<&'static str, ApiError> {
     let (to_user, project_id): (Option<String>, Option<String>) =
         tx.query_row("SELECT to_user, project_id FROM capsules WHERE id=?1", [capsule_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    if let Some(parent) = collab::parent_of(tx, capsule_id)? {
+        collab::clear_whole_cancel(tx, &parent)?;
+    }
     let holder = match to_user {
         Some(u) if assignee_available(tx, &u, project_id.as_deref())? => Some(u),
         _ => None,

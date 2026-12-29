@@ -515,7 +515,7 @@ fn materialize_kb_entries(tx: &Connection, entries: &[Value]) -> Result<usize, A
     Ok(count)
 }
 
-fn materialize_capsules(tx: &Connection, capsules: &[Value], events: &[Value]) -> Result<usize, ApiError> {
+pub(crate) fn materialize_capsules(tx: &Connection, capsules: &[Value], events: &[Value]) -> Result<usize, ApiError> {
     let mut count = 0usize;
     let now = now_ms();
     for c in capsules {
@@ -530,8 +530,9 @@ fn materialize_capsules(tx: &Connection, capsules: &[Value], events: &[Value]) -
                id, no, from_user, to_user, title, body, project_remote, task_title, context_json,
                status, source_kind, source_ref, source_url, source_meta_json, claimed_at,
                created_at, updated_at, project_id, category,
-               reporter_open_id, reporter_name, intended_assignee_open_id
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
+               reporter_open_id, reporter_name, intended_assignee_open_id,
+               parent_id, is_parent, subtask_seq, role_label, cancelled_with_parent
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27)",
             params![
                 c["id"].as_str().unwrap_or_default(),
                 c["no"].as_i64().unwrap_or(0),
@@ -559,6 +560,11 @@ fn materialize_capsules(tx: &Connection, capsules: &[Value], events: &[Value]) -
                 identity("reporter_open_id"),
                 identity("reporter_name"),
                 identity("intended_assignee_open_id"),
+                c["parent_id"].as_str(),
+                c["is_parent"].as_i64().unwrap_or(0),
+                c["subtask_seq"].as_i64(),
+                c["role_label"].as_str(),
+                c["cancelled_with_parent"].as_i64().unwrap_or(0),
             ],
         )?;
         count += 1;

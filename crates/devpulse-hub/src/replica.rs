@@ -714,7 +714,8 @@ pub(crate) fn export_public_l1_payload(db: &Connection, private_project_ids: &Ha
         "SELECT id, no, from_user, to_user, title, body, project_remote, task_title, context_json,
                 status, source_kind, source_ref, source_url, source_meta_json, claimed_at,
                 created_at, updated_at, project_id, category,
-                reporter_open_id, reporter_name, intended_assignee_open_id
+                reporter_open_id, reporter_name, intended_assignee_open_id,
+                parent_id, is_parent, subtask_seq, role_label, cancelled_with_parent
          FROM capsules ORDER BY no ASC",
     )?;
     let mut public_capsules = Vec::new();
@@ -747,6 +748,11 @@ pub(crate) fn export_public_l1_payload(db: &Connection, private_project_ids: &Ha
                 "reporter_open_id": r.get::<_, Option<String>>(19)?,
                 "reporter_name": r.get::<_, Option<String>>(20)?,
                 "intended_assignee_open_id": r.get::<_, Option<String>>(21)?,
+                "parent_id": r.get::<_, Option<String>>(22)?,
+                "is_parent": r.get::<_, i64>(23)?,
+                "subtask_seq": r.get::<_, Option<i64>>(24)?,
+                "role_label": r.get::<_, Option<String>>(25)?,
+                "cancelled_with_parent": r.get::<_, i64>(26)?,
                 "created_at": r.get::<_, i64>(15)?,
                 "updated_at": r.get::<_, i64>(16)?,
                 "project_id": project_id,
@@ -897,7 +903,7 @@ pub(crate) fn export_public_l1_payload(db: &Connection, private_project_ids: &Ha
 }
 
 /// 导出单个 `private` 项目的完整 L2 载荷（含项目元信息、成员、知识库、胶囊与需求，外部看不到项目名）。
-fn export_private_project_l2_payload(db: &Connection, project_id: &str) -> Result<(Vec<String>, Value), ApiError> {
+pub(crate) fn export_private_project_l2_payload(db: &Connection, project_id: &str) -> Result<(Vec<String>, Value), ApiError> {
     let proj = db.query_row(
         "SELECT id, slug, name, repo_key, sanitized_remote, visibility, archived_at, created_by, created_at, updated_at
          FROM hub_projects WHERE id=?1",
@@ -984,7 +990,8 @@ fn export_private_project_l2_payload(db: &Connection, project_id: &str) -> Resul
         "SELECT id, no, from_user, to_user, title, body, project_remote, task_title, context_json,
                 status, source_kind, source_ref, source_url, source_meta_json, claimed_at,
                 created_at, updated_at, project_id, category,
-                reporter_open_id, reporter_name, intended_assignee_open_id
+                reporter_open_id, reporter_name, intended_assignee_open_id,
+                parent_id, is_parent, subtask_seq, role_label, cancelled_with_parent
          FROM capsules WHERE project_id=?1 ORDER BY no ASC",
     )?;
     let mut capsules = Vec::new();
@@ -1013,6 +1020,11 @@ fn export_private_project_l2_payload(db: &Connection, project_id: &str) -> Resul
                 "reporter_open_id": r.get::<_, Option<String>>(19)?,
                 "reporter_name": r.get::<_, Option<String>>(20)?,
                 "intended_assignee_open_id": r.get::<_, Option<String>>(21)?,
+                "parent_id": r.get::<_, Option<String>>(22)?,
+                "is_parent": r.get::<_, i64>(23)?,
+                "subtask_seq": r.get::<_, Option<i64>>(24)?,
+                "role_label": r.get::<_, Option<String>>(25)?,
+                "cancelled_with_parent": r.get::<_, i64>(26)?,
                 "created_at": r.get::<_, i64>(15)?,
                 "updated_at": r.get::<_, i64>(16)?,
                 "project_id": r.get::<_, Option<String>>(17)?,
@@ -1075,7 +1087,8 @@ fn export_direct_capsules_l2(
         "SELECT id, no, from_user, to_user, title, body, project_remote, task_title, context_json,
                 status, source_kind, source_ref, source_url, source_meta_json, claimed_at,
                 created_at, updated_at, project_id, category,
-                reporter_open_id, reporter_name, intended_assignee_open_id
+                reporter_open_id, reporter_name, intended_assignee_open_id,
+                parent_id, is_parent, subtask_seq, role_label, cancelled_with_parent
          FROM capsules WHERE to_user IS NOT NULL ORDER BY no ASC",
     )?;
     let mut out = Vec::new();
@@ -1111,6 +1124,11 @@ fn export_direct_capsules_l2(
                     "reporter_open_id": r.get::<_, Option<String>>(19)?,
                     "reporter_name": r.get::<_, Option<String>>(20)?,
                     "intended_assignee_open_id": r.get::<_, Option<String>>(21)?,
+                    "parent_id": r.get::<_, Option<String>>(22)?,
+                    "is_parent": r.get::<_, i64>(23)?,
+                    "subtask_seq": r.get::<_, Option<i64>>(24)?,
+                    "role_label": r.get::<_, Option<String>>(25)?,
+                    "cancelled_with_parent": r.get::<_, i64>(26)?,
                     "created_at": r.get::<_, i64>(15)?,
                     "updated_at": r.get::<_, i64>(16)?,
                     "project_id": project_id,
