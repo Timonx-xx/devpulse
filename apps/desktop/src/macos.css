@@ -15,7 +15,8 @@ html[data-material="sidebar"] {
   --hairline: rgba(0, 0, 0, 0.14);
 }
 html[data-material="sidebar"][data-theme="dark"] {
-  --bg-rail: transparent;
+  /* 壁纸较亮时系统材质会变浅，压一层深色保证三级文字对比度不低于 4.5:1 */
+  --bg-rail: rgba(20, 21, 25, 0.35);
   --bg-rail-hover: rgba(255, 255, 255, 0.055);
   --bg-rail-selected: rgba(255, 255, 255, 0.11);
   --bg-rail-selected-hover: rgba(255, 255, 255, 0.14);
