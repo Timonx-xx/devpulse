@@ -13,7 +13,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use devpulse_core::ids::{new_id, now_ms};
 use devpulse_feishu::api::{
-    FeishuBotApi, FeishuDiagnosticsReport, FeishuDocTarget, FeishuVerifyPingView,
+    FeishuApiError, FeishuBotApi, FeishuDiagnosticsReport, FeishuDocTarget, FeishuVerifyPingView,
 };
 use devpulse_feishu::card::{
     CardOut, CardTemplate, analysis_result_card_with_release, analyzing_card, approval_card,
@@ -2518,6 +2518,7 @@ async fn handle_hub_message(hub: &Hub, api: &FeishuBotApi, msg: InboundMessage) 
             template: CardTemplate::Blue,
             markdown: [
                 "- **群聊只 `@机器人`（默认无主入池，不启动任何本机 Agent）**：`@机器人 #项目名 问题描述`（免背诵关键词，也兼容 `提单` / `报bug` / `需求` / `/intake`；自动写飞书多维表并生成带按钮的待认领卡）",
+                "- **群聊引用消息再 `@机器人` 提单**：自动按 `parent_id` 拉取被引用消息原文（文本/图片说明/发送人）以引用块拼进胶囊正文；提单正文较短或为空时自动取引用内容作标题；拉取失败不阻塞提单并在卡片注明",
                 "- **群聊 `@机器人 @某成员`（定向指派，绝不回落自己）**：写入飞书多维表并生成待该成员点按钮接手的卡片",
                 "- **引用回复卡片**：原提单人（免绑定账号）/ 处理人 / 项目成员可引用提单卡补充说明；分析卡仅执行人本人可确认改代码，路人引用一律拦截",
                 "- **单聊直接发消息**：派活给你自己已绑定飞书的 DevPulse 桌面端（默认先只读分析定位）",
@@ -3512,6 +3513,110 @@ async fn resolve_feishu_actor_name(
     "飞书提单人".into()
 }
 
+const QUOTED_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn merge_card_notices(a: Option<&str>, b: Option<&str>) -> Option<String> {
+    let parts: Vec<&str> = [a, b]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("；"))
+    }
+}
+
+async fn fetch_quoted_intake_context(
+    hub: &Hub,
+    api: &FeishuBotApi,
+    msg: &InboundMessage,
+    chat_id: Option<&str>,
+) -> Option<crate::feishu_sync::QuotedIntakeContext> {
+    let parent_id = msg
+        .parent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let fetched = match tokio::time::timeout(QUOTED_FETCH_TIMEOUT, api.get_message(parent_id, chat_id)).await {
+        Ok(Ok(m)) => m,
+        Ok(Err(FeishuApiError::NotAllowed(_))) => {
+            return Some(crate::feishu_sync::QuotedIntakeContext::Failed {
+                parent_id: parent_id.to_string(),
+                notice: "未拉到被引用消息原文（应用缺少读取消息权限 im:message:readonly 或消息不可见），当前仅保留本次提单正文。".into(),
+            });
+        }
+        Ok(Err(_)) => {
+            return Some(crate::feishu_sync::QuotedIntakeContext::Failed {
+                parent_id: parent_id.to_string(),
+                notice: "未拉到被引用消息原文（飞书接口读取失败），当前仅保留本次提单正文。".into(),
+            });
+        }
+        Err(_) => {
+            return Some(crate::feishu_sync::QuotedIntakeContext::Failed {
+                parent_id: parent_id.to_string(),
+                notice: "未拉到被引用消息原文（读取超时），当前仅保留本次提单正文。".into(),
+            });
+        }
+    };
+
+    if fetched.deleted {
+        return Some(crate::feishu_sync::QuotedIntakeContext::Failed {
+            parent_id: parent_id.to_string(),
+            notice: "未拉到被引用消息原文（原消息已撤回），当前仅保留本次提单正文。".into(),
+        });
+    }
+
+    let text = fetched.text.trim().to_string();
+    if text.is_empty() {
+        return Some(crate::feishu_sync::QuotedIntakeContext::Failed {
+            parent_id: parent_id.to_string(),
+            notice: "未拉到被引用消息原文（原消息无可读文本内容），当前仅保留本次提单正文。".into(),
+        });
+    }
+
+    let sender_name = if fetched.sender_type == "user" {
+        let from_hub = fetched.sender_open_id.as_deref().and_then(|oid| {
+            let db = hub.db();
+            lookup_bound_member(&db, oid)
+                .ok()
+                .flatten()
+                .map(|(_, name)| name)
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    db.query_row(
+                        "SELECT feishu_name FROM feishu_member_bindings WHERE open_id=?1",
+                        [oid],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten()
+                    .and_then(|s| crate::feishu::clean_real_feishu_name(&s))
+                })
+        });
+        from_hub.or_else(|| {
+            fetched
+                .sender_name
+                .as_deref()
+                .and_then(crate::feishu::clean_real_feishu_name)
+        })
+    } else {
+        fetched
+            .sender_name
+            .as_deref()
+            .and_then(crate::feishu::clean_real_feishu_name)
+    };
+
+    Some(crate::feishu_sync::QuotedIntakeContext::Fetched {
+        parent_id: parent_id.to_string(),
+        sender_name,
+        text,
+    })
+}
+
 async fn handle_intake_message(
     hub: &Hub,
     api: &FeishuBotApi,
@@ -3559,8 +3664,9 @@ async fn handle_intake_message(
     let assignee_oid = assignee.map(|m| m.open_id.as_str());
     let assignee_name = assignee.map(|m| m.name.as_str());
     let chat_id_opt = (msg.place.kind == ChatKind::Group).then_some(msg.place.id.as_str());
+    let quoted_ctx = fetch_quoted_intake_context(hub, api, msg, chat_id_opt).await;
 
-    match crate::feishu_sync::create_intake_from_feishu_in_chat(
+    match crate::feishu_sync::create_intake_from_feishu_in_chat_with_quote(
         hub,
         api,
         intake,
@@ -3574,6 +3680,7 @@ async fn handle_intake_message(
         &reporter_name,
         assignee_oid,
         assignee_name,
+        quoted_ctx.as_ref(),
     )
     .await
     {
@@ -3656,6 +3763,10 @@ async fn handle_intake_message(
                 HashMap::new()
             };
 
+            let card_notice = merge_card_notices(
+                outcome.group_notice.as_deref(),
+                outcome.quote_notice.as_deref(),
+            );
             let card = if is_directed {
                 directed_intake_card_with_group(
                     outcome.capsule_no,
@@ -3667,7 +3778,7 @@ async fn handle_intake_message(
                     &card_reporter_label,
                     (!outcome.source_url.is_empty()).then_some(outcome.source_url.as_str()),
                     outcome.group_label.as_deref(),
-                    outcome.group_notice.as_deref(),
+                    card_notice.as_deref(),
                     tokens.get("accept_analyze").cloned().unwrap_or_else(|| random_token("hca")),
                     tokens.get("accept_only").cloned().unwrap_or_else(|| random_token("hca")),
                     tokens.get("return_pool").cloned().unwrap_or_else(|| random_token("hca")),
@@ -3682,7 +3793,7 @@ async fn handle_intake_message(
                     &card_reporter_label,
                     (!outcome.source_url.is_empty()).then_some(outcome.source_url.as_str()),
                     outcome.group_label.as_deref(),
-                    outcome.group_notice.as_deref(),
+                    card_notice.as_deref(),
                     tokens.get("claim_analyze").cloned().unwrap_or_else(|| random_token("hca")),
                     tokens.get("claim_only").cloned().unwrap_or_else(|| random_token("hca")),
                     tokens.get("cancel_intake").cloned().unwrap_or_else(|| random_token("hca")),
@@ -3724,10 +3835,16 @@ async fn handle_intake_message(
             }
         }
         Err(crate::feishu_sync::IntakeError::MissingDescription) => {
+            let extra = match quoted_ctx {
+                Some(crate::feishu_sync::QuotedIntakeContext::Failed { notice, .. }) => {
+                    format!("{notice}\n\n")
+                }
+                _ => String::new(),
+            };
             let card = CardOut {
                 title: Some("请补充提单描述".into()),
                 template: CardTemplate::Orange,
-                markdown: "格式示例：`@机器人 #项目名 支付回调偶发超时，需要加幂等重试`".into(),
+                markdown: format!("{extra}格式示例：`@机器人 #项目名 支付回调偶发超时，需要加幂等重试`"),
                 ..Default::default()
             };
             let _ = api.send_card(&msg.place, Some(&msg.message_id), &card).await;
@@ -4169,12 +4286,17 @@ fn load_capsule_group_hints(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let notice = v
+    let group_notice = v
         .get("group_notice")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+        .filter(|s| !s.is_empty());
+    let quote_notice = v
+        .get("quote_notice")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let notice = merge_card_notices(group_notice, quote_notice);
     (label, notice)
 }
 
@@ -10369,5 +10491,346 @@ mod tests {
         .unwrap()
         .0;
         assert_eq!(res["status"], "need_agent");
+    }
+
+    #[tokio::test]
+    async fn group_quoted_intake_fetches_parent_text_image_sender_title_fallback_and_failure_non_blocking() {
+        use axum::{Router, extract::Path as AxumPath, routing::{get, post}};
+
+        let created_records = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let sent_cards = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let seq_counter = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+
+        let cr = created_records.clone();
+        let sc = sent_cards.clone();
+        let seq_c = seq_counter.clone();
+        let mock_app = Router::new()
+            .route(
+                "/open-apis/auth/v3/tenant_access_token/internal",
+                post(|| async { Json(json!({"code":0,"tenant_access_token":"tok_quote","expire":7200})) }),
+            )
+            .route(
+                "/open-apis/im/v1/chats/{cid}/members",
+                get(|| async {
+                    Json(json!({
+                        "code": 0,
+                        "data": {
+                            "has_more": false,
+                            "items": [
+                                {"member_id": "ou_qa", "name": "测试小陈"},
+                                {"member_id": "ou_pm", "name": "产品小美"}
+                            ]
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/open-apis/im/v1/messages/{mid}",
+                get(|AxumPath(mid): AxumPath<String>| async move {
+                    match mid.as_str() {
+                        "om_parent_text" => Json(json!({
+                            "code": 0,
+                            "data": {
+                                "items": [{
+                                    "message_id": "om_parent_text",
+                                    "chat_id": "oc_q_grp",
+                                    "msg_type": "text",
+                                    "deleted": false,
+                                    "sender": {"id": "ou_qa", "id_type": "open_id", "sender_type": "user"},
+                                    "body": {"content": "{\"text\":\"结算页点击确认支付一直转圈，控制台报 502\"}"}
+                                }]
+                            }
+                        })),
+                        "om_parent_text_2" => Json(json!({
+                            "code": 0,
+                            "data": {
+                                "items": [{
+                                    "message_id": "om_parent_text_2",
+                                    "chat_id": "oc_q_grp",
+                                    "msg_type": "text",
+                                    "deleted": false,
+                                    "sender": {"id": "ou_qa", "id_type": "open_id", "sender_type": "user"},
+                                    "body": {"content": "{\"text\":\"对账单 CSV 导出金额列偶发为空\"}"}
+                                }]
+                            }
+                        })),
+                        "om_parent_img" => Json(json!({
+                            "code": 0,
+                            "data": {
+                                "items": [{
+                                    "message_id": "om_parent_img",
+                                    "chat_id": "oc_q_grp",
+                                    "msg_type": "image",
+                                    "deleted": false,
+                                    "sender": {"id": "ou_qa", "id_type": "open_id", "sender_type": "user"},
+                                    "body": {"content": "{\"image_key\":\"img_v3_err\"}"}
+                                }]
+                            }
+                        })),
+                        "om_parent_post" => Json(json!({
+                            "code": 0,
+                            "data": {
+                                "items": [{
+                                    "message_id": "om_parent_post",
+                                    "chat_id": "oc_q_grp",
+                                    "msg_type": "post",
+                                    "deleted": false,
+                                    "sender": {"id": "ou_bob", "id_type": "open_id", "sender_type": "user"},
+                                    "body": {"content": "{\"title\":\"优惠券满减失效\",\"content\":[[{\"tag\":\"text\",\"text\":\"满100减20勾选后未生效\"},{\"tag\":\"img\",\"image_key\":\"img_1\"}]]}"}
+                                }]
+                            }
+                        })),
+                        "om_parent_denied" => Json(json!({
+                            "code": 99991672,
+                            "msg": "Access denied: im:message:readonly"
+                        })),
+                        "om_parent_deleted" => Json(json!({
+                            "code": 0,
+                            "data": {
+                                "items": [{
+                                    "message_id": "om_parent_deleted",
+                                    "msg_type": "text",
+                                    "deleted": true,
+                                    "sender": {"id": "ou_qa", "id_type": "open_id", "sender_type": "user"},
+                                    "body": {"content": "{\"text\":\"\"}"}
+                                }]
+                            }
+                        })),
+                        _ => Json(json!({"code": 0, "data": {"items": []}})),
+                    }
+                }),
+            )
+            .route(
+                "/open-apis/bitable/v1/apps/{app}/tables/{tbl}/fields",
+                get(|| async {
+                    Json(json!({
+                        "code": 0,
+                        "data": {
+                            "items": [
+                                {"field_name": "标题", "type": 1},
+                                {"field_name": "描述", "type": 1},
+                                {"field_name": "状态", "type": 3},
+                                {"field_name": "负责人", "type": 11},
+                                {"field_name": "提出人", "type": 11}
+                            ]
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/open-apis/bitable/v1/apps/{app}/tables/{tbl}/records",
+                post(move |Json(body): Json<Value>| {
+                    let cr = cr.clone();
+                    let seq_c = seq_c.clone();
+                    async move {
+                        let n = seq_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        cr.lock().unwrap().push(body);
+                        Json(json!({"code": 0, "data": {"record": {"record_id": format!("rec_q_{n}")}}}))
+                    }
+                }),
+            )
+            .route(
+                "/open-apis/im/v1/messages/{mid}/reactions",
+                post(|| async { Json(json!({"code":0,"data":{"reaction_id":"rx_q"}})) }),
+            )
+            .route(
+                "/open-apis/im/v1/messages/{mid}/reply",
+                post(move |Json(body): Json<Value>| {
+                    let sc = sc.clone();
+                    async move {
+                        let mut guard = sc.lock().unwrap();
+                        let mid = format!("om_q_card_{}", guard.len() + 1);
+                        let content = body["content"].as_str().unwrap_or("").to_string();
+                        guard.push((mid.clone(), content));
+                        Json(json!({"code":0,"data":{"message_id": mid}}))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move { axum::serve(listener, mock_app).await.unwrap() });
+
+        let (hub, _admin_h, _bob_h) = make_hub_with_members();
+        let api = FeishuBotApi::with_base("cli_q", "sec_q", Brand::Feishu, format!("http://{addr}"));
+        let now = now_ms();
+        {
+            let db = hub.db();
+            db.execute(
+                "INSERT INTO hub_projects(id,slug,name,visibility,created_by,created_at,updated_at) VALUES ('p_pay','pay','支付网关','team','u_admin',1,1)",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO hub_feishu_bindings
+                 (id, project_id, doc_url, doc_type, doc_token, table_id, kind, title, writeback_enabled, poll_enabled, created_by, created_at, updated_at)
+                 VALUES ('b_pay','p_pay','https://acme.feishu.cn/base/AppQ?table=tblQ','bitable','AppQ','tblQ','buglist','支付缺陷表',1,1,'u_admin',?1,?1)",
+                [now],
+            )
+            .unwrap();
+        }
+
+        let mk_group_msg = |ev: &str, mid: &str, pid: Option<&str>, text: &str, other_mentions: Vec<MentionInfo>| InboundMessage {
+            event_id: ev.into(),
+            message_id: mid.into(),
+            parent_id: pid.map(str::to_string),
+            place: ChatPlace { id: "oc_q_grp".into(), kind: ChatKind::Group, name: Some("支付群".into()) },
+            sender_open_id: "ou_pm".into(),
+            sender_name: Some("产品小美".into()),
+            sender_type: "user".into(),
+            from_self: false,
+            text: text.into(),
+            mentions_bot: true,
+            reply_to_bot: false,
+            other_mentions,
+            create_time_ms: now_ms(),
+        };
+
+        // 1) 引用文本消息 + 正文太短（"看下"）-> 标题取引用，正文含引用块 + 提单正文
+        handle_hub_message(&hub, &api, mk_group_msg("ev_q1", "om_q1", Some("om_parent_text"), "#pay 看下", vec![])).await;
+        {
+            let db = hub.db();
+            let (title, body, meta): (String, String, String) = db
+                .query_row("SELECT title, body, source_meta_json FROM capsules ORDER BY created_at DESC, rowid DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap();
+            assert_eq!(title, "结算页点击确认支付一直转圈，控制台报 502");
+            assert!(body.starts_with("> 测试小陈：结算页点击确认支付一直转圈，控制台报 502\n\n看下"), "body={body}");
+            let meta_v: Value = serde_json::from_str(&meta).unwrap();
+            assert_eq!(meta_v["quoted_message_id"], "om_parent_text");
+            assert_eq!(meta_v["quoted_sender"], "测试小陈");
+            assert_eq!(meta_v["quote"], "结算页点击确认支付一直转圈，控制台报 502");
+        }
+        assert!(sent_cards.lock().unwrap().last().unwrap().1.contains("测试小陈：结算页点击确认支付一直转圈"));
+
+        // 2) 引用另一条不同消息发相同的 "#pay 看下" -> 60 秒去重不误合并，各自建单
+        handle_hub_message(&hub, &api, mk_group_msg("ev_q1b", "om_q1b", Some("om_parent_text_2"), "#pay 看下", vec![])).await;
+        {
+            let db = hub.db();
+            let (title, body): (String, String) = db
+                .query_row("SELECT title, body FROM capsules ORDER BY rowid DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap();
+            assert_eq!(title, "对账单 CSV 导出金额列偶发为空");
+            assert!(body.starts_with("> 测试小陈：对账单 CSV 导出金额列偶发为空\n\n看下"));
+        }
+
+        // 3) 引用文本消息 + 正文足够长 -> 标题优先取提单正文，正文仍带引用块
+        handle_hub_message(&hub, &api, mk_group_msg("ev_q2", "om_q2", Some("om_parent_text"), "#pay 支付确认接口502超时问题排查", vec![])).await;
+        {
+            let db = hub.db();
+            let (title, body): (String, String) = db
+                .query_row("SELECT title, body FROM capsules ORDER BY rowid DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap();
+            assert_eq!(title, "支付确认接口502超时问题排查");
+            assert!(body.starts_with("> 测试小陈：结算页点击确认支付一直转圈，控制台报 502\n\n支付确认接口502超时问题排查"));
+        }
+
+        // 4) 引用纯图片消息 + 空正文（只发 "#pay"）-> 不报 MissingDescription，成功建单并带图片说明与发送人
+        handle_hub_message(&hub, &api, mk_group_msg("ev_q3", "om_q3", Some("om_parent_img"), "#pay", vec![])).await;
+        {
+            let db = hub.db();
+            let (title, body): (String, String) = db
+                .query_row("SELECT title, body FROM capsules ORDER BY rowid DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap();
+            assert_eq!(title, "[图片（原图见飞书群消息）]");
+            assert!(body.starts_with("> 测试小陈：[图片（原图见飞书群消息）]"), "body={body}");
+        }
+
+        // 5) 引用富文本图文消息 + 定向 @研发 -> 优先采用 Hub 成员名（小博），保留图文与 [图片] 标记
+        handle_hub_message(
+            &hub,
+            &api,
+            mk_group_msg(
+                "ev_q4",
+                "om_q4",
+                Some("om_parent_post"),
+                "#pay 查一下",
+                vec![MentionInfo { key: "@_u2".into(), open_id: "ou_bob".into(), name: "小博".into() }],
+            ),
+        )
+        .await;
+        {
+            let db = hub.db();
+            let (title, body): (String, String) = db
+                .query_row("SELECT title, body FROM capsules ORDER BY rowid DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap();
+            assert_eq!(title, "优惠券满减失效");
+            assert!(body.contains("> 小博：优惠券满减失效"), "body={body}");
+            assert!(body.contains("> 满100减20勾选后未生效 [图片]"), "body={body}");
+            assert!(body.contains("\n\n查一下"), "body={body}");
+        }
+
+        // 6) 拉取失败（权限不足 99991672）+ 有提单正文 -> 不阻塞提单，卡片注明未拉到，刷卡后提示仍保留
+        handle_hub_message(&hub, &api, mk_group_msg("ev_q5", "om_q5", Some("om_parent_denied"), "#pay 优惠券结算报错需要排查", vec![])).await;
+        let denied_cap_id: String = {
+            let db = hub.db();
+            let (id, title, body): (String, String, String) = db
+                .query_row("SELECT id, title, body FROM capsules ORDER BY rowid DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap();
+            assert_eq!(title, "优惠券结算报错需要排查");
+            assert!(body.starts_with("优惠券结算报错需要排查"));
+            id
+        };
+        {
+            let card_json = sent_cards.lock().unwrap().last().unwrap().1.clone();
+            assert!(card_json.contains("未拉到被引用消息原文"), "card={card_json}");
+            assert!(card_json.contains("im:message:readonly"), "card={card_json}");
+        }
+        {
+            let db = hub.db();
+            let (refreshed_card, _, _, _, _) = render_capsule_card_snapshot(&db, &denied_cap_id).unwrap().unwrap();
+            assert!(refreshed_card.markdown.contains("未拉到被引用消息原文"));
+        }
+
+        // 7) 被引用消息已撤回 + 有提单正文 -> 不阻塞提单，卡片注明原消息已撤回
+        handle_hub_message(&hub, &api, mk_group_msg("ev_q6", "om_q6", Some("om_parent_deleted"), "#pay 首页轮播图加载失败", vec![])).await;
+        assert!(sent_cards.lock().unwrap().last().unwrap().1.contains("原消息已撤回"));
+
+        // 8) 拉取失败 + 空提单正文 -> 返回请补充描述提示卡并注明未拉到，不创建空胶囊
+        let cap_count_before: i64 = hub.db().query_row("SELECT COUNT(*) FROM capsules", [], |r| r.get(0)).unwrap();
+        handle_hub_message(&hub, &api, mk_group_msg("ev_q7", "om_q7", Some("om_parent_denied"), "#pay", vec![])).await;
+        let cap_count_after: i64 = hub.db().query_row("SELECT COUNT(*) FROM capsules", [], |r| r.get(0)).unwrap();
+        assert_eq!(cap_count_before, cap_count_after);
+        {
+            let last_card = sent_cards.lock().unwrap().last().unwrap().1.clone();
+            assert!(last_card.contains("请补充提单描述"));
+            assert!(last_card.contains("未拉到被引用消息原文"));
+        }
+
+        // 9) 引用机器人已有提单卡仍走补充流程，不误创建新胶囊
+        let first_card_mid: String = hub
+            .db()
+            .query_row("SELECT card_message_id FROM feishu_capsule_cards WHERE capsule_id=?1", [&denied_cap_id], |r| r.get(0))
+            .unwrap();
+        let cap_count_before_supp: i64 = hub.db().query_row("SELECT COUNT(*) FROM capsules", [], |r| r.get(0)).unwrap();
+        handle_hub_message(
+            &hub,
+            &api,
+            InboundMessage {
+                event_id: "ev_q_supp".into(),
+                message_id: "om_q_supp".into(),
+                parent_id: Some(first_card_mid),
+                place: ChatPlace { id: "oc_q_grp".into(), kind: ChatKind::Group, name: Some("支付群".into()) },
+                sender_open_id: "ou_pm".into(),
+                sender_name: Some("产品小美".into()),
+                sender_type: "user".into(),
+                from_self: false,
+                text: "再补一条复现步骤：切回桌面再点支付".into(),
+                mentions_bot: true,
+                reply_to_bot: true,
+                other_mentions: vec![],
+                create_time_ms: now_ms(),
+            },
+        )
+        .await;
+        let cap_count_after_supp: i64 = hub.db().query_row("SELECT COUNT(*) FROM capsules", [], |r| r.get(0)).unwrap();
+        assert_eq!(cap_count_before_supp, cap_count_after_supp);
+        let supp_body: String = hub
+            .db()
+            .query_row("SELECT body FROM capsules WHERE id=?1", [&denied_cap_id], |r| r.get(0))
+            .unwrap();
+        assert!(supp_body.contains("再补一条复现步骤：切回桌面再点支付"));
+
+        assert_eq!(created_records.lock().unwrap().len(), 7);
+        srv.abort();
+        let _ = srv.await;
     }
 }

@@ -1571,6 +1571,10 @@ fn build_source_meta(
             "group_value",
             "group_label",
             "group_notice",
+            "quoted_message_id",
+            "quote",
+            "quoted_sender",
+            "quote_notice",
             "comment_id",
             "file_type",
             "pre_claim_snapshot",
@@ -4717,6 +4721,189 @@ pub struct ParsedIntake {
     pub text: String,
 }
 
+/// 群引用提单正文少于该有效字符数时视为「太短」，标题自动回退取被引用消息原文。
+pub const MIN_INTAKE_TITLE_CHARS: usize = 6;
+/// 拼入胶囊正文与多维表的被引用原文最大字符数。
+pub const MAX_QUOTED_TEXT_CHARS: usize = 1500;
+
+/// 群聊引用回复提单时，按 `parent_id` 拉取到的被引用消息上下文。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuotedIntakeContext {
+    Fetched {
+        parent_id: String,
+        sender_name: Option<String>,
+        text: String,
+    },
+    Failed {
+        parent_id: String,
+        notice: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ComposedQuotedIntake {
+    pub title: String,
+    pub description: String,
+    pub quote_plain: Option<String>,
+    pub quoted_sender: Option<String>,
+    pub quoted_message_id: Option<String>,
+    pub quote_notice: Option<String>,
+}
+
+fn is_title_punctuation(c: char) -> bool {
+    c.is_whitespace()
+        || c.is_ascii_punctuation()
+        || matches!(
+            c,
+            '，' | '。' | '！' | '？' | '、' | '：' | '；' | '“' | '”' | '‘' | '’'
+                | '（' | '）' | '【' | '】' | '《' | '》' | '·' | '…' | '—' | '～'
+        )
+}
+
+fn count_meaningful_title_chars(raw: &str) -> usize {
+    let cleaned = devpulse_feishu::sanitize_feishu_text(raw);
+    let mut count = 0usize;
+    for token in cleaned.split_whitespace() {
+        if token.starts_with("http://") || token.starts_with("https://") {
+            continue;
+        }
+        count += token.chars().filter(|c| !is_title_punctuation(*c)).count();
+    }
+    count
+}
+
+fn is_pure_media_placeholder(text: &str) -> bool {
+    let t = text.trim();
+    t.starts_with('[') && t.ends_with(']') && !t.contains('\n') && t.matches('[').count() == 1
+}
+
+/// 将被引用消息格式化为与云文档评论 `quote` 一致的 Markdown 引用块（逐行加 `> `）。
+pub fn format_quoted_message_block(sender_name: Option<&str>, quote_text: &str) -> String {
+    let clean = devpulse_feishu::sanitize_feishu_text(quote_text);
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut chars = trimmed.chars();
+    let head: String = chars.by_ref().take(MAX_QUOTED_TEXT_CHARS).collect();
+    let bounded = if chars.next().is_some() {
+        format!("{}…", head.trim_end())
+    } else {
+        head
+    };
+    let sender = sender_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !devpulse_feishu::parser::is_placeholder_feishu_name(s));
+
+    let mut out = Vec::new();
+    for (idx, line) in bounded.lines().enumerate() {
+        let l = line.trim_end();
+        if idx == 0 {
+            if let Some(s) = sender {
+                out.push(format!("> {s}：{l}"));
+            } else {
+                out.push(format!("> {l}"));
+            }
+        } else if l.is_empty() {
+            out.push(">".to_string());
+        } else {
+            out.push(format!("> {l}"));
+        }
+    }
+    out.join("\n")
+}
+
+/// 选择提单标题来源：优先取提单正文；正文为空或太短（有效字符 < `MIN_INTAKE_TITLE_CHARS`）时回退取引用原文。
+pub fn select_intake_title_source<'a>(user_text: &'a str, quote_text: Option<&'a str>) -> &'a str {
+    let user_trim = user_text.trim();
+    let user_chars = count_meaningful_title_chars(user_trim);
+    if user_chars >= MIN_INTAKE_TITLE_CHARS {
+        return user_trim;
+    }
+    if let Some(q) = quote_text.map(str::trim).filter(|s| !s.is_empty()) {
+        if is_pure_media_placeholder(q) && !user_trim.is_empty() {
+            return user_trim;
+        }
+        return q;
+    }
+    user_trim
+}
+
+pub(crate) fn compose_quoted_intake(
+    clean_user_text: &str,
+    quoted: Option<&QuotedIntakeContext>,
+) -> ComposedQuotedIntake {
+    let user_trim = clean_user_text.trim();
+    match quoted {
+        Some(QuotedIntakeContext::Fetched {
+            parent_id,
+            sender_name,
+            text,
+        }) => {
+            let quote_clean = devpulse_feishu::sanitize_feishu_text(text);
+            let quote_trim = quote_clean.trim();
+            let sender_clean = sender_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !devpulse_feishu::parser::is_placeholder_feishu_name(s))
+                .map(str::to_string);
+            let quote_block = format_quoted_message_block(sender_clean.as_deref(), quote_trim);
+            let description = if quote_block.is_empty() {
+                user_trim.to_string()
+            } else if user_trim.is_empty() {
+                quote_block
+            } else {
+                format!("{quote_block}\n\n{user_trim}")
+            };
+            let title_src =
+                select_intake_title_source(user_trim, (!quote_trim.is_empty()).then_some(quote_trim));
+            let title = if title_src.is_empty() {
+                String::new()
+            } else {
+                devpulse_feishu::clean_feishu_title(title_src, 72)
+            };
+            ComposedQuotedIntake {
+                title,
+                description,
+                quote_plain: (!quote_trim.is_empty()).then(|| quote_trim.to_string()),
+                quoted_sender: sender_clean,
+                quoted_message_id: (!parent_id.trim().is_empty()).then(|| parent_id.trim().to_string()),
+                quote_notice: None,
+            }
+        }
+        Some(QuotedIntakeContext::Failed { parent_id, notice }) => {
+            let title = if user_trim.is_empty() {
+                String::new()
+            } else {
+                devpulse_feishu::clean_feishu_title(user_trim, 72)
+            };
+            ComposedQuotedIntake {
+                title,
+                description: user_trim.to_string(),
+                quote_plain: None,
+                quoted_sender: None,
+                quoted_message_id: (!parent_id.trim().is_empty()).then(|| parent_id.trim().to_string()),
+                quote_notice: (!notice.trim().is_empty()).then(|| notice.trim().to_string()),
+            }
+        }
+        None => {
+            let title = if user_trim.is_empty() {
+                String::new()
+            } else {
+                devpulse_feishu::clean_feishu_title(user_trim, 72)
+            };
+            ComposedQuotedIntake {
+                title,
+                description: user_trim.to_string(),
+                quote_plain: None,
+                quoted_sender: None,
+                quoted_message_id: None,
+                quote_notice: None,
+            }
+        }
+    }
+}
+
 /// 解析非开发飞书群提单指令：
 /// - `#项目 提单 <描述>` / `#项目 报bug <描述>` / `#项目 需求 <描述>` / `#项目 /intake <描述>`
 /// - `提单 #项目 <描述>` / `/intake #项目 <描述>` / `报bug #项目 <描述>` / `需求 #项目 <描述>`
@@ -5022,6 +5209,8 @@ pub struct IntakeOutcome {
     #[serde(default)]
     pub group_notice: Option<String>,
     #[serde(default)]
+    pub quote_notice: Option<String>,
+    #[serde(default)]
     pub replayed: bool,
     #[serde(default)]
     pub replayed_from_window: bool,
@@ -5079,8 +5268,38 @@ pub async fn create_intake_from_feishu_in_chat(
     assignee_open_id: Option<&str>,
     assignee_name: Option<&str>,
 ) -> Result<IntakeOutcome, IntakeError> {
-    let clean_description = devpulse_feishu::sanitize_feishu_text(&parsed.text);
-    if clean_description.trim().is_empty() {
+    create_intake_from_feishu_in_chat_with_quote(
+        hub,
+        api,
+        parsed,
+        chat_id,
+        message_id,
+        reporter_open_id,
+        reporter_name,
+        assignee_open_id,
+        assignee_name,
+        None,
+    )
+    .await
+}
+
+/// 带群聊上下文与可选被引用消息原文的群提单入口。
+#[allow(clippy::too_many_arguments)]
+pub async fn create_intake_from_feishu_in_chat_with_quote(
+    hub: &Hub,
+    api: &FeishuBotApi,
+    parsed: &ParsedIntake,
+    chat_id: Option<&str>,
+    message_id: &str,
+    reporter_open_id: &str,
+    reporter_name: &str,
+    assignee_open_id: Option<&str>,
+    assignee_name: Option<&str>,
+    quoted: Option<&QuotedIntakeContext>,
+) -> Result<IntakeOutcome, IntakeError> {
+    let clean_user_text = devpulse_feishu::sanitize_feishu_text(&parsed.text);
+    let composed = compose_quoted_intake(&clean_user_text, quoted);
+    if composed.description.trim().is_empty() {
         return Err(IntakeError::MissingDescription);
     }
 
@@ -5089,7 +5308,7 @@ pub async fn create_intake_from_feishu_in_chat(
         &hub.db(),
         &["intake", reporter_open_id],
         Some(message_id),
-        &(&parsed.project_hint, parsed.kind_hint, &clean_description, assignee_open_id),
+        &(&parsed.project_hint, parsed.kind_hint, &composed.description, assignee_open_id),
     )
     .map_err(fail)?;
     if let Some(raw) = previous {
@@ -5169,8 +5388,12 @@ pub async fn create_intake_from_feishu_in_chat(
         }
     };
     let reporter_unbound = bound_reporter.is_none();
-    let title = devpulse_feishu::clean_feishu_title(&clean_description, 72);
-    let description = clean_description;
+    let title = composed.title;
+    let description = composed.description;
+    let quote_plain = composed.quote_plain;
+    let quoted_sender = composed.quoted_sender;
+    let quoted_message_id = composed.quoted_message_id;
+    let quote_notice = composed.quote_notice;
 
     // 短窗口重复提单幂等（60 秒内同项目 + 同提单人 + 同内容 + 同指派人的活跃非终态单据直接复用，防止手抖连发写双表建双卡）。
     // 标题只取前 72 字，长描述必须再比对全文，否则开头相同的两条需求会被误并、丢掉后一条
@@ -5235,6 +5458,7 @@ pub async fn create_intake_from_feishu_in_chat(
                 group_value: meta_str("group_value"),
                 group_label: meta_str("group_label"),
                 group_notice: meta_str("group_notice"),
+                quote_notice: meta_str("quote_notice").or(quote_notice),
                 replayed: true,
                 replayed_from_window: true,
                 reporter_unbound,
@@ -5566,6 +5790,18 @@ pub async fn create_intake_from_feishu_in_chat(
         if let Some(ref gn) = group_notice {
             obj.insert("group_notice".into(), json!(gn));
         }
+        if let Some(ref qid) = quoted_message_id {
+            obj.insert("quoted_message_id".into(), json!(qid));
+        }
+        if let Some(ref qp) = quote_plain {
+            obj.insert("quote".into(), json!(qp));
+        }
+        if let Some(ref qs) = quoted_sender {
+            obj.insert("quoted_sender".into(), json!(qs));
+        }
+        if let Some(ref qn) = quote_notice {
+            obj.insert("quote_notice".into(), json!(qn));
+        }
         obj.insert("writeback_enabled".into(), json!(binding.writeback_enabled));
         let bound_from_user = bound_reporter.as_ref().map(|(uid, _)| uid.as_str());
         if let Ok(encoded) = serde_json::to_string(&Value::Object(obj)) {
@@ -5627,6 +5863,7 @@ pub async fn create_intake_from_feishu_in_chat(
         group_value,
         group_label,
         group_notice,
+        quote_notice,
         replayed: false,
         replayed_from_window: false,
         reporter_unbound,
@@ -10388,5 +10625,73 @@ mod tests {
         let _ = pid;
         srv.abort();
         let _ = srv.await;
+    }
+
+    #[test]
+    fn quoted_intake_formats_blockquote_like_doc_comment_and_selects_title_by_length() {
+        // 1. 单行/多行引用块与文档评论 quote 格式一致
+        assert_eq!(
+            format_quoted_message_block(None, "登录按钮点击无响应"),
+            "> 登录按钮点击无响应"
+        );
+        assert_eq!(
+            format_quoted_message_block(Some("张三"), "登录按钮点击无响应"),
+            "> 张三：登录按钮点击无响应"
+        );
+        assert_eq!(
+            format_quoted_message_block(Some("张三"), "第一行报错\n\n第二行堆栈"),
+            "> 张三：第一行报错\n>\n> 第二行堆栈"
+        );
+        // 占位名不拼进引用前缀
+        assert_eq!(
+            format_quoted_message_block(Some("飞书个人用户"), "接口超时"),
+            "> 接口超时"
+        );
+
+        // 2. 标题优先取提单正文（>= 6 有效字符）
+        let long_ctx = QuotedIntakeContext::Fetched {
+            parent_id: "om_p1".into(),
+            sender_name: Some("张三".into()),
+            text: "控制台返回 502 Bad Gateway".into(),
+        };
+        let c_long = compose_quoted_intake("支付确认接口502超时问题排查", Some(&long_ctx));
+        assert_eq!(c_long.title, "支付确认接口502超时问题排查");
+        assert_eq!(
+            c_long.description,
+            "> 张三：控制台返回 502 Bad Gateway\n\n支付确认接口502超时问题排查"
+        );
+
+        // 3. 提单正文太短（< 6 有效字符）或为空时，标题取被引用原文
+        let c_short = compose_quoted_intake("看下", Some(&long_ctx));
+        assert_eq!(c_short.title, "控制台返回 502 Bad Gateway");
+        assert_eq!(c_short.description, "> 张三：控制台返回 502 Bad Gateway\n\n看下");
+
+        let c_empty = compose_quoted_intake("", Some(&long_ctx));
+        assert_eq!(c_empty.title, "控制台返回 502 Bad Gateway");
+        assert_eq!(c_empty.description, "> 张三：控制台返回 502 Bad Gateway");
+
+        // 4. 被引用消息为纯图片占位时：有简短正文优先取正文，无正文则取图片说明
+        let img_ctx = QuotedIntakeContext::Fetched {
+            parent_id: "om_img".into(),
+            sender_name: Some("李四".into()),
+            text: "[图片（原图见飞书群消息）]".into(),
+        };
+        let c_img_short = compose_quoted_intake("登录报错", Some(&img_ctx));
+        assert_eq!(c_img_short.title, "登录报错");
+        assert_eq!(c_img_short.description, "> 李四：[图片（原图见飞书群消息）]\n\n登录报错");
+
+        let c_img_empty = compose_quoted_intake("", Some(&img_ctx));
+        assert_eq!(c_img_empty.title, "[图片（原图见飞书群消息）]");
+        assert_eq!(c_img_empty.description, "> 李四：[图片（原图见飞书群消息）]");
+
+        // 5. 拉取失败不阻塞，保留原正文并携带 quote_notice
+        let fail_ctx = QuotedIntakeContext::Failed {
+            parent_id: "om_fail".into(),
+            notice: "未拉到被引用消息原文（原消息已撤回），当前仅保留本次提单正文。".into(),
+        };
+        let c_fail = compose_quoted_intake("修一下订单金额显示异常", Some(&fail_ctx));
+        assert_eq!(c_fail.title, "修一下订单金额显示异常");
+        assert_eq!(c_fail.description, "修一下订单金额显示异常");
+        assert!(c_fail.quote_notice.as_deref().unwrap().contains("未拉到被引用消息原文"));
     }
 }
