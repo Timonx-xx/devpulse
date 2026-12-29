@@ -82,6 +82,13 @@ DEVPULSE_RELEASE_TAG=v0.2.29-v2-rust.<short_sha> pnpm release:mac --arch x86_64 
 - `DevPulse_<版本>_<arch>.dmg`（首次安装镜像）
 - `latest.json`（自动合并 `darwin-aarch64` / `darwin-x86_64` 条目）
 
+GitHub 的 macOS 机器容量不足时，任务排队约 15 分钟后会被自动取消（提示 `not acquired by Runner`），此时先重跑或用 `targets=macos` 补发，仍不行再在本机打包上传。公开上传前必须重映射源码路径，否则二进制里会带上本机用户名：
+```bash
+RUSTFLAGS="--remap-path-prefix=$HOME=/build" CFLAGS="-ffile-prefix-map=$HOME=/build" CXXFLAGS="-ffile-prefix-map=$HOME=/build" \
+  DEVPULSE_RELEASE_TAG=<tag> pnpm release:mac --arch aarch64
+```
+上传前用 `scripts/merge-latest-json.mjs` 以线上 `latest.json` 为底合并，先传安装包，最后替换 `latest.json`。
+
 #### 签名现状与 Gatekeeper
 - 没有 Apple Developer ID，安装包未公证。`tauri.conf.json` 的 `signingIdentity: "-"` 会对整个 `.app` 做 ad-hoc 签名，**不能去掉**：只剩链接器自带签名时，资源没有封装，下载后会被判为「已损坏」，用户在系统设置里也无法放行。
 - 用户放行步骤见[首装引导](getting-started.md#macos-首次打开放行)。购买开发者证书后，配置 `APPLE_CERTIFICATE`、`APPLE_SIGNING_IDENTITY` 与公证凭据即可去掉这一步。
