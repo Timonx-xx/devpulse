@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>DevPulse 新手图文入门手册（v0.2.130）</title>
+<title>DevPulse 新手图文入门手册（v0.2.131）</title>
 <style>
 :root {
   --bg: #f8fafc;
@@ -779,7 +779,7 @@ pre {
       <span class="brand-badge">&lt;/&gt;</span>
       <span>DevPulse 新手入门</span>
     </a>
-    <span class="ver-pill">v0.2.130</span>
+    <span class="ver-pill">v0.2.131</span>
   </div>
   <div class="topbar-right">
     <a class="gh-btn" href="https://github.com/Timonx-xx/devpulse" target="_blank" rel="noopener noreferrer" title="返回 DevPulse GitHub 仓库并点个 Star">
@@ -878,7 +878,7 @@ pre {
         </ol>
       </div>
       <div class="hero-meta">
-        <span>对应版本：DevPulse v0.2.130（已同步飞书群多人协作单说明）</span>
+        <span>对应版本：DevPulse v0.2.131（已同步管理员重置密码、本人改密、飞书派活脱敏隐私说明与初始化口令说明）</span>
         <span>截图来自演示环境，人名、项目、群名都是虚构的；图 7-16 为 v0.2.130 新增的协作需求页，其余界面截图沿用 v0.2.128；图 7-12、7-13 是飞书里的卡片，沿用此前截图</span>
       </div>
     </div>
@@ -910,7 +910,7 @@ pre {
         </div>
         <div class="mini-card">
           <h4>你的代码与账号留在本机</h4>
-          <p>AI 都在执行任务的电脑本机运行，代码仓库、对话记录和你的模型登录凭据留在自己电脑上；团队中心只同步协作胶囊、项目权限和共享知识等协作信息。</p>
+          <p>AI 都在执行任务的电脑本机运行，代码仓库、桌面端普通对话与模型登录凭据留在自己电脑上；团队中心同步协作胶囊、项目权限和共享知识。若由<strong>团队飞书派活</strong>触发，Agent 本轮最终回复与审批描述会先经双重凭据脱敏（掩码私钥、连接串密码与 API Key / Token）后发给自托管 Hub 渲染飞书卡片，脱敏完整回复存于 Hub <code>hub.db</code> 且读取接口仅限执行人本人。</p>
         </div>
       </div>
 
@@ -1266,7 +1266,7 @@ pre {
         <summary>进阶：团队管理页的其他标签（通讯录、邀请码、备份、审计日志）</summary>
         <div class="faq-body">
       <ul>
-        <li><strong>通讯录</strong>：查看成员在线状态、角色（超级管理员 / 管理员 / 成员）与飞书绑定标记，还能一键给某位同事点 <span class="ui">发胶囊</span>。管理员可在这里调整角色、强制下线、停用或解绑错绑的飞书账号。</li>
+        <li><strong>通讯录</strong>：查看成员在线状态、角色（超级管理员 / 管理员 / 成员）与飞书绑定标记，本人行可点 <span class="ui">改密码</span>，还能一键给某位同事点 <span class="ui">发胶囊</span>。管理员可在这里调整角色、<strong>重置密码</strong>（生成一次性临时密码并立刻踢下线、解除登录锁定；管理员账号由超级管理员重置）、强制下线、停用或解绑错绑的飞书账号。</li>
         <li><strong>邀请码</strong>（管理员可见）：按角色、可用次数、有效期和预授权项目生成邀请码，一键复制发给新同事，也可以随时作废未用的码。</li>
         <li><strong>备份</strong>：管理员开启后，团队数据会加密备份到在线成员的电脑上；需要迁移服务器时，超级管理员可使用「换服务器完整迁移向导」一键导出加密迁移包。</li>
         <li><strong>审计日志</strong>（右上角入口）：完整记录成员变更、项目权限、共享中心与协作胶囊的关键操作（可按动作筛选），不能修改或删除，方便复盘。全部 8 个团队标签页（含管理员专属的「存储治理」「邀请码」「动态」）与运维菜单逐项说明见 <a class="ref-link" href="#sec-ref-team">第 16 节团队管理参考</a>。</li>
@@ -2632,7 +2632,19 @@ pre {
       </details>
 
       <details class="faq">
-        <summary>5. 邀请码提示无效、已用完或已过期？</summary>
+        <summary>5. 忘记团队中心登录密码怎么办？自己部署 Hub 时必须设初始化口令吗？</summary>
+        <div class="faq-body">
+          <ul>
+            <li><strong>普通成员忘记密码</strong>：请团队管理员打开 <span class="ui">团队管理 → 通讯录</span>，点击你这一行的 <code>…</code> → <span class="ui">重置密码</span>，生成一次性临时密码私发给你（旧设备会自动下线且解除登录锁定）。你登录后在通讯录本人行点 <span class="ui">改密码</span> 改成个人密码即可。</li>
+            <li><strong>管理员忘记密码</strong>：由<strong>超级管理员</strong>在 <span class="ui">团队管理 → 通讯录</span> 重置。</li>
+            <li><strong>超级管理员或全部管理员忘记密码</strong>：请运维先停服并备份数据目录，在服务器执行 <code>devpulse-hub --data &lt;数据目录&gt; password reset &lt;用户名&gt;</code> 获取一次性临时密码。</li>
+            <li><strong>部署 Hub 初始化口令（<code>DEVPULSE_HUB_SETUP_TOKEN</code>）</strong>：为可选项，<strong>团队内网部署可不设</strong>（桌面端会自动隐藏输入框）；<strong>公网部署或换机迁移前建议设置</strong>随机口令，防止空白实例在初始化完成前被外部抢先注册。</li>
+          </ul>
+        </div>
+      </details>
+
+      <details class="faq">
+        <summary>6. 邀请码提示无效、已用完或已过期？</summary>
         <div class="faq-body">
           <p>联系团队管理员在 <span class="ui">团队管理 → 邀请码</span> 新生成一枚即可。如果你之前已经用邀请码注册过账号，只需要在同一界面改选 <span class="ui">已有账号登录</span>，不用再要新邀请码。如果提示「登录尝试过多」，等一分钟再试。</p>
         </div>
@@ -2979,9 +2991,9 @@ pre {
       <h3 id="ref-team-contacts">16.2 通讯录</h3>
       <p>一览全队成员的在线绿点、团队角色与飞书绑定标记（管理员右上角有 <span class="ui">邀请新同事</span> 直达邀请码页）。逐行操作：</p>
       <ul>
-        <li><strong>本人行</strong>：<span class="ui">管理飞书绑定</span> / <span class="ui">绑定本人飞书</span>（直达「团队管理 → 飞书」）。</li>
+        <li><strong>本人行</strong>：<span class="ui">改密码</span>（校验当前密码修改本人登录密码，保留当前设备并下线其他设备）、<span class="ui">管理飞书绑定</span> / <span class="ui">绑定本人飞书</span>（直达「团队管理 → 飞书」）。</li>
         <li><strong>他人行（全员可用）</strong>：<span class="ui">发胶囊</span>（直接向该同事发定向协作胶囊）。</li>
-        <li><strong>管理员 / 超管专属操作</strong>：<span class="ui">移交超级管理员</span>（仅超管，输登录密码发起，对方 72 小时内点「接受」后完成移交且双方强制重登）、<span class="ui">设为管理员 / 改为成员</span>（仅超管，对方重登生效）、<span class="ui">强制下线</span>（吊销对方全部设备令牌）、<span class="ui">解绑飞书</span>（疑似绑错时标红提醒）、<span class="ui">停用 / 启用</span>（停用立即下线禁登）、<span class="ui">注销</span>（<strong>极高风险不可逆</strong>：永久删账号，其未完成认领自动回待认领池，历史胶囊保留并标「已注销成员」）。</li>
+        <li><strong>管理员 / 超管专属操作</strong>：<span class="ui">移交超级管理员</span>（仅超管，输登录密码发起，对方 72 小时内点「接受」后完成移交且双方强制重登）、<span class="ui">设为管理员 / 改为成员</span>（仅超管，对方重登生效）、<span class="ui">重置密码</span>（生成一次性强临时密码、踢下线旧设备并解除登录锁定；管理员账号由超管重置，全部管理员忘记密码可由运维在服务器执行 <code>devpulse-hub password reset &lt;用户名&gt;</code>）、<span class="ui">强制下线</span>（吊销对方全部设备令牌）、<span class="ui">解绑飞书</span>（疑似绑错时标红提醒）、<span class="ui">停用 / 启用</span>（停用立即下线禁登）、<span class="ui">注销</span>（<strong>极高风险不可逆</strong>：永久删账号，其未完成认领自动回待认领池，历史胶囊保留并标「已注销成员」）。</li>
       </ul>
 
       <h3 id="ref-team-store">16.3 共享中心</h3>
@@ -3001,7 +3013,7 @@ pre {
             <tr><td><span class="ui">恢复口令</span>（≥12 位）+ <span class="ui">保存恢复文件并一键初始化</span></td><td>仅管理员首次</td><td>生成 <code>.dp-recovery</code> 恢复文件并启用多端加密备份；<strong>文件与口令务必离线分开保存，缺一不可恢复</strong></td></tr>
             <tr><td><span class="ui">选择恢复文件并演练</span></td><td>管理员</td><td><strong>安全只读演练</strong>：在本机校验恢复文件、口令与最新快照完整性，绝不改动线上数据</td></tr>
             <tr><td><span class="ui">选择恢复文件并重新封存</span></td><td>管理员（飞书凭据变动后）</td><td>把新飞书凭据重新加密封存进灾备快照</td></tr>
-            <tr><td>折叠区 <span class="ui">服务器丢失？从备份重建团队中心</span></td><td>全员（应急灾备）</td><td>仅旧服务器彻底丢失时用：填入新空白 Hub 地址、初始化口令（如有）、恢复口令并选 <code>.dp-recovery</code> 重建团队；完成后弹出<strong>全员新临时密码表，务必先点「复制全部」再关闭</strong>（关闭后无法再看）</td></tr>
+            <tr><td>折叠区 <span class="ui">服务器丢失？从备份重建团队中心</span></td><td>全员（应急灾备）</td><td>仅旧服务器彻底丢失时用：填入新空白 Hub 地址、初始化口令（可选：团队内网部署可不设，公网部署或迁移前建议设）、恢复口令并选 <code>.dp-recovery</code> 重建团队；完成后弹出<strong>全员新临时密码表，务必先点「复制全部」再关闭</strong>（关闭后无法再看）</td></tr>
             <tr><td><span class="ui">打开换服务器迁移向导…</span></td><td>仅超级管理员</td><td>旧服仍在线时请优先用迁移向导（无损保留原密码、共享中心、审计日志与大附件）</td></tr>
           </tbody>
         </table>
@@ -3324,7 +3336,7 @@ pre {
           <a class="star-btn-primary" href="https://github.com/Timonx-xx/devpulse" target="_blank" rel="noopener noreferrer">★ 点个 Star 支持</a>
         </div>
       </div>
-      <p><strong>DevPulse 新手图文入门手册</strong> · 适用版本 v0.2.130 · 2026 年 12 月 29 日</p>
+      <p><strong>DevPulse 新手图文入门手册</strong> · 适用版本 v0.2.131 · 2026 年 12 月 29 日</p>
     </footer>
   </main>
 </div>
