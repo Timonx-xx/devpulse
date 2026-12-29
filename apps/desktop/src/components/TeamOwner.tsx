@@ -95,6 +95,155 @@ export function TransferDialog({ spaceId, user, onClose }: { spaceId: string; us
   );
 }
 
+export interface ResetPasswordResult {
+  username: string;
+  display_name: string;
+  temporary_password: string;
+}
+
+/** 管理员重置成员密码后的一次性临时密码展示弹窗（关闭后无法再看）。 */
+export function ResetPasswordResultDialog({ result, onClose }: { result: ResetPasswordResult; onClose: () => void }) {
+  const [copied, setCopied] = useState<"pw" | "all" | null>(null);
+  const copy = async (kind: "pw" | "all") => {
+    const text =
+      kind === "pw"
+        ? result.temporary_password
+        : `DevPulse 团队账号已重置\n用户名：${result.username}\n临时密码：${result.temporary_password}\n请登录后在「团队 → 通讯录」点击本人行「改密码」及时修改为个人密码。`;
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(kind);
+      toast(kind === "pw" ? "已复制临时密码" : "已复制登录信息", `${result.display_name}（@${result.username}）`, "success");
+    } catch {
+      toast("复制失败，请手动选中复制", undefined, "warn");
+    }
+  };
+  return (
+    <Dialog
+      title={`已重置 ${result.display_name} 的登录密码`}
+      onClose={onClose}
+      actions={
+        <>
+          <button type="button" className="btn" onClick={() => void copy("pw")}>
+            <Icon name="copy" size={13} />{copied === "pw" ? "已复制密码" : "复制临时密码"}
+          </button>
+          <button type="button" className="btn primary" onClick={() => void copy("all")}>
+            <Icon name="copy" size={13} />{copied === "all" ? "已复制全部" : "复制发给同事"}
+          </button>
+          <button type="button" className="btn" onClick={onClose}>关闭</button>
+        </>
+      }
+    >
+      <p>该成员原有设备已全部下线，登录锁定已解除。请通过私聊将下方临时密码发给本人，并提醒对方登录后及时修改密码。</p>
+      <div className="banner warn small">
+        <Icon name="alert" />
+        <span className="banner-t">临时密码仅显示这一次，关闭弹窗后无法再次查看。</span>
+      </div>
+      <div className="field">
+        <span>用户名</span>
+        <input className="input block mono" type="text" readOnly value={result.username} aria-label="重置账号用户名" />
+      </div>
+      <div className="field">
+        <span>一次性临时密码</span>
+        <input className="input block mono" type="text" readOnly value={result.temporary_password} aria-label="一次性临时密码" />
+      </div>
+    </Dialog>
+  );
+}
+
+/** 当前成员修改本人登录密码弹窗。 */
+export function ChangePasswordDialog({ spaceId, onClose }: { spaceId: string; onClose: () => void }) {
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const submit = async () => {
+    if (!currentPassword) {
+      setError("请输入当前密码");
+      return;
+    }
+    if (newPassword.length < 6) {
+      setError("新密码至少 6 位");
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setError("两次输入的新密码不一致");
+      return;
+    }
+    if (newPassword === currentPassword) {
+      setError("新密码不能与当前密码相同");
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      await api.hub("POST", "/api/auth/change-password", { current_password: currentPassword, new_password: newPassword }, spaceId);
+      toast("登录密码已修改", "其他设备需使用新密码重新登录", "success");
+      onClose();
+    } catch (e) {
+      const msg = errText(e);
+      setError(msg.includes("404") ? "当前团队中心版本过旧，暂不支持在线修改密码，请先升级 Hub。" : msg);
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Dialog
+      title="修改本人登录密码"
+      onClose={onClose}
+      actions={
+        <>
+          <button type="button" className="btn" onClick={onClose}>取消</button>
+          <button type="button" className="btn primary" disabled={busy || !currentPassword || !newPassword || !confirmPassword} onClick={() => void submit()}>
+            {busy ? "保存中…" : "确认修改"}
+          </button>
+        </>
+      }
+    >
+      <p className="muted small">修改成功后当前设备保持登录，你的其他在线设备将自动下线并使用新密码重新登录。</p>
+      <label className="field">
+        <span>当前密码</span>
+        <input
+          className="input block"
+          type="password"
+          autoFocus
+          autoComplete="current-password"
+          aria-label="当前密码"
+          value={currentPassword}
+          onChange={(e) => setCurrentPassword(e.target.value)}
+        />
+      </label>
+      <label className="field">
+        <span>新密码（至少 6 位）</span>
+        <input
+          className="input block"
+          type="password"
+          autoComplete="new-password"
+          aria-label="新密码"
+          value={newPassword}
+          onChange={(e) => setNewPassword(e.target.value)}
+        />
+      </label>
+      <label className="field">
+        <span>确认新密码</span>
+        <input
+          className="input block"
+          type="password"
+          autoComplete="new-password"
+          aria-label="确认新密码"
+          value={confirmPassword}
+          onChange={(e) => setConfirmPassword(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !busy && currentPassword && newPassword && confirmPassword) void submit();
+          }}
+        />
+      </label>
+      {error && <p className="danger small" role="alert">{error}</p>}
+    </Dialog>
+  );
+}
+
 interface AuditLog { seq: number; target_id: string; at: number; actor_name: string; action: string; target_kind: string; detail: Record<string, any> }
 
 const ROLE: Record<string, string> = { admin: "管理员", member: "成员", maintainer: "维护者", developer: "成员" };
@@ -121,6 +270,9 @@ export function auditText({ action, detail: d }: Pick<AuditLog, "action" | "deta
     "member.disable": `停用 ${who}`,
     "member.enable": `启用 ${who}`,
     "member.sign_out": `将 ${who} 强制下线`,
+    "member.reset_password": `重置了 ${who} 的登录密码`,
+    "member.cli_reset_password": `在服务器上重置了 ${who} 的登录密码`,
+    "member.change_password": `${who} 修改了自己的登录密码`,
     "member.delete": `注销 ${who}`,
     "member.leave": `${who} 退出团队`,
     "member.feishu_unbind": `解绑 ${who} 的飞书账号${d.feishu_name ? `「${d.feishu_name}」` : ""}`,
@@ -191,6 +343,9 @@ const AUDIT_ACTIONS: [group: string, items: [action: string, label: string][]][]
     ["member.disable", "停用"],
     ["member.enable", "启用"],
     ["member.sign_out", "强制下线"],
+    ["member.reset_password", "重置密码"],
+    ["member.cli_reset_password", "服务器重置密码"],
+    ["member.change_password", "修改本人密码"],
     ["member.offboard", "吊销全部设备"],
     ["member.delete", "注销"],
     ["member.leave", "退出团队"],

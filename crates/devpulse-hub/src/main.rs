@@ -560,7 +560,7 @@ fn create_user(hub: &Hub, req: &SetupReq, setup: bool) -> Result<Json<Value>, Ap
 }
 
 /// 本程序具备的可选能力，桌面端据此判断功能是否可用；新增能力时追加。
-const FEATURES: &[&str] = &["owner", "audit", "store", "store_mcp", "store_scan", "store_history", "store_layouts", "replica_backup", "backup_restore", "hub_migration", "feishu_intake_mapping", "dispatch_hold", "agent_readiness_guard", "capsule_subtasks"];
+const FEATURES: &[&str] = &["owner", "audit", "store", "store_mcp", "store_scan", "store_history", "store_layouts", "replica_backup", "backup_restore", "hub_migration", "feishu_intake_mapping", "dispatch_hold", "agent_readiness_guard", "capsule_subtasks", "password_reset"];
 
 /// 正在运行的程序由哪个提交构建；构建时没有传入则为空。它与部署目录里的源码版本可能不同。
 fn build_commit() -> Option<&'static str> {
@@ -711,6 +711,232 @@ async fn logout(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
     let token = bearer(&headers)?;
     db.execute("DELETE FROM tokens WHERE token_hash=?1", [sha(token)])?;
     Ok(Json(json!({"ok":true})))
+}
+
+/// 生成 16 位易读无歧义随机临时密码（`XXXX-XXXX-XXXX-XXXX`，约 92 bit 熵）。
+fn generate_temp_password() -> Result<String, ApiError> {
+    const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789";
+    let limit = (256usize / ALPHABET.len()) * ALPHABET.len();
+    let mut chars = Vec::with_capacity(16);
+    let mut buf = [0u8; 32];
+    while chars.len() < 16 {
+        getrandom::fill(&mut buf)
+            .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "生成临时密码失败".into()))?;
+        for b in buf {
+            if (b as usize) < limit {
+                chars.push(ALPHABET[(b as usize) % ALPHABET.len()] as char);
+                if chars.len() == 16 {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(format!(
+        "{}-{}-{}-{}",
+        chars[0..4].iter().collect::<String>(),
+        chars[4..8].iter().collect::<String>(),
+        chars[8..12].iter().collect::<String>(),
+        chars[12..16].iter().collect::<String>(),
+    ))
+}
+
+#[derive(Deserialize, Default)]
+struct ResetPasswordReq {
+    #[serde(default)]
+    password: Option<String>,
+}
+
+/// `POST /api/members/{id}/reset-password`：管理员重置普通成员密码；超级管理员可重置管理员密码；
+/// 任何人均不可通过接口重置超级管理员密码。重置后立即吊销目标全部登录令牌并解除登录失败锁定，
+/// 仅在本次响应中返回一次新临时密码（绝不写入日志或审计详情）。
+async fn admin_reset_member_password(
+    State(hub): State<Hub>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Option<Json<ResetPasswordReq>>,
+) -> ApiResult {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let temp_password = match req.password.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(custom) => {
+            if custom.chars().count() < 6 {
+                return Err(bad("密码至少 6 位"));
+            }
+            custom.to_string()
+        }
+        None => generate_temp_password()?,
+    };
+    // 前置校验权限与目标状态，避免无权请求触发 Argon2 计算
+    {
+        let db = hub.db();
+        let actor = hub.auth_db(&db, &headers)?;
+        require_admin(&actor)?;
+        if actor.id == id {
+            return Err(bad("不能在通讯录中重置自己的密码，请使用「改密码」"));
+        }
+        let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM users WHERE id=?1)", [&id], |r| r.get(0))?;
+        if !exists {
+            return Err(ApiError(StatusCode::NOT_FOUND, "成员不存在".into()));
+        }
+        owner::guard_target(&db, &actor, &id)?;
+        let disabled: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM disabled_users WHERE user_id=?1)", [&id], |r| r.get(0))?;
+        if disabled {
+            return Err(bad("该成员已停用，请先启用后再重置密码"));
+        }
+    }
+    let pw_for_hash = temp_password.clone();
+    let hash = tokio::task::spawn_blocking(move || hash_password(&pw_for_hash))
+        .await
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "密码处理失败".into()))??;
+
+    let (actor_id, username, display_name) = {
+        let mut db = hub.db();
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let actor = hub.auth_db(&tx, &headers)?;
+        require_admin(&actor)?;
+        if actor.id == id {
+            return Err(bad("不能在通讯录中重置自己的密码，请使用「改密码」"));
+        }
+        let target: Option<(String, String)> = tx
+            .query_row("SELECT username, display_name FROM users WHERE id=?1", [&id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        let Some((username, display_name)) = target else {
+            return Err(ApiError(StatusCode::NOT_FOUND, "成员不存在".into()));
+        };
+        owner::guard_target(&tx, &actor, &id)?;
+        let disabled: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM disabled_users WHERE user_id=?1)", [&id], |r| r.get(0))?;
+        if disabled {
+            return Err(bad("该成员已停用，请先启用后再重置密码"));
+        }
+        tx.execute("UPDATE users SET password_hash=?1, last_seen=NULL WHERE id=?2", params![hash, id])?;
+        tx.execute("DELETE FROM tokens WHERE user_id=?1", [&id])?;
+        tx.execute(
+            "DELETE FROM login_failures WHERE username=?1 OR substr(username,1,length(?1)+1)=?1||':' COLLATE NOCASE",
+            [&username],
+        )?;
+        audit::log_user(&tx, &actor, "member.reset_password", &id, json!({}))?;
+        tx.commit()?;
+        (actor.id, username, display_name)
+    };
+    hub.stream.disconnect_user(&id);
+    hub.stream.notify_team("contacts.updated", &actor_id);
+    Ok(Json(json!({
+        "ok": true,
+        "user_id": id,
+        "username": username,
+        "display_name": display_name,
+        "temporary_password": temp_password,
+    })))
+}
+
+#[derive(Deserialize)]
+struct ChangePasswordReq {
+    current_password: String,
+    new_password: String,
+}
+
+/// `POST /api/auth/change-password`：已登录成员修改本人登录密码。
+/// 校验当前密码并做失败限流，修改成功后保留当前会话令牌、注销该账号其他设备令牌。
+async fn change_own_password(
+    State(hub): State<Hub>,
+    headers: HeaderMap,
+    Json(req): Json<ChangePasswordReq>,
+) -> ApiResult {
+    if req.new_password.chars().count() < 6 {
+        return Err(bad("新密码至少 6 位"));
+    }
+    if req.new_password == req.current_password {
+        return Err(bad("新密码不能与当前密码相同"));
+    }
+    let current_token_hash = sha(bearer(&headers)?);
+    let (user_id, username, stored_hash, attempt_key) = {
+        let db = hub.db();
+        let me = hub.auth_db(&db, &headers)?;
+        let key = format!("{}:pwchange", me.username);
+        let now = now_ms();
+        db.execute("DELETE FROM login_failures WHERE until_ms<=?1", [now])?;
+        let attempts: i64 = db.query_row(
+            "INSERT INTO login_failures VALUES (?1,1,?2)
+             ON CONFLICT(username) DO UPDATE SET attempts=attempts+1 RETURNING attempts",
+            params![key, now + LOGIN_WINDOW],
+            |r| r.get(0),
+        )?;
+        if attempts > 5 {
+            return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "尝试过多，请稍后重试".into()));
+        }
+        let hash: String = db.query_row("SELECT password_hash FROM users WHERE id=?1", [&me.id], |r| r.get(0))?;
+        (me.id, me.username, hash, key)
+    };
+    let (cur_pw, new_pw, hash_for_verify) = (req.current_password, req.new_password, stored_hash.clone());
+    let new_hash = tokio::task::spawn_blocking(move || {
+        let ok = PasswordHash::new(&hash_for_verify)
+            .is_ok_and(|h| Argon2::default().verify_password(cur_pw.as_bytes(), &h).is_ok());
+        if !ok {
+            return Err(ApiError(StatusCode::FORBIDDEN, "当前密码不正确".into()));
+        }
+        hash_password(&new_pw)
+    })
+    .await
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "密码处理失败".into()))??;
+
+    let mut db = hub.db();
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let me = hub.auth_db(&tx, &headers)?;
+    if me.id != user_id {
+        return Err(ApiError(StatusCode::UNAUTHORIZED, "登录状态已变化，请重试".into()));
+    }
+    let still_matches: bool = tx
+        .query_row("SELECT password_hash=?1 FROM users WHERE id=?2", params![stored_hash, me.id], |r| r.get(0))
+        .optional()?
+        .unwrap_or(false);
+    if !still_matches {
+        return Err(ApiError(StatusCode::CONFLICT, "密码已被其他操作修改，请重新登录".into()));
+    }
+    tx.execute("UPDATE users SET password_hash=?1 WHERE id=?2", params![new_hash, me.id])?;
+    tx.execute("DELETE FROM tokens WHERE user_id=?1 AND token_hash<>?2", params![me.id, current_token_hash])?;
+    tx.execute("DELETE FROM login_failures WHERE username=?1", [&attempt_key])?;
+    tx.execute(
+        "DELETE FROM login_failures WHERE username=?1 OR substr(username,1,length(?1)+1)=?1||':' COLLATE NOCASE",
+        [&username],
+    )?;
+    audit::log_user(&tx, &me, "member.change_password", &me.id, json!({}))?;
+    tx.commit()?;
+    Ok(Json(json!({"ok": true})))
+}
+
+/// `devpulse-hub [--data ./hub-data] password reset <用户名>`：须停服并备份后由服务器维护者执行，
+/// 适用于超级管理员或全部管理员忘记密码的应急恢复场景。
+fn reset_password_from_cli(hub: &Hub, username: &str) -> Result<(String, String), ApiError> {
+    let trimmed = username.trim();
+    if trimmed.is_empty() {
+        return Err(bad("请提供用户名"));
+    }
+    let temp_password = generate_temp_password()?;
+    let hash = hash_password(&temp_password)?;
+    let mut db = hub.db();
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let row: Option<(String, String, String, bool)> = tx
+        .query_row(
+            "SELECT id, username, display_name, id IN (SELECT user_id FROM disabled_users) FROM users WHERE username=?1",
+            [trimmed],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((id, canonical_username, display_name, disabled)) = row else {
+        return Err(bad("用户不存在"));
+    };
+    if disabled {
+        return Err(bad("账号已停用，请先启用后再重置密码"));
+    }
+    tx.execute("UPDATE users SET password_hash=?1, last_seen=NULL WHERE id=?2", params![hash, id])?;
+    tx.execute("DELETE FROM tokens WHERE user_id=?1", [&id])?;
+    tx.execute(
+        "DELETE FROM login_failures WHERE username=?1 OR substr(username,1,length(?1)+1)=?1||':' COLLATE NOCASE",
+        [&canonical_username],
+    )?;
+    let actor = User { display_name: "服务器维护者".into(), ..audit::system() };
+    audit::log_user(&tx, &actor, "member.cli_reset_password", &id, json!({}))?;
+    tx.commit()?;
+    Ok((display_name, temp_password))
 }
 
 #[derive(Deserialize)]
@@ -3343,9 +3569,11 @@ fn app(hub: Hub) -> Router {
             post(requirements::retry_item_writeback),
         )
         .route("/api/logout", post(logout))
+        .route("/api/auth/change-password", post(change_own_password))
         .route("/api/members/{id}/transfer", post(transfer_admin))
         .route("/api/members/{id}/work", get(handover::get_member_work))
         .route("/api/members/{id}/feishu-binding", delete(admin_unbind_member_feishu))
+        .route("/api/members/{id}/reset-password", post(admin_reset_member_password))
         .route("/api/members/{id}", post(update_member).delete(delete_member))
         .route("/api/me", get(me))
         .route("/api/contacts", get(contacts))
@@ -3537,6 +3765,7 @@ async fn main() {
         .unwrap_or_else(|| PathBuf::from("hub-data"));
     let mut run_healthcheck = false;
     let mut new_owner = None;
+    let mut reset_pw_user = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -3547,8 +3776,16 @@ async fn main() {
                 assert_eq!(args.next().as_deref(), Some("set"), "用法：devpulse-hub [--data 目录] owner set <用户名>");
                 new_owner = Some(args.next().expect("owner set 需要用户名"));
             }
+            "password" => {
+                assert_eq!(args.next().as_deref(), Some("reset"), "用法：devpulse-hub [--data 目录] password reset <用户名>");
+                reset_pw_user = Some(args.next().expect("password reset 需要用户名"));
+            }
             "-h" | "--help" => {
-                println!("devpulse-hub [--listen 0.0.0.0:7878] [--data ./hub-data] [--healthcheck]\ndevpulse-hub [--data ./hub-data] owner set <用户名>    停服并备份后重设超级管理员");
+                println!(
+                    "devpulse-hub [--listen 0.0.0.0:7878] [--data ./hub-data] [--healthcheck]\n\
+                     devpulse-hub [--data ./hub-data] owner set <用户名>         停服并备份后重设超级管理员\n\
+                     devpulse-hub [--data ./hub-data] password reset <用户名>    停服并备份后重置指定账号密码"
+                );
                 return;
             }
             other => {
@@ -3572,6 +3809,24 @@ async fn main() {
         }
         match Hub::open(&path).and_then(|hub| owner::set_from_cli(&hub, &name).map_err(|e| e.1)) {
             Ok(display) => println!("已将超级管理员设为 {display}，新旧两位需重新登录"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if let Some(name) = reset_pw_user {
+        let path = data.join("hub.db");
+        if !path.is_file() {
+            eprintln!("未找到数据库 {}，请用 --data 指定目录", path.display());
+            std::process::exit(1);
+        }
+        match Hub::open(&path).and_then(|hub| reset_password_from_cli(&hub, &name).map_err(|e| e.1)) {
+            Ok((display, temp_pw)) => {
+                println!("已重置 {display}（@{name}）的密码，旧设备已全部下线。");
+                println!("临时密码（仅显示一次，请私发本人并在登录后立即修改）：{temp_pw}");
+            }
             Err(e) => {
                 eprintln!("{e}");
                 std::process::exit(1);
@@ -5883,6 +6138,7 @@ mod tests {
         assert!(page1["text"].as_str().unwrap().contains("已修复超时问题"));
     }
 
+
     #[tokio::test]
     async fn v1_legacy_capsule_in_db_projects_read_only_without_mutating_row() {
         let h = hub();
@@ -6185,6 +6441,180 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM audit_logs WHERE action='capsule.cancel'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(ok_cnt, 3);
+    }
+
+    #[tokio::test]
+    async fn admin_reset_member_password_respects_roles_invalidates_tokens_and_clears_lockout() {
+        let h = hub();
+        let owner_h = seed(&h, "boss", "admin");
+        owner::set_owner(&h.db(), "boss").unwrap();
+        let admin_h = seed(&h, "amy", "admin");
+        let admin2_h = seed(&h, "ben", "admin");
+        let member_h = seed(&h, "cat", "member");
+        let peer: SocketAddr = "127.0.0.1:45678".parse().unwrap();
+
+        // 给 cat 写入真实旧密码并触发 6 次失败锁定
+        let old_hash = hash_password("oldpass123").unwrap();
+        h.db().execute("UPDATE users SET password_hash=?1 WHERE id='cat'", [&old_hash]).unwrap();
+        for _ in 0..6 {
+            let _ = login(
+                State(h.clone()),
+                axum::extract::ConnectInfo(peer),
+                Json(LoginReq { username: "cat".into(), password: "wrong".into(), device: None }),
+            )
+            .await;
+        }
+        assert_eq!(
+            login(
+                State(h.clone()),
+                axum::extract::ConnectInfo(peer),
+                Json(LoginReq { username: "cat".into(), password: "oldpass123".into(), device: None }),
+            )
+            .await
+            .unwrap_err()
+            .0,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+
+        // 权限护栏：普通成员 403；管理员不能重置自己(400)、另一管理员(403)或超管(403)
+        assert_eq!(
+            admin_reset_member_password(State(h.clone()), member_h.clone(), Path("ben".into()), None).await.unwrap_err().0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            admin_reset_member_password(State(h.clone()), admin_h.clone(), Path("amy".into()), None).await.unwrap_err().0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            admin_reset_member_password(State(h.clone()), admin_h.clone(), Path("ben".into()), None).await.unwrap_err().0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            admin_reset_member_password(State(h.clone()), admin_h.clone(), Path("boss".into()), None).await.unwrap_err().0,
+            StatusCode::FORBIDDEN
+        );
+
+        // 管理员成功重置普通成员密码：返回临时密码、吊销旧令牌、解除登录锁定、写审计且审计不含明文密码
+        let res = admin_reset_member_password(State(h.clone()), admin_h.clone(), Path("cat".into()), None)
+            .await
+            .unwrap()
+            .0;
+        let temp_pw = res["temporary_password"].as_str().unwrap().to_string();
+        assert_eq!(temp_pw.len(), 19);
+        assert_eq!(me(State(h.clone()), member_h).await.unwrap_err().0, StatusCode::UNAUTHORIZED);
+        let logged_in = login(
+            State(h.clone()),
+            axum::extract::ConnectInfo(peer),
+            Json(LoginReq { username: "cat".into(), password: temp_pw.clone(), device: Some("dev-1".into()) }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(logged_in["user"]["username"], "cat");
+        let audit_detail: String = h
+            .db()
+            .query_row("SELECT detail_json FROM audit_logs WHERE action='member.reset_password' AND target_id='cat'", [], |r| r.get(0))
+            .unwrap();
+        assert!(!audit_detail.contains(&temp_pw), "审计日志绝不能记录密码明文");
+
+        // 超级管理员可以重置其他管理员密码，但不能重置停用账号
+        let res_ben = admin_reset_member_password(State(h.clone()), owner_h.clone(), Path("ben".into()), None)
+            .await
+            .unwrap()
+            .0;
+        assert!(res_ben["temporary_password"].as_str().unwrap().len() >= 16);
+        assert_eq!(me(State(h.clone()), admin2_h).await.unwrap_err().0, StatusCode::UNAUTHORIZED);
+
+        h.db().execute("INSERT INTO disabled_users VALUES ('cat')", []).unwrap();
+        assert_eq!(
+            admin_reset_member_password(State(h.clone()), admin_h, Path("cat".into()), None).await.unwrap_err().0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test]
+    async fn change_own_password_and_cli_reset_work_end_to_end() {
+        let h = hub();
+        let owner_h = seed(&h, "boss", "admin");
+        owner::set_owner(&h.db(), "boss").unwrap();
+        let init_hash = hash_password("initialPass1").unwrap();
+        h.db().execute("UPDATE users SET password_hash=?1 WHERE id='boss'", [&init_hash]).unwrap();
+        let peer: SocketAddr = "127.0.0.1:45679".parse().unwrap();
+
+        // 给 boss 签发第二个设备令牌，验证改密后保留当前令牌、吊销其他设备令牌
+        let other_tok = h.issue_token(&h.db(), "boss", Some("other-device")).unwrap();
+        let mut other_h = HeaderMap::new();
+        other_h.insert(axum::http::header::AUTHORIZATION, format!("Bearer {other_tok}").parse().unwrap());
+
+        // 当前密码错误 -> 403；过短/相同 -> 400
+        assert_eq!(
+            change_own_password(
+                State(h.clone()),
+                owner_h.clone(),
+                Json(ChangePasswordReq { current_password: "wrong".into(), new_password: "newPass222".into() }),
+            )
+            .await
+            .unwrap_err()
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            change_own_password(
+                State(h.clone()),
+                owner_h.clone(),
+                Json(ChangePasswordReq { current_password: "initialPass1".into(), new_password: "123".into() }),
+            )
+            .await
+            .unwrap_err()
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+
+        // 正确修改密码：保留当前设备会话、吊销其他设备、新密码可登录、记录审计
+        let ok = change_own_password(
+            State(h.clone()),
+            owner_h.clone(),
+            Json(ChangePasswordReq { current_password: "initialPass1".into(), new_password: "newPass222".into() }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(ok["ok"], true);
+        assert!(me(State(h.clone()), owner_h.clone()).await.is_ok());
+        assert_eq!(me(State(h.clone()), other_h).await.unwrap_err().0, StatusCode::UNAUTHORIZED);
+        assert!(
+            login(
+                State(h.clone()),
+                axum::extract::ConnectInfo(peer),
+                Json(LoginReq { username: "boss".into(), password: "newPass222".into(), device: None }),
+            )
+            .await
+            .is_ok()
+        );
+        let chg_cnt: i64 = h
+            .db()
+            .query_row("SELECT COUNT(*) FROM audit_logs WHERE action='member.change_password' AND target_id='boss'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(chg_cnt, 1);
+
+        // 服务器 CLI 应急重置超管密码：吊销全部令牌、返回一次性临时密码、记录审计
+        let (display, cli_pw) = reset_password_from_cli(&h, "boss").unwrap();
+        assert_eq!(display, "boss");
+        assert_eq!(me(State(h.clone()), owner_h).await.unwrap_err().0, StatusCode::UNAUTHORIZED);
+        assert!(
+            login(
+                State(h.clone()),
+                axum::extract::ConnectInfo(peer),
+                Json(LoginReq { username: "boss".into(), password: cli_pw, device: None }),
+            )
+            .await
+            .is_ok()
+        );
+        let cli_cnt: i64 = h
+            .db()
+            .query_row("SELECT COUNT(*) FROM audit_logs WHERE action='member.cli_reset_password' AND target_id='boss'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cli_cnt, 1);
     }
 }
 

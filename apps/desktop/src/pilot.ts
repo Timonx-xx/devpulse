@@ -444,7 +444,7 @@ export function humanizePilotError(
         summary: "团队中心拒绝了本次登录凭据。",
         steps: [
           "核对用户名大小写和密码是否输入正确",
-          "若忘记密码，请联系团队管理员重置",
+          "若忘记密码，请联系团队管理员在「团队 → 通讯录」重置（管理员账号由超级管理员重置；若全部管理员忘记密码，可由运维在服务器执行 devpulse-hub password reset <用户名>）",
         ],
         action: "open_team",
         raw: cleanRaw,

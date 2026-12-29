@@ -38,7 +38,14 @@ import { RequirementSplitPanel } from "../components/RequirementSplitPanel";
 import { Select } from "../components/Select";
 import { Loading, Avatar, EmptyState } from "../components/Status";
 import { Tag } from "../components/Tag";
-import { AuditDialog, OwnerTransferBanner, TransferDialog } from "../components/TeamOwner";
+import {
+  AuditDialog,
+  ChangePasswordDialog,
+  OwnerTransferBanner,
+  ResetPasswordResultDialog,
+  TransferDialog,
+  type ResetPasswordResult,
+} from "../components/TeamOwner";
 import { Overflow, Toolbar, ViewTabs } from "../components/Toolbar";
 import { TeamStoragePanel } from "../components/TeamStoragePanel";
 import { humanizePilotError } from "../pilot";
@@ -1018,6 +1025,8 @@ function TeamHome({
   const legacyRoles = contacts.length > 0 && contacts.every((c) => c.is_owner === undefined);
   const isOwner = !!myRole?.is_owner || (legacyRoles && isAdmin);
   const [transferTo, setTransferTo] = useState<HubMember | null>(null);
+  const [resetPwdResult, setResetPwdResult] = useState<ResetPasswordResult | null>(null);
+  const [changePwdOpen, setChangePwdOpen] = useState(false);
   const [showAudit, setShowAudit] = useState(false);
   const [switchUrlModal, setSwitchUrlModal] = useState<{ open: boolean; initialUrl?: string }>({ open: false });
   const [showMigrationWizard, setShowMigrationWizard] = useState(false);
@@ -1288,6 +1297,39 @@ function TeamHome({
       await load();
     } catch (e) {
       toastError(e);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const resetMemberPassword = async (u: HubMember) => {
+    const ok = await confirmDialog(
+      `重置密码（${u.display_name}）`,
+      <>
+        <p>确认为 <b>{u.display_name}</b>（@{u.username}）生成新的一次性临时密码？</p>
+        <p className="muted small">重置后会立刻踢下线该成员所有设备并解除登录锁定；临时密码仅展示一次，需私聊发给对方并提醒登录后及时修改。</p>
+      </>,
+      { okText: "确认重置", danger: true },
+    );
+    if (!ok) return;
+    setBusyId(u.id);
+    try {
+      const r = await api.hub("POST", `/api/members/${u.id}/reset-password`, {}, spaceId);
+      const tempPw = String(r?.temporary_password ?? "");
+      if (!tempPw) throw new Error("团队中心未返回临时密码，请确认 Hub 已升级");
+      setResetPwdResult({
+        username: String(r?.username ?? u.username),
+        display_name: String(r?.display_name ?? u.display_name),
+        temporary_password: tempPw,
+      });
+      await load();
+    } catch (e) {
+      const msg = errText(e);
+      if (msg.includes("404")) {
+        toast("当前团队中心不支持重置密码", "请先升级 Hub 到最新版本后再试", "warn");
+      } else {
+        toastError(e, "重置密码失败");
+      }
     } finally {
       setBusyId(null);
     }
@@ -1843,13 +1885,22 @@ function TeamHome({
                       <div className="spacer" />
                       <div className="contact-acts">
                         {isSelf && (
-                          <button
-                            type="button"
-                            className={u.feishu_bound ? "link small" : "btn small"}
-                            onClick={() => setTab("feishu")}
-                          >
-                            {u.feishu_bound ? "管理飞书绑定" : "绑定本人飞书"}
-                          </button>
+                          <>
+                            <button
+                              type="button"
+                              className="link small"
+                              onClick={() => setChangePwdOpen(true)}
+                            >
+                              改密码
+                            </button>
+                            <button
+                              type="button"
+                              className={u.feishu_bound ? "link small" : "btn small"}
+                              onClick={() => setTab("feishu")}
+                            >
+                              {u.feishu_bound ? "管理飞书绑定" : "绑定本人飞书"}
+                            </button>
+                          </>
                         )}
                         {!u.disabled && !isSelf && (
                           <button className="btn small" disabled={rowBusy} onClick={() => startCapsuleToUser(u.id)}>
@@ -1878,6 +1929,12 @@ function TeamHome({
                                       : "对方重新登录后可管理项目、普通成员和邀请码。",
                                     { role: u.role === "admin" ? "member" : "admin" },
                                   ),
+                              },
+                              !u.disabled && {
+                                icon: "refresh",
+                                label: "重置密码",
+                                disabled: rowBusy,
+                                onClick: () => resetMemberPassword(u),
                               },
                               !u.disabled && {
                                 icon: "stop",
@@ -2185,6 +2242,8 @@ function TeamHome({
         </Menu>
       )}
       {transferTo && <TransferDialog spaceId={spaceId} user={transferTo} onClose={() => setTransferTo(null)} />}
+      {resetPwdResult && <ResetPasswordResultDialog result={resetPwdResult} onClose={() => setResetPwdResult(null)} />}
+      {changePwdOpen && <ChangePasswordDialog spaceId={spaceId} onClose={() => setChangePwdOpen(false)} />}
       {showAudit && <AuditDialog spaceId={spaceId} isAdmin={isAdmin} onClose={() => setShowAudit(false)} />}
       {switchUrlModal.open && (
         <ChangeHubUrlDialog

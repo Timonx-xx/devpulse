@@ -8,6 +8,7 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(async () => []) }));
 vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
 
 import { api, type HubSpaceState, type Space } from "../src/api";
+import { ModalHost } from "../src/components/Modals";
 import { auditText } from "../src/components/TeamOwner";
 import { TeamPage } from "../src/pages/TeamPage";
 import { actions } from "../src/store";
@@ -45,7 +46,7 @@ async function mount(me: string, users: ReturnType<typeof user>[], transfer: unk
   });
   await actions.refreshSpaces();
   actions.selectSpace("a", { kind: "team" });
-  await act(async () => root.render(<TeamPage />));
+  await act(async () => root.render(<><TeamPage /><ModalHost /></>));
   await click("通讯录");
   return hub;
 }
@@ -111,4 +112,57 @@ test("审计描述覆盖角色变化与下架理由", () => {
 test("审计描述写明胶囊操作人身份与拒绝理由", () => {
   expect(auditText({ action: "capsule.release", detail: { no: 7, role_label: "管理员" } })).toBe("将协作胶囊 #H-7 释放回待认领池（身份：管理员）");
   expect(auditText({ action: "capsule.claim_denied", detail: { no: 7, reason: "不在该项目成员中" } })).toBe("越权尝试认领协作胶囊 #H-7，已被服务端拒绝，理由：不在该项目成员中");
+  expect(auditText({ action: "member.reset_password", detail: { name: "cat" } })).toBe("重置了 cat 的登录密码");
+  expect(auditText({ action: "member.cli_reset_password", detail: { name: "boss" } })).toBe("在服务器上重置了 boss 的登录密码");
+  expect(auditText({ action: "member.change_password", detail: { name: "cat" } })).toBe("cat 修改了自己的登录密码");
+});
+
+test("管理员可在通讯录重置普通成员密码并一次性展示临时密码，本人可修改密码", async () => {
+  const users = [user("boss", "admin", true), user("amy", "admin", false), user("cat", "member", false)];
+  const hub = await mount("amy", users);
+  hub.mockImplementation(async (method, path) => {
+    if (path === "/api/contacts") return { users };
+    if (path === "/api/team/owner/transfer") return { transfer: null, ok: true };
+    if (method === "POST" && path === "/api/members/cat/reset-password") {
+      return { ok: true, username: "cat", display_name: "cat", temporary_password: "AbCd-2345-EfGh-6789" };
+    }
+    if (method === "POST" && path === "/api/auth/change-password") {
+      return { ok: true };
+    }
+    return {};
+  });
+
+  // 管理员不能重置超管，可重置普通成员
+  expect(await openRowMenu("boss")).toBeNull();
+  const catMenu = (await openRowMenu("cat"))!;
+  expect(button("重置密码", catMenu)).toBeTruthy();
+  await act(async () => button("重置密码", catMenu)!.click());
+  await click("确认重置");
+
+  expect(hub).toHaveBeenCalledWith("POST", "/api/members/cat/reset-password", {}, "a");
+  const pwInput = document.querySelector<HTMLInputElement>('input[aria-label="一次性临时密码"]')!;
+  expect(pwInput?.value).toBe("AbCd-2345-EfGh-6789");
+  await click("关闭");
+
+  // 本人行提供「改密码」按钮并提交到 /api/auth/change-password
+  const selfBtn = button("改密码", row("amy"));
+  expect(selfBtn).toBeTruthy();
+  await act(async () => selfBtn!.click());
+  const setVal = async (label: string, val: string) => {
+    const inp = document.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`)!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(inp, val);
+      inp.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  };
+  await setVal("当前密码", "oldPass123");
+  await setVal("新密码", "newPass456");
+  await setVal("确认新密码", "newPass456");
+  await click("确认修改");
+  expect(hub).toHaveBeenCalledWith(
+    "POST",
+    "/api/auth/change-password",
+    { current_password: "oldPass123", new_password: "newPass456" },
+    "a",
+  );
 });
