@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   api,
   onDriftAuditEvent,
@@ -13,6 +14,8 @@ import {
   type UpsertTaskRequirement,
 } from "../api";
 import { actions, toast, toastError } from "../store";
+import { isMacUi } from "../macos";
+import { Menu, MenuItem } from "./Menu";
 import { Select } from "./Select";
 import { Dialog } from "./Dialog";
 import { Icon } from "./Icon";
@@ -615,11 +618,14 @@ export function TaskRequirementBar({
   taskId,
   projectId,
   disabled,
+  slot,
   onReportCreated,
 }: {
   taskId: string;
   projectId: string | null;
   disabled?: boolean;
+  /** macOS：顶栏里的挂载点，不再单独占一行 */
+  slot?: HTMLElement | null;
   onReportCreated?: (r: DriftReport) => void;
 }) {
   const [spec, setSpec] = useState<TaskRequirementSpec | null>(null);
@@ -632,6 +638,8 @@ export function TaskRequirementBar({
   const [auditStatus, setAuditStatus] = useState<string>("");
   const [activeAuditId, setActiveAuditId] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const chipRef = useRef<HTMLButtonElement>(null);
 
   const reload = async () => {
     try {
@@ -777,9 +785,46 @@ export function TaskRequirementBar({
 
   const latestMeta = latest ? (VERDICT_META[latest.overall_status] ?? VERDICT_META.inconclusive) : null;
 
+  // macOS：需求与偏离状态收成顶栏一枚入口，明细和操作在菜单里；只有明确偏离才用警示色
+  const label = spec ? spec.requirement_title || spec.requirement_id || "已关联需求" : "";
+  const tone = !checking && latestMeta?.cls === "drift-bad" ? " bad" : "";
+  const chip = slot && (
+    <>
+      <button ref={chipRef} type="button" className={"drift-chip" + tone} data-testid="drift-chip" aria-haspopup="menu" aria-expanded={menuOpen}
+        aria-label="需求与偏离检测" title={spec ? [label, latestMeta && `偏离检测：${latestMeta.label}`].filter(Boolean).join(" · ") : "关联需求与验收标准"}
+        onClick={() => setMenuOpen(true)}>
+        {checking ? <span className="spin" /> : <Icon name="shield" size={14} />}
+        {checking ? <span>检测中</span> : latestMeta && <span>需求{latestMeta.label}</span>}
+      </button>
+      {menuOpen && chipRef.current && (
+        <Menu anchor={{ el: chipRef.current, align: "right", minWidth: 248 }} onClose={() => setMenuOpen(false)}>
+          <div className="drift-card">
+            {spec ? <>
+              <b>{label}</b>
+              <small>{[
+                SOURCE_LABEL[spec.source] ?? spec.source,
+                spec.requirement_title && spec.requirement_id,
+                `验收 ${spec.acceptance_criteria.length} 条`,
+                spec.allowed_paths.length > 0 && `路径规则 ${spec.allowed_paths.length} 条`,
+                spec.baseline_hash && `基线 ${spec.baseline_hash.slice(0, 8)}`,
+              ].filter(Boolean).join(" · ")}</small>
+              {checking ? <small>{auditStatus || "检测中…"}</small> : latestMeta && <small>偏离检测：{latestMeta.label}</small>}
+              {policy?.mode === "block" && <small className="bad">{policy.locked_by_admin ? "管理员强制" : "强制阻断"}：{policy.reason}</small>}
+            </> : <><b>尚未关联需求</b><small>关联后，提交前会自动检查改动是否偏离</small></>}
+          </div>
+          <hr />
+          {reports.length > 0 && <MenuItem icon="list" onClick={() => { setMenuOpen(false); setReportOpen(true); }}>查看报告（{reports.length}）</MenuItem>}
+          {!disabled && <MenuItem icon="link" onClick={() => { setMenuOpen(false); setEditOpen(true); }}>{spec ? "编辑需求…" : "关联需求…"}</MenuItem>}
+          {!disabled && <MenuItem icon="checkCircle" disabled={checking} onClick={() => { setMenuOpen(false); void runAudit(true); }}>运行偏离检测</MenuItem>}
+          {checking && activeAuditId && <MenuItem icon="stop" danger onClick={() => { setMenuOpen(false); api.driftCheckStop(activeAuditId).catch(() => {}); }}>停止检测</MenuItem>}
+        </Menu>
+      )}
+    </>
+  );
+
   return (
     <>
-      <div className="drift-bar">
+      {isMacUi() ? slot && createPortal(chip, slot) : <div className="drift-bar">
         <Icon name="shield" size={14} />
         {spec ? (
           <div className="drift-bar-info">
@@ -852,7 +897,7 @@ export function TaskRequirementBar({
             )}
           </>
         )}
-      </div>
+      </div>}
 
       {editOpen && (
         <TaskRequirementModal

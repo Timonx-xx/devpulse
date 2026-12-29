@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, type TaskDetail, type TaskReport, type TurnItem } from "../api";
+import { isMacUi } from "../macos";
 import { Icon } from "./Icon";
 
 // 只统计独立测试命令的退出状态，不用 Agent 文案或复合命令末尾的退出码判断通过。
@@ -42,10 +43,25 @@ export function SessionSummary({ detail, tick }: { detail: TaskDetail; tick: num
     api.taskReport(task.id).then(r => { if (active) setReport(r); }, () => { if (active) setReport(null); });
     return () => { active = false; };
   }, [task.id, session.base_commit, tick, refresh]);
+  // macOS：默认一行（分支 + 改动量），点开再看用量与提交明细
+  const [open, setOpen] = useState(!isMacUi());
+  const tests = testRuns(items);
+  if (!open) {
+    const sum = (k: "additions" | "deletions") => (report?.files ?? []).reduce((n, f) => n + f[k], 0);
+    return <button type="button" className="summary-pill" data-testid="session-summary-pill" aria-expanded={false} title="展开会话汇总" onClick={() => setOpen(true)}>
+      {session.base_commit
+        ? <><Icon name="branch" size={14} /><code>{report?.branch ?? session.branch ?? "工作区"}</code></>
+        : <><Icon name="list" size={14} /><span>会话汇总</span></>}
+      {report && report.files.length > 0 && <><i /><span>{report.files.length} 个文件</span><b className="add">+{sum("additions").toLocaleString()}</b><b className="del">−{sum("deletions").toLocaleString()}</b></>}
+      {tests.includes("失败") && <><i /><span className="bad">测试{tests}</span></>}
+      <Icon name="chevronDown" size={12} />
+    </button>;
+  }
   const metrics = [["输入","input"],["其中缓存","cached"],["输出","output"],["调用次数","calls"]] as const;
   return <section className="session-summary" aria-label="会话汇总">
     <header><strong>会话汇总</strong><span className="muted">累计 {turns.length} 回合</span>
       {session.base_commit && <button className="btn ghost icon" aria-label="刷新工作区汇总" onClick={() => setRefresh(x => x + 1)}><Icon name="refresh" size={14} /></button>}
+      {isMacUi() && <button className="btn ghost icon" aria-label="收起会话汇总" title="收起" onClick={() => setOpen(false)}><Icon name="chevronDown" size={14} className="flip" /></button>}
     </header>
     {session.base_commit && <div className="report-git">
       <code><Icon name="branch" size={14} /> {report?.branch ?? session.branch ?? "工作区"}</code>
@@ -53,6 +69,6 @@ export function SessionSummary({ detail, tick }: { detail: TaskDetail; tick: num
     </div>}
     <div className="report-metrics" aria-label="Token 用量">{metrics.map(([label,k]) =>
       <div key={k}>{label}<b>{usage.some(u => u[k] != null) ? usage.reduce((n,u) => n + (u[k] ?? 0), 0).toLocaleString() : "—"}</b></div>)}</div>
-    <footer>测试命令 · {testRuns(items)}{usage.length < turns.length && <span className="muted"> · Token 已上报 {usage.length}/{turns.length} 回合</span>}</footer>
+    <footer>测试命令 · {tests}{usage.length < turns.length && <span className="muted"> · Token 已上报 {usage.length}/{turns.length} 回合</span>}</footer>
   </section>;
 }

@@ -8,6 +8,7 @@ import {
   type ChecklistSummary,
   type TaskChecklistData,
 } from "../taskChecklist";
+import { isMacUi } from "../macos";
 import { Icon } from "./Icon";
 
 const RING_RADIUS = 5.6;
@@ -102,6 +103,8 @@ export interface TaskChecklistProps {
   scopeKey?: string;
   /** `inline` 模式下默认是否展开（历史旧回合默认折叠） */
   defaultExpanded?: boolean;
+  /** 正在等待审批：停用运行指示，摘要写明在等什么（仅 macOS） */
+  waiting?: boolean;
 }
 
 /**
@@ -116,7 +119,9 @@ export function TaskChecklist({
   isLive = false,
   scopeKey = "",
   defaultExpanded,
+  waiting = false,
 }: TaskChecklistProps) {
+  const mac = isMacUi();
   const normalized = useMemo<TaskChecklistData | null>(() => {
     if (
       data &&
@@ -138,7 +143,7 @@ export function TaskChecklist({
     defaultExpanded !== undefined
       ? defaultExpanded
       : variant === "dock"
-        ? summary?.state !== "completed"
+        ? !mac && summary?.state !== "completed"   // macOS 停靠态默认一行，把高度留给正文
         : false;
 
   const [open, setOpen] = useState<boolean>(initialOpen);
@@ -156,11 +161,11 @@ export function TaskChecklist({
         defaultExpanded !== undefined
           ? defaultExpanded
           : variant === "dock"
-            ? summary?.state !== "completed"
+            ? !mac && summary?.state !== "completed"
             : false;
       setOpen(nextDefault);
     }
-  }, [scopeKey, defaultExpanded, variant, summary?.state]);
+  }, [scopeKey, defaultExpanded, variant, mac, summary?.state]);
 
   // 底部停靠态：当任务从进行中转为全部完成时自动折叠为精简一行（尊重之后用户的手动展开）
   useEffect(() => {
@@ -172,9 +177,9 @@ export function TaskChecklist({
     if (prev !== "completed" && summary.state === "completed" && !manualOverrideRef.current) {
       setOpen(false);
     } else if (prev === "completed" && summary.state === "running" && !manualOverrideRef.current) {
-      setOpen(true);
+      setOpen(!mac);
     }
-  }, [summary?.state, variant]);
+  }, [summary?.state, variant, mac]);
 
   const activeStepId = summary?.activeStep?.id ?? null;
   useEffect(() => {
@@ -187,7 +192,8 @@ export function TaskChecklist({
 
   if (!normalized || !summary) return null;
 
-  const headline = checklistHeadline(summary, isLive);
+  const paused = mac && waiting && summary.state === "running";
+  const headline = checklistHeadline(summary, isLive) + (paused ? " · 等待审批" : "");
   const doneCount = summary.completed;
   const counterText = `${doneCount}/${summary.total}`;
 
@@ -197,7 +203,7 @@ export function TaskChecklist({
       : summary.state === "failed"
         ? "步骤失败"
         : summary.state === "running"
-          ? "进行中"
+          ? (paused ? "等待审批" : "进行中")
           : `结束时完成 ${doneCount}/${summary.total}`;
 
   const toggle = () => {
@@ -212,7 +218,8 @@ export function TaskChecklist({
         (variant === "dock" ? " tcheck-dock" : " tcheck-inline") +
         (open ? " is-open" : " is-collapsed") +
         " st-" +
-        summary.state
+        summary.state +
+        (paused ? " is-waiting" : "")
       }
       data-testid={variant === "dock" ? "task-checklist-dock" : "task-checklist-inline"}
       data-state={summary.state}
