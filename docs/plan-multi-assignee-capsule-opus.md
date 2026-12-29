@@ -427,7 +427,7 @@ after_subtask_change(tx, subtask_id, actor, now, after)
 4. 换服务器迁移包已有 Schema 上限检查，v10 包不能导入 v9 Hub。需补充父子关系的往返测试。
 5. 发版说明写明：**必须升级 Hub，先升 Hub 再升桌面端，Schema v9 → v10**。
 
-**升级步骤**：冷备整卷 → 升级 Hub → 核对 `/api/health` 的 `schema=10` 与 `capsule_subtasks` → 升级桌面端。不想使用的项目在「团队」页关闭开关。
+**升级步骤**：冷备整卷 → 升级 Hub → 核对 `/api/health` 的 `schema=10` 与 `capsule_subtasks` → 升级桌面端。不想使用的项目在「团队管理」页关闭开关。
 
 **回退**
 
