@@ -60,7 +60,8 @@ DevPulse 桌面端提供**浅色（Light）**与**深色（Dark）**两套一等
 | --- | --- | --- | --- | --- | --- |
 | **L0 侧栏底** | `--bg-rail` | `--rail` `--side` | `#f3f4f7` | `#17181c` | 主窗口左侧导航栏、抽屉式侧栏底色 |
 | **L1 主画布** | `--bg-canvas` | `--canvas` `--win` | `#ffffff` | `#1b1c21` | 主工作区、会话流、知识库正文、设置右栏、分支图画布 |
-| **L2 容器卡片** | `--bg-surface` | `--surface` `--win2` | `#f6f7fa` | `#23252c` | 概览卡片、设置分组卡（`.fg-card`）、胶囊卡、分栏筛选头 |
+| **L2 容器卡片** | `--bg-surface` | `--surface` `--win2` | `#f6f7fa` | `#23252c` | 概览链路图与指标卡、设置分组卡（`.fg-card`）、胶囊卡、分栏筛选头 |
+| **L2b 列表面板** | `--bg-canvas` + `1px --border-default` | — | `#ffffff` | 随画布 | 概览「实时」的待处理、任务与团队动态（`.ov-panel`）：不铺灰底，让链路图成为页内唯一灰底区域 |
 | **L3 凸起层** | `--bg-raised` | `--raised` `--btn` `--field` | `#ffffff` | `#282b33` | 派活主输入舱（`.nt-card`/`.cmp`）、次级实底按钮、标准输入框底 |
 | **L3b 卡片内节点** | `--bg-tile` | `--tile` `--node` `--hub` | `#ffffff` | `#2b2e37` | 位于 `--bg-surface` 内部的二次凸起节点（链路图节点、附件角标） |
 | **L4 凹槽轨道** | `--bg-control` | `--control` `--inset` `--seg` | `#e9ebf0` | `#15161a` | 分段控件外槽、紧凑下拉底、内嵌进度条底槽 |
@@ -132,7 +133,7 @@ DevPulse 桌面端提供**浅色（Light）**与**深色（Dark）**两套一等
 | --- | --- | --- | --- | --- | --- |
 | **S1a 侧栏浏览选中** | 侧栏一级导航 `.side .nav.sel`、侧栏任务行 `.side .row.sel`、空间切换展开态 `.space-sw[aria-expanded=true]` | `--bg-rail-selected`<br>浅 `#dfe2ea` / 深 `#2c2f39` | `--bg-rail-selected-hover`<br>浅 `#d7dbe5` / 深 `#323642` | **无描边**（不加 `border` 或 `inset box-shadow`）；文字 `--text-primary`（导航 `600`、任务行 `500`）；图标 `--text-primary` | 侧栏定位当前页面或当前任务，中性冷静不抢右侧正文，去描边后不与按钮及键盘焦点环混淆 |
 | **S1b 主区/浮层列表浏览选中** | 通用导航 `.nav.sel`、设置左栏 `.set-nav .nav.sel`、知识库树 `.kb-row.sel`、Git 全部/分支/提交/文件行 `.gb-all.on`/`.br.on`/`.git-row.on`/`.sp-file.sel`/`.commit-file-row.sel`、全局搜索当前行 `.sp-row[aria-selected=true]`、共享中心文件行 `.store-files button.on`、菜单当前单选项 `.menu button[aria-checked=true]` | `--fill-selected`<br>浅 `rgba(24,26,32,0.08)`<br>深 `rgba(234,236,242,0.09)` | `--fill-selected-hover`<br>浅 `rgba(24,26,32,0.11)`<br>深 `rgba(234,236,242,0.125)` | **无描边**（不加 `border` 或 `inset box-shadow`）；标题字重升至 `500/600`、文字与主图标升至 `--text-primary`（菜单单选项右侧附 `--accent-text` 对勾 `.tick`） | 严格保证 `默认 < 悬停(5%) < 选中(8%~9%) < 选中悬停(11%~12.5%)`，彻底杜绝悬停比选中更深，且不与焦点环混淆 |
-| **S2 分段与页签切换选中** | ① 分段控件 `.seg button.on`、提交模式 `.commit-mode-tab.on`；<br>② 下划线页签 `.ftabs-l button.on`、透视抽屉页签 `.agent-inspector-tabs button.on` | ① `--bg-seg-thumb`<br>浅 `#ffffff` / 深 `#2d3039`<br>② 透明底（下划线式） | ① 保持 `--bg-seg-thumb`<br>② `--fill-hover` | ① `box-shadow: 0 0 0 1px var(--border-selected), var(--shadow-xs)`，字重 `500`；<br>② 底部 `box-shadow: inset 0 -2px 0 var(--accent-border-strong)`，文字 `--text-primary` 字重 `600` | 凹槽内滑块深浅同构浮起；下划线页签用 `2px` 强调色底线明确当前分类视图 |
+| **S2 分段与页签切换选中** | ① 分段控件 `.seg button.on`、提交模式 `.commit-mode-tab.on`；<br>② 下划线页签 `.ftabs-l button.on`、透视抽屉页签 `.agent-inspector-tabs button.on` | ① `--bg-seg-thumb`<br>浅 `#ffffff` / 深 `#2d3039`<br>② 透明底（下划线式） | ① 保持 `--bg-seg-thumb`<br>② `--fill-hover` | ① `box-shadow: 0 0 0 1px var(--border-selected), var(--shadow-xs)`，字重 `500`；<br>② 底部 `box-shadow: inset 0 -2px 0 var(--accent-border-strong)`，文字 `--text-primary` 字重 `600` | 凹槽内滑块深浅同构浮起；同一区域有多组筛选时按层级拆控件：范围用分段、类型用下划线页签、数量不定的项目用下拉，不把它们排成一串胶囊（见团队协作动态）；下划线页签用 `2px` 强调色底线明确当前分类视图 |
 | **S3a 筛选与预设激活胶囊** | `.kb-chips button.on`、`.feishu-subtab.on`、`.team-chip.on`、`.preset-chip.on`、`button.chip.on`、`.hist-chip.on`、`.hist-tag-pill.on`、`.us-pop.on`、`.drift-hist-tab.on`、`.kbqa-att-btn.on` | `--accent-subtle` | `--accent-subtle-hover` | `box-shadow: inset 0 0 0 1px var(--accent-border)`；文字与图标 `--accent-text`，字重 `500` | 明确提示用户“当前列表存在激活的过滤条件或已选中的预设值”，与未激活的灰色胶囊拉开语义差距，禁止用实心主按钮（`.btn.primary`）充当预设选项 |
 | **S3b 可选定方案/配置卡** | 团队模式卡 `.team-mode.on`、飞书绑定卡 `.feishu-bind-card.sel`、飞书全量入口 `.feishu-all-btn.sel`/`.feishu-sub-row.sel`、同步冲突版本 `.sync-ver.sel`、需求草稿卡 `.req-draft-item.sel`、知识分类卡 `.kb-cats .on`、高亮卡 `.hl-card.active`、迁移步骤 `.mig-step-btn.on`、链路节点 `.route-node[aria-pressed=true]` | `--accent-subtle` | `--accent-subtle-hover` | `border: 1px solid var(--accent-border-strong)`；标题 `--text-primary`（`600`），角标/前导图标 `--accent-text`（外观卡 `.look.on .look-s` 用 `2px` `--accent-border-strong` 外框） | 多卡择一或当前激活目标卡，必须具备强结构边框与微柔底，杜绝旧版 5% 灰底看不出选了哪张卡 |
 | **S3c 表单勾选与开关** | `.switch:checked`、`input[type="checkbox"]:checked`、`.pick input:checked`、`.meta-toggle`、`.kbqa-chk.on`、`.kb-attrs .on i` | `--accent` | `--accent-hover` | 对勾/圆点使用 `--text-on-solid`（`#ffffff`），去内描边 | 布尔开启/勾选态统一实底强调色 |
@@ -232,7 +233,7 @@ DevPulse 桌面端提供**浅色（Light）**与**深色（Dark）**两套一等
 | --- | --- | --- | --- | --- |
 | **1. 任务状态灯与交付图标**<br>（侧栏 `.task-light` / `.gmark`、折叠组 `.sec-stat`、悬浮卡 `.thc-st`、全局搜索 `.sp-dot` / `.gmark`） | **等待审批 / 待处理 / 终止中**<br>**执行失败**<br>**运行中**<br>**刚完成未读**<br>**Git 已合并**<br>**Git 已推送**<br>**已停止**<br>**已归档 / 已完成（无交付标）** | `7×7` 实心圆点 `--light-attention`（橙）<br>`7×7` 实心圆点 `--light-failed`（红）<br>3 颗 `3.2×3.2` 圆点（`gap: 2.2px`），**品牌蓝 `--accent`**<br>`7×7` 实心圆点 `--light-unread`（品牌蓝）<br>`13.5×13.5` `merge` 图标，`--git-merged`（紫，`opacity: .74` / 选中 `.88` / 归档 `.52`）<br>`13.5×13.5` `gitPushed` 图标，`--git-pushed`（绿，同上透明度）<br>`7×7` 空心圆环（`1.5px` `--light-idle` 内描边）<br>已归档无交付标时显弱化 `archive` 图标；已完成且无交付标不亮灯（**严禁亮绿点**） | 静态实心（高信噪比不抢眼）<br>无动画<br>三点依次波浪起伏（周期 `1.2s`，相位 `-0.4s/-0.2s/0s`），侧栏运行中标题同步扫光<br>淡入 `dot-in .2s`<br>无动画<br>无动画<br>无动画<br>无动画 | 侧栏单行最多展示 1 个主标，严格按 **等待确认 > 失败 > 运行中 > 未读 > Git 已合并 / 已推送 > 已停止** 优先；其他设备执行任务在次行时间前附 `13×13` `cloud` 图标；折叠分组按 **等待 > 失败 > 未读** 显点 |
 | **2. 导航指示灯**<br>（一级导航与设置左栏 `.nav-light`） | **需注意（`nl-attention`）**<br>**未读（`nl-unread`）**<br>**运行中（`nl-running`）**<br>**无事项** | `7×7` 实心圆点 `--light-attention`（飞书待处理可带计数胶囊 `.nav-todo`）<br>`7×7` 实心圆点 `--light-unread`<br>3 颗 `3×3` 圆点（静态）`--light-unread`<br>**不亮灯** | 静态常亮（导航栏不闪烁，避免余光干扰） | 同一导航项最多亮 1 盏灯，优先级：**需注意 > 未读 > 运行**；必须带 `title` 与 `aria-label` 具体数量说明；**App 与 Agent 版本更新严禁亮导航灯** |
-| **3. 连接与在线点**<br>（空间切换器、成员头像、新任务机器行、链路图 `.presence`） | **在线 / 已连接**<br>**重连中 / 半连接**<br>**离线 / 未连接** | `7×7`（头像角标 `9×9` 带 `2px` 宿主底色描边）`--light-running`<br>`7×7` `--light-attention`<br>`7×7` `--light-idle` | 静态实心 | 统一引用 `--light-running` / `--light-idle`，修复 `.avatar i.on` 误用暗文字绿与 `.dot-off` 误用浅描边色 |
+| **3. 连接与在线点**<br>（空间切换器、成员头像、新任务机器行、其他空间提示灯） | **在线 / 已连接**<br>**重连中 / 半连接**<br>**离线 / 未连接** | `7×7`（头像角标 `9×9` 带 `2px` 宿主底色描边）`--light-running`<br>`7×7` `--light-attention`<br>`7×7` `--light-idle` | 静态实心 | 统一引用 `--light-running` / `--light-idle`，修复 `.avatar i.on` 误用暗文字绿与 `.dot-off` 误用浅描边色；空间切换器右侧另有一盏**其他空间提示灯**：有任务待确认亮 `dot-w`，仅有运行中亮 `dot-u`，都没有则不亮，须写明数量 |
 
 ---
 
@@ -574,7 +575,8 @@ DevPulse 桌面端提供**浅色（Light）**与**深色（Dark）**两套一等
 - **关键部位尺寸**：
   - 侧栏：默认宽 `288px`（可拖拽调整），内边距 `8px`；一级导航行高 `30px`、间隔 `1px`；分组标题高 `24px`；任务行高 `44px`（紧凑单行模式 `30px`）；底部空间切换器高 `36px`。
   - 顶栏（`.ctool`）：高 `44px`，内部按钮/下拉统一高 `28px`；页面标题与视图切换放在顶栏内；Windows 用不透明底、弹窗遮罩不做模糊；macOS 隐藏侧栏时左侧预留 `78px` 红绿灯安全区。
-  - 任务悬浮卡（`.thc`）：宽 `312px`，悬停 `350ms` 出现，移出 `80ms` 收起，`pointer-events: none` 不挡鼠标移动。
+  - 任务悬浮卡（`.thc`）：宽 `336px`，悬停 `350ms` 出现，移出 `180ms` 收起，指针可移入卡片操作。「进展」与「代码交付」分为两块，互不覆盖；已结束且代码已提交时只留交付块。卡内按钮 `20×20px`，只作鼠标快捷方式，不进入 Tab 顺序。
+  - 概览链路图（`.route`）：底板四边内边距 `20px`；节点高 `44px`、间隔 `8px`；标志 `56×56px`；画布高取 `104px` 与最高一列中的较大值。空闲连线为 `1px --border-strong` 虚线，运行中为 `2px --light-unread` 实线加移动圆点，待确认为 `1.5px --light-attention` 实线加静止圆点；减少动态效果时圆点全部静止。当前空间用 `--text-tertiary` 中性描边，不用蓝色。内容宽低于 `560px` 改为上下排列并隐藏连线。
   - 派活输入舱：会话列默认宽 `728px`，发送/停止圆钮 `30×30px`。
   - 浮层菜单项高 `≥ 30px`；开关 `34×20px`（紧凑芯片内 `27×16px`）；复选框 `15×15px`；单选框 `16×16px`；分段项高 `24px`（外槽高 `28px`）。
 - **动效时长与无障碍**：
@@ -681,7 +683,7 @@ DevPulse 桌面端提供**浅色（Light）**与**深色（Dark）**两套一等
 4. **筛选胶囊与可选卡片**：激活任意筛选胶囊（知识库、飞书子表、项目历史、用量筛选）或选中团队模式卡/飞书绑定卡/同步冲突版本卡时，强调色柔底与强调描边一眼锁定，无灰底糊片。
 5. **派活页与会话流**：主输入舱聚焦有双层柔光环，代码块、行内代码、用户气泡、审批卡与会话选字高亮在深浅模式下层次分明、不反色。
 6. **一键提交与改动 Diff**：新增绿/删除红行底色克制、代码可读，敏感文件危险告警框醒目。
-7. **概览与图表**：待处理列表、链路拓扑节点（含按下/选中态）、用量柱状图/热力图与额度告警条无刺眼撞色。
+7. **概览与图表**：链路图四边留白一致、标志垂直居中、筛选后节点不移位；待处理列表、链路拓扑节点（含按下/选中态）、用量柱状图/热力图与额度告警条无刺眼撞色。
 8. **浮层菜单、悬浮卡与全局搜索（⌘K / Ctrl+K）**：菜单当前单选项带中性选中底与蓝色对勾；全局搜索键盘上下移动时当前行中性高亮清晰，不与状态胶囊撞色。
 9. **设置页与迁移向导**：左栏导航选中清晰，开关/复选/单选开启态统一强调色，输入框禁用态与错误聚焦态符合规范，换服务器迁移向导 4 步按钮文字正常显色。
 10. **异常兜底页（`ErrorBoundary`）**：手动触发渲染异常演练时，浅色与深色下均为标准令牌外观，绝不出现浅色模式闪出黑底暗卡。

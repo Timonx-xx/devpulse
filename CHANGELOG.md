@@ -4,6 +4,12 @@
 
 ## 近期重点版本速览
 
+### [v0.2.128](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.128)（纯桌面端概览实时页与任务悬浮卡改版 · 无需升级 Hub）
+- **概览跨空间汇总**：待处理与进行中覆盖个人空间和全部团队，其他空间的审批可直接答复；侧栏空间切换器会提示其他空间的待确认与运行中任务。
+- **任务链路图重做**：改为「发起方 → 本机 → 空间 → 项目」连线图，四边留白一致，节点不再重叠或溢出；图中不再显示成员设备与同步入口。
+- **团队协作动态**：范围用分段、类型用下划线页签、项目用下拉；加载、失败、离线与空状态分别说明，快速切换不再串数据。
+- **任务悬浮卡**：运行中也能看到代码交付状态，可移入卡片复制分支、提交号或在浏览器打开仓库。
+
 ### [v0.2.127](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.127)（纯桌面端浏览列表选中态去描边 · 无需升级 Hub）
 - **所有浏览/导航列表选中项去描边（含深浅主题）**：依据 A/B 对比选 B 定案，移除全站 13 类浏览与导航列表选中态（侧栏导航 `.side .nav.sel`、侧栏任务行 `.row.sel`、空间切换展开态 `.space-sw[aria-expanded=true]`、通用导航 `.nav.sel`、设置左栏 `.set-nav .nav.sel`、知识库树 `.kb-row.sel`、Git 全部/分支/提交行 `.gb-all.on`/`.br.on`/`.git-row.on`、改动面板与一键提交文件行 `.sp-file.sel`/`.commit-file-row.sel`、共享中心文件行 `.store-files button.on` 与全局搜索当前行 `.sp-row[aria-selected=true]`）的 `--border-selected` 内描边，只保留阶梯中性底色与字重/图标提亮；描边仅留给键盘焦点环、分段滑块、筛选胶囊与可选方案卡。
 - **设计规范与门禁同步**：更新 `docs/design-system.md`（§1/§3.3/§3.5/§5/§6/§7.2）与 `docs/plan-ui-polish-opus.md`（完成 2.3 项）；升级 `filter_chip_style.test.ts`、`design_system_gate.test.ts` 与 `tests/visual/run.mjs` 静态/运行时计算样式门禁断言，重拍双尺寸双主题视觉证据包、README 配图与在线新手手册 57 张界面截图。
