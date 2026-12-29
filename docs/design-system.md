@@ -579,6 +579,13 @@ DevPulse 桌面端提供**浅色（Light）**与**深色（Dark）**两套一等
   - 概览链路图（`.route`）：底板四边内边距 `20px`；节点高 `44px`、间隔 `8px`；标志 `56×56px`；画布高取 `104px` 与最高一列中的较大值。空闲连线为 `1px --border-strong` 虚线，运行中为 `2px --light-unread` 实线加移动圆点，待确认为 `1.5px --light-attention` 实线加静止圆点；减少动态效果时圆点全部静止。当前空间用 `--text-tertiary` 中性描边，不用蓝色。内容宽低于 `560px` 改为上下排列并隐藏连线。
   - 派活输入舱：会话列默认宽 `728px`，发送/停止圆钮 `30×30px`。
   - 浮层菜单项高 `≥ 30px`；开关 `34×20px`（紧凑芯片内 `27×16px`）；复选框 `15×15px`；单选框 `16×16px`；分段项高 `24px`（外槽高 `28px`）。
+- **macOS 专属外观**（`src/macos.css` 与 `src/macos.ts`，只在 `html[data-os="mac"]` 下生效）：
+  - 侧栏底色来自系统材质（`NSVisualEffectView` 的 sidebar，随窗口激活状态变化），`--bg-rail*` 改为半透明叠色；深色再压一层 `rgba(20, 21, 25, 0.35)`，保证壁纸较亮时三级文字仍 ≥ 4.5:1。透明窗口只能写在 `tauri.macos.conf.json`，写进共享配置会让 Windows 窗口变透明。
+  - 菜单、悬浮卡、搜索面板、通知面板用 90% 不透明底加背景模糊，描边为 `0.5px`（仅此处允许亚像素，Retina 下对应 1 物理像素）；弹窗与输入舱保持实底。
+  - 滚动条交给系统（自动隐藏、不占位），自定义样式用 `:where(html:not([data-os="mac"]))` 排除 macOS。
+  - 红绿灯与侧栏按钮同一水平线，旁边不再显示应用名；全屏时取消 `78px` 让位。
+  - 右键：输入框、已选文字与可选正文保留系统菜单，其他区域不弹浏览器菜单；文案用「菜单栏」不用「托盘」。
+  - 巡检：`pnpm test:visual --engine webkit --dpr 2` 在真实 WKWebView 中截图。该方式不渲染背景模糊与系统材质，这两项需打开应用核对。
 - **动效时长与无障碍**：
   - `--ease: cubic-bezier(0.2, 0, 0, 1)`；`--t-fast: 120ms`（悬停/焦点过渡，按下 `:active` 用 `--t-press: 80ms`）；`--t-mid: 180ms`（菜单/分段弹出）；`--t-slow: 240ms`（模态窗/侧抽屉）。除循环动画外不写死时长，过渡一律带 `var(--ease)`。
   - 系统开启 `prefers-reduced-motion: reduce` 时停用所有循环动画与位移过渡；开启 `prefers-reduced-transparency: reduce` 时 `.glass` 与 `.ctool` 回退为不透明 `--bg-surface` / `--bg-canvas`。

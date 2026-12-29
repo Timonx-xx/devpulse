@@ -26,21 +26,22 @@ Tauri Updater 使用免费的 **Ed25519（minisign）** 非对称密钥对校验
 
 ---
 
-## 推荐方式一：GitHub Actions 自动构建发布（Windows 桌面 + Hub Linux 静态二进制，优先）
+## 推荐方式一：GitHub Actions 自动构建发布（Windows / macOS 桌面 + Hub Linux 静态二进制，优先）
 
 仓库已提供 `.github/workflows/release.yml`（每提交 CI 见 `.github/workflows/ci.yml`，完整基建与本机限流规范见 [ci-and-dev-infra.md](ci-and-dev-infra.md)）：
 - **发布分支与标签规范（严格 SemVer 2.0.0）**：标签一律打在已推送且 CI 通过的 `main` 提交上。**推荐使用纯三段版本号（如 `v0.2.76`）**；若需附带短提交号后缀，请为短 SHA 加 `g` 前缀（如 `v0.2.76-v2-rust.g03623308`），**切勿将裸短 SHA 直接作为预发布段**——当短 SHA 恰好为带前导 `0` 的纯数字（如 `03623308`）时会违反 SemVer 2.0.0 §9，导致 Tauri CLI 与 `tauri-plugin-updater` 拒绝解析。
-- **触发条件**：推送严格 SemVer 2.0.0 标签（如 `git tag v0.2.76 && git push origin v0.2.76`），或在 GitHub Actions 页面手动触发 `workflow_dispatch`（可选 `targets`: `all` / `hub` / `windows`）。`prepare` 阶段与 `scripts/generate-latest-json.mjs` 均会前置拦截非法 SemVer 标签。
+- **触发条件**：推送严格 SemVer 2.0.0 标签（如 `git tag v0.2.76 && git push origin v0.2.76`），或在 GitHub Actions 页面手动触发 `workflow_dispatch`（可选 `targets`: `all` / `hub` / `windows` / `macos`）。`prepare` 阶段与 `scripts/generate-latest-json.mjs` 均会前置拦截非法 SemVer 标签。
 - **执行环境与产出资产（同一次 Release 原子发布）**：
   1. **Windows 桌面端（`windows-latest`）**：原生 MSVC 构建 NSIS 安装包（跳过 `cargo-xwin`，不占用 本机 macOS 开发机 磁盘与算力），产出 `.exe`、`.sig` 与合并后的 `latest.json`；
-  2. **Hub Linux 静态二进制（`ubuntu-24.04` + `ubuntu-24.04-arm`）**：分别构建 `x86_64-unknown-linux-musl` 与 `aarch64-unknown-linux-musl` 纯静态二进制（注入完整 40 位 `DEVPULSE_BUILD_COMMIT`），在各自原生 Runner 上执行静态链接核验、实跑 `/api/health` 提交号校验与 `--healthcheck` / `SIGTERM` 冒烟，打包为 `devpulse-hub-linux-x86_64-musl.tar.gz`、`devpulse-hub-linux-aarch64-musl.tar.gz`，并统一生成 `devpulse-hub-manifest.json` 与 `devpulse-hub-SHA256SUMS.txt` 随 Release 发布。
+  2. **macOS 桌面端（`macos-26`，Apple Silicon）**：产出首次安装用的 `DevPulse_<版本>_aarch64.dmg`，以及应用内更新用的 `.app.tar.gz` 与 `.sig`。打包后重新挂载 dmg，由 `scripts/verify-macos-app.sh` 校验整包签名、架构、版本与启动。发布阶段把 `darwin-aarch64` 条目合并进同一份 `latest.json`，不改动 `windows-x86_64` 条目；
+  3. **Hub Linux 静态二进制（`ubuntu-24.04` + `ubuntu-24.04-arm`）**：分别构建 `x86_64-unknown-linux-musl` 与 `aarch64-unknown-linux-musl` 纯静态二进制（注入完整 40 位 `DEVPULSE_BUILD_COMMIT`），在各自原生 Runner 上执行静态链接核验、实跑 `/api/health` 提交号校验与 `--healthcheck` / `SIGTERM` 冒烟，打包为 `devpulse-hub-linux-x86_64-musl.tar.gz`、`devpulse-hub-linux-aarch64-musl.tar.gz`，并统一生成 `devpulse-hub-manifest.json` 与 `devpulse-hub-SHA256SUMS.txt` 随 Release 发布。
 - **签名私钥配置（Secrets 占位，绝不入库也不经手 Agent）**：
   由仓库管理员在 GitHub 仓库 **Settings → Secrets and variables → Actions** 手动新增：
   | Secret 名称 | 是否必填 | 填写内容 |
   | :--- | :---: | :--- |
   | `TAURI_SIGNING_PRIVATE_KEY` | 必填 | 本机 `~/.tauri/devpulse-updater.key` 的完整原文 |
   | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | 可选 | 私钥口令（无口令私钥留空即可） |
-  > 若未配置 `TAURI_SIGNING_PRIVATE_KEY`，流水线会在打包前立即报错中止，防止误发未签名包。若同一标签同时需要 macOS 产物，可在 本机 macOS 开发机 上执行 `pnpm release:mac` 后合并上传，或先发 macOS 再触发 Windows Actions（流水线会自动拉取已有 `latest.json` 并合并 `windows-x86_64` 条目）。
+  > 若未配置 `TAURI_SIGNING_PRIVATE_KEY`，流水线会在打包前立即报错中止，防止误发未签名包。macOS 构建失败不会阻断 Windows 与 Hub 发布；修复后用 `workflow_dispatch` 选 `targets=macos` 对同一标签补发，流水线会以线上 `latest.json` 为底合并。
 
 ---
 
@@ -73,12 +74,23 @@ DEVPULSE_RELEASE_TAG=v0.2.29-v2-rust.<short_sha> pnpm release:win
 ```bash
 cd apps/desktop
 pnpm install
-DEVPULSE_RELEASE_TAG=v0.2.29-v2-rust.<short_sha> pnpm release:mac
+DEVPULSE_RELEASE_TAG=v0.2.29-v2-rust.<short_sha> pnpm release:mac                  # 本机架构
+DEVPULSE_RELEASE_TAG=v0.2.29-v2-rust.<short_sha> pnpm release:mac --arch x86_64    # 或 aarch64 / universal，需先 rustup target add
 ```
 产出目录：`apps/desktop/dist-release/<tag>/`
 - `DevPulse_<版本>_<arch>.app.tar.gz` 与 `.sig`（Tauri v2 应用内更新包与签名）
 - `DevPulse_<版本>_<arch>.dmg`（首次安装镜像）
 - `latest.json`（自动合并 `darwin-aarch64` / `darwin-x86_64` 条目）
+
+#### 签名现状与 Gatekeeper
+- 没有 Apple Developer ID，安装包未公证。`tauri.conf.json` 的 `signingIdentity: "-"` 会对整个 `.app` 做 ad-hoc 签名，**不能去掉**：只剩链接器自带签名时，资源没有封装，下载后会被判为「已损坏」，用户在系统设置里也无法放行。
+- 用户放行步骤见[首装引导](getting-started.md#macos-首次打开放行)。购买开发者证书后，配置 `APPLE_CERTIFICATE`、`APPLE_SIGNING_IDENTITY` 与公证凭据即可去掉这一步。
+- 应用内更新包由应用自己下载，不带隔离属性，更新后不需要再次放行。ad-hoc 签名每版都会变化，系统可能重新询问钥匙串授权。
+
+#### 为什么只发 Apple Silicon
+- 三种架构参数脚本都支持。2026-12-30 在 M 系列开发机上交叉编译了 `x86_64` 包：dmg 约 14 MB，签名与架构校验通过，经 Rosetta 2 能启动；没有在 Intel 真机上验证过。`universal` 尚未实际打过包。
+- 默认只发 `aarch64`：Universal 要编译两遍，安装包与每次更新的下载量也接近翻倍，而多出的部分只对 Intel 机型有用。
+- 需要支持 Intel 时，优先单独增加 `x86_64` 产物（更新清单已支持 `darwin-x86_64` 条目），并先找一台 Intel 真机验收。
 
 ### 发布到 GitHub Release
 将 `apps/desktop/dist-release/<tag>/` 下全部文件（含 `latest.json`、更新包、`.sig` 与 `.dmg`）上传至对应 Release：

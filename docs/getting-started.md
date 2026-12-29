@@ -1,6 +1,6 @@
 ---
 category: guide
-tags: ["安装", "首装", "SmartScreen", "Agent", "团队中心", "飞书", "反馈", "诊断"]
+tags: ["安装", "首装", "SmartScreen", "macOS", "Gatekeeper", "Agent", "团队中心", "飞书", "反馈", "诊断"]
 covers: ["README.md", "apps/desktop/src/pilot.ts", "apps/desktop/src/components/PilotChecklist.tsx", "apps/desktop/src/components/FeedbackDialog.tsx", "apps/desktop/src/pages/NewTaskPage.tsx", "apps/desktop/src/pages/TeamPage.tsx", "apps/desktop/src/pages/FeishuBotSection.tsx", "apps/desktop/src/components/FeishuBindGuide.tsx"]
 ---
 
@@ -14,9 +14,13 @@ covers: ["README.md", "apps/desktop/src/pilot.ts", "apps/desktop/src/components/
 
 先装好 **Git**，并确认终端里能运行 `git --version`。Windows 上 DevPulse 首次启动和环境检测会自动为未配置的 Git 开启长路径支持（`git config --global core.longpaths true`）；若本机曾显式关闭或 `.gitconfig` 权限受限，首装检查与「环境自检中心」也会提供一键开启按钮。
 
-从 [GitHub Releases](https://github.com/Timonx-xx/devpulse/releases) 下载 Windows x64 安装包 `DevPulse_<版本>_x64-setup.exe`。双击后按提示安装到当前用户。缺少 WebView2 时安装器会引导联网安装。装好后到「设置 → 关于」检查更新。macOS 暂未发布预编译安装包，参考[从源码运行](../README.md#从源码运行)。
+从 [GitHub Releases](https://github.com/Timonx-xx/devpulse/releases) 下载 Windows x64 安装包 `DevPulse_<版本>_x64-setup.exe`。双击后按提示安装到当前用户。缺少 WebView2 时安装器会引导联网安装。装好后到「设置 → 关于」检查更新。
 
-## 2. Windows SmartScreen 放行
+macOS（Apple Silicon，macOS 13 以上）下载 `DevPulse_<版本>_aarch64.dmg`，打开后把 DevPulse 拖入「应用程序」，再从「应用程序」里启动，不要直接在 dmg 窗口里运行。Intel 机型暂无预编译包，参考[从源码运行](../README.md#从源码运行)。
+
+## 2. 首次打开放行
+
+### Windows SmartScreen 放行
 
 安装包尚未代码签名。第一次双击 `.exe` 时，若出现蓝色窗口「Windows 已保护你的电脑」：
 
@@ -25,6 +29,28 @@ covers: ["README.md", "apps/desktop/src/pilot.ts", "apps/desktop/src/components/
 3. 按安装向导下一步，直到完成。
 
 只放行这一次安装包。不要关闭系统里的 SmartScreen。公司策略若连「仍要运行」都不给，把安装包发给 IT 放行，不要改注册表。
+
+### macOS 首次打开放行
+
+安装包没有 Apple 开发者签名与公证。第一次打开时系统会提示无法验证 DevPulse。请先确认安装包来自上面的官方 Releases 页面，再按系统版本放行一次：
+
+**macOS 15 及以上**（右键打开已不能绕过拦截）：
+
+1. 双击 DevPulse，在提示里点 **完成**，不要点「移到废纸篓」。
+2. 打开 **系统设置 → 隐私与安全性**，向下滚动到「安全性」，点 DevPulse 一栏的 **仍要打开**。这个按钮只在尝试打开后的约 1 小时内出现，没看到就回到第 1 步。
+3. 输入登录密码确认，再点 **仍要打开**。
+
+**macOS 13 / 14**：在「应用程序」里按住 Control 点按（或右键）DevPulse，选 **打开**，在弹窗里再点 **打开**。
+
+**用终端移除隔离属性**（各版本通用，效果相同）：
+
+```bash
+xattr -dr com.apple.quarantine /Applications/DevPulse.app
+```
+
+只对 DevPulse 放行，不要用 `spctl --master-disable` 关闭整个系统的 Gatekeeper。公司设备若由 IT 统一管理、没有「仍要打开」按钮，请联系 IT 放行。
+
+应用内更新不会再次触发拦截。更新后若系统询问是否允许访问钥匙串里的 DevPulse 凭据，点 **始终允许**：未使用开发者证书时，系统会把每个新版本当成新的应用。
 
 ## 3. 首次启动，选一个已登录的 Agent
 
@@ -107,6 +133,14 @@ DevPulse 只调用本机这些命令，不读取、不保存你的模型密钥�
 **安装包一点就没反应，或仍提示已保护你的电脑。**
 
 回到第 2 节，确认点过「更多信息 → 仍要运行」。从浏览器下载的文件若被标记拦截，在文件属性里勾选「解除锁定」后再双击。
+
+**Mac 上提示「DevPulse 已损坏，无法打开」。**
+
+先重新下载一次，排除文件不完整。仍然如此时，确认文件来自官方 Releases 页面，再执行第 2 节的 `xattr` 命令。
+
+**Mac 上点更新，提示还没有安装到「应用程序」文件夹。**
+
+说明当前是从 dmg 或「下载」文件夹直接运行的，系统不允许它替换自己。退出 DevPulse，把它拖入「应用程序」，从那里重新打开后再更新。
 
 **打开应用后没有可派活的 Agent。**
 

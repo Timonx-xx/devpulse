@@ -21,7 +21,8 @@
 
 | 你需要什么 | 直达入口 | 说明 |
 | --- | --- | --- |
-| **Windows 桌面安装包** | [前往 Releases 下载最新 x64 安装包](https://github.com/Timonx-xx/devpulse/releases/latest) | 下载 `DevPulse_<版本>_x64-setup.exe`，无需管理员权限；macOS 可[从源码运行](#从源码运行) |
+| **Windows 桌面安装包** | [前往 Releases 下载最新 x64 安装包](https://github.com/Timonx-xx/devpulse/releases/latest) | 下载 `DevPulse_<版本>_x64-setup.exe`，无需管理员权限 |
+| **macOS 桌面安装包** | [前往 Releases 下载 Apple Silicon 安装包](https://github.com/Timonx-xx/devpulse/releases/latest) | 下载 `DevPulse_<版本>_aarch64.dmg`，需要 M 系列芯片与 macOS 13 以上；首次打开需[手动放行一次](#在-macos-上安装) |
 | **新手图文入门手册** | [在线阅读图文手册（含真实截图）](https://timonx-xx.github.io/devpulse/) | 面向零门槛同事：安装向导、连 Agent、飞书个人/成员/管理员三路径绑定、胶囊协作、需求拆解与偏离检测；桌面端「设置 → 关于」也可一键打开 |
 | **团队中心（Hub，可选）** | [Releases 原生二进制](https://github.com/Timonx-xx/devpulse/releases/latest) · [部署指南](docs/hub-deploy.md) | 个人使用无需部署；团队支持免 Docker 静态二进制（`x86_64` / `aarch64`）与 Docker / GHCR 镜像 |
 | **版本更新记录** | [近期版本速览](CHANGELOG.md) · [完整变更明细](docs/CHANGELOG.md) | 团队升级请留意每版是否标注「先升 Hub 再升桌面端」 |
@@ -187,8 +188,6 @@ DevPulse 调用你电脑上已安装并登录的编码 Agent 命令行工具（C
 
 ### 在 Windows 上安装
 
-目前预编译桌面安装包**仅提供 Windows x64**。
-
 1. 安装 Git 和至少一个 Agent 命令行工具，并完成登录。以 Codex 为例：
    ```bash
    npm install -g @openai/codex
@@ -198,9 +197,21 @@ DevPulse 调用你电脑上已安装并登录的编码 Agent 命令行工具（C
 3. 安装包暂无 Windows 代码签名证书，SmartScreen 可能弹出提醒。确认文件来自上述页面后，点 **更多信息 → 仍要运行**。
 4. 打开 DevPulse，按首装向导完成配置；详细图文步骤见 **[新手图文入门手册](https://timonx-xx.github.io/devpulse/)** 或 [首装引导](docs/getting-started.md)。
 
+### 在 macOS 上安装
+
+适用于 Apple Silicon（M 系列芯片）与 macOS 13 以上。Intel 机型暂无预编译包，可[从源码运行](#从源码运行)。
+
+1. 安装 Git（终端运行 `xcode-select --install`）和至少一个 Agent 命令行工具，并完成登录。
+2. 从 [Releases](https://github.com/Timonx-xx/devpulse/releases/latest) 下载 `DevPulse_…_aarch64.dmg`，打开后把 DevPulse 拖入「应用程序」。
+3. 安装包没有 Apple 开发者签名与公证，首次打开会被拦截。确认文件来自上述页面后放行一次：
+   - **macOS 15 及以上**：先双击打开一次并关闭提示，再到 **系统设置 → 隐私与安全性**，向下滚动点 **仍要打开**。
+   - **macOS 13 / 14**：在「应用程序」里按住 Control 点按（或右键）DevPulse，选 **打开**，再点 **打开**。
+   - **或用终端移除隔离属性**（各版本通用）：`xattr -dr com.apple.quarantine /Applications/DevPulse.app`
+4. 之后的版本在应用内更新，不需要重复放行。更多说明见[首装引导](docs/getting-started.md#macos-首次打开放行)。
+
 ### 从源码运行
 
-需要 Rust 1.95+、Node.js 22、pnpm 10 和 [Tauri 2 系统依赖](https://v2.tauri.app/start/prerequisites/)。桌面端也可在 macOS 上从源码构建。
+需要 Rust 1.95+、Node.js 22、pnpm 10 和 [Tauri 2 系统依赖](https://v2.tauri.app/start/prerequisites/)。Intel Mac 与 Linux 桌面用这种方式运行。
 
 ```bash
 git clone https://github.com/Timonx-xx/devpulse.git
@@ -227,7 +238,7 @@ curl http://127.0.0.1:7878/api/health
 
 ## 当前限制
 
-- 预编译桌面安装包目前仅发布 Windows x64，macOS 与 Linux 桌面暂需从源码运行；25 套产品映射与 WorkBuddy Code 真机派活仍在持续完善验收。
+- 预编译桌面安装包目前发布 Windows x64 与 macOS Apple Silicon，Intel Mac 与 Linux 桌面需从源码运行；两端安装包均未做商业代码签名；25 套产品映射与 WorkBuddy Code 真机派活仍在持续完善验收。
 - Agent 在你的电脑上运行。要接收飞书派活，电脑需开机联网并保持 DevPulse 运行。
 - 运行中的会话不能迁移到另一台设备。
 - 没有按 Token 数强制拦截，大任务仍可能消耗较多额度。

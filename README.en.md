@@ -21,7 +21,8 @@ A local-first desktop workbench for dispatching coding agents, picking up ticket
 
 | What you need | Link | Notes |
 | --- | --- | --- |
-| **Windows Desktop Installer** | [Download latest x64 setup from Releases](https://github.com/Timonx-xx/devpulse/releases/latest) | Grab `DevPulse_<ver>_x64-setup.exe` (no admin rights needed); macOS can [run from source](#run-from-source) |
+| **Windows Desktop Installer** | [Download latest x64 setup from Releases](https://github.com/Timonx-xx/devpulse/releases/latest) | Grab `DevPulse_<ver>_x64-setup.exe` (no admin rights needed) |
+| **macOS Desktop Installer** | [Download the Apple Silicon dmg from Releases](https://github.com/Timonx-xx/devpulse/releases/latest) | Grab `DevPulse_<ver>_aarch64.dmg` (M-series chip, macOS 13+); needs a [one-time approval](#install-on-macos) on first launch |
 | **Beginner's Visual Guide** | [Read online guide (Chinese, with screenshots)](https://timonx-xx.github.io/devpulse/) | Step-by-step walkthrough for setup, agents, Feishu 3-path onboarding (personal / member / admin), capsules, requirement splitting & drift detection; also one-click accessible via **Settings → About** |
 | **Team Hub (Optional)** | [Native Linux binaries on Releases](https://github.com/Timonx-xx/devpulse/releases/latest) · [Deploy guide](docs/hub-deploy.md) | Solo use needs no server; teams can run static binaries (`x86_64` / `aarch64`) or Docker / GHCR images |
 | **Changelog** | [Release highlights](CHANGELOG.md) · [Full changelog](docs/CHANGELOG.md) | Check whether a release requires upgrading the Hub before desktop clients |
@@ -132,12 +133,22 @@ It does not provide models or resell quota. Solo use needs no server. Teams can 
 
 ### Install on Windows
 
-Prebuilt desktop releases are currently **Windows x64 only**.
-
 1. Install Git and at least one agent CLI, then sign in (e.g. `npm install -g @openai/codex && codex login`).
 2. Download `DevPulse_…_x64-setup.exe` from [Releases](https://github.com/Timonx-xx/devpulse/releases/latest).
 3. Because the installer is not yet code-signed, click **More info → Run anyway** if SmartScreen prompts.
 4. Follow the first-run wizard, or read the [online visual guide](https://timonx-xx.github.io/devpulse/) / [setup guide](docs/getting-started.md).
+
+### Install on macOS
+
+For Apple Silicon (M-series) on macOS 13 or later. There is no prebuilt package for Intel Macs; [run from source](#run-from-source) instead.
+
+1. Install Git (`xcode-select --install`) and at least one agent CLI, then sign in.
+2. Download `DevPulse_…_aarch64.dmg` from [Releases](https://github.com/Timonx-xx/devpulse/releases/latest), open it and drag DevPulse into Applications.
+3. The app is not signed with an Apple Developer ID or notarized, so macOS blocks the first launch. Once you have confirmed the file came from the page above, approve it once:
+   - **macOS 15 or later**: try to open the app, dismiss the alert, then go to **System Settings → Privacy & Security**, scroll down and click **Open Anyway**.
+   - **macOS 13 / 14**: Control-click DevPulse in Applications, choose **Open**, then click **Open**.
+   - **Or remove the quarantine attribute** in Terminal (any version): `xattr -dr com.apple.quarantine /Applications/DevPulse.app`
+4. Later versions update in-app and need no further approval.
 
 ### Run from source
 
