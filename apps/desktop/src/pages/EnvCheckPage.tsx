@@ -15,6 +15,7 @@ import { CodexConfigFixer } from "../components/CodexConfigFixer";
 import { Group } from "../components/Form";
 import { humanizeFeishuText } from "../feishuText";
 import { Icon } from "../components/Icon";
+import { isMacUi } from "../macos";
 import { reopenOnboardingWizard } from "../onboarding";
 import { actions, activeTeamOf, toast, toastError, useStore } from "../store";
 
@@ -33,6 +34,9 @@ function formatClock(ms?: number | null): string {
   const pad = (n: number) => String(n).padStart(2, "0");
   return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
+
+/** macOS 与其他设置页一致，分组名不带序号。 */
+const secTitle = (t: string) => (isMacUi() ? t.replace(/^\d+\. /, "") : t);
 
 /**
  * 环境自检中心：
@@ -474,7 +478,7 @@ export function EnvCheckPage({ onNavigatePane }: { onNavigatePane?: (pane: strin
           </p>
         </div>
         <div className="ec-hero-acts">
-          <button type="button" className="btn small primary" disabled={loading} onClick={runAll}>
+          <button type="button" className={"btn small" + (isMacUi() ? "" : " primary")} disabled={loading} onClick={runAll}>
             {loading ? <><span className="spin" />检测中…</> : <><Icon name="refresh" size={13} />重新全面检测</>}
           </button>
           <button
@@ -499,7 +503,7 @@ export function EnvCheckPage({ onNavigatePane }: { onNavigatePane?: (pane: strin
       )}
 
       {/* 1. Agent 登录状态 */}
-      <Group title="1. Agent 登录状态" note={defaultAgentId ? `当前检测 Agent：${defaultAgentName} · 本机共扫描到 ${installedCount} 个已安装 CLI` : `尚未启用任何 Agent · 本机共扫描到 ${installedCount} 个已安装 CLI`}>
+      <Group title={secTitle("1. Agent 登录状态")} note={defaultAgentId ? `当前检测 Agent：${defaultAgentName} · 本机共扫描到 ${installedCount} 个已安装 CLI` : `尚未启用任何 Agent · 本机共扫描到 ${installedCount} 个已安装 CLI`}>
         <div className="ec-card" data-testid="ec-card-agent">
           <div className="ec-card-h">
             <span className={"dot " + LEVEL_META[agentCheck.level].dot} />
@@ -526,7 +530,7 @@ export function EnvCheckPage({ onNavigatePane }: { onNavigatePane?: (pane: strin
       </Group>
 
       {/* 2. 模型配置与 5 秒 AI 连通回执 */}
-      <Group title="2. 模型配置与 5 秒 AI 连通实测" note="发送最小只读探针（不创建任务、不修改文件），5 秒内返回真实模型响应耗时与回执。">
+      <Group title={secTitle("2. 模型配置与 5 秒 AI 连通实测")} note="发送最小只读探针（不创建任务、不修改文件），5 秒内返回真实模型响应耗时与回执。">
         <div className="ec-card" data-testid="ec-card-model">
           <div className="ec-card-h">
             <span className={"dot " + LEVEL_META[modelCheck.level].dot} />
@@ -616,7 +620,7 @@ export function EnvCheckPage({ onNavigatePane }: { onNavigatePane?: (pane: strin
       </Group>
 
       {/* 3. Hub 团队中心状态 */}
-      <Group title="3. Hub 团队中心配置" note="单人使用无需任何服务器；团队模式下检查中心可达性与实时事件通道。">
+      <Group title={secTitle("3. Hub 团队中心配置")} note="单人使用无需任何服务器；团队模式下检查中心可达性与实时事件通道。">
         <div className="ec-card" data-testid="ec-card-hub">
           <div className="ec-card-h">
             <span className={"dot " + LEVEL_META[hubCheck.level].dot} />
@@ -662,7 +666,7 @@ export function EnvCheckPage({ onNavigatePane }: { onNavigatePane?: (pane: strin
       </Group>
 
       {/* 4. 飞书配置状态 */}
-      <Group title="4. 飞书接入配置" note="覆盖个人版与团队版机器人实时通道、文档凭证与成员账号绑定状态。">
+      <Group title={secTitle("4. 飞书接入配置")} note="覆盖个人版与团队版机器人实时通道、文档凭证与成员账号绑定状态。">
         <div className="ec-card" data-testid="ec-card-feishu">
           <div className="ec-card-h">
             <span className={"dot " + LEVEL_META[feishuCheck.level].dot} />
@@ -685,7 +689,7 @@ export function EnvCheckPage({ onNavigatePane }: { onNavigatePane?: (pane: strin
       </Group>
 
       {/* 5. 目录与权限状态 */}
-      <Group title="5. 目录权限与 Git 环境" note="实时验证本机 Git、数据目录、执行区与项目目录的可读可写权限。">
+      <Group title={secTitle("5. 目录权限与 Git 环境")} note="实时验证本机 Git、数据目录、执行区与项目目录的可读可写权限。">
         <div className="ec-card" data-testid="ec-card-dirs">
           <div className="ec-card-h">
             <span className={"dot " + LEVEL_META[dirCheck.level].dot} />

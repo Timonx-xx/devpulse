@@ -21,6 +21,8 @@ import { linkCounts } from "../overview/linkModel";
 import { reopenOnboardingWizard } from "../onboarding";
 import { mentionLabel, mentionSourcesOf } from "../mentions";
 import { detectIsMac, formatShortcutKeys } from "../shortcuts";
+import { isMacUi } from "../macos";
+import { setSideSlot } from "../sideSlot";
 
 type Bucket = "pinned" | "attention" | "active" | "stopped" | "done" | "archived";
 const BUCKET_LABEL: Record<Bucket, string> = { pinned: "置顶", attention: "待处理", active: "进行中", stopped: "已停止", done: "已完成", archived: "已归档" };
@@ -134,6 +136,24 @@ export function Sidebar() {
     </button>
   );
   const inTeam = activeSpace?.kind === "team";
+  const mac = isMacUi();
+  /** macOS：常驻新任务与概览，其余模块收成一行图标，当前模块展开名称；快捷键与未读提示不变 */
+  const tool = (v: View, label: string, icon: IconName, key?: string) => (
+    <button key={v.kind} type="button" className={"side-tool" + (isSel(v) ? " sel" : "")} aria-label={label} aria-current={isSel(v) ? "page" : undefined}
+      title={key ? `${label}（${hint(key)}）` : label} onClick={() => (v.kind === "feishu" ? openFeishu() : actions.go(v))}>
+      <Icon name={icon} />
+      {isSel(v) && <span>{label}</span>}
+    </button>
+  );
+  const mentionTodo = mentionCount > 0 && (
+    <button className="nav-todo" title={`${mentionLabel(mentions)}\n点击在搜索面板中逐条处理`} aria-label={mentionLabel(mentions)} onClick={() => openSearch("feishu")}>
+      <span className="dot nl-attention" aria-hidden="true" />{mentionCount > 99 ? "99+" : mentionCount}
+    </button>
+  );
+  // macOS：设置分类接管侧栏，工作台内容只隐藏不卸载，返回时滚动位置还在
+  const inSettings = mac && view.kind === "settings";
+  const lastView = useRef<View>({ kind: "new" });
+  useEffect(() => { if (view.kind !== "settings") lastView.current = view; }, [view]);
   const live = tasks.filter((t) => !t.archived_at);
   const confirming = live.filter((t) => needsConfirmation(t, briefs[t.id])).length;
   const unreadCount = live.filter((t) => unread[t.id]).length;
@@ -164,7 +184,9 @@ export function Sidebar() {
   /** 项目 · 执行设备。已按项目分组时不重复项目名；Agent 在悬浮卡里展示 */
   const whereOf = (t: Task, withPlace: boolean) => {
     const d = briefs[t.id]?.exec_device;
-    return [withPlace ? placeOf(t) : null, d && (devices[d] ?? (d === deviceId ? "本机" : "其他设备"))].filter(Boolean).join(" · ") || "暂无会话";
+    // macOS：本机执行是常态，不逐行重复本机名；其他设备执行时才写设备
+    const here = mac && d === deviceId;
+    return [withPlace ? placeOf(t) : null, d && !(here && withPlace) && (here ? "本机" : devices[d] ?? (d === deviceId ? "本机" : "其他设备"))].filter(Boolean).join(" · ") || "暂无会话";
   };
   const archive = async (t: Task) => {
     hover.hide();
@@ -265,7 +287,15 @@ export function Sidebar() {
     {inTeam && <span className={"dot " + (activeTeam?.connected ? "dot-ok" : "dot-w")} role="img" aria-label={linkText(!!activeTeam?.connected)} title={linkText(!!activeTeam?.connected)} />}</span>;
 
   return (
-    <aside className={"side" + (hidden ? (peek ? " peek glass" : " gone") : "")} inert={gone}>
+    <aside className={"side" + (hidden ? (peek ? " peek glass" : " gone") : "") + (inSettings ? " in-settings" : "")} inert={gone}>
+      {inSettings && !gone && (
+        <div className="side-settings">
+          <button type="button" className="nav side-back" onClick={() => actions.go(lastView.current)}>
+            <Icon name="chevron" size={14} /><span className="nav-l">返回工作台</span>
+          </button>
+          <div ref={setSideSlot} />
+        </div>
+      )}
       <div className="side-drag" data-tauri-drag-region>
         <SideToggle />
         <span className="side-brand">DevPulse</span>
@@ -274,7 +304,7 @@ export function Sidebar() {
           <button className="btn icon ghost side-search" title={`搜索（${hint("K")}）`} aria-label="搜索" onClick={() => openSearch()}><Icon name="search" /></button>
         </div>
       </div>
-      <div className="side-top">
+      <div className="side-top" inert={inSettings}>
         <div className="nav-list">
           <button className={"nav" + (view.kind === "new" ? " sel" : "")} onClick={() => actions.go({ kind: "new" })}>
             <Icon name="plus" />
@@ -282,6 +312,16 @@ export function Sidebar() {
             <span className="nav-k" aria-hidden="true">{hint("N")}</span>
           </button>
           {nav({ kind: "overview" }, "概览", "overview", "1", overviewLight)}
+          {mac ? (
+            <div className="side-tools" role="group" aria-label="工作区工具">
+              {tool({ kind: "git" }, "代码与分支", "branch", "2")}
+              {tool({ kind: "docs" }, "项目知识库", "book", "3")}
+              {tool({ kind: "feishu" }, "飞书文档", "link", "4")}
+              {mentionTodo}
+              {tool({ kind: "capsules" }, inTeam ? "协作胶囊" : "本机快照", "relay", "5")}
+              {inTeam && tool({ kind: "team" }, "团队管理", "team")}
+            </div>
+          ) : <>
           {nav({ kind: "git" }, "代码与分支", "branch", "2")}
           {nav({ kind: "docs" }, "项目知识库", "book", "3")}
           <div className="nav-row">
@@ -291,11 +331,7 @@ export function Sidebar() {
               <span className="nav-l">飞书文档</span>
               {!mentionCount && <span className="nav-k" aria-hidden="true">{hint("4")}</span>}
             </button>
-            {mentionCount > 0 && (
-              <button className="nav-todo" title={`${mentionLabel(mentions)}\n点击在搜索面板中逐条处理`} aria-label={mentionLabel(mentions)} onClick={() => openSearch("feishu")}>
-                <span className="dot nl-attention" aria-hidden="true" />{mentionCount > 99 ? "99+" : mentionCount}
-              </button>
-            )}
+            {mentionTodo}
           </div>
           {!inTeam && nav({ kind: "capsules" }, "本机快照", "relay", "5")}
           {inTeam && (
@@ -305,6 +341,7 @@ export function Sidebar() {
               {nav({ kind: "team" }, "团队管理", "team")}
             </>
           )}
+          </>}
         </div>
         <div className="side-tasks">
           {!searching ? <div className="side-label">任务</div> : <label className="side-filter">
@@ -318,7 +355,7 @@ export function Sidebar() {
           </button>
         </div>
       </div>
-      <div className="side-scroll" onScroll={hover.hide}>
+      <div className="side-scroll" inert={inSettings} onScroll={hover.hide}>
         {by !== "status" && sections.length === 0 && <div className="sec-empty">{query ? "没有匹配的任务" : "暂无任务"}</div>}
         {sections.map((g) => {
           // 筛选时展开全部命中的组，不改动记住的折叠状态
@@ -372,7 +409,7 @@ export function Sidebar() {
           {showArchived ? "隐藏已归档" : `显示已归档${groups.archived.length ? `（${groups.archived.length}）` : ""}`}
         </button>
       </div>
-      <div className="side-foot">
+      <div className="side-foot" inert={inSettings}>
         <button
           ref={spaceBtnRef}
           type="button"

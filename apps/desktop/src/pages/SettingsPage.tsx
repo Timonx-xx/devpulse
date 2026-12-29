@@ -10,6 +10,7 @@ import {
   useExpertFlags,
 } from "../expertMode";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { isMacUi, trayName } from "../macos";
@@ -31,6 +32,7 @@ import { buildGitHubIssueUrl, DEFAULT_FEEDBACK_REPO } from "../pilot";
 import { Select } from "../components/Select";
 import { paneVar, Splitter, usePaneWidth } from "../components/Splitter";
 import { NavLight } from "../components/Status";
+import { useSideSlot } from "../sideSlot";
 import { Toolbar } from "../components/Toolbar";
 import { AgentsSection } from "./AgentsSection";
 import { ConnectorsSection } from "./ConnectorsSection";
@@ -131,16 +133,22 @@ export function SettingsPage({
     sync: <SyncSection />,
     about: <About onOpenStorage={() => setPane("storage")} />,
   };
-  return (
-    <div className="page">
-      <Toolbar title="设置" />
-      <div className="set" style={paneVar("--set-nav-w", navW, NAV)}>
-        <Splitter className="set-split" label="调整设置分类宽度" cssVar="--set-nav-w" size={NAV} width={navW} onCommit={setNavW} limit={navLimit} />
+  const slot = useSideSlot();
+  const nav = (
         <nav className="set-nav" aria-label="设置分类">
           {visiblePanes.map(([k, label, icon]) => (
             <button key={k} className={"nav" + (pane === k ? " sel" : "") + (GAP_BEFORE.has(k) ? " gap" : "")} aria-current={pane === k ? "page" : undefined} onClick={() => setPane(k)}><Icon name={icon} /><span className="nav-l">{label}</span>{k === "sync" && syncConflicts > 0 && <NavLight tone="attention" label={`${syncConflicts} 项同步冲突需要你选择保留哪一份`} />}</button>
           ))}
         </nav>
+  );
+  return (
+    <div className="page">
+      <Toolbar title="设置" />
+      <div className={"set" + (slot ? " nav-in-side" : "")} style={paneVar("--set-nav-w", navW, NAV)}>
+        {slot ? createPortal(nav, slot) : <>
+          <Splitter className="set-split" label="调整设置分类宽度" cssVar="--set-nav-w" size={NAV} width={navW} onCommit={setNavW} limit={navLimit} />
+          {nav}
+        </>}
         <div className="set-body" key={pane}><div className="set-form"><h2>{PANES.find((p) => p[0] === pane)![1]}</h2>{view[pane]}</div></div>
       </div>
     </div>
@@ -181,6 +189,8 @@ function Look({
   const allExpertOn = isAllExpertOn(expertFlags);
   const anyExpertOn = isAnyExpertOn(expertFlags);
   const expertOnCount = countExpertOn(expertFlags);
+  // macOS：全部关闭时先收起子项，需要时再展开
+  const [showExpert, setShowExpert] = useState(() => !isMacUi() || anyExpertOn);
   const [closeBehavior, setCloseBehavior] = useState<CloseBehavior>("ask");
   const [savingClose, setSavingClose] = useState(false);
 
@@ -251,6 +261,11 @@ function Look({
             </small>
           </div>
           <div className="expert-master-acts">
+            {isMacUi() && (
+              <button type="button" className="btn small ghost" aria-expanded={showExpert} onClick={() => setShowExpert(!showExpert)}>
+                {showExpert ? "收起" : `查看 ${EXPERT_FLAG_META.length} 项`}
+              </button>
+            )}
             {anyExpertOn && !allExpertOn && (
               <button
                 type="button"
@@ -280,7 +295,7 @@ function Look({
             />
           </div>
         </div>
-        <div className="expert-sub-list" data-testid="expert-sub-toggles">
+        {showExpert && <div className="expert-sub-list" data-testid="expert-sub-toggles">
           {EXPERT_FLAG_META.map((item) => (
             <label key={item.key} className="fr expert-sub-row">
               <div className="fr-t">
@@ -296,7 +311,7 @@ function Look({
               />
             </label>
           ))}
-        </div>
+        </div>}
       </Group>
       <Group title="首次向导与环境自检" note="随时重新走一遍 3 步快速上手向导，或进入环境自检中心核对配置。">
         <Row label="首次使用向导" desc="选 Agent → 选项目 → 安全只读示例任务">
@@ -1014,13 +1029,13 @@ export function CommitHooksSection() {
               <div className="fr-t">
                 <div className="hook-title-row">
                   <span>{item.project_name}</span>
-                  {badges.map((b) => (
+                  {!isMacUi() && badges.map((b) => (
                     <span key={b} className="opt-badge">{b}</span>
                   ))}
-                  {st.enforced_by_team && (
+                  {!isMacUi() && st.enforced_by_team && (
                     <span className="kb-badge guard">团队强制</span>
                   )}
-                  {st.installed && st.enabled ? (
+                  {st.installed && st.enabled ? !isMacUi() && (
                     <span className="kb-badge manual">已启用</span>
                   ) : st.enforced_by_team ? (
                     <span className="kb-badge warn">待安装</span>
@@ -1029,6 +1044,7 @@ export function CommitHooksSection() {
                   )}
                 </div>
                 <small title={item.local_path}>
+                  {isMacUi() && `${badges.join("、")} · `}
                   {item.local_path} · {st.message}
                   {st.hooks_path ? ` · core.hooksPath=${st.hooks_path}` : ""}
                 </small>
@@ -1042,6 +1058,8 @@ export function CommitHooksSection() {
                   >
                     {busy ? "安装中…" : "安装钩子"}
                   </button>
+                ) : isMacUi() && st.enabled && !st.can_disable ? (
+                  <span className="hook-locked" title="团队管理员已强制开启，成员不可关闭"><Icon name="shield" size={13} />团队强制</span>
                 ) : (
                   <input
                     type="checkbox"
