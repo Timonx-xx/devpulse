@@ -177,3 +177,49 @@ jobs:
 
       - name: Run Tauri crate unit tests
         run: cargo test --locked -p devpulse-desktop
+
+  desktop-macos:
+    name: Desktop macOS arm64 (test + app bundle)
+    # 固定镜像：窗口圆角与红绿灯尺寸由链接的 SDK 版本决定，需与 release.yml 保持一致
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: apps/desktop/pnpm-lock.yaml
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: devpulse-desktop-macos
+
+      - name: Install frontend dependencies and build bundle
+        working-directory: apps/desktop
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+
+      - name: Run Tauri crate unit tests
+        run: cargo test --locked -p devpulse-desktop
+
+      # 不需要更新签名私钥：CI 只验证能否打包、签名封装与启动
+      - name: Build app bundle (debug, ad-hoc signed)
+        working-directory: apps/desktop
+        run: pnpm tauri build --debug --bundles app --config '{"bundle":{"createUpdaterArtifacts":false}}'
+
+      - name: Verify signature seal, architecture and launch
+        run: ./scripts/verify-macos-app.sh target/debug/bundle/macos/DevPulse.app arm64

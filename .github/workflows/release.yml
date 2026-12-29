@@ -2,11 +2,11 @@ name: Release Desktop & Hub
 
 # 触发方式：
 #   1. 推送严格 SemVer 2.0.0 发布标签（推荐纯版本号如 v0.2.76；若附短提交号请加 g 前缀如 v0.2.76-v2-rust.g03623308，避免纯数字前导 0 违反 SemVer 2.0.0）
-#   2. 手动 workflow_dispatch（可指定已有 tag、prerelease 策略与构建目标 all / hub / windows）
+#   2. 手动 workflow_dispatch（可指定已有 tag、prerelease 策略与构建目标 all / hub / windows / macos）
 #
-# 必需的 GitHub Repository Secrets（仅构建 Windows 桌面端时需要，由仓库管理员手动填入，
+# 必需的 GitHub Repository Secrets（构建桌面端时需要，由仓库管理员手动填入，
 # 严禁将真实私钥提交到仓库或经由 Agent / 日志输出）：
-#   - TAURI_SIGNING_PRIVATE_KEY          (Windows 必填) ~/.tauri/devpulse-updater.key 的完整内容
+#   - TAURI_SIGNING_PRIVATE_KEY          (桌面端必填) ~/.tauri/devpulse-updater.key 的完整内容
 #   - TAURI_SIGNING_PRIVATE_KEY_PASSWORD (可选) 私钥口令；无口令私钥留空即可
 
 on:
@@ -29,7 +29,7 @@ on:
           - "false"
           - "true"
       targets:
-        description: "发布目标（all：桌面 + Hub 静态二进制；hub：仅 Hub；windows：仅 Windows 桌面）"
+        description: "发布目标（all：桌面 + Hub 静态二进制；hub：仅 Hub；windows / macos：仅对应桌面端，可用于补发）"
         required: false
         default: "all"
         type: choice
@@ -37,6 +37,7 @@ on:
           - all
           - hub
           - windows
+          - macos
       notes:
         description: "可选 Release 更新说明（留空则自动生成变更说明）"
         required: false
@@ -66,6 +67,7 @@ jobs:
       commit: ${{ steps.meta.outputs.commit }}
       build_hub: ${{ steps.meta.outputs.build_hub }}
       build_windows: ${{ steps.meta.outputs.build_windows }}
+      build_macos: ${{ steps.meta.outputs.build_macos }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -176,16 +178,21 @@ jobs:
 
           BUILD_HUB="false"
           BUILD_WINDOWS="false"
+          BUILD_MACOS="false"
           case "$TARGETS" in
             all)
               BUILD_HUB="true"
               BUILD_WINDOWS="true"
+              BUILD_MACOS="true"
               ;;
             hub)
               BUILD_HUB="true"
               ;;
             windows)
               BUILD_WINDOWS="true"
+              ;;
+            macos)
+              BUILD_MACOS="true"
               ;;
             *)
               echo "::error::不支持的 targets：${TARGETS}"
@@ -200,6 +207,7 @@ jobs:
             echo "commit=${COMMIT}"
             echo "build_hub=${BUILD_HUB}"
             echo "build_windows=${BUILD_WINDOWS}"
+            echo "build_macos=${BUILD_MACOS}"
           } >> "$GITHUB_OUTPUT"
           echo "[release] tag=${TAG} version=${VERSION} commit=${COMMIT} prerelease=${IS_PRE} targets=${TARGETS} repo=${{ github.repository }}"
 
@@ -440,24 +448,150 @@ jobs:
           path: apps/desktop/dist-release/${{ needs.prepare.outputs.tag }}/*
           retention-days: 1
 
+  release-macos:
+    name: Build macOS Desktop (Apple Silicon)
+    needs: prepare
+    if: needs.prepare.outputs.build_macos == 'true'
+    # 固定镜像：窗口圆角与红绿灯尺寸由链接的 SDK 版本决定，需与 ci.yml 保持一致
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify updater signing secret
+        env:
+          HAS_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+        run: |
+          if [ "$HAS_SIGNING_KEY" != "true" ]; then
+            echo "::error::缺少 GitHub Repository Secret：TAURI_SIGNING_PRIVATE_KEY，详见 docs/build-and-release.md"
+            exit 1
+          fi
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: apps/desktop/pnpm-lock.yaml
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: devpulse-mac-release
+
+      - name: Install frontend dependencies
+        working-directory: apps/desktop
+        run: pnpm install --frozen-lockfile
+
+      - name: Build dmg, signed updater package and manifest
+        working-directory: apps/desktop
+        env:
+          DEVPULSE_RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          NOTES: ${{ inputs.notes }}
+        run: |
+          set -euo pipefail
+          node scripts/release-build.mjs --target mac --arch aarch64 --repo "${{ github.repository }}" --notes "${NOTES}"
+
+      - name: Verify dmg and updater package contents
+        run: |
+          set -euo pipefail
+          OUT="apps/desktop/dist-release/${TAG}"
+          ls -lh "$OUT"
+          jq -e '.platforms["darwin-aarch64"] | .signature and .url' "$OUT/latest.json"
+
+          MNT="$(mktemp -d)"
+          hdiutil attach "$OUT/DevPulse_${VERSION}_aarch64.dmg" -nobrowse -readonly -mountpoint "$MNT"
+          test -L "$MNT/Applications"
+          ditto "$MNT/DevPulse.app" "$RUNNER_TEMP/dmg/DevPulse.app"
+          hdiutil detach "$MNT" -force
+          ./scripts/verify-macos-app.sh "$RUNNER_TEMP/dmg/DevPulse.app" arm64 "$VERSION"
+
+          mkdir -p "$RUNNER_TEMP/updater"
+          tar -xzf "$OUT/DevPulse_${VERSION}_aarch64.app.tar.gz" -C "$RUNNER_TEMP/updater"
+          codesign --verify --deep --strict "$RUNNER_TEMP/updater/DevPulse.app"
+
+      - name: Upload macOS release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-macos
+          path: apps/desktop/dist-release/${{ needs.prepare.outputs.tag }}/*
+          retention-days: 1
+
   publish-release:
     name: Assemble Checksums & Publish GitHub Release
-    needs: [prepare, build-hub, release-windows]
+    needs: [prepare, build-hub, release-windows, release-macos]
     if: >-
       always() &&
       needs.prepare.result == 'success' &&
       (needs.build-hub.result == 'success' || needs.build-hub.result == 'skipped') &&
       (needs.release-windows.result == 'success' || needs.release-windows.result == 'skipped') &&
-      (needs.build-hub.result == 'success' || needs.release-windows.result == 'success')
+      (needs.build-hub.result == 'success' || needs.release-windows.result == 'success' || needs.release-macos.result == 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - name: Checkout release scripts
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
+
+      # macOS 构建失败不阻断 Windows 与 Hub 发布，修复后用 targets=macos 对同一标签补发
+      - name: Warn when macOS build is missing
+        if: needs.release-macos.result == 'failure' || needs.release-macos.result == 'cancelled'
+        run: echo "::warning::macOS 安装包构建失败，本次 Release 不含 macOS；修复后以 targets=macos 对同一标签补发。"
+
       - name: Download Windows desktop artifacts
         if: needs.release-windows.result == 'success'
         uses: actions/download-artifact@v4
         with:
           name: desktop-windows
           path: release-assets
+
+      - name: Download macOS desktop artifacts
+        if: needs.release-macos.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: desktop-macos
+          path: macos-staged
+
+      - name: Merge macOS entries into latest.json
+        if: needs.release-macos.result == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets published
+          # 单独补发 macOS 时，以线上清单为底，保留已有的 Windows 条目
+          if gh release view "$TAG" --repo "${{ github.repository }}" --json assets --jq '.assets[].name' 2>/dev/null | grep -qx latest.json; then
+            gh release download "$TAG" --repo "${{ github.repository }}" --pattern latest.json --dir published --clobber
+          fi
+          mv macos-staged/latest.json macos-latest.json
+          cp macos-staged/* release-assets/
+          node apps/desktop/scripts/merge-latest-json.mjs merged-latest.json \
+            published/latest.json release-assets/latest.json macos-latest.json
+          mv merged-latest.json release-assets/latest.json
+          jq -r '.platforms | keys[]' release-assets/latest.json
 
       - name: Download Hub x86_64 artifact
         if: needs.build-hub.result == 'success'

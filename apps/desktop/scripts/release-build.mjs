@@ -26,6 +26,8 @@ const desktopDir = path.resolve(__dirname, "..");
 const repoRoot = path.resolve(desktopDir, "..", "..");
 const defaultKeyPath = path.join(os.homedir(), ".tauri", "devpulse-updater.key");
 
+const MAC_ARCHES = ["aarch64", "x86_64", "universal"];
+
 function resolveReleaseTag() {
   const fromEnv = (process.env.DEVPULSE_RELEASE_TAG ?? "").trim();
   if (fromEnv) return fromEnv;
@@ -70,15 +72,17 @@ function parseArgs(argv) {
   let repo = process.env.DEVPULSE_UPDATE_REPO ?? DEFAULT_REPO;
   let notes = "";
   let outDir = "";
+  let arch = null;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--target") target = (argv[++i] ?? target).toLowerCase();
     else if (a === "--repo") repo = argv[++i] ?? repo;
     else if (a === "--notes") notes = argv[++i] ?? "";
+    else if (a === "--arch") arch = argv[++i] ?? "";
     else if (a === "--out-dir") outDir = path.resolve(argv[++i] ?? "");
     else if (a === "--help" || a === "-h") {
       console.log(
-        "用法: node scripts/release-build.mjs --target <win|mac> [--repo owner/repo] [--notes text] [--out-dir path]",
+        "用法: node scripts/release-build.mjs --target <win|mac> [--arch aarch64|x86_64|universal] [--repo owner/repo] [--notes text] [--out-dir path]",
       );
       process.exit(0);
     }
@@ -86,11 +90,14 @@ function parseArgs(argv) {
   if (!["win", "windows", "mac", "macos", "darwin"].includes(target)) {
     throw new Error(`不支持的打包目标「${target}」，可选 win 或 mac`);
   }
-  return { target, repo, notes, outDir };
+  if (arch !== null && (!MAC_ARCHES.includes(arch) || target.startsWith("win"))) {
+    throw new Error(`--arch 仅用于 macOS，可选 ${MAC_ARCHES.join(" / ")}`);
+  }
+  return { target, repo, notes, outDir, arch };
 }
 
 function main() {
-  const { target, repo, notes, outDir } = parseArgs(process.argv.slice(2));
+  const { target, repo, notes, outDir, arch } = parseArgs(process.argv.slice(2));
   const tag = resolveReleaseTag();
   const version = normalizeVersion(tag);
   const isWin = target === "win" || target === "windows";
@@ -118,10 +125,10 @@ function main() {
         "--config",
         versionConfig,
       ]
-    : [cli, "build", "--bundles", "app,dmg", "--config", versionConfig];
+    : [cli, "build", ...(arch ? ["--target", `${arch}-apple-darwin`] : []), "--bundles", "app,dmg", "--config", versionConfig];
 
   console.log(
-    `[devpulse-release] 开始构建 ${isWin ? (isNativeWin ? "Windows 原生 (NSIS)" : "Windows 交叉编译 (NSIS)") : "macOS (app,dmg)"} · 标签 ${tag}（version=${version}）`,
+    `[devpulse-release] 开始构建 ${isWin ? (isNativeWin ? "Windows 原生 (NSIS)" : "Windows 交叉编译 (NSIS)") : `macOS ${arch ?? process.arch} (app,dmg)`} · 标签 ${tag}（version=${version}）`,
   );
   const res = spawnSync(process.execPath, tauriArgs, {
     cwd: desktopDir,
@@ -138,7 +145,11 @@ function main() {
     targetDir,
     version,
     isWin ? "win" : "mac",
+    arch,
   );
+  if (platforms.length === 0) {
+    throw new Error(`未找到 ${version} 的更新包产物：${targetDir}`);
+  }
 
   const { manifest, manifestPath, stagedFiles } = stageReleaseDirectory({
     tag,

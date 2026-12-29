@@ -5,6 +5,7 @@ import { afterEach, expect, test } from "vitest";
 import {
   buildReleaseAssetUrl,
   discoverUpdaterArtifacts,
+  mergeLatestManifests,
   normalizeVersion,
   stageReleaseDirectory,
 } from "../scripts/generate-latest-json.mjs";
@@ -120,4 +121,39 @@ test("分步构建 Windows 与 macOS 产物可合并生成统一 latest.json 且
       mergeExisting: false,
     }),
   ).toThrow(/缺少签名文件/);
+});
+
+test("macOS 按架构收集产物，忽略其他架构与旧版本 dmg，通用包同时登记两种架构", () => {
+  const targetDir = path.join(makeTempDir(), "target");
+  const put = (triple, name, dmgs) => {
+    const bundle = path.join(targetDir, triple, "release", "bundle");
+    fs.mkdirSync(path.join(bundle, "macos"), { recursive: true });
+    fs.mkdirSync(path.join(bundle, "dmg"), { recursive: true });
+    fs.writeFileSync(path.join(bundle, "macos", name), "x");
+    for (const d of dmgs) fs.writeFileSync(path.join(bundle, "dmg", d), "x");
+  };
+  put("aarch64-apple-darwin", "DevPulse.app.tar.gz", ["DevPulse_0.3.0_aarch64.dmg", "DevPulse_0.2.9_aarch64.dmg"]);
+  put("x86_64-apple-darwin", "DevPulse.app.tar.gz", ["DevPulse_0.3.0_x64.dmg"]);
+  put("universal-apple-darwin", "DevPulse.app.tar.gz", ["DevPulse_0.3.0_universal.dmg"]);
+
+  const arm = discoverUpdaterArtifacts(targetDir, "0.3.0", "mac", "aarch64");
+  expect(arm.platforms.map((p) => p.platform)).toEqual(["darwin-aarch64"]);
+  expect(arm.extraFiles.map((f) => f.uploadName)).toEqual(["DevPulse_0.3.0_aarch64.dmg"]);
+
+  const uni = discoverUpdaterArtifacts(targetDir, "0.3.0", "mac", "universal");
+  expect(uni.platforms.map((p) => p.platform)).toEqual(["darwin-aarch64", "darwin-x86_64"]);
+  expect(new Set(uni.platforms.map((p) => p.uploadName))).toEqual(new Set(["DevPulse_0.3.0_universal.app.tar.gz"]));
+  expect(uni.extraFiles).toHaveLength(1);
+});
+
+test("合并各平台 latest.json 保留 Windows 条目，版本不一致时拒绝", () => {
+  const win = { version: "0.3.0", notes: "n", pub_date: "2026-01-01T00:00:00Z", platforms: { "windows-x86_64": { signature: "w", url: "u1" } } };
+  const mac = { version: "0.3.0", notes: "n", pub_date: "2026-01-01T00:05:00Z", platforms: { "darwin-aarch64": { signature: "m", url: "u2" } } };
+  const merged = mergeLatestManifests([win, mac]);
+  expect(Object.keys(merged.platforms)).toEqual(["windows-x86_64", "darwin-aarch64"]);
+  expect(merged.platforms["windows-x86_64"]).toEqual(win.platforms["windows-x86_64"]);
+  expect(merged.pub_date).toBe(mac.pub_date);
+  expect(mergeLatestManifests([win])).toEqual(win);
+  expect(() => mergeLatestManifests([win, { ...mac, version: "0.2.9" }])).toThrow(/版本不一致/);
+  expect(() => mergeLatestManifests([])).toThrow(/没有可合并/);
 });

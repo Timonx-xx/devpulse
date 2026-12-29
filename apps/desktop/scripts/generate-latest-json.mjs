@@ -104,8 +104,9 @@ export function readSignatureFile(sigPath) {
 /**
  * 扫描 Tauri `target/` 下已生成的 updater 产物与配套 `.sig` 文件。
  * 返回平台条目列表与需要一起上传的辅助安装包（如 `.dmg`）。
+ * `macArch` 指定时只取该架构（aarch64 / x86_64 / universal），避免带上 target/ 里其他架构的旧产物。
  */
-export function discoverUpdaterArtifacts(targetDir, version, onlyTarget = null) {
+export function discoverUpdaterArtifacts(targetDir, version, onlyTarget = null, macArch = null) {
   const platforms = [];
   const extraFiles = [];
 
@@ -137,23 +138,33 @@ export function discoverUpdaterArtifacts(targetDir, version, onlyTarget = null) 
   }
 
   if (wantMac) {
-    const macCandidates = [
+    const allCandidates = [
       {
         platform: "darwin-aarch64",
+        arch: "aarch64",
         archSuffix: "aarch64",
         bundleDir: path.join(targetDir, "aarch64-apple-darwin", "release", "bundle"),
       },
       {
         platform: "darwin-x86_64",
+        arch: "x86_64",
         archSuffix: "x64",
         bundleDir: path.join(targetDir, "x86_64-apple-darwin", "release", "bundle"),
       },
+      // 通用包同时供两种架构更新，清单中两个平台指向同一文件
+      ...["darwin-aarch64", "darwin-x86_64"].map((platform) => ({
+        platform,
+        arch: "universal",
+        archSuffix: "universal",
+        bundleDir: path.join(targetDir, "universal-apple-darwin", "release", "bundle"),
+      })),
       {
         platform: process.arch === "arm64" ? "darwin-aarch64" : "darwin-x86_64",
         archSuffix: process.arch === "arm64" ? "aarch64" : "x64",
         bundleDir: path.join(targetDir, "release", "bundle"),
       },
     ];
+    const macCandidates = macArch ? allCandidates.filter((c) => c.arch === macArch) : allCandidates;
     const seenMacPlatforms = new Set();
     for (const c of macCandidates) {
       if (seenMacPlatforms.has(c.platform)) continue;
@@ -179,7 +190,8 @@ export function discoverUpdaterArtifacts(targetDir, version, onlyTarget = null) 
 
       const dmgDir = path.join(c.bundleDir, "dmg");
       if (fs.existsSync(dmgDir)) {
-        for (const f of fs.readdirSync(dmgDir).filter((x) => x.endsWith(".dmg"))) {
+        for (const f of fs.readdirSync(dmgDir).filter((x) => x.endsWith(".dmg") && x.includes(`_${version}_`))) {
+          if (extraFiles.some((x) => x.uploadName === f)) continue;
           extraFiles.push({ sourceFile: path.join(dmgDir, f), uploadName: f });
         }
       }
@@ -224,6 +236,20 @@ export function buildLatestManifest({
     notes: notes || existingManifest?.notes || `DevPulse ${tag}`,
     pub_date: pubDate,
     platforms: mergedPlatforms,
+  };
+}
+
+/**
+ * 合并各平台流水线分别产出的 `latest.json`（后者覆盖前者的同名平台）。版本必须一致，防止把旧包指给新版本。
+ */
+export function mergeLatestManifests(manifests) {
+  if (manifests.length === 0) throw new Error("没有可合并的 latest.json");
+  const versions = [...new Set(manifests.map((m) => m.version))];
+  if (versions.length > 1) throw new Error(`latest.json 版本不一致，拒绝合并：${versions.join("、")}`);
+  return {
+    ...manifests[0],
+    pub_date: manifests.map((m) => m.pub_date).sort().at(-1),
+    platforms: Object.assign({}, ...manifests.map((m) => m.platforms)),
   };
 }
 
