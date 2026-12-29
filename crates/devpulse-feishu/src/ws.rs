@@ -849,6 +849,50 @@ pub async fn parse_ws_payload_checked(api: &FeishuBotApi, payload: &[u8]) -> Res
     }
 }
 
+enum MentionPart<'a> {
+    Text(&'a str),
+    Mention(&'a MentionInfo),
+}
+
+/// 按完整占位符切分文本。同一位置取最长的 key：`@_user_1` 是 `@_user_10` 的前缀，
+/// 逐个做全文替换会在 @ 满 10 人时把后者改错。
+fn split_mentions<'a>(text: &'a str, mentions: &'a [MentionInfo]) -> Vec<MentionPart<'a>> {
+    let mut parts = Vec::new();
+    let (mut start, mut pos) = (0, 0);
+    while pos < text.len() {
+        let hit = mentions
+            .iter()
+            .filter(|m| !m.key.is_empty() && text[pos..].starts_with(m.key.as_str()))
+            .max_by_key(|m| m.key.len());
+        if let Some(m) = hit {
+            if start < pos {
+                parts.push(MentionPart::Text(&text[start..pos]));
+            }
+            parts.push(MentionPart::Mention(m));
+            pos += m.key.len();
+            start = pos;
+        } else {
+            pos += text[pos..].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    if start < text.len() {
+        parts.push(MentionPart::Text(&text[start..]));
+    }
+    parts
+}
+
+/// 把占位符换成 `@人名`；`keep` 返回 false 或没有名字的提及直接移除。
+fn render_mentions(text: &str, mentions: &[MentionInfo], keep: impl Fn(&MentionInfo) -> bool) -> String {
+    split_mentions(text, mentions)
+        .into_iter()
+        .map(|part| match part {
+            MentionPart::Text(t) => t.to_string(),
+            MentionPart::Mention(m) if keep(m) && !m.name.is_empty() => format!("@{}", m.name),
+            MentionPart::Mention(_) => String::new(),
+        })
+        .collect()
+}
+
 /// 从飞书 `text` / `post` / `interactive` 原始内容提取可读文本，移除机器人自身 `@` 占位符并将其他人 `@` 替换为 `@人名`。
 pub fn extract_message_text(
     msg_type: &str,
@@ -869,19 +913,7 @@ pub fn extract_message_text(
         _ => String::new(),
     };
 
-    for mn in mentions {
-        if mn.key.is_empty() {
-            continue;
-        }
-        let replacement = if !bot_open_id.is_empty() && mn.open_id == bot_open_id {
-            String::new()
-        } else if !mn.name.is_empty() {
-            format!("@{}", mn.name)
-        } else {
-            String::new()
-        };
-        text = text.replace(&mn.key, &replacement);
-    }
+    text = render_mentions(&text, mentions, |mn| bot_open_id.is_empty() || mn.open_id != bot_open_id);
 
     if !mentions.is_empty() {
         text = text
@@ -1165,17 +1197,7 @@ pub fn extract_quoted_message_text(
         }
     };
 
-    for mn in mentions {
-        if mn.key.is_empty() {
-            continue;
-        }
-        let replacement = if !mn.name.is_empty() {
-            format!("@{}", mn.name)
-        } else {
-            String::new()
-        };
-        text = text.replace(&mn.key, &replacement);
-    }
+    text = render_mentions(&text, mentions, |_| true);
 
     if !mentions.is_empty() {
         text = text
@@ -1229,6 +1251,22 @@ mod tests {
             "ou_bot",
         );
         assert_eq!(cleaned, "帮我看下 @小周 提的登录报错");
+    }
+
+    #[test]
+    fn ten_or_more_mentions_keep_every_name_in_place() {
+        // 机器人占 @_user_1，另有 11 人：@_user_10 ~ @_user_12 都以 @_user_1 开头
+        let mut mentions = vec![MentionInfo { key: "@_user_1".into(), open_id: "ou_bot".into(), name: "DevPulse".into() }];
+        let mut raw = String::from("@_user_1 联调");
+        let mut want = String::from("联调");
+        for n in 2..=12 {
+            mentions.push(MentionInfo { key: format!("@_user_{n}"), open_id: format!("ou_{n}"), name: format!("成员{n}") });
+            raw.push_str(&format!(" @_user_{n} 任务{n}"));
+            want.push_str(&format!(" @成员{n} 任务{n}"));
+        }
+        let content = json!({ "text": raw }).to_string();
+        assert_eq!(extract_message_text("text", &content, &mentions, "ou_bot"), want);
+        assert_eq!(extract_quoted_message_text("text", &content, &mentions).0, format!("@DevPulse {want}"));
     }
 
     #[test]
