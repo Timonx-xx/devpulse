@@ -2,8 +2,8 @@ import { AgentMark } from "../components/AgentMark";
 import { needsConfirmation } from "../taskGroups";
 import { useEffect, useState, type ReactNode } from "react";
 import { ProjectDot } from "../components/SessionInfo";
-import { api, timeAgo, type HubState, type SyncStatus, type Task, type TaskBrief } from "../api";
-import { actions, activeSpaceOf, activeTeamOf, onPulse, scopedProjectsOf, scopedTasksOf, toastError, useStore, type Live } from "../store";
+import { api, timeAgo, type SyncStatus, type Task, type TaskBrief } from "../api";
+import { actions, activeSpaceOf, activeTeamOf, onPulse, scopedProjectsOf, toastError, useStore, type Live } from "../store";
 import { Icon } from "../components/Icon";
 import { TeamActivityFeed, TeamActivityRow } from "../components/TeamActivityFeed";
 import { useTeamActivity } from "../overview/useTeamActivity";
@@ -11,9 +11,11 @@ import type { ActivityScope } from "../activityFeed";
 import { Toolbar } from "../components/Toolbar";
 import { clock, useNow } from "../time";
 import { LinkMap, type Pick } from "../overview/LinkMap";
+import { bucketName, bucketOf, indexProjects, orderedSpaces } from "../overview/linkModel";
+import { SkeletonList } from "../components/Status";
+import { Tag } from "../components/Tag";
 import { cleanDeviceName } from "../deviceName";
 import { Limits } from "../overview/Limits";
-import { effortLabel, modelName, useAgentModel } from "../components/ModelPicker";
 import { Usage, USAGE_INITIAL_STATE, type UsageViewState } from "../overview/Usage";
 import { Commits, COMMITS_INITIAL_STATE, type CommitsViewState } from "../overview/Commits";
 import { addProjectFlow } from "./NewTaskPage";
@@ -56,15 +58,6 @@ export function OverviewPage() {
   );
 }
 
-function Section({ title, count, aside, children }: { title: string; count?: number; aside?: ReactNode; children: ReactNode }) {
-  return (
-    <section>
-      <h2 className="ov-sec">{title}{!!count && <span>{count}</span>}{aside}</h2>
-      <div className="ov-card list">{children}</div>
-    </section>
-  );
-}
-
 /** 当前步骤的一句话描述（来自实时事件，没有则不显示）。 */
 function stepOf(l: Live | undefined): string | null {
   const it: any = l && Object.values(l.running)[0];
@@ -73,56 +66,89 @@ function stepOf(l: Live | undefined): string | null {
   return it.type === "fileChange" ? "修改文件" : it.type === "webSearch" ? "搜索网页" : null;
 }
 
+/** 历史分组默认只列最近几条，标题写真实总数，可就地展开。 */
+const RECENT = 5;
+
+function Group({ title, tasks, limit = Infinity, children }: { title: string; tasks: Task[]; limit?: number; children: (t: Task) => ReactNode }) {
+  const [all, setAll] = useState(false);
+  if (!tasks.length) return null;
+  return (
+    <div className="ov-group" role="group" aria-label={title}>
+      <h3>{title}<span>{tasks.length}</span>
+        {tasks.length > limit && <button type="button" className="link" aria-expanded={all} onClick={() => setAll(!all)}>{all ? "收起" : "显示全部"}</button>}
+      </h3>
+      {(all ? tasks : tasks.slice(0, limit)).map(children)}
+    </div>
+  );
+}
+
 function LiveView() {
-  const allTasks = useStore(scopedTasksOf);
-  const projects = useStore(scopedProjectsOf);
-  const activeTeam = useStore(activeTeamOf);
+  // 所有空间的任务都在本机状态里：待处理与进行中跨空间汇总，其余只看当前空间。
+  const allTasks = useStore((s) => s.tasks);
+  const tasksLoaded = useStore((s) => s.tasksLoaded);
+  const projects = useStore((s) => s.projects);
+  const spaces = useStore((s) => s.spaces);
+  const hubSpaces = useStore((s) => s.hubSpaces);
+  const activeId = useStore((s) => activeSpaceOf(s)?.id ?? null);
+  const hub = useStore(activeTeamOf);
   const briefs = useStore((s) => s.briefs);
   const devices = useStore((s) => s.devices);
   const localId = useStore((s) => s.deviceId);
   const live = useStore((s) => s.live);
   const agents = useStore((s) => s.agents);
-  const enabledAgents = agents.filter((a) => a.enabled);
-  const lastPickedAgent = localStorage.getItem("dp.lastAgent")?.trim() ?? "";
-  const activeAgentId =
-    (lastPickedAgent && enabledAgents.some((a) => a.id === lastPickedAgent) ? lastPickedAgent : null) ??
-    enabledAgents[0]?.id ??
-    "";
-  const { choice: activeModel, models } = useAgentModel(activeAgentId);
   const [sync, setSync] = useState<SyncStatus | null>(null);
   const [activityScope, setActivityScope] = useState<ActivityScope>("mine");
-  const [pick, setPick] = useState<Pick>(null);
-  const hub: HubState | null = activeTeam
-    ? {
-        space_id: activeTeam.space_id,
-        team_id: activeTeam.team_id,
-        name: activeTeam.name,
-        url: activeTeam.url,
-        connected: activeTeam.connected,
-        user: activeTeam.user,
-      }
-    : null;
+  const [picked, setPick] = useState<Pick>(null);
   useEffect(() => onPulse((p) => { if (p.kind === "sync") api.syncStatus().then(setSync).catch(() => {}); }), []);
   useEffect(() => {
     api.syncStatus().then(setSync).catch(() => {});
   }, []);
-  useEffect(() => setPick(null), [activeTeam?.space_id, activeTeam?.connected]);
-  const activity = useTeamActivity(activeTeam?.space_id ?? null, !!activeTeam?.connected, activityScope);
+  // 从别处切换空间后清掉旧筛选；点其他空间的项目时，筛选与空间一起切换，不会被清掉。
+  useEffect(() => setPick((p) => (p?.spaceId === activeId ? p : null)), [activeId]);
+  const pick = picked?.spaceId === activeId ? picked : null;
+  const activity = useTeamActivity(hub?.space_id ?? null, !!hub?.connected, activityScope);
 
-  const tasks = allTasks.filter((t) => !t.archived_at);
-  const shown = tasks.filter((t) => !pick || (!hub && pick.kind === "device") || (pick.kind === "project" ? t.project_id === pick.id : briefs[t.id]?.exec_device === pick.id));
-  const attention = shown.filter(t => needsConfirmation(t, briefs[t.id]));
-  const other = shown.filter(t => t.status === "attention" && !needsConfirmation(t, briefs[t.id]));
-  const working = shown.filter((t) => t.status === "active");
-  const stopped = shown.filter((t) => t.status === "stopped").slice(0, 5);
-  const done = shown.filter((t) => t.status === "done").slice(0, 5);
-  const now = useNow(tasks.some((t) => t.status === "active" && live[t.id]?.progress?.stage !== "stopping"));
+  const order = orderedSpaces(spaces, hubSpaces);
+  const spaceName = new Map(order.map((s) => [s.id, s.name]));
+  const rank = (t: Task) => (t.space_id === activeId ? -1 : order.findIndex((s) => s.id === t.space_id));
+  const index = indexProjects(projects);
+  const matches = (t: Task) => !pick || (t.space_id === pick.spaceId && bucketOf(t, index) === pick.id);
+
+  const tasks = allTasks.filter((t) => !t.archived_at && (spaceName.has(t.space_id) || t.space_id === activeId)).sort((a, b) => rank(a) - rank(b));
+  const own = tasks.filter((t) => t.space_id === activeId && matches(t));
+  const attention = tasks.filter((t) => needsConfirmation(t, briefs[t.id]));
+  const working = tasks.filter((t) => t.status === "active" && matches(t));
+  const other = own.filter((t) => t.status === "attention" && !needsConfirmation(t, briefs[t.id]));
+  const done = own.filter((t) => t.status === "done");
+  const stopped = own.filter((t) => t.status === "stopped");
+  const now = useNow(working.some((t) => live[t.id]?.progress?.stage !== "stopping"));
+
   const place = (t: Task) => {
     const b = briefs[t.id];
-    const devName = b ? cleanDeviceName(devices[b.exec_device], b.exec_device) ?? (b.exec_device === localId ? "本机" : null) : null;
-    return [t.scratch ? "临时会话" : projects.find((p) => p.id === t.project_id)?.name ?? "独立任务", devName, b?.branch].filter(Boolean).join(" · ");
+    // 任务都在本机执行，只有由其他设备执行时才写设备名。
+    const device = b && b.exec_device !== localId ? cleanDeviceName(devices[b.exec_device], b.exec_device) : null;
+    return [bucketName(bucketOf(t, index), index), device, b?.branch].filter(Boolean).join(" · ");
   };
-  const open = (t: Task) => actions.go({ kind: "task", id: t.id });
+  const tag = (t: Task) => t.space_id !== activeId && order.length > 1 && <Tag title={`所属空间：${spaceName.get(t.space_id)}`}>{spaceName.get(t.space_id)}</Tag>;
+  /** 打开其他空间的任务时先切换过去，避免侧栏与正文属于不同空间。 */
+  const open = (t: Task) => {
+    if (t.space_id !== activeId) actions.selectSpace(t.space_id);
+    actions.go({ kind: "task", id: t.id });
+  };
+  const onPick = (p: Pick) => {
+    setPick(p);
+    if (p && p.spaceId !== activeId) actions.selectSpace(p.spaceId);
+  };
+
+  const empty = () => {
+    if (!tasksLoaded) return <SkeletonList rows={2} label="正在加载任务" />;
+    const line = (text: string, action: string, onClick: () => void) =>
+      <div className="ov-line"><span>{text}</span><button type="button" className="link" onClick={onClick}>{action}</button></div>;
+    if (pick) return line(own.length ? `「${bucketName(pick.id, index)}」的任务都在待处理中` : `「${bucketName(pick.id, index)}」还没有任务`, "显示全部", () => setPick(null));
+    if (own.length) return line("任务都在待处理中，处理后会继续执行。", "新建任务", () => actions.go({ kind: "new" }));
+    if (!projects.some((p) => p.space_id === activeId)) return line("添加一个本地仓库后，就能在这里派活。", "添加项目", addProjectFlow);
+    return line("还没有任务。选一个项目，把要做的事交给 Agent。", "新建任务", () => actions.go({ kind: "new" }));
+  };
 
   return (
     <>
@@ -130,72 +156,75 @@ function LiveView() {
         {hub && !hub.connected ? "团队中心离线，本机任务可继续。" : "同步失败，其他设备状态可能已过期。"}
       </div>}
       {attention.length > 0 && (
-        <Section title="待处理" count={attention.length}>
-          {attention.map((t) => <AttentionRow key={t.id} t={t} b={briefs[t.id]} place={place(t)} />)}
-        </Section>
+        <section aria-label="待处理">
+          <h2 className="ov-sec">待处理<span>{attention.length}</span></h2>
+          <div className="ov-panel"><div className="ov-group">
+            {attention.map((t) => <AttentionRow key={t.id} t={t} b={briefs[t.id]} place={place(t)} tag={tag(t)} onOpen={() => open(t)} />)}
+          </div></div>
+        </section>
       )}
-      <Section title="进行中" count={working.length} aside={<button className="link" onClick={() => actions.go({ kind: "new" })}>新建任务</button>}>
-        {working.length === 0 && <p className="ov-none">{pick ? "当前筛选下没有进行中的任务" : "没有进行中的任务"}</p>}
-        {working.map((t) => {
-          const b = briefs[t.id];
-          const start = b?.started_at;
-          const progress = live[t.id];
-          const isStopping = progress?.progress?.stage === "stopping";
-          const clockEnd = isStopping ? (progress?.progress?.frozenAt ?? now) : now;
-          const step = isStopping
-            ? "终止中（正在回收子进程…）"
-            : stepOf(progress) || progress?.plan?.plan?.find((x: any) => x.status === "inProgress")?.step ||
-              Object.values(progress?.deltas ?? {}).findLast(d => d.kind === "agent")?.text.slice(-70) || "执行中";
-          const projName = t.scratch ? "临时会话" : projects.find((p) => p.id === t.project_id)?.name ?? "独立任务";
-          const devName = b ? cleanDeviceName(devices[b.exec_device], b.exec_device) ?? (b.exec_device === localId ? "本机" : null) : null;
-          const rest = [projName, devName, b?.branch].filter(Boolean).join(" · ");
-          return (
-            <button key={t.id} className="lrow" onClick={() => open(t)}>
-              <AgentMark engine={b?.engine} />
-              <span className="lrow-t">
-                <b>{t.title}</b>
-                <small className="lrow-sub">
-                  <span className="run-dots" aria-hidden="true"><i /><i /><i /></span>
-                  <span className="lrow-step">{step}</span>
-                  <span aria-hidden="true">·</span>
-                  <ProjectDot id={t.project_id} />
-                  <span className="lrow-place">{rest}</span>
-                </small>
-              </span>
-              <time>{start ? clock(Math.max(0, clockEnd - start)) : ""}</time>
-            </button>
-          );
-        })}
-      </Section>
-      <LinkMap tasks={tasks} briefs={briefs} projects={projects} me={(hub?.connected && hub.user?.display_name) || "我"}
-        devices={devices} localId={localId} hub={hub} sync={sync} engines={enabledAgents.map(a => a.id)} model={activeModel.model ? `${modelName(models, activeModel.model)}${activeModel.effort ? ` · ${effortLabel(activeModel.effort)}` : ""}` : "默认模型"} pick={pick} onPick={setPick} onAddProject={addProjectFlow} />
-      {other.length > 0 && <Section title="异常与中断" count={other.length}>
-        {other.map(t => <AttentionRow key={t.id} t={t} b={briefs[t.id]} place={place(t)} />)}
-      </Section>}
-      {stopped.length > 0 && (
-        <Section title="已停止" count={stopped.length}>
-          {stopped.map((t) => (
-            <button key={t.id} className="lrow" onClick={() => open(t)}>
-              <Icon name="stop" size={14} className="s-stopped" />
-              <span className="lrow-t"><b>{t.title}</b><small>{place(t)} · 手动停止</small></span>
-              <time>{timeAgo(t.last_activity_at)}</time>
-            </button>
-          ))}
-        </Section>
-      )}
-      <Section title="最近完成">
-        {done.length === 0 && <p className="ov-none">还没有完成的任务</p>}
-        {done.map((t) => {
-          const b = briefs[t.id];
-          return (
-            <button key={t.id} className="lrow" onClick={() => open(t)}>
-              <Icon name="check" size={18} className="ok" />
-              <span className="lrow-t"><b>{t.title}</b><small>{place(t)}{b?.started_at && b.ended_at ? ` · 用时 ${clock(b.ended_at - b.started_at)}` : ""}</small></span>
-              <time>{timeAgo(t.last_activity_at)}</time>
-            </button>
-          );
-        })}
-      </Section>
+      <LinkMap tasks={tasks} briefs={briefs} projects={projects} spaces={spaces} hubSpaces={hubSpaces} activeSpaceId={activeId}
+        devices={devices} localId={localId} engines={agents.filter((a) => a.enabled).map((a) => a.id)}
+        pick={pick} onPick={onPick} onOpenSpace={(id) => actions.selectSpace(id)} onAddProject={addProjectFlow} />
+      <section aria-label="任务">
+        <h2 className="ov-sec">任务<button type="button" className="link" onClick={() => actions.go({ kind: "new" })}>新建任务</button></h2>
+        <div className="ov-panel">
+          {!(working.length || other.length || done.length || stopped.length) && empty()}
+          <Group title="进行中" tasks={working}>
+            {(t) => {
+              const b = briefs[t.id];
+              const progress = live[t.id];
+              const isStopping = progress?.progress?.stage === "stopping";
+              const clockEnd = isStopping ? (progress?.progress?.frozenAt ?? now) : now;
+              const step = isStopping
+                ? "终止中（正在回收子进程…）"
+                : stepOf(progress) || progress?.plan?.plan?.find((x: any) => x.status === "inProgress")?.step ||
+                  Object.values(progress?.deltas ?? {}).findLast(d => d.kind === "agent")?.text.slice(-70) || "执行中";
+              return (
+                <button key={t.id} type="button" className="lrow" onClick={() => open(t)}>
+                  <AgentMark engine={b?.engine} />
+                  <span className="lrow-t">
+                    <b>{t.title}</b>
+                    <small className="lrow-sub">
+                      <span className="run-dots" aria-hidden="true"><i /><i /><i /></span>
+                      <span className="lrow-step">{step}</span>
+                      <span aria-hidden="true">·</span>
+                      <ProjectDot id={t.project_id} />
+                      <span className="lrow-place">{place(t)}</span>
+                    </small>
+                  </span>
+                  {tag(t)}
+                  <time>{b?.started_at ? clock(Math.max(0, clockEnd - b.started_at)) : ""}</time>
+                </button>
+              );
+            }}
+          </Group>
+          <Group key={`other|${activeId}|${pick?.id}`} title="异常与中断" tasks={other}>
+            {(t) => <AttentionRow key={t.id} t={t} b={briefs[t.id]} place={place(t)} onOpen={() => open(t)} />}
+          </Group>
+          <Group key={`done|${activeId}|${pick?.id}`} title="最近完成" tasks={done} limit={RECENT}>
+            {(t) => {
+              const b = briefs[t.id];
+              return (
+                <button key={t.id} type="button" className="lrow" onClick={() => open(t)}>
+                  <Icon name="check" size={18} className="ok" />
+                  <span className="lrow-t"><b>{t.title}</b><small>{place(t)}{b?.started_at && b.ended_at ? ` · 用时 ${clock(b.ended_at - b.started_at)}` : ""}</small></span>
+                  <time>{timeAgo(t.last_activity_at)}</time>
+                </button>
+              );
+            }}
+          </Group>
+          <Group key={`stopped|${activeId}|${pick?.id}`} title="已停止" tasks={stopped} limit={RECENT}>
+            {(t) => (
+              <button key={t.id} type="button" className="lrow" onClick={() => open(t)}>
+                <Icon name="stop" size={14} className="s-stopped" />
+                <span className="lrow-t"><b>{t.title}</b><small>{place(t)} · 手动停止</small></span>
+                <time>{timeAgo(t.last_activity_at)}</time>
+              </button>
+            )}
+          </Group>
+        </div>
+      </section>
       {hub && (
         <TeamActivityFeed
           items={activity.items}
@@ -215,7 +244,7 @@ function LiveView() {
 }
 
 /** 待处理：需要审批的可直接在此答复；失败的给出原因。 */
-function AttentionRow({ t, b, place }: { t: Task; b?: TaskBrief; place: string }) {
+function AttentionRow({ t, b, place, tag, onOpen }: { t: Task; b?: TaskBrief; place: string; tag?: ReactNode; onOpen: () => void }) {
   const pending = useStore((s) => s.pendingApprovals);
   const [ask, setAsk] = useState<any>(null);
   const [busy, setBusy] = useState(false);
@@ -241,8 +270,9 @@ function AttentionRow({ t, b, place }: { t: Task; b?: TaskBrief; place: string }
         <b>{t.title}</b>
         <small>{failed ? `失败：${b?.failure_message ?? "未提供原因"}` : cmd ? <>请求执行 <code>{cmd}</code></> : ask ? (ask.method?.includes("fileChange") ? "请求修改文件" : "请求额外权限") : needsConfirmation(t, b) ? `${place} · 等待确认` : place}</small>
       </span>
+      {tag}
       {ask && <><button className="btn" disabled={busy} onClick={() => answer("decline")}>拒绝</button><button className="btn primary" disabled={busy} onClick={() => answer("accept")}>允许一次</button></>}
-      <button className="btn" onClick={() => actions.go({ kind: "task", id: t.id })}>打开任务</button>
+      <button className="btn" onClick={onOpen}>打开任务</button>
     </div>
   );
 }

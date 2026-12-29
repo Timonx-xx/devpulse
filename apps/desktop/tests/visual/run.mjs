@@ -18,6 +18,7 @@ import react from "@vitejs/plugin-react";
 import { createServer } from "vite";
 import { buildFixtures } from "./fixtures.mjs";
 import { buildManual } from "./manual.mjs";
+import { overviewScenes } from "./scenes.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, "../..");
@@ -43,6 +44,7 @@ const manual = isManual ? buildManual(FIXED_NOW) : null;
 const VIEWS = (manual?.views ?? [
   ["new", { kind: "new" }],
   ["overview", { kind: "overview" }],
+  ...overviewScenes(FIXED_NOW),
   ["overview-usage", { kind: "overview" }, text("用量")],
   ["task-approval", { kind: "task", id: "t1" }],
   ["task-running", { kind: "task", id: "t2" }],
@@ -202,7 +204,7 @@ async function capture(theme, [name, view, action, scene = {}]) {
       localStorage.setItem("dp.theme", ${JSON.stringify(theme)});
       localStorage.setItem("dp.activeSpaceId", ${JSON.stringify(scene.space ?? "sp-team")});
       for (const [k, v] of Object.entries(${JSON.stringify(scene.ls ?? {})})) localStorage.setItem(k, v);
-      window.__OV = ${JSON.stringify(manual ? { cmd: { ...manual.cmd, ...scene.cmd }, hub: { ...manual.hub, ...scene.hub } } : {})};
+      window.__OV = ${JSON.stringify(manual ? { cmd: { ...manual.cmd, ...scene.cmd }, hub: { ...manual.hub, ...scene.hub } } : { cmd: scene.cmd ?? {}, hub: scene.hub ?? {} })};
       { const Real = Date, now = ${FIXED_NOW}; window.Date = class extends Real { constructor(...a) { a.length ? super(...a) : super(now); } static now() { return now; } }; }` });
     await tab.send("Page.navigate", { url: base });
     for (let i = 0; i < 100 && !(await tab.eval("!!window.__go && !!document.querySelector('.side')").catch(() => false)); i++) await sleep(100);

@@ -168,31 +168,14 @@ test("设置页外观与常规提供总开关与 5 个独立子开关，多设�
   expect([...el.querySelectorAll(".set-nav .nav-l")].map((n) => n.textContent)).not.toContain("多设备同步");
 });
 
-test("概览链路图默认不露出多设备同步入口，仅在开启对应专家开关后显示", async () => {
-  await act(async () => {
-    root.render(
-      <LinkMap
-        tasks={[]}
-        briefs={{}}
-        projects={[]}
-        me="我"
-        devices={{}}
-        localId="dev-1"
-        hub={null}
-        sync={null}
-        engines={["codex"]}
-        model="gpt-5.4"
-        pick={null}
-        onPick={() => {}}
-        onAddProject={() => {}}
-      />,
-    );
-  });
-  expect(el.textContent).not.toContain("同步设置");
-  expect(el.textContent).not.toContain("查看同步");
-
+test("概览链路图不出现多设备同步入口，开启专家开关后也只在设置页提供", async () => {
   await act(async () => {
     setExpertFlag("multiDeviceSync", true);
+    root.render(
+      <LinkMap tasks={[]} briefs={{}} projects={[]} spaces={[]} hubSpaces={[]} activeSpaceId={null} devices={{}} localId="dev-1"
+        engines={["codex"]} pick={null} onPick={() => {}} onOpenSpace={() => {}} onAddProject={() => {}} />,
+    );
   });
-  expect(el.textContent).toContain("同步设置");
+  expect(el.textContent).toContain("任务链路");
+  expect(el.textContent).not.toMatch(/同步设置|查看同步/);
 });
