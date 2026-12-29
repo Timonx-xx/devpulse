@@ -1277,10 +1277,14 @@ pub(crate) fn is_binary_compatible_with_agent(agent_id: &str, bin: &Path, versio
         .to_ascii_lowercase();
     let low_ver = version.unwrap_or("").to_ascii_lowercase();
     if agent_id.eq_ignore_ascii_case("cursor") {
-        let path_is_grok = low_path.contains("/.grok/")
-            || low_path.contains("\\.grok\\")
-            || low_path.contains("/grok/")
-            || low_path.contains("\\grok\\");
+        // Homebrew 的 grok-build 会在 bin 目录放一个名为 agent 的软链，只看链接路径认不出来，需连同真实路径一起判断
+        let real_path = std::fs::canonicalize(bin)
+            .map(|p| p.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        let path_is_grok = [low_path.as_str(), real_path.as_str()].iter().any(|p| {
+            p.split(['/', '\\'])
+                .any(|seg| matches!(seg, ".grok" | "grok" | "grok-build"))
+        });
         if path_is_grok {
             return false;
         }
@@ -2505,6 +2509,22 @@ mod tests {
             Path::new("/Users/dev/.cursor/bin/agent"),
             Some("cursor 1.2.0"),
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cursor_rejects_homebrew_agent_symlink_to_grok_build() {
+        let tmp = std::env::temp_dir().join(format!("dp-cursor-link-{}", devpulse_core::ids::new_id()));
+        let cask = tmp.join("Caskroom/grok-build/2.0.15");
+        let bin = tmp.join("bin");
+        std::fs::create_dir_all(&cask).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(cask.join("agent-host"), "").unwrap();
+        std::os::unix::fs::symlink(cask.join("agent-host"), bin.join("agent")).unwrap();
+        // 不依赖版本号即可排除，否则每次扫描都会重新探测，发现缓存永远不命中
+        assert!(!is_binary_compatible_with_agent("cursor", &bin.join("agent"), None));
+        assert!(is_binary_compatible_with_agent("grok", &bin.join("agent"), None));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
