@@ -1,5 +1,21 @@
 # 变更记录
 
+## devpulse：飞书群引用提单自动拉取被引用消息原文（v0.2.129）（Hub 同步：必须同步升级 Hub，升级顺序不限，Schema 仍为 v9）
+
+- **Hub 同步说明（必升 Hub · 升级顺序不限，建议先升 Hub · Schema 仍为 v9 · 无需改库迁移）**：本次修复覆盖 `devpulse-feishu` 与 `devpulse-hub` 服务端飞书群引用提单链路，不涉及数据库表结构迁移，旧版桌面端无需配合改库即可直接查看包含引用块的胶囊正文；**团队部署必须升级 Hub**（Docker/GHCR 镜像或 Release 原生静态二进制）以启用群引用提单拉原文。
+- **1. 飞书单条消息拉取与富文本图文/卡片解析（`devpulse-feishu`）**：
+  - `api.rs` 新增 `FetchedMessage` 与 `FeishuBotApi::get_message(message_id, chat_id)`，调用 `GET /open-apis/im/v1/messages/{mid}?user_id_type=open_id`，解析消息类型、`body.content`、兼容字符串/对象结构的 `mentions`、`deleted` 撤回标志与发送人真实姓名（优先群成员/缓存，过滤占位名）。
+  - `ws.rs` 增强 `extract_post_text` 支持 `img` 图片元素与 `media` 视频元素，增强 `extract_interactive_text` 兼容卡片 JSON 2.0，并新增 `extract_quoted_message_text` 为纯图片、纯多图富文本、图文混排、文件、音视频、卡片、合并转发等给出清晰中文说明。
+  - `card.rs` 新增 `truncate_preview_markdown`，让 S1 待认领卡、S2 定向待接手卡与 S3 已认领卡的正文预览保留换行与 `> 引用块` 段落结构。
+- **2. 群聊引用回复提单正文拼接、标题回退与非阻塞降级（`devpulse-hub`）**：
+  - `feishu_bot.rs` 在 `handle_intake_message` 中对未命中机器人历史卡片的 `msg.parent_id` 发起带 5 秒超时的原文拉取（发送人优先匹配 Hub 成员显示名，其次飞书实名），同时覆盖默认群提单入池（S1）、显式提单指令与 `@机器人 @某成员` 定向提单（S2）；引用机器人既有提单卡/分析卡仍走原有 `handle_quoted_card_reply` 逻辑零回归。
+  - `feishu_sync.rs` 新增 `QuotedIntakeContext`、`format_quoted_message_block`、`select_intake_title_source` 与 `compose_quoted_intake`：按与文档评论 `quote` 一致的 Markdown 引用块格式（`> 发送人：原文\n\n提单正文`）拼入胶囊正文与多维表「描述」列，并将 `quoted_message_id` / `quote` / `quoted_sender` / `quote_notice` 持久保留在 `source_meta_json` 中（2 分钟多维表轮询不覆盖）。
+  - 标题优先取提单正文（有效字符 ≥ 6 字）；提单正文为空或太短（如 `看下`、`修一下` 或仅发 `@机器人 #项目`）时回退取引用原文作标题（若引用为纯图片说明且有简短正文则保留简短正文）；60 秒去重与写入幂等键纳入拼接后正文，避免不同引用发相同短语被误合并。
+  - 拉取失败（缺 `im:message:readonly` 权限、原消息已撤回、无可读文本或超时）绝不阻塞提单，照常写多维表与建胶囊并在卡片橙色提示行注明未拉到原因（后续卡片刷新通过 `load_capsule_group_hints` 继续保留该提示）。
+- **3. 回归验证与手册同步**：
+  - 新增 `devpulse-feishu`（图文/图片/JSON 2.0 卡片/撤回/权限错误/卡片预览）与 `devpulse-hub`（`feishu_sync` 引用块格式与标题阈值、`feishu_bot` 9 场景端到端回归：短正文取引用、长正文优先、纯图片空正文、图文定向、权限不足/撤回非阻塞+刷卡保留、失败空正文提示、不同引用防误去重与引用机器人卡片零回归）单元测试。
+  - 远端 `ai-sandbox` 全量 `cargo clippy`、`cargo test`（`devpulse-core` / `devpulse-feishu` / `devpulse-hub` / `devpulse-runner`）、本机 `devpulse-desktop` 单测与前端 Vitest / `vite build` 全部通过；同步更新 `docs/feishu-docs.md`、`docs/overview.md` 及在线新手入门手册（`gh-pages`）。
+
 ## devpulse：概览实时页与任务悬浮卡改版（v0.2.128）（Hub 同步：无需升级 Hub，Schema 仍为 v9，纯桌面端）
 
 - **Hub 同步说明（无需升级 Hub · Schema 仍为 v9 · 无需改库迁移）**：只改桌面端界面，不涉及 `devpulse-hub`、`devpulse-core`、`devpulse-runner`、`devpulse-feishu` 或数据库；团队部署无需升级或重启 Hub。
