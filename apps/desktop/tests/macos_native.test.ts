@@ -96,6 +96,18 @@ describe("macos.css 色阶", () => {
     }
   });
 
+  test("深色侧栏叠在偏亮的系统材质上，普通行与选中行的次要文字仍不低于 4.5:1", () => {
+    const material = 0x4c; // 真机实测：亮壁纸下系统材质约为 #4b4b4c
+    const tint = Number(css.match(/--bg-rail: rgba\(20, 20, 22, ([\d.]+)\)/)![1]);
+    const lift = Number(css.match(/--bg-rail-selected: rgba\(255, 255, 255, ([\d.]+)\)/)![1]);
+    const hex = (v: number) => "#" + Math.round(v).toString(16).padStart(2, "0").repeat(3);
+    const rail = material * (1 - tint) + 20 * tint;
+    const meta = css.match(/\[data-theme="dark"\] \.side \{ --text-tertiary: (#[0-9a-f]{6})/)![1];
+    expect(ratio(meta, hex(rail))).toBeGreaterThanOrEqual(4.5);
+    expect(css).toContain(".side .row.sel { --text-tertiary: var(--text-secondary); }");
+    expect(ratio(vars('html[data-os="mac"][data-theme="dark"]')["text-secondary"], hex(rail + (255 - rail) * lift))).toBeGreaterThanOrEqual(4.5);
+  });
+
   test("菜单与搜索面板用实底，不依赖 backdrop-filter", () => {
     expect(css).toMatch(/\.glass:not\(\.dialog, \.side, \.nt-card, \.cmp\) \{ background: var\(--bg-popover\)/);
   });
