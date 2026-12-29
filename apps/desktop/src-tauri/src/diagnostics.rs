@@ -2204,7 +2204,9 @@ fn write_os_clipboard(text: &str) -> Result<(), String> {
 fn write_os_clipboard(text: &str) -> Result<(), String> {
     use std::io::Write;
     use std::process::{Command, Stdio};
+    // 从访达启动时没有 LANG，pbcopy 会按非 UTF-8 解码，中文会丢失
     let mut child = Command::new("pbcopy")
+        .env("LC_CTYPE", "UTF-8")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
