@@ -1,5 +1,19 @@
 # 变更记录
 
+## devpulse：管理员重置密码、本人改密与飞书派活脱敏隐私说明修正（v0.2.131）（Hub 同步：必须同步升级 Hub，先升 Hub 再升桌面端，Schema 仍为 v10，无需改库迁移）
+
+- **Hub 同步说明（必须同步升级 Hub · 先升 Hub 再升桌面端 · Schema 仍为 v10 · 无需改库迁移）**：本次在 `devpulse-hub` 新增管理员重置密码、本人改密、运维 CLI 应急重置与服务端入库前飞书派活结果凭据脱敏，不涉及 SQLite 表结构变更（Schema 保持 v10）。团队部署请先升级 Hub（Docker/GHCR 镜像或 Release 原生静态二进制），再升级桌面端；新桌面端连旧版 Hub 时点击重置/改密会收到明确升级提示，不影响其他功能。
+- **1. 补齐密码重置全路径，消除「找管理员重置密码」假入口（`devpulse-hub` / `apps/desktop`）**：
+  - **管理员重置成员密码（`POST /api/members/{id}/reset-password`）**：遵循 `owner::guard_target` 层级护栏（管理员可重置普通成员，超级管理员可重置普通成员与其他管理员，任何人均不可经 API 重置超级管理员或自己，已停用账号需先启用）；使用 `getrandom` 生成 16 位无歧义随机临时密码（`XXXX-XXXX-XXXX-XXXX`），Argon2id 哈希落库后立即吊销该账号全部 `tokens`、断开 SSE 连接并清除 `login_failures` 登录锁定，写入 `member.reset_password` 审计（绝不记录密码明文），仅本次响应返回一次临时密码。`/api/health` 的 `features` 新增 `password_reset`。
+  - **成员本人在线改密（`POST /api/auth/change-password`）**：校验当前密码（按 `username:pwchange` 60 秒 5 次限流），修改成功后保留当前设备令牌、注销其他设备令牌并写入 `member.change_password` 审计。
+  - **服务器运维 CLI 应急重置（`devpulse-hub [--data ./hub-data] password reset <用户名>`）**：用于超级管理员或全部管理员忘记密码场景，停服备份后重置并写入 `member.cli_reset_password` 审计。
+  - **桌面端入口与提示对齐**：在「团队 → 通讯录」成员操作菜单新增 **重置密码** 与一次性临时密码复制弹窗，在本人行新增 **改密码** 弹窗；审计日志（`TeamOwner.tsx`）补齐 3 项动作中文描述与筛选；登录失败提示（`pilot.ts`）更新为真实可走的完整路径。
+- **2. 飞书派活结果与审批双重凭据脱敏（`apps/desktop/src-tauri` / `devpulse-hub`）**：
+  - 桌面端 `dispatch_queue::result_body` 与 `hub::sanitize_payload` 在出站前对 `summary` 与 `action_desc` 执行 `devpulse_core::sanitize::scan_and_redact_text` 凭据脱敏；
+  - Hub 端 `feishu_bot::report_result`、`report_hold` 与 `post_approval` 在入库（`feishu_dispatches.result_full` / `result_summary`、`feishu_dispatch_actions.summary`、`feishu_dispatch_approvals.action_desc`）与渲染飞书卡片前执行服务端二次脱敏。
+- **3. 隐私边界与初始化口令文档如实同步**：
+  - 同步更新 `README.md`、`README.en.md`、`SECURITY.md`、`AGENTS.md`、`docs/feishu-docs.md`、`docs/hub-deploy.md`、`docs/getting-started.md`、`docs/overview.md`、`deploy/hub/native/hub.env.example` 与在线新手图文入门手册（`gh-pages`）：如实说明桌面端普通对话留本机、团队飞书派活会上传 Agent 本轮最终回复与审批描述、经双重凭据脱敏、存于自托管 Hub `hub.db` 的 `feishu_dispatches.result_full`（按需读取仅限执行人本人，他人 403）并渲染至飞书卡片；明确 `DEVPULSE_HUB_SETUP_TOKEN`（初始化口令）保持可选，内网部署可不设、公网部署或换机迁移前建议设。
+
 ## devpulse：飞书群 @多人自动拆成父子协作单（v0.2.130）（Hub 同步：必须升级 Hub，先升 Hub 再升桌面端，Schema v9 → v10）
 
 - **Hub 同步说明（必须升级 Hub · 先升 Hub 再升桌面端 · Schema v9 → v10）**：首次启动自动升级数据库，只加列和索引，不改写存量胶囊；升级前自动留存 `hub.db.pre-v10-<毫秒>.bak`。旧 Hub 打不开 v10 数据库，回退须连同备份一起恢复。旧桌面端连接新 Hub 可照常处理子任务，但看不到需求单；新桌面端连接旧 Hub 时不显示协作需求入口。
