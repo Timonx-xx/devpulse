@@ -4,6 +4,10 @@
 
 ## 近期重点版本速览
 
+### [v0.2.127](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.127)（纯桌面端浏览列表选中态去描边 · 无需升级 Hub）
+- **所有浏览/导航列表选中项去描边（含深浅主题）**：依据 A/B 对比选 B 定案，移除全站 13 类浏览与导航列表选中态（侧栏导航 `.side .nav.sel`、侧栏任务行 `.row.sel`、空间切换展开态 `.space-sw[aria-expanded=true]`、通用导航 `.nav.sel`、设置左栏 `.set-nav .nav.sel`、知识库树 `.kb-row.sel`、Git 全部/分支/提交行 `.gb-all.on`/`.br.on`/`.git-row.on`、改动面板与一键提交文件行 `.sp-file.sel`/`.commit-file-row.sel`、共享中心文件行 `.store-files button.on` 与全局搜索当前行 `.sp-row[aria-selected=true]`）的 `--border-selected` 内描边，只保留阶梯中性底色与字重/图标提亮；描边仅留给键盘焦点环、分段滑块、筛选胶囊与可选方案卡。
+- **设计规范与门禁同步**：更新 `docs/design-system.md`（§1/§3.3/§3.5/§5/§6/§7.2）与 `docs/plan-ui-polish-opus.md`（完成 2.3 项）；升级 `filter_chip_style.test.ts`、`design_system_gate.test.ts` 与 `tests/visual/run.mjs` 静态/运行时计算样式门禁断言，重拍双尺寸双主题视觉证据包、README 配图与在线新手手册 57 张界面截图。
+
 ### [v0.2.126](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.126)（纯桌面端 UI 复审剩余项收口 · 无需升级 Hub）
 - **提单弹窗预览区 16px 统一间距**：`.cap-preview-box` 纵向间距由 8px 调整为 16px 并清零直接子元素（`.banner` / `.row-flex` / `.cap-sec` / `.cap-ctx`）外边距，移除 `CapsulesPage.tsx` 警示条内联 `marginBottom: 8` 与未推送改动区块内联 `marginTop: 8`，消除「发送到团队」与「仅存本机」模式下预览区 28px 叠加间距，全弹窗各表单组及底部预览区严格统一为 16px。
 - **深色菜单与快捷键分隔线对比度提升**：深色主题下 `.menu hr` 与 `.shortcut-row` 分隔线由 `--border-subtle`（`#2b2e36`）升级为 `--border-default`（`#343843`，对比度 1.21–1.24），解决列表与菜单底色调亮后分隔线近乎不可见的问题，同步更新设计系统静态门禁断言。

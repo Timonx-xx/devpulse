@@ -1,9 +1,9 @@
 # devpulse：桌面端深色/浅色双主题设计规范
 
-> **版本状态**：v2 双主题统一规范（用户定版 · 2026-12-26）  
+> **版本状态**：v2 双主题统一规范（用户定版 · 2026-12-26；2026-12-29 A/B 选 B 修订：浏览/导航列表选中态去描边）  
 > **适用范围**：`apps/desktop/src/` 全部页面、弹窗、浮层、图表与兜底异常页  
 > **唯一色彩源**：`apps/desktop/src/palette.css`（几何、阴影与组件规则位于 `apps/desktop/src/styles.css`）  
-> **自动化门禁**：`apps/desktop/tests/palette_contrast.test.ts`、`apps/desktop/tests/nav_lights.test.tsx`
+> **自动化门禁**：`apps/desktop/tests/palette_contrast.test.ts`、`apps/desktop/tests/filter_chip_style.test.ts`、`apps/desktop/tests/design_system_gate.test.ts`、`apps/desktop/tests/nav_lights.test.tsx`
 
 ---
 
@@ -18,7 +18,7 @@ DevPulse 桌面端提供**浅色（Light）**与**深色（Dark）**两套一等
 1. **冷中性单调海拔，深浅同构不塌陷**  
    浅色以清透冷白画布配微沉侧栏与细描边卡片；深色以带微冷石板底调的石墨灰分层递进（代码凹槽 `<` 侧栏/分段凹槽 `<` 主画布 `<` 容器卡片 `<` 浮层 `<` 凸起控件/分段滑块），绝不使用纯黑 `#000000`，也绝不允许相邻两个层级坍缩为同一色值。
 2. **双轨语义选中态：浏览沉静高辨识、激活鲜明零歧义**  
-   - **浏览与导航定位**（你在看哪一页/哪一行）：采用**阶梯中性选中底 + `1px` 微高光内描边 + 字重与图标提亮**，严禁大面积铺满高饱和蓝底抢夺代码与对话视线，也严禁退化为低于悬停态的 5% 极弱灰底。  
+   - **浏览与导航定位**（你在看哪一页/哪一行）：采用**阶梯中性选中底 + 字重与图标提亮（深浅主题均不加描边）**，描边仅留给键盘焦点环、分段滑块、筛选胶囊与可选方案卡，严禁给浏览列表加按钮式边框、大面积铺满高饱和蓝底，或退化为低于悬停态的 5% 极弱灰底。  
    - **状态开启、筛选激活与方案选定**（你打开了什么开关、激活了哪个过滤器、选定了哪张配置卡）：采用**强调色柔底 + `1px` 强调描边 + 强调文字**（表单开关/勾选采用**实底强调色**），让激活条件一眼可辨。
 3. **完整交互五态 + 键盘焦点环闭环**  
    所有可交互元素必须具备语义一致的 **默认（Default）→ 悬停（Hover）→ 按下（Pressed `:active`）→ 选中（Selected）→ 禁用（Disabled）** 及 **键盘焦点环（`:focus-visible`）**。全面废除 `filter: brightness()` 变色，避免深色模式下文字与图标发灰发脏。
@@ -102,7 +102,7 @@ DevPulse 桌面端提供**浅色（Light）**与**深色（Dark）**两套一等
 | **侧栏分隔线** | `--border-rail` | `--rail-rule` | `#e3e5ec` | `#292c34` | 左侧栏与主画布右边界、侧栏底部空间切换器顶部分隔线 |
 | **常规容器边** | `--border-default` | `--stroke` `--edge` `--bubble-line` | `#dfe2e9` | `#343843` | 容器卡片外框、对话气泡描边、浮层菜单与弹窗外轮廓、次级按钮 `1px` 环 |
 | **强控件描边** | `--border-strong` | `--field-line` `--field-bd` | `#cfd3dd` | `#454a58` | 文本输入框、下拉框、未勾选复选框/单选框外框、卡片悬停态升级描边 |
-| **中性选中描边** | `--border-selected` | — | `#c1c7d4` | `#4d5365` | 侧栏与主区浏览列表选中行、分段激活滑块的 `1px` 内缘/外缘微高光锚定边 |
+| **中性锚定描边** | `--border-selected` | — | `#c1c7d4` | `#4d5365` | 分段激活滑块、次级按钮激活态、输入框/下拉悬停态与分栏拖拽线的 `1px` 锚定边（**严禁用于浏览/导航列表选中行**） |
 
 ---
 
@@ -126,12 +126,12 @@ DevPulse 桌面端提供**浅色（Light）**与**深色（Dark）**两套一等
 
 ### 3.5 选中态规范（Selection States）—— 根治“选中态弱”
 
-全站严禁再使用随意的 5% 透明灰或无差别涂蓝，所有选中态严格按**控件职责**归入 **S1 / S2 / S3** 三级语义体系，且必须同时具备**“底色阶差 + 边界/指示锚点 + 文字/图标提亮”**三重视觉线索：
+全站严禁再使用随意的 5% 透明灰或无差别涂蓝，所有选中态严格按**控件职责**归入 **S1 / S2 / S3** 三级语义体系：浏览/导航定位（S1）采用**纯中性选中底 + 字重与图标提亮（去描边）**，分段滑块（S2）与状态/筛选/方案激活（S3）保留明确边界或强调描边：
 
 | 级别 | 适用组件范围 | 选中底令牌 | 选中悬停令牌 | 边界与字重锚点 | 设计判定准则 |
 | --- | --- | --- | --- | --- | --- |
-| **S1a 侧栏浏览选中** | 侧栏一级导航 `.side .nav.sel`、侧栏任务行 `.side .row.sel` | `--bg-rail-selected`<br>浅 `#dfe2ea` / 深 `#2c2f39` | `--bg-rail-selected-hover`<br>浅 `#d7dbe5` / 深 `#323642` | `box-shadow: inset 0 0 0 1px var(--border-selected)`；文字 `--text-primary`（导航 `600`、任务行 `500`）；图标 `--text-primary` | 侧栏定位当前页面或当前任务，中性冷静不抢右侧正文，内描边在暗色下形成精密微浮起感 |
-| **S1b 主区/浮层列表浏览选中** | 设置左栏 `.set-nav .nav.sel`、知识库树 `.kb-row.sel`、Git 分支/提交/文件行 `.br.on`/`.git-row.on`/`.sp-file.sel`/`.commit-file-row.sel`、全局搜索当前行 `.sp-row[aria-selected=true]`、共享中心文件行 `.store-files button.on`、菜单当前单选项 `.menu button[aria-checked=true]` | `--fill-selected`<br>浅 `rgba(24,26,32,0.08)`<br>深 `rgba(234,236,242,0.09)` | `--fill-selected-hover`<br>浅 `rgba(24,26,32,0.11)`<br>深 `rgba(234,236,242,0.125)` | 列表行加 `box-shadow: inset 0 0 0 1px var(--border-selected)`；标题字重升至 `500/600`、文字与主图标升至 `--text-primary`（菜单单选项右侧附 `--accent-text` 对勾 `.tick`） | 严格保证 `默认 < 悬停(5%) < 选中(8%~9% + 描边) < 选中悬停(11%~12.5%)`，彻底杜绝悬停比选中更深 |
+| **S1a 侧栏浏览选中** | 侧栏一级导航 `.side .nav.sel`、侧栏任务行 `.side .row.sel`、空间切换展开态 `.space-sw[aria-expanded=true]` | `--bg-rail-selected`<br>浅 `#dfe2ea` / 深 `#2c2f39` | `--bg-rail-selected-hover`<br>浅 `#d7dbe5` / 深 `#323642` | **无描边**（不加 `border` 或 `inset box-shadow`）；文字 `--text-primary`（导航 `600`、任务行 `500`）；图标 `--text-primary` | 侧栏定位当前页面或当前任务，中性冷静不抢右侧正文，去描边后不与按钮及键盘焦点环混淆 |
+| **S1b 主区/浮层列表浏览选中** | 通用导航 `.nav.sel`、设置左栏 `.set-nav .nav.sel`、知识库树 `.kb-row.sel`、Git 全部/分支/提交/文件行 `.gb-all.on`/`.br.on`/`.git-row.on`/`.sp-file.sel`/`.commit-file-row.sel`、全局搜索当前行 `.sp-row[aria-selected=true]`、共享中心文件行 `.store-files button.on`、菜单当前单选项 `.menu button[aria-checked=true]` | `--fill-selected`<br>浅 `rgba(24,26,32,0.08)`<br>深 `rgba(234,236,242,0.09)` | `--fill-selected-hover`<br>浅 `rgba(24,26,32,0.11)`<br>深 `rgba(234,236,242,0.125)` | **无描边**（不加 `border` 或 `inset box-shadow`）；标题字重升至 `500/600`、文字与主图标升至 `--text-primary`（菜单单选项右侧附 `--accent-text` 对勾 `.tick`） | 严格保证 `默认 < 悬停(5%) < 选中(8%~9%) < 选中悬停(11%~12.5%)`，彻底杜绝悬停比选中更深，且不与焦点环混淆 |
 | **S2 分段与页签切换选中** | ① 分段控件 `.seg button.on`、提交模式 `.commit-mode-tab.on`；<br>② 下划线页签 `.ftabs-l button.on`、透视抽屉页签 `.agent-inspector-tabs button.on` | ① `--bg-seg-thumb`<br>浅 `#ffffff` / 深 `#2d3039`<br>② 透明底（下划线式） | ① 保持 `--bg-seg-thumb`<br>② `--fill-hover` | ① `box-shadow: 0 0 0 1px var(--border-selected), var(--shadow-xs)`，字重 `500`；<br>② 底部 `box-shadow: inset 0 -2px 0 var(--accent-border-strong)`，文字 `--text-primary` 字重 `600` | 凹槽内滑块深浅同构浮起；下划线页签用 `2px` 强调色底线明确当前分类视图 |
 | **S3a 筛选与预设激活胶囊** | `.kb-chips button.on`、`.feishu-subtab.on`、`.team-chip.on`、`.preset-chip.on`、`button.chip.on`、`.hist-chip.on`、`.hist-tag-pill.on`、`.us-pop.on`、`.drift-hist-tab.on`、`.kbqa-att-btn.on` | `--accent-subtle` | `--accent-subtle-hover` | `box-shadow: inset 0 0 0 1px var(--accent-border)`；文字与图标 `--accent-text`，字重 `500` | 明确提示用户“当前列表存在激活的过滤条件或已选中的预设值”，与未激活的灰色胶囊拉开语义差距，禁止用实心主按钮（`.btn.primary`）充当预设选项 |
 | **S3b 可选定方案/配置卡** | 团队模式卡 `.team-mode.on`、飞书绑定卡 `.feishu-bind-card.sel`、飞书全量入口 `.feishu-all-btn.sel`/`.feishu-sub-row.sel`、同步冲突版本 `.sync-ver.sel`、需求草稿卡 `.req-draft-item.sel`、知识分类卡 `.kb-cats .on`、高亮卡 `.hl-card.active`、迁移步骤 `.mig-step-btn.on`、链路节点 `.route-node[aria-pressed=true]` | `--accent-subtle` | `--accent-subtle-hover` | `border: 1px solid var(--accent-border-strong)`；标题 `--text-primary`（`600`），角标/前导图标 `--accent-text`（外观卡 `.look.on .look-s` 用 `2px` `--accent-border-strong` 外框） | 多卡择一或当前激活目标卡，必须具备强结构边框与微柔底，杜绝旧版 5% 灰底看不出选了哪张卡 |
@@ -601,9 +601,9 @@ DevPulse 桌面端提供**浅色（Light）**与**深色（Dark）**两套一等
 | **C10** | **开关 / 复选框 / 单选框**<br>`.switch` `checkbox` `.pick input` | 开关槽 `--border-strong`、圆钮 `--knob-bg`；复选/单选底 `--bg-raised`、内边 `1px --border-strong` | 未选中边升至 `--text-tertiary`；开关槽微深 | 轻微按压过渡 | **S3c**：底 `--accent`，圆钮/对勾/圆心 `--text-on-solid`，无灰边 | 底 `--accent-hover` | `2px` `--focus-ring-color` 外环，`offset: 2px` | `opacity: var(--opacity-disabled)`，`not-allowed` |
 | **C11** | **分段控件**<br>`.seg button` `.commit-mode-tab` | 外槽底 `--bg-control`；未选中项底 `transparent`、字 `--text-secondary` | 未选中项底 `--fill-hover`、字 `--text-primary` | 未选中项底 `--fill-pressed` | **S2**：底 `--bg-seg-thumb`、字 `--text-primary` (`500`)、`box-shadow: 0 0 0 1px var(--border-selected), var(--shadow-xs)` | 保持 `--bg-seg-thumb` | `2px` `--focus-ring-color` 内/外环 | `opacity: var(--opacity-disabled)` |
 | **C12** | **下划线筛选页签**<br>`.ftabs-l button` | 底 `transparent`、字 `--text-secondary` (`500`)、计数 `--text-tertiary` | 字 `--text-primary` | 底 `--fill-hover` | **S2**：字 `--text-primary` (`600`)、底部 `inset 0 -2px 0 var(--accent-border-strong)` | 底 `--fill-hover` + 保留底线 | `outline: 2px solid var(--focus-ring-color); outline-offset: -2px`（废除旧版仅灰底无轮廓） | 字 `--text-disabled` |
-| **C13** | **侧栏一级导航与空间切换**<br>`.side .nav` `.space-sw` | 底 `transparent`、字与图标 `--text-primary` | 底 `--bg-rail-hover`（显现快捷键 `--text-tertiary`） | 底 `--bg-rail-pressed` | **S1a**：底 `--bg-rail-selected`、`inset 0 0 0 1px var(--border-selected)`、字重 `600` | 底 `--bg-rail-selected-hover` + 保留内描边 | `outline: 2px solid var(--focus-ring-color); outline-offset: -2px` | 字/图标 `--text-disabled` |
-| **C14** | **侧栏任务行**<br>`.side .row` | 底 `transparent`；常规标题 `--text-primary`、运行中标题 `--text-secondary` 扫光、已完成标题 `--text-tertiary`；副信息/时间 `--text-tertiary` | 底 `--bg-rail-hover`（右侧显操作图标，隐藏非运行态指示灯） | 底 `--bg-rail-pressed` | **S1a**：底 `--bg-rail-selected`、`inset 0 0 0 1px var(--border-selected)`、标题 `--text-primary` (`500`)、副信息升至 `--text-secondary` | 底 `--bg-rail-selected-hover` + 保留内描边 | `outline: 2px solid var(--focus-ring-color); outline-offset: -2px` | — |
-| **C15** | **主区与分栏浏览列表行**<br>`.set-nav .nav` `.kb-row` `.git-row` `.br` `.sp-file` `.commit-file-row` `.sp-row` `.job-row` `.store-row` | 底 `transparent`、主字 `--text-primary`、副字 `--text-secondary`、图标 `--text-secondary` | 底 `--fill-hover`、图标升至 `--text-primary` | 底 `--fill-pressed` | **S1b**：底 `--fill-selected`、`inset 0 0 0 1px var(--border-selected)`、主字 `--text-primary` (`500/600`)、图标 `--text-primary` | 底 `--fill-selected-hover` + 保留内描边 | `outline: 2px solid var(--focus-ring-color); outline-offset: -2px` | `.kbh-row:disabled` 等：字 `--text-disabled`，无悬停底 |
+| **C13** | **侧栏一级导航与空间切换**<br>`.side .nav` `.space-sw` | 底 `transparent`、字与图标 `--text-primary` | 底 `--bg-rail-hover`（显现快捷键 `--text-tertiary`） | 底 `--bg-rail-pressed` | **S1a**：底 `--bg-rail-selected`、**无描边**、字重 `600` | 底 `--bg-rail-selected-hover`（无描边） | `outline: 2px solid var(--focus-ring-color); outline-offset: -2px` | 字/图标 `--text-disabled` |
+| **C14** | **侧栏任务行**<br>`.side .row` | 底 `transparent`；常规标题 `--text-primary`、运行中标题 `--text-secondary` 扫光、已完成标题 `--text-tertiary`；副信息/时间 `--text-tertiary` | 底 `--bg-rail-hover`（右侧显操作图标，隐藏非运行态指示灯） | 底 `--bg-rail-pressed` | **S1a**：底 `--bg-rail-selected`、**无描边**、标题 `--text-primary` (`500`)、副信息升至 `--text-secondary` | 底 `--bg-rail-selected-hover`（无描边） | `outline: 2px solid var(--focus-ring-color); outline-offset: -2px` | — |
+| **C15** | **主区与分栏浏览列表行**<br>`.nav.sel` `.set-nav .nav` `.kb-row` `.gb-all` `.git-row` `.br` `.sp-file` `.commit-file-row` `.store-files button` `.sp-row` `.job-row` `.store-row` | 底 `transparent`、主字 `--text-primary`、副字 `--text-secondary`、图标 `--text-secondary` | 底 `--fill-hover`、图标升至 `--text-primary` | 底 `--fill-pressed` | **S1b**：底 `--fill-selected`、**无描边**、主字 `--text-primary` (`500/600`)、图标 `--text-primary` | 底 `--fill-selected-hover`（无描边） | `outline: 2px solid var(--focus-ring-color); outline-offset: -2px` | `.kbh-row:disabled` 等：字 `--text-disabled`，无悬停底 |
 | **C16** | **筛选与预设激活胶囊（Filter & Preset Chips）**<br>`.kb-chips button` `.feishu-subtab` `.team-chip` `.preset-chip` `button.chip` `.hist-chip` `.hist-tag-pill` `.us-pop` `.drift-hist-tab` `.kbqa-att-btn` | 底 `--fill-hover`（或 `--fill-subtle`）、字 `--text-secondary`、无边（或 `1px --border-subtle`） | 底 `--fill-subtle`、字 `--text-primary` | 底 `--fill-pressed` | **S3a**：底 `--accent-subtle`、内边 `1px --accent-border`、字与图标 `--accent-text` (`500`) | 底 `--accent-subtle-hover`、内边 `1px --accent-border` | `2px` `--focus-ring-color` 外环，`offset: 1px` | `opacity: var(--opacity-disabled)` |
 | **C17** | **可选定方案 / 配置卡片**<br>`.team-mode` `.feishu-bind-card` `.sync-ver` `.req-draft-item` `.kb-cats button` `.hl-card` `.mig-step-btn` `.route-node` | 底 `--bg-surface`（嵌于卡片内用 `--bg-raised`）、边 `1px --border-subtle`（或 `--border-default`）、标题 `--text-primary` | 底 `--bg-card-hover`、边 `1px --border-strong` | 底 `--bg-card-active` | **S3b**：底 `--accent-subtle`、边 `1px --accent-border-strong`、标题 `--text-primary` (`600`)、前导图标/步骤号 `--accent-text` | 底 `--accent-subtle-hover`、边 `1px --accent-border-strong` | `2px` `--focus-ring-color` 外环，`offset: 2px` | `opacity: var(--opacity-disabled)` |
 | **C18** | **可点击内容展示卡**<br>`.capsule-card` `.capsule` `.nt-recent-item` `.drift-cand-item` | 底 `--bg-surface`（新任务页浮起卡用 `--bg-raised`）、边 `1px --border-subtle` | 底 `--bg-card-hover`、边 `1px --border-strong`、投影 `--shadow-xs` | 底 `--bg-card-active` | —（点击进入详情页/弹窗） | — | `2px` `--focus-ring-color` 外环，`offset: 2px` | — |
@@ -630,8 +630,8 @@ DevPulse 桌面端提供**浅色（Light）**与**深色（Dark）**两套一等
 ### P1：选中态重构与末尾覆盖补丁拆除（解决“选中态弱”）
 
 - [x] **P1-1 拆除末尾一刀切补丁**：删除 `apps/desktop/src/styles.css:1974-1983` 中强制把筛选胶囊、绑定卡、团队模式卡拍成 5% `--fill` 灰底的 `:is(...)` 覆盖规则块。
-- [x] **P1-2 落地 S1a 侧栏选中态**（`styles.css:109-111, 138-140, 1287-1290`）：`.side .nav.sel` 与 `.side .row.sel` 统一使用 `background: var(--bg-rail-selected); box-shadow: inset 0 0 0 1px var(--border-selected);`，补齐 `:hover` 为 `var(--bg-rail-selected-hover)` 及 `:active` 为 `var(--bg-rail-pressed)`。
-- [x] **P1-3 落地 S1b 主区与浮层浏览列表选中态**（`styles.css:322, 565, 728, 730, 737, 771, 1047, 1548, 2092, 2124, 2131`）：统一 `.set-nav .nav.sel`、`.kb-row.sel`、`.gb-all.on`、`.br.on`、`.git-row.on`、`.sp-file.sel`、`.commit-file-row.sel`、`.store-files button.on`、`.sp-tabs button.on`、**`.sp-row[aria-selected=true]`**（原漏网蓝底改为中性浏览选中）与 `.menu button[aria-checked=true]` 为 `--fill-selected` + `1px --border-selected` 内描边 + `--fill-selected-hover`（菜单单选项对勾 `.tick` 改用 `--accent-text`）。
+- [x] **P1-2 落地 S1a 侧栏选中态**：`.side .nav.sel`、`.row.sel` 与 `.space-sw[aria-expanded=true]` 统一使用 `background: var(--bg-rail-selected)`（2026-12-29 A/B 选 B 修订：去掉 `--border-selected` 内描边，深浅主题只保留底色与字重/图标提亮），补齐 `:hover` 为 `var(--bg-rail-selected-hover)` 及 `:active` 为 `var(--bg-rail-pressed)`。
+- [x] **P1-3 落地 S1b 主区与浮层浏览列表选中态**：统一 `.nav.sel`、`.set-nav .nav.sel`、`.kb-row.sel`、`.gb-all.on`、`.br.on`、`.git-row.on`、`.sp-file.sel`、`.commit-file-row.sel`、`.store-files button.on`、**`.sp-row[aria-selected=true]`**（原漏网蓝底改为中性浏览选中）与 `.menu button[aria-checked=true]` 为 `--fill-selected`（2026-12-29 A/B 选 B 修订：去掉 `--border-selected` 内描边，深浅主题只保留底色与字重/图标提亮）+ `--fill-selected-hover`（菜单单选项对勾 `.tick` 改用 `--accent-text`）。
 - [x] **P1-4 落地 S2 分段控件与下划线页签**（`styles.css:250-252, 756, 1522-1524, 2073`）：合并 `.seg button.on` 与 `.commit-mode-tab.on` 样式为 `--bg-seg-thumb` + `1px --border-selected` + `--shadow-xs`；将 `.ftabs-l button.on` 下划线由 `var(--l1)` 升级为 `2px var(--accent-border-strong)`。
 - [x] **P1-5 落地 S3a 筛选激活胶囊与 S3b 可选定方案卡**（`styles.css:487, 599, 761, 779, 836, 857, 889, 949, 1116, 1146, 1152, 1159, 1334, 1356, 1530, 1602, 1661, 1670, 1686, 1781, 1946, 1960`）：
   - 筛选胶囊（`.kb-chips button.on`、`.feishu-subtab.on`、`.team-chip.on`、`.hist-chip.on`、`.hist-tag-pill.on`、`.us-pop.on`、`.drift-hist-tab.on`、`.kbqa-att-btn.on`）统一为 `--accent-subtle` + `inset 0 0 0 1px var(--accent-border)` + `--accent-text`；
@@ -675,7 +675,7 @@ DevPulse 桌面端提供**浅色（Light）**与**深色（Dark）**两套一等
 
 ### 7.2 深浅双主题 × 跨平台 10 项人眼走查
 在 **浅色** 与 **深色** 两种模式下（含 Windows `100%` / `125%` 缩放与 macOS Retina），逐项核对：
-1. **侧栏与任务行**：当前导航项与当前任务行底色、`1px` 微描边清晰可辨，鼠标悬停到未选中行时不会比选中行更突出，按下有瞬时反馈。
+1. **侧栏与任务行**：当前导航项与当前任务行以纯底色及字重/图标提亮清晰可辨（深浅主题均无描边，不与按钮或键盘焦点环混淆），鼠标悬停到未选中行时不会比选中行更突出，按下有瞬时反馈。
 2. **状态灯语义**：运行中一律为蓝色三点（绿色只表示在线、成功与已推送；项目色点为小方块）、等待审批为琥珀呼吸点、失败为红点、未读为蓝点、已停止为空心灰圈、已完成无绿点；Agent/App 有更新时导航栏不亮灯。
 3. **分段控件与下划线页签**：深浅模式下分段滑块均清晰浮起于凹槽之上，次要计数文字清晰可读；知识库筛选下划线页签当前项带 `2px` 强调底线，键盘 Tab 聚焦有清晰焦点环。
 4. **筛选胶囊与可选卡片**：激活任意筛选胶囊（知识库、飞书子表、项目历史、用量筛选）或选中团队模式卡/飞书绑定卡/同步冲突版本卡时，强调色柔底与强调描边一眼锁定，无灰底糊片。

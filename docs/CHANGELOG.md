@@ -1,5 +1,13 @@
 # 变更记录
 
+## devpulse：浏览与导航列表选中态去掉描边（A/B 选 B）（v0.2.127）（Hub 同步：无需升级 Hub，Schema 仍为 v9，纯桌面端）
+
+- **Hub 同步说明（无需升级 Hub · Schema 仍为 v9 · 无需改库迁移）**：本次为纯桌面端样式、设计规范、门禁测试与文档配图更新，零业务功能逻辑改动，不涉及 `devpulse-hub`、`devpulse-core`、`devpulse-runner`、`devpulse-feishu` 或数据库 Schema 改动；团队部署无需升级或重启 Hub。
+- **1. 全站浏览/导航列表选中态只保留底色、去掉描边（含深浅主题）**：移除 `apps/desktop/src/styles.css` 中 S1a（`.side .nav.sel`、`.row.sel`、`.space-sw[aria-expanded=true]`）与 S1b（`.nav.sel`、`.set-nav .nav.sel`、`.kb-row.sel`、`.gb-all.on`、`.br.on`、`.git-row.on`、`.sp-file.sel`、`.commit-file-row.sel`、`.store-files button.on`、`.sp-row[aria-selected=true]`）选中态的 `box-shadow: inset 0 0 0 1px var(--border-selected)` 内描边并清理冗余 `box-shadow` 过渡，深浅双主题只保留阶梯中性底色与字重/图标提亮，不再与按钮或键盘焦点环混淆；分段滑块（S2）、筛选激活胶囊（S3a）与可选方案卡（S3b）仍保留各自规范边界与描边。
+- **2. 设计规范与方案文档同步**：更新 `docs/design-system.md` 核心铁律 #2、§3.3 `--border-selected` 边界、§3.5 S1a/S1b、§5 C13–C15、§6 P1-2/P1-3 与 §7.2 人眼走查清单；同步更新 `docs/plan-ui-polish-opus.md`，将「2.3 浏览选中去描边」标记为已于 `v0.2.127` 落地。
+- **3. 静态与运行时门禁升级**：更新 `apps/desktop/tests/filter_chip_style.test.ts` 与 `apps/desktop/tests/design_system_gate.test.ts` 断言全站 S1a/S1b 浏览与导航列表选中态在深浅双主题均只保留底色、禁止 `border` / `box-shadow` / `--border-selected` 描边；`apps/desktop/tests/visual/run.mjs` 新增真实 Chrome 计算样式门禁，验证渲染后选中项 `boxShadow === "none"` 且四边框为 0。
+- **4. 全量验证与手册截图同步**：前端 78 文件 378/378 单测、`tsc -b && vite build`、`1240×800` 与 `1920×1040` 双尺寸双主题 88 张视觉巡检及远端 `ai-sandbox` 全量 Rust CI 全绿；同步重拍 README 4 张预览图与在线新手手册 57 张界面截图并推送 `gh-pages`。
+
 ## devpulse：v0.2.125 复审剩余项收口（v0.2.126）（Hub 同步：无需升级 Hub，Schema 仍为 v9，纯桌面端）
 
 - **Hub 同步说明（无需升级 Hub · Schema 仍为 v9 · 无需改库迁移）**：本次为纯桌面端样式、巡检场景与文档勘误收口，零功能逻辑改动，不涉及 `devpulse-hub`、`devpulse-core`、`devpulse-runner`、`devpulse-feishu` 或数据库 Schema 改动；团队部署无需升级或重启 Hub。
