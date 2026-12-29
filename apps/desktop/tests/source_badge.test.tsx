@@ -122,7 +122,11 @@ describe("Feishu official logo & unified source badges", () => {
     const html = renderToStaticMarkup(
       <TeamActivityFeed items={items} scope="all" onScopeChange={() => {}} defaultLimit={10} />,
     );
-    expect(html).toContain("source-badge-feishu");
+    expect(html).toContain("feishu-logo");
+    // 来源只标一次：不再并列来源徽标与编号胶囊
+    expect(html).not.toContain("source-badge");
+    expect(html).not.toContain("pill");
+    expect(html).toContain("#H-11");
     expect(html).toContain("飞书多维表");
     expect(html).toContain("仓库同步");
   });

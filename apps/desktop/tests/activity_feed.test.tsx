@@ -8,7 +8,7 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(async () => []) }));
 vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
 
 import type { TeamActivityItem } from "../src/api";
-import { buildActivityFeed, collapseBatchSyncActivities, isActivityRelatedToMe } from "../src/activityFeed";
+import { activityByline, buildActivityFeed, collapseBatchSyncActivities, isActivityRelatedToMe } from "../src/activityFeed";
 import { TeamActivityFeed } from "../src/components/TeamActivityFeed";
 
 let el: HTMLDivElement;
@@ -134,7 +134,7 @@ describe("activityFeed noise reduction", () => {
     });
     const mineBtn = findBtn(/^与我相关$/);
     const allScopeBtn = findBtn(/^全部动态$/);
-    const initialAllKindBtn = findBtn(/^全部类型$/);
+    const initialAllKindBtn = findBtn(/^全部\d*$/);
     const capsuleKindBtn = findBtn(/^胶囊交接/);
     expect(mineBtn?.className).toContain("on");
     expect(mineBtn?.getAttribute("aria-pressed")).toBe("true");
@@ -177,7 +177,7 @@ describe("activityFeed noise reduction", () => {
     expect(findBtn(/^全部动态$/)?.getAttribute("aria-pressed")).toBe("true");
     expect(findBtn(/^与我相关$/)?.className).not.toContain("on");
     expect(findBtn(/^与我相关$/)?.getAttribute("aria-pressed")).toBe("false");
-    const allKindBtn = findBtn(/^全部类型$/);
+    const allKindBtn = findBtn(/^全部\d*$/);
     expect(allKindBtn).toBeTruthy();
     await act(async () => allKindBtn!.click());
     expect(allKindBtn?.className).toContain("on");
@@ -192,6 +192,47 @@ describe("activityFeed noise reduction", () => {
     expect(batchBtn!.getAttribute("aria-expanded")).toBe("true");
     expect(el.textContent).toContain("飞书批量缺陷 1");
     expect(el.textContent).toContain("飞书批量缺陷 4");
+  });
+
+  it("范围用分段控件、类型用无底色页签，空类型不显示数量且仍可选", async () => {
+    const onScope = vi.fn();
+    await act(async () => {
+      root.render(<TeamActivityFeed items={[makeItem({ id: "a", kind: "capsule", related_to_me: true })]} scope="mine" onScopeChange={onScope} />);
+    });
+    expect(el.querySelector(".team-chip")).toBeNull();
+    expect([...el.querySelectorAll(".seg button")].map((b) => b.textContent)).toEqual(["与我相关", "全部动态"]);
+    expect([...el.querySelectorAll(".ftabs-l button")].map((b) => b.textContent)).toEqual(["全部1", "胶囊交接1", "任务认领", "飞书提单", "待认领池", "知识沉淀"]);
+    await act(async () => findBtn(/^待认领池$/)!.click());
+    expect(el.textContent).toContain("没有与你相关的「待认领池」动态");
+    await act(async () => findBtn(/^显示全部类型$/)!.click());
+    expect(el.querySelectorAll(".act-list .lrow")).toHaveLength(1);
+    await act(async () => findBtn(/^全部动态$/)!.click());
+    expect(onScope).toHaveBeenCalledWith("all");
+  });
+
+  it("加载中、失败、离线与真正为空各有说明，失败时保留旧内容并可重试", async () => {
+    const retry = vi.fn();
+    const show = (status: "loading" | "ready" | "error" | "offline", items: TeamActivityItem[] = []) =>
+      act(async () => root.render(<TeamActivityFeed items={items} scope="all" onScopeChange={() => {}} status={status} onRetry={retry} />));
+    await show("loading");
+    expect(el.textContent).not.toContain("还没有团队动态");
+    await show("offline");
+    expect(el.textContent).toContain("团队中心离线");
+    await show("ready");
+    expect(el.textContent).toContain("还没有团队动态");
+    await show("error");
+    expect(el.textContent).toContain("动态加载失败");
+    await act(async () => findBtn(/^重试$/)!.click());
+    expect(retry).toHaveBeenCalledTimes(1);
+    await show("error", [makeItem({ id: "a", title: "旧内容" })]);
+    expect(el.textContent).toContain("动态刷新失败");
+    expect(el.textContent).toContain("旧内容");
+  });
+
+  it("摘要已写明操作者时不重复人名", () => {
+    expect(activityByline("林工", "林工 已认领处理")).toBe("林工 已认领处理");
+    expect(activityByline("小美", "指派给 林工")).toBe("小美 · 指派给 林工");
+    expect(activityByline("", "进入待认领池")).toBe("进入待认领池");
   });
 
   it("computes accurate kindCounts on scoped items", () => {

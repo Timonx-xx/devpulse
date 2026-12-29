@@ -45,7 +45,8 @@ import { humanizePilotError } from "../pilot";
 import { startCapsuleToUser } from "./CapsulesPage";
 import { TeamBackup } from "./TeamBackup";
 import { StoreSection } from "./StoreSection";
-import { TeamActivityFeed } from "../components/TeamActivityFeed";
+import { TeamActivityFeed, type ActivityStatus } from "../components/TeamActivityFeed";
+import { PopButton } from "../overview/shared";
 import type { ActivityScope } from "../activityFeed";
 import { FeishuDocProbeField, type ProbeState } from "../components/FeishuDocProbeField";
 import { TeamFeishuSection } from "./TeamFeishuSection";
@@ -162,7 +163,7 @@ function HttpWarning({ url }: { url: string }) {
   return null;
 }
 
-export function TeamPage({ connectMode = false, storeItem }: { connectMode?: boolean; storeItem?: string }) {
+export function TeamPage({ connectMode = false, storeItem, initialTab }: { connectMode?: boolean; storeItem?: string; initialTab?: "activity" }) {
   const activeTeam = useStore(activeTeamOf);
   const localSpace = useStore(localSpaceOf);
 
@@ -190,6 +191,7 @@ export function TeamPage({ connectMode = false, storeItem }: { connectMode?: boo
       key={activeTeam.space_id}
       team={activeTeam}
       storeItem={storeItem}
+      initialTab={initialTab}
       onLogout={async (expired, completed, removeSpace = false) => {
         if (!expired) {
           await api.hubLogout(activeTeam.space_id, removeSpace).catch((e) => toastError(e));
@@ -989,10 +991,12 @@ function TeamMenu({
 function TeamHome({
   team,
   storeItem,
+  initialTab,
   onLogout,
 }: {
   team: HubSpaceState;
   storeItem?: string;
+  initialTab?: "activity";
   onLogout: (expired?: boolean, completed?: string, removeSpace?: boolean) => void;
 }) {
   const spaceId = team.space_id;
@@ -1006,7 +1010,7 @@ function TeamHome({
   };
   const spaceProjects = useStore(scopedProjectsOf);
   const isAdmin = team.user?.role === "admin";
-  const [tab, setTab] = useState<TeamTab>(storeItem ? "store" : "projects");
+  const [tab, setTab] = useState<TeamTab>(storeItem ? "store" : initialTab ?? "projects");
   const [hubProjects, setHubProjects] = useState<HubProject[]>([]);
   const [contacts, setContacts] = useState<HubMember[]>([]);
   const myRole = contacts.find((c) => c.id === team.user?.id);
@@ -1019,6 +1023,9 @@ function TeamHome({
   const [showMigrationWizard, setShowMigrationWizard] = useState(false);
   const [migrationBanner, setMigrationBanner] = useState<{ status: string; target: string | null } | null>(null);
   const [activity, setActivity] = useState<TeamActivityItem[]>([]);
+  const [activityStatus, setActivityStatus] = useState<ActivityStatus>("loading");
+  const activitySeq = useRef(0);
+  const [activityMenu, setActivityMenu] = useState<HTMLElement | null>(null);
   const [activityProjectFilter, setActivityProjectFilter] = useState<string>("");
   const [activityScope, setActivityScope] = useState<ActivityScope>("mine");
   const [invites, setInvites] = useState<HubInvite[]>([]);
@@ -1048,6 +1055,7 @@ function TeamHome({
 
   const load = async (manual = false, nextActivityProject = activityProjectFilter, nextScope = activityScope) => {
     if (manual) setRefreshing(true);
+    const seq = ++activitySeq.current;
     try {
       const qs = new URLSearchParams({ limit: "100", scope: nextScope });
       if (nextActivityProject) qs.set("project_id", nextActivityProject);
@@ -1056,11 +1064,15 @@ function TeamHome({
       const [p, u, a] = await Promise.all([
         api.hub("GET", projUrl, undefined, spaceId),
         api.hub("GET", "/api/contacts", undefined, spaceId),
-        api.hub("GET", actUrl, undefined, spaceId).catch(() => ({ activity: [] })),
+        api.hub("GET", actUrl, undefined, spaceId).catch(() => null),
       ]);
       setHubProjects(p.projects ?? []);
       setContacts(u.users ?? []);
-      setActivity(a.activity ?? []);
+      // 连续切换范围或项目时只采用最后一次请求；失败保留已有内容并提示重试
+      if (seq === activitySeq.current) {
+        if (a) setActivity(a.activity ?? []);
+        setActivityStatus(a ? "ready" : "error");
+      }
       if (isAdmin) {
         const inv = await api.hub("GET", "/api/invites", undefined, spaceId);
         setInvites(inv.invites ?? []);
@@ -1074,6 +1086,7 @@ function TeamHome({
     } catch (e) {
       if (!(await api.hubState(spaceId)).connected) return onLogout(true);
       setError(errText(e));
+      if (seq === activitySeq.current) setActivityStatus("error");
     } finally {
       if (manual) setRefreshing(false);
     }
@@ -2123,49 +2136,36 @@ function TeamHome({
           )}
 
           {tab === "activity" && (
-            <>
-              <div className="team-bar">
-                <div className="team-chips" role="group" aria-label="按项目筛选协作动态">
-                  <button
-                    type="button"
-                    className={"team-chip" + (activityProjectFilter === "" ? " on" : "")}
-                    aria-pressed={activityProjectFilter === ""}
-                    onClick={() => setActivityProjectFilter("")}
-                  >
-                    全部授权项目
-                  </button>
-                  {hubProjects
-                    .filter((p) => p.is_member || p.visibility === "team")
-                    .map((p) => (
-                      <button
-                        key={p.id}
-                        type="button"
-                        className={"team-chip" + (activityProjectFilter === p.id ? " on" : "")}
-                        aria-pressed={activityProjectFilter === p.id}
-                        onClick={() => setActivityProjectFilter(p.id)}
-                      >
-                        {p.name}
-                      </button>
-                    ))}
-                </div>
-                <div className="spacer" />
-                <button className="btn icon mini ghost" title="刷新动态" disabled={refreshing} onClick={() => load(true)}>
+            <TeamActivityFeed
+              items={activity}
+              status={activityStatus}
+              onRetry={() => load(true)}
+              me={team.user}
+              scope={activityScope}
+              onScopeChange={setActivityScope}
+              defaultLimit={10}
+              lead={
+                <PopButton label="按项目筛选协作动态" on={!!activityProjectFilter} onClick={setActivityMenu}>
+                  {hubProjects.find((p) => p.id === activityProjectFilter)?.name ?? "全部项目"}
+                </PopButton>
+              }
+              aside={
+                <button className="btn icon mini ghost" title="刷新动态" aria-label="刷新动态" disabled={refreshing} onClick={() => load(true)}>
                   <Icon name="refresh" size={14} />
                 </button>
-              </div>
-
-              <TeamActivityFeed
-                items={activity}
-                me={team.user}
-                scope={activityScope}
-                onScopeChange={setActivityScope}
-                defaultLimit={10}
-              />
-            </>
+              }
+            />
           )}
         </div>
       </div>
 
+      {activityMenu && (
+        <Menu anchor={{ el: activityMenu }} onClose={() => setActivityMenu(null)}>
+          {[{ id: "", name: "全部项目" }, ...hubProjects.filter((p) => p.is_member || p.visibility === "team")].map((p) => (
+            <MenuItem key={p.id} checked={activityProjectFilter === p.id} onClick={() => { setActivityMenu(null); setActivityProjectFilter(p.id); }}>{p.name}</MenuItem>
+          ))}
+        </Menu>
+      )}
       {transferTo && <TransferDialog spaceId={spaceId} user={transferTo} onClose={() => setTransferTo(null)} />}
       {showAudit && <AuditDialog spaceId={spaceId} isAdmin={isAdmin} onClose={() => setShowAudit(false)} />}
       {switchUrlModal.open && (

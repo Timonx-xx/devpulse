@@ -290,7 +290,7 @@ export default function App() {
       page = <FeishuPage key={`${view.projectId}-${view.at ?? ""}`} initialProject={view.projectId} mentions={view.mentions} itemId={view.itemId} />;
       break;
     case "team":
-      page = <TeamPage key={view.connect ? "connect" : `home-${view.at ?? ""}`} connectMode={view.connect} storeItem={view.storeItem} />;
+      page = <TeamPage key={view.connect ? "connect" : `home-${view.at ?? ""}`} connectMode={view.connect} storeItem={view.storeItem} initialTab={view.tab} />;
       break;
     case "settings":
       page = (

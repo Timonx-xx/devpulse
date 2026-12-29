@@ -841,6 +841,8 @@ mark.dp-hl.dp-hl-flash { box-shadow: 0 0 0 2px var(--accent), 0 0 0 5px var(--ac
 .ov { max-width: 980px; margin: 0 auto; padding-top: 8px; display: flex; flex-direction: column; gap: 24px; }
 .ov-card { background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: var(--r-lg); }
 .ov-sec { display: flex; align-items: center; gap: 6px; margin: 0 0 8px; min-height: 22px; font-size: var(--fs-body); font-weight: var(--fw-strong); letter-spacing: 0; } .ov-sec > span { color: var(--text-secondary); font-weight: var(--fw-medium); font-variant-numeric: tabular-nums; } .ov-sec .link { margin-left: auto; margin-right: -6px; font-weight: var(--fw-regular); }
+.ov-panel { background: var(--bg-canvas); border: 1px solid var(--border-default); border-radius: var(--r-lg); overflow: hidden; }
+.ov-line { display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 6px 16px; color: var(--text-secondary); }
 .ov-card.list { padding: 4px; overflow: hidden; }
 .ov-none { margin: 0; padding: 16px 12px; color: var(--text-tertiary); }
 .ov-empty { padding: 32px; text-align: center; color: var(--text-secondary); }
@@ -2655,17 +2657,17 @@ button:is(.route-hub-machine, .route-device)[aria-pressed=true] { background: va
 .agent-setup code { flex: 1 1 160px; min-width: 0; }
 
 /* 协作动态降噪：范围/类型筛选、同源批量同步折叠组与展开更多 */
-.act-feed { display: flex; flex-direction: column; gap: 8px; }
-.act-feed.compact { gap: 6px; }
-.act-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
-.act-scope { padding-right: 12px; border-right: 1px solid var(--border-subtle); }
+.act-feed { container-type: inline-size; }
+.act-head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-height: 28px; margin-bottom: 8px; } .act-head .ov-sec { margin: 0; } .act-head > .link { margin-right: -6px; }
+.act-tabs { padding: 4px 16px 0; border-bottom: 1px solid var(--border-subtle); } .act-tabs .ftabs-l { gap: 16px; } .act-tabs .ftabs-l button { height: 32px; } .act-tabs .ftabs-m { height: 32px; }
+.act-list { padding: 4px; }
+.act-lead { flex: none; display: grid; place-items: center; width: 24px; height: 24px; }
 .act-batch { display: flex; flex-direction: column; }
-.act-batch-ico { flex: none; width: 22px; height: 22px; display: grid; place-items: center; border-radius: var(--r-sm); background: var(--fill-hover); color: var(--text-secondary); }
-.act-batch.open > .act-batch-head .act-batch-ico { background: var(--accent-subtle); color: var(--accent); }
-.act-batch-pill { background: var(--accent-subtle); color: var(--accent); }
-.act-batch-children { display: flex; flex-direction: column; margin: 2px 0 6px 16px; padding-left: 12px; border-left: 2px solid var(--border-subtle); }
-.act-more { display: flex; justify-content: center; padding-top: 4px; }
-.act-empty-inline { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.act-batch-chev { flex: none; color: var(--text-tertiary); } .lrow > .act-batch-chev.icon { width: 14px; height: 14px; }
+.act-batch-children { display: flex; flex-direction: column; margin: 0 0 4px 24px; padding-left: 8px; border-left: 1px solid var(--border-default); }
+.act-more { display: flex; justify-content: center; padding: 4px; border-top: 1px solid var(--border-subtle); }
+.act-skel { padding: 0 16px; }
+@container (max-width: 520px) { .act-head > .spacer { display: none; } }
 
 /* 飞书官方 Logo 与统一来源标识徽标 */
 .feishu-logo { display: inline-flex; align-items: center; justify-content: center; flex: none; line-height: 0; vertical-align: middle; }

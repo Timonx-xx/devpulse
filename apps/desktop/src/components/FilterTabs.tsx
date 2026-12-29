@@ -2,8 +2,10 @@ import { useEffect, useRef, useState } from "react";
 import { Icon } from "./Icon";
 
 /** 单选筛选的下划线页签；放不下时横向滚动，两端给出箭头。 */
-export function FilterTabs<K extends string>({ label, value, items, onChange }: {
+export function FilterTabs<K extends string>({ label, value, items, onChange, hideZero }: {
   label: string; value: K; items: { key: K; label: string; count: number }[]; onChange: (k: K) => void;
+  /** 数量为 0 时不显示角标，页签仍可选。 */
+  hideZero?: boolean;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const [more, setMore] = useState({ left: false, right: false });
@@ -29,7 +31,7 @@ export function FilterTabs<K extends string>({ label, value, items, onChange }: 
     <div className="ftabs">
       <div ref={ref} className={"ftabs-l" + (more.left ? " ml" : "") + (more.right ? " mr" : "")} role="group" aria-label={label} onScroll={measure}>
         {items.map((i) => (
-          <button key={i.key} className={value === i.key ? "on" : ""} aria-pressed={value === i.key} onClick={() => onChange(i.key)}>{i.label}<em>{i.count}</em></button>
+          <button key={i.key} type="button" className={value === i.key ? "on" : ""} aria-pressed={value === i.key} onClick={() => onChange(i.key)}>{i.label}{(!hideZero || i.count > 0) && <em>{i.count}</em>}</button>
         ))}
       </div>
       {more.left && <button className="ftabs-m prev" tabIndex={-1} aria-label="向前滚动" onClick={() => page(-1)}><Icon name="chevron" size={11} /></button>}

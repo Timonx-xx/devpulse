@@ -4,7 +4,7 @@ export type ActivityScope = "mine" | "all";
 export type ActivityKindFilter = "all" | "capsule" | "claim" | "intake" | "pool" | "kb";
 
 export const ACTIVITY_KIND_FILTERS: { key: ActivityKindFilter; label: string }[] = [
-  { key: "all", label: "全部类型" },
+  { key: "all", label: "全部" },
   { key: "capsule", label: "胶囊交接" },
   { key: "claim", label: "任务认领" },
   { key: "intake", label: "飞书提单" },
@@ -51,6 +51,13 @@ export interface ActivityFeedView {
   totalEntries: number;
   totalRawItems: number;
   kindCounts: Record<ActivityKindFilter, number>;
+}
+
+/** 副行文案：摘要里已经写明操作者时不再重复人名。 */
+export function activityByline(actor: string, summary: string): string {
+  const who = actor.trim();
+  if (!who) return summary;
+  return summary.includes(who) ? summary : [who, summary].filter(Boolean).join(" · ");
 }
 
 /** 归一化协作动态条目来源，兼容未升级旧版 Hub（无 source_kind 字段）。 */

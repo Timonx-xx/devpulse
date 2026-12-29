@@ -23,7 +23,7 @@ export type View =
   | { kind: "docs"; projectId?: string; path?: string }
   | { kind: "capsules"; hubId?: string; localId?: string; at?: number }
   | { kind: "feishu"; projectId?: string; /** 打开时定位到待处理的 @我；itemId 指定单条 */ mentions?: boolean; itemId?: string; at?: number }
-  | { kind: "team"; connect?: boolean; storeItem?: string; at?: number }
+  | { kind: "team"; connect?: boolean; storeItem?: string; /** 直接打开动态页签 */ tab?: "activity"; at?: number }
   | {
       kind: "settings";
       pane?: string;

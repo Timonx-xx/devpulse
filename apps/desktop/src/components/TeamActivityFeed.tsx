@@ -1,7 +1,8 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { timeAgo, type TeamActivityItem } from "../api";
 import {
   ACTIVITY_KIND_FILTERS,
+  activityByline,
   buildActivityFeed,
   type ActivityBatchEntry,
   type ActivityKindFilter,
@@ -9,65 +10,53 @@ import {
   type ActivityUserHint,
 } from "../activityFeed";
 import { actions } from "../store";
+import { FilterTabs } from "./FilterTabs";
 import { Icon } from "./Icon";
-import { FeishuLogo, SourceBadge, isFeishuSourceKind, resolveActivitySourceDisplay } from "./SourceBadge";
-import { Avatar } from "./Status";
+import { FeishuLogo, isFeishuSourceKind, resolveActivitySourceDisplay } from "./SourceBadge";
+import { Avatar, SkeletonList } from "./Status";
+
+/** 首次加载中 / 就绪 / 加载失败 / 团队中心离线。 */
+export type ActivityStatus = "loading" | "ready" | "error" | "offline";
+
+const SCOPES: [ActivityScope, string][] = [["mine", "与我相关"], ["all", "全部动态"]];
+
+/** 行首固定 24px：飞书来源用标志，其余用操作者头像，来源只在这里和副行各出现一次。 */
+function Lead({ feishu, label, name }: { feishu: boolean; label: string; name: string }) {
+  return <span className="act-lead">{feishu ? <FeishuLogo size={18} title={label} /> : <Avatar name={name || "?"} />}</span>;
+}
 
 export function TeamActivityRow({ item }: { item: TeamActivityItem }) {
   const src = resolveActivitySourceDisplay(item);
-  const onClick = () => {
-    if (item.kind === "kb") actions.go({ kind: "docs" });
-    else actions.go({ kind: "capsules" });
-  };
+  const sub = [
+    activityByline(item.actor_name ?? "", item.summary),
+    item.project_name,
+    item.badge,
+    src.kind === "manual" ? null : src.label,
+  ].filter(Boolean).join(" · ");
   return (
-    <button type="button" className="lrow" onClick={onClick}>
-      {src.isFeishu ? <FeishuLogo size={20} title={src.label} /> : <Avatar name={item.actor_name || "?"} />}
+    <button type="button" className="lrow" onClick={() => actions.go({ kind: item.kind === "kb" ? "docs" : "capsules" })}>
+      <Lead feishu={src.isFeishu} label={src.label} name={item.actor_name} />
       <span className="lrow-t">
         <b>{item.title}</b>
-        <small>
-          {item.actor_name} · {item.summary}
-          {item.project_name ? ` · ${item.project_name}` : ""}
-        </small>
+        <small title={sub}>{sub}</small>
       </span>
-      <SourceBadge kind={src.kind} label={src.label} size={12} />
-      <span className="pill">{item.badge}</span>
       <time>{timeAgo(item.at)}</time>
     </button>
   );
 }
 
-function TeamActivityBatchRow({
-  entry,
-  open,
-  onToggle,
-}: {
-  entry: ActivityBatchEntry;
-  open: boolean;
-  onToggle: () => void;
-}) {
-  const isFeishu = isFeishuSourceKind(entry.sourceKind);
+function TeamActivityBatchRow({ entry, open, onToggle }: { entry: ActivityBatchEntry; open: boolean; onToggle: () => void }) {
+  const sub = [activityByline(entry.actorName, entry.summary), entry.projectName].filter(Boolean).join(" · ");
   return (
     <div className={"act-batch" + (open ? " open" : "")}>
-      <button
-        type="button"
-        className="lrow act-batch-head"
-        aria-expanded={open}
-        onClick={onToggle}
-      >
-        <span className="act-batch-ico" aria-hidden="true">
-          <Icon name={open ? "chevronDown" : "chevron"} size={14} />
-        </span>
-        {isFeishu && <FeishuLogo size={16} title={entry.sourceLabel} />}
+      <button type="button" className="lrow act-batch-head" aria-expanded={open} onClick={onToggle}>
+        <Lead feishu={isFeishuSourceKind(entry.sourceKind)} label={entry.sourceLabel} name={entry.actorName} />
         <span className="lrow-t">
           <b>{entry.title}</b>
-          <small>
-            {entry.actorName} · {entry.summary}
-            {entry.projectName ? ` · ${entry.projectName}` : ""}
-          </small>
+          <small title={sub}>{sub}</small>
         </span>
-        <SourceBadge kind={entry.sourceKind} label={entry.sourceLabel} size={12} />
-        <span className="pill act-batch-pill">{entry.badge}</span>
         <time>{timeAgo(entry.at)}</time>
+        <Icon name={open ? "chevronDown" : "chevron"} size={14} className="act-batch-chev" />
       </button>
       {open && (
         <div className="act-batch-children" role="group" aria-label={entry.title}>
@@ -80,6 +69,15 @@ function TeamActivityBatchRow({
   );
 }
 
+function EmptyLine({ text, action, onAction }: { text: string; action?: string; onAction?: () => void }) {
+  return (
+    <div className="ov-line">
+      <span>{text}</span>
+      {action && <button type="button" className="link" onClick={onAction}>{action}</button>}
+    </div>
+  );
+}
+
 export function TeamActivityFeed({
   items,
   me,
@@ -87,166 +85,90 @@ export function TeamActivityFeed({
   onScopeChange,
   defaultLimit = 10,
   compact = false,
-  emptyHint = "这里显示胶囊交接、任务认领、飞书提单和知识库更新。",
+  status = "ready",
+  onRetry,
+  lead,
+  aside,
 }: {
   items: TeamActivityItem[];
   me?: ActivityUserHint | null;
   scope: ActivityScope;
   onScopeChange: (next: ActivityScope) => void;
   defaultLimit?: number;
+  /** 概览只看最近几条，完整列表在团队页。 */
   compact?: boolean;
-  emptyHint?: string;
+  status?: ActivityStatus;
+  onRetry?: () => void;
+  /** 标题行左侧（区块标题或项目下拉）与右侧附加操作。 */
+  lead?: ReactNode;
+  aside?: ReactNode;
 }) {
   const [kind, setKind] = useState<ActivityKindFilter>("all");
   const [expandedAll, setExpandedAll] = useState(false);
   const [openBatches, setOpenBatches] = useState<Record<string, boolean>>({});
 
   const view = useMemo(
-    () =>
-      buildActivityFeed(items, {
-        scope,
-        kind,
-        me,
-        defaultLimit,
-        expanded: expandedAll,
-      }),
+    () => buildActivityFeed(items, { scope, kind, me, defaultLimit, expanded: expandedAll }),
     [items, scope, kind, me, defaultLimit, expandedAll],
   );
-
-  const toggleBatch = (id: string) => {
-    setOpenBatches((prev) => ({ ...prev, [id]: !prev[id] }));
-  };
+  const toggleBatch = (id: string) => setOpenBatches((prev) => ({ ...prev, [id]: !prev[id] }));
+  const pickKind = (k: ActivityKindFilter) => { setKind(k); setExpandedAll(false); };
+  const pickScope = (s: ActivityScope) => { setExpandedAll(false); if (s !== scope) onScopeChange(s); };
+  const kindLabel = ACTIVITY_KIND_FILTERS.find((k) => k.key === kind)?.label;
+  const empty = view.visibleEntries.length === 0;
 
   return (
-    <div className={"act-feed" + (compact ? " compact" : "")}>
-      <div className="act-controls">
-        <div className="team-chips act-scope" role="group" aria-label="动态范围">
-          <button
-            type="button"
-            className={"team-chip" + (scope === "mine" ? " on" : "")}
-            aria-pressed={scope === "mine"}
-            onClick={() => {
-              setExpandedAll(false);
-              onScopeChange("mine");
-            }}
-          >
-            与我相关
-          </button>
-          <button
-            type="button"
-            className={"team-chip" + (scope === "all" ? " on" : "")}
-            aria-pressed={scope === "all"}
-            onClick={() => {
-              setExpandedAll(false);
-              onScopeChange("all");
-            }}
-          >
-            全部动态
-          </button>
+    <div className="act-feed">
+      <div className="act-head">
+        {lead}
+        <span className="spacer" />
+        <div className="seg" role="group" aria-label="动态范围">
+          {SCOPES.map(([k, label]) => (
+            <button key={k} type="button" className={scope === k ? "on" : ""} aria-pressed={scope === k} onClick={() => pickScope(k)}>{label}</button>
+          ))}
         </div>
-
-        <div className="team-chips act-kinds" role="group" aria-label="按类型筛选协作动态">
-          {ACTIVITY_KIND_FILTERS.map((opt) => {
-            const count = view.kindCounts[opt.key];
-            return (
-              <button
-                key={opt.key}
-                type="button"
-                className={"team-chip" + (kind === opt.key ? " on" : "")}
-                aria-pressed={kind === opt.key}
-                onClick={() => {
-                  setKind(opt.key);
-                  setExpandedAll(false);
-                }}
-              >
-                {opt.label}
-                {opt.key !== "all" && count > 0 ? ` ${count}` : ""}
-              </button>
-            );
-          })}
-        </div>
+        {aside}
       </div>
-
-      {view.visibleEntries.length === 0 ? (
-        compact ? (
-          <div className="act-empty-inline">
-            <p className="ov-none">
-              {scope === "mine"
-                ? kind === "all"
-                  ? "暂无与你相关的协作动态。"
-                  : "当前筛选类型下暂无与你相关的协作动态。"
-                : kind === "all"
-                  ? "暂无协作动态，团队认领任务或交接胶囊后会显示在这里。"
-                  : "当前类型下暂无协作动态。"}
-            </p>
-            {scope === "mine" && (
-              <button type="button" className="link small" onClick={() => onScopeChange("all")}>
-                查看全部动态
-              </button>
-            )}
-          </div>
-        ) : (
-          <div className="empty">
-            <Icon name="relay" size={26} className="empty-i" />
-            <span>
-              {scope === "mine"
-                ? kind === "all"
-                  ? "暂无与你相关的协作动态"
-                  : "当前类型下暂无与你相关的协作动态"
-                : kind === "all"
-                  ? "当前项目暂无协作动态"
-                  : "当前筛选类型下暂无协作动态"}
-            </span>
-            <span className="muted small">{emptyHint}</span>
-            {scope === "mine" && (
-              <button type="button" className="btn small" onClick={() => onScopeChange("all")}>
-                查看全部动态
-              </button>
-            )}
-          </div>
-        )
-      ) : (
-        <>
-          <div className="list act-list">
+      <div className="ov-panel">
+        <div className="act-tabs">
+          <FilterTabs
+            label="按类型筛选协作动态（数量按最近动态统计）"
+            value={kind}
+            hideZero
+            items={ACTIVITY_KIND_FILTERS.map((k) => ({ ...k, count: view.kindCounts[k.key] }))}
+            onChange={pickKind}
+          />
+        </div>
+        {status === "error" && <EmptyLine text={empty ? "动态加载失败" : "动态刷新失败，下面是上次的内容"} action={onRetry && "重试"} onAction={onRetry} />}
+        {!empty ? (
+          <div className="act-list">
             {view.visibleEntries.map((entry) =>
               entry.type === "batch" ? (
-                <TeamActivityBatchRow
-                  key={entry.id}
-                  entry={entry}
-                  open={!!openBatches[entry.id]}
-                  onToggle={() => toggleBatch(entry.id)}
-                />
+                <TeamActivityBatchRow key={entry.id} entry={entry} open={!!openBatches[entry.id]} onToggle={() => toggleBatch(entry.id)} />
               ) : (
                 <TeamActivityRow key={entry.id} item={entry.item} />
               ),
             )}
           </div>
-
-          {(view.hiddenCount > 0 || (expandedAll && view.totalEntries > defaultLimit)) && (
-            <div className="act-more">
-              {!expandedAll ? (
-                <button
-                  type="button"
-                  className="btn small ghost"
-                  aria-expanded="false"
-                  onClick={() => setExpandedAll(true)}
-                >
-                  展开全部（还有 {view.hiddenCount} 条，共 {view.totalEntries} 条）
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  className="btn small ghost"
-                  aria-expanded="true"
-                  onClick={() => setExpandedAll(false)}
-                >
-                  收起至最近 {defaultLimit} 条
-                </button>
-              )}
-            </div>
-          )}
-        </>
-      )}
+        ) : status === "offline" ? (
+          <EmptyLine text="团队中心离线，恢复连接后更新" />
+        ) : status === "loading" ? (
+          <div className="act-skel"><SkeletonList rows={2} label="正在加载协作动态" /></div>
+        ) : status === "error" ? null : kind !== "all" ? (
+          <EmptyLine text={`${scope === "mine" ? "没有与你相关的" : "没有"}「${kindLabel}」动态`} action="显示全部类型" onAction={() => pickKind("all")} />
+        ) : scope === "mine" ? (
+          <EmptyLine text="没有与你相关的动态" action="查看全部动态" onAction={() => pickScope("all")} />
+        ) : (
+          <EmptyLine text="还没有团队动态。认领任务或交接胶囊后会显示在这里。" />
+        )}
+        {!compact && (view.hiddenCount > 0 || (expandedAll && view.totalEntries > defaultLimit)) && (
+          <div className="act-more">
+            <button type="button" className="btn small ghost" aria-expanded={expandedAll} onClick={() => setExpandedAll(!expandedAll)}>
+              {expandedAll ? `收起至最近 ${defaultLimit} 条` : `展开全部（还有 ${view.hiddenCount} 条，共 ${view.totalEntries} 条）`}
+            </button>
+          </div>
+        )}
+      </div>
     </div>
   );
 }

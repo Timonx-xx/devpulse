@@ -2,10 +2,11 @@ import { AgentMark } from "../components/AgentMark";
 import { needsConfirmation } from "../taskGroups";
 import { useEffect, useState, type ReactNode } from "react";
 import { ProjectDot } from "../components/SessionInfo";
-import { api, onHubEvent, timeAgo, type HubState, type SyncStatus, type Task, type TaskBrief, type TeamActivityItem } from "../api";
+import { api, timeAgo, type HubState, type SyncStatus, type Task, type TaskBrief } from "../api";
 import { actions, activeSpaceOf, activeTeamOf, onPulse, scopedProjectsOf, scopedTasksOf, toastError, useStore, type Live } from "../store";
 import { Icon } from "../components/Icon";
 import { TeamActivityFeed, TeamActivityRow } from "../components/TeamActivityFeed";
+import { useTeamActivity } from "../overview/useTeamActivity";
 import type { ActivityScope } from "../activityFeed";
 import { Toolbar } from "../components/Toolbar";
 import { clock, useNow } from "../time";
@@ -89,7 +90,6 @@ function LiveView() {
     "";
   const { choice: activeModel, models } = useAgentModel(activeAgentId);
   const [sync, setSync] = useState<SyncStatus | null>(null);
-  const [activity, setActivity] = useState<TeamActivityItem[]>([]);
   const [activityScope, setActivityScope] = useState<ActivityScope>("mine");
   const [pick, setPick] = useState<Pick>(null);
   const hub: HubState | null = activeTeam
@@ -106,37 +106,8 @@ function LiveView() {
   useEffect(() => {
     api.syncStatus().then(setSync).catch(() => {});
   }, []);
-  useEffect(() => {
-    setPick(null);
-    if (!activeTeam?.connected) {
-      setActivity([]);
-      return;
-    }
-    const sid = activeTeam.space_id;
-    const fetchActivity = () => {
-      api
-        .hub("GET", `/api/activity?limit=60&scope=${activityScope}`, undefined, sid)
-        .then((r) => setActivity(r.activity ?? []))
-        .catch(() => {});
-    };
-    fetchActivity();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const un = onHubEvent((ev) => {
-      if (
-        ev.space_id === sid &&
-        (ev.kind === "event" ||
-          (ev.kind === "signal" && ["capsules.updated", "kb.updated", "projects.updated"].includes(ev.topic)) ||
-          (ev.kind === "stream_status" && ev.mode === "sse"))
-      ) {
-        clearTimeout(timer);
-        timer = setTimeout(fetchActivity, 150);
-      }
-    });
-    return () => {
-      clearTimeout(timer);
-      un.then((f) => f());
-    };
-  }, [activeTeam?.space_id, activeTeam?.connected, activityScope]);
+  useEffect(() => setPick(null), [activeTeam?.space_id, activeTeam?.connected]);
+  const activity = useTeamActivity(activeTeam?.space_id ?? null, !!activeTeam?.connected, activityScope);
 
   const tasks = allTasks.filter((t) => !t.archived_at);
   const shown = tasks.filter((t) => !pick || (!hub && pick.kind === "device") || (pick.kind === "project" ? t.project_id === pick.id : briefs[t.id]?.exec_device === pick.id));
@@ -225,20 +196,19 @@ function LiveView() {
           );
         })}
       </Section>
-      {hub?.connected && (
-        <Section
-          title="团队协作动态"
-          aside={<button className="link" onClick={() => actions.go({ kind: "capsules" })}>协作胶囊…</button>}
-        >
-          <TeamActivityFeed
-            items={activity}
-            me={hub.user}
-            scope={activityScope}
-            onScopeChange={setActivityScope}
-            defaultLimit={5}
-            compact
-          />
-        </Section>
+      {hub && (
+        <TeamActivityFeed
+          items={activity.items}
+          status={activity.status}
+          onRetry={activity.retry}
+          me={hub.user}
+          scope={activityScope}
+          onScopeChange={setActivityScope}
+          defaultLimit={5}
+          compact
+          lead={<h2 className="ov-sec">团队协作动态</h2>}
+          aside={<button type="button" className="link" onClick={() => actions.go({ kind: "team", tab: "activity", at: Date.now() })}>在团队页查看</button>}
+        />
       )}
     </>
   );
