@@ -148,6 +148,8 @@ export function auditText({ action, detail: d }: Pick<AuditLog, "action" | "deta
     "migration.completed": `完成迁移并封存旧团队中心${d.target_hub_url ? `（新地址：${d.target_hub_url}）` : ""}`,
     "migration.rollback": "回滚解冻旧团队中心并恢复服务",
     "capsule.cancel": `取消/停止协作胶囊${cap}${by}${why}`,
+    "capsule.collab_cancel": `取消协作需求${cap} 及其未完成的子任务${by}`,
+    "capsule.agent_stop": `停止子任务${cap} 的本机任务，子任务仍归负责人`,
     "capsule.cancel_denied": `越权尝试取消/停止协作胶囊${cap}，已被服务端拒绝${why}`,
     "capsule.release": `将协作胶囊${cap} 释放回待认领池${by}`,
     "capsule.release_denied": `越权尝试释放协作胶囊${cap}，已被服务端拒绝${why}`,
@@ -169,6 +171,8 @@ export function auditText({ action, detail: d }: Pick<AuditLog, "action" | "deta
 const AUDIT_ACTIONS: [group: string, items: [action: string, label: string][]][] = [
   ["协作胶囊", [
     ["capsule.cancel", "取消或停止"],
+    ["capsule.collab_cancel", "取消协作需求"],
+    ["capsule.agent_stop", "停止本机任务"],
     ["capsule.release", "释放回池"],
     ["capsule.delete", "删除待认领胶囊"],
   ]],

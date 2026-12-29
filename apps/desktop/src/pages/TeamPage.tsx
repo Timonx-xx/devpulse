@@ -1057,7 +1057,7 @@ function TeamHome({
     if (manual) setRefreshing(true);
     const seq = ++activitySeq.current;
     try {
-      const qs = new URLSearchParams({ limit: "100", scope: nextScope });
+      const qs = new URLSearchParams({ limit: "100", scope: nextScope, view: "tree" });
       if (nextActivityProject) qs.set("project_id", nextActivityProject);
       const actUrl = `/api/activity?${qs.toString()}`;
       const projUrl = isAdmin ? "/api/projects?all=true" : "/api/projects";
@@ -1704,6 +1704,24 @@ function TeamHome({
                                       await load(true);
                                     } catch (e) {
                                       toastError(e, "更新偏离策略失败");
+                                    }
+                                  },
+                                },
+                                isAdmin && typeof hp.multi_assignee_enabled === "boolean" && {
+                                  icon: "team",
+                                  label: hp.multi_assignee_enabled ? "关闭多人协作单" : "开启多人协作单",
+                                  onClick: async () => {
+                                    const next = !hp.multi_assignee_enabled;
+                                    try {
+                                      await api.hub("PUT", `/api/projects/${hp.id}`, { multi_assignee_enabled: next }, spaceId);
+                                      toast(
+                                        next ? "已开启多人协作单" : "已关闭多人协作单",
+                                        next ? "群里 @多位成员会拆成每人一个子任务" : "群里 @多位成员时只指派给第一位，已有协作单不受影响",
+                                        "success",
+                                      );
+                                      await load();
+                                    } catch (e) {
+                                      toastError(e, "更新多人协作单设置失败");
                                     }
                                   },
                                 },

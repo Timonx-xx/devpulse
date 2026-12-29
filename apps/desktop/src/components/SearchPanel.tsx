@@ -73,6 +73,8 @@ export function SearchPanel({ source, onClose }: { source?: SearchSource; onClos
   const capsules = useSource<CapsuleItem>(async () => {
     if (!space) return [];
     const boxes = await Promise.all(["pool", "inbox", "outbox"].map((b) => api.hub("GET", `/api/capsules?box=${b}`, undefined, space)));
+    // 多人协作需求单独取；旧团队中心不支持时忽略
+    boxes.push(await api.hub("GET", "/api/capsules?box=collab", undefined, space).catch(() => null));
     return [...new Map(boxes.flatMap((r): CapsuleItem[] => r?.capsules ?? []).map((c) => [c.id, c])).values()];
   }, [space]);
   const snapshots = useMemo(loadLocalCapsules, []);

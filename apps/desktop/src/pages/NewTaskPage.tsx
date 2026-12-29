@@ -706,12 +706,15 @@ export function NewTaskPage({
           : { project_id: nextProject.hub_project_id, table_id: tblPart || fromFeishu.tableId || undefined, record_id: recPart || ext };
         if (ext) {
           try {
-            const cbs = await api.hub<{ matched?: boolean; claimed?: boolean; capsule?: { id: string; no: number } }>(
+            const cbs = await api.hub<{ matched?: boolean; claimed?: boolean; capsule?: { id: string; no: number }; collab?: { no: number } }>(
               "POST",
               "/api/capsules/claim-by-source",
               body,
               activeTeam.space_id,
             );
+            if (cbs?.collab) {
+              toast(`该需求由多人协作（#H-${cbs.collab.no}）`, "没有分给你的子任务，本次任务不会更新需求进度", "info");
+            }
             if (cbs?.matched && cbs.capsule?.id) {
               linkedCapsule = { id: cbs.capsule.id, no: cbs.capsule.no, spaceId: activeTeam.space_id };
               if (cbs.claimed) {

@@ -1,7 +1,7 @@
 import { capsuleSource } from "../taskSource";
 import { CAPSULE_CATEGORIES, capsuleCategoryOf, categoryLabel, composeCapsuleTitle, splitCapsuleTitle, type CapsuleCategory } from "../capsuleCategory";
 import { ClaimButtons } from "../components/ClaimButtons";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   api,
@@ -25,6 +25,7 @@ import {
   type PendingCapsuleAttachment,
 } from "../capsuleAttachments";
 import { actions, activeTeamOf, scopedProjectsOf, scopedTasksOf, toast, toastError, useStore } from "../store";
+import { CollabHeader, SubtaskList, progressText } from "../components/CollabView";
 import { CapsuleContextCard } from "../components/CapsuleCard";
 import { AgentReadyGuardBanner, AgentSetupRequiredModal, checkLocalAgentReadiness } from "../components/AgentReadyGuard";
 import { AgentPicker } from "../components/ModelPicker";
@@ -76,6 +77,7 @@ export const STATUS_LABEL: Record<string, string> = {
   declined: "已退回",
   cancelled: "已取消",
   stopped: "已停止",
+  tracking: "协作中",
 };
 
 /** 胶囊同源展示态：当关联派活已进入 stopping（终止中）时，与任务页/侧栏/飞书卡片一致显示「终止中」。 */
@@ -107,6 +109,14 @@ export function shouldShowFeishuStatusPill(
   return fs !== (STATUS_LABEL[disp] ?? disp) && fs !== (STATUS_LABEL[c.status] ?? c.status);
 }
 
+/** 取消确认文案：需求单会连带未完成的子任务，单个子任务不影响其他人。 */
+function cancelCopy(c: CapsuleItem): [string, ReactNode] {
+  const name = <b>#H-{c.no}「{c.title}」</b>;
+  if (c.is_parent) return ["取消整单", <p>确认取消 {name}？未完成的子任务会一起取消并中止本机任务，已完成的保留。</p>];
+  if (c.parent) return ["取消子任务", <p>确认取消子任务 {name}？其他成员的子任务不受影响，需求完成时不再计入这一项。</p>];
+  return ["取消 / 停止胶囊", <p>确认取消/停止 {name}？关联的未完分析/执行任务将中止，飞书群卡片与多维表状态将同步更新为已取消。</p>];
+}
+
 export function canDeletePoolCapsule(c: CapsuleItem, me: any): boolean {
   if (c.status !== "pool" || c.to_user) return false;
   if (!me) return false;
@@ -127,7 +137,7 @@ function formatCapsuleReporter(c: CapsuleItem): string {
  * 其他普通成员与非管理员项目维护者隐藏按钮（服务端亦会 403 拒绝并审计）。
  */
 export function canCancelClaimedCapsule(c: CapsuleItem, me: any): boolean {
-  if (!["open", "accepted"].includes(c.status)) return false;
+  if (!["open", "accepted", "tracking"].includes(c.status)) return false;
   if (!me) return false;
   if (typeof c.can_cancel === "boolean") return c.can_cancel;
   return me.role === "admin" || c.to_user === me.id || c.from_user === me.id || c.source_meta?.reporter_user_id === me.id;
@@ -334,7 +344,7 @@ export function CapsulesPage({ openHub, openLocal }: { openHub?: string; openLoc
   const activeTeam = useStore(activeTeamOf);
   const spaceId = activeTeam?.space_id ?? null;
   const connected = !!activeTeam?.connected;
-  const [box, setBox] = useState<"pool" | "inbox" | "outbox" | "local">(connected && !openLocal ? "inbox" : "local");
+  const [box, setBox] = useState<"pool" | "inbox" | "outbox" | "collab" | "local">(connected && !openLocal ? "inbox" : "local");
   const [queue, setQueue] = useState<Awaited<ReturnType<typeof api.capsuleQueue>>>([]);
   useEffect(() => {
     setQueue([]);
@@ -393,7 +403,7 @@ export function CapsulesPage({ openHub, openLocal }: { openHub?: string; openLoc
       const q = (targetProjectId ? `&project_id=${encodeURIComponent(targetProjectId)}` : "")
         + (categoryFilter ? `&category=${categoryFilter}` : "");
       const [c, poolRes, u, p] = await Promise.all([
-        api.hub("GET", `/api/capsules?box=${targetBox}${q}`, undefined, spaceId),
+        api.hub("GET", `/api/capsules?box=${targetBox}${targetBox === "outbox" ? "&view=tree" : ""}${q}`, undefined, spaceId),
         targetBox === "pool"
           ? Promise.resolve(null)
           : api.hub("GET", `/api/capsules?box=pool${q}`, undefined, spaceId).catch(() => ({ capsules: [] })),
@@ -614,9 +624,8 @@ export function CapsulesPage({ openHub, openLocal }: { openHub?: string; openLoc
   const cancelClaimedItem = async (c: CapsuleItem) => {
     if (!spaceId || cancellingId) return;
     const ok = await confirmDialog(
-      "取消 / 停止胶囊",
-      <p>确认取消/停止 <b>#H-{c.no}「{c.title}」</b>？关联的未完分析/执行任务将中止，飞书群卡片与多维表状态将同步更新为已取消。</p>,
-      { danger: true, okText: "确认取消/停止" },
+      ...cancelCopy(c),
+      { danger: true, okText: c.is_parent ? "取消整单" : "确认取消/停止" },
     );
     if (!ok) return;
     setCancellingId(c.id);
@@ -642,6 +651,7 @@ export function CapsulesPage({ openHub, openLocal }: { openHub?: string; openLoc
     return fromHistory?.project_id ?? "";
   }, [hubProjects, projectFilter, spaceId, hubCapsules]);
 
+  const hasCollab = hubProjects.some((p) => typeof p.multi_assignee_enabled === "boolean");
   const shownLocal = localCapsules.filter((c) => !categoryFilter || c.category === categoryFilter);
   const activeLocal = useMemo(() => localCapsules.find((c) => c.id === openLocalId) ?? null, [localCapsules, openLocalId]);
 
@@ -666,6 +676,7 @@ export function CapsulesPage({ openHub, openLocal }: { openHub?: string; openLoc
             { key: "pool" as const, label: "待认领池", count: poolCount },
             { key: "inbox" as const, label: "收到的" },
             { key: "outbox" as const, label: "发出的" },
+            ...(hasCollab ? [{ key: "collab" as const, label: "协作需求" }] : []),
           ] : []),
           { key: "local" as const, label: "本机快照", count: localCapsules.length },
         ]} />
@@ -734,13 +745,15 @@ export function CapsulesPage({ openHub, openLocal }: { openHub?: string; openLoc
             {hubCapsules.length === 0 && (
               <EmptyState
                 icon="relay"
-                title={categoryFilter ? `暂无「${categoryLabel(categoryFilter)}」类胶囊` : box === "pool" ? "暂无待认领事项" : box === "inbox" ? "暂无收到的协作胶囊" : "暂无发出的协作胶囊"}
+                title={categoryFilter ? `暂无「${categoryLabel(categoryFilter)}」类胶囊` : box === "pool" ? "暂无待认领事项" : box === "inbox" ? "暂无收到的协作胶囊" : box === "collab" ? "暂无多人协作需求" : "暂无发出的协作胶囊"}
                 description={
                   categoryFilter
                     ? "调整类别或项目筛选，或新建一条协作胶囊。"
                     : box === "pool"
                       ? "管理员可在团队项目中绑定飞书文档来同步需求和缺陷。"
-                      : "发送或收到协作胶囊后会显示在这里。"
+                      : box === "collab"
+                        ? "在飞书群里 @机器人 并 @多位成员，会拆成每人一个子任务并汇总在这里。"
+                        : "发送或收到协作胶囊后会显示在这里。"
                 }
               />
             )}
@@ -769,7 +782,10 @@ export function CapsulesPage({ openHub, openLocal }: { openHub?: string; openLoc
                     {c.project_name && <Tag>{c.project_name}</Tag>}
                     {branch && <Tag mono><Icon name="branch" size={11} />{branch}</Tag>}
                     <SourceBadge kind={srcDisp.kind} label={srcDisp.label} size={12} />
-                    {meta?.assignee_unbound && meta.assignee_name && !meta.assignee_mismatch && (
+                    {c.parent && <Tag title={c.parent.title}>属于 #H-{c.parent.no} · {progressText(c.parent.progress)}</Tag>}
+                    {c.is_parent && c.progress && <Tag>{progressText(c.progress)}</Tag>}
+                    {c.reserved_for && <Tag tone="warning" title="对方绑定飞书后自动转为待接手">已预留给 {c.reserved_for}</Tag>}
+                    {!c.parent && meta?.assignee_unbound && meta.assignee_name && !meta.assignee_mismatch && (
                       <Tag tone="warning" title="原负责人未绑定飞书或不在此项目中">
                         原指派：{meta.assignee_name}（未绑定）
                       </Tag>
@@ -814,10 +830,12 @@ export function CapsulesPage({ openHub, openLocal }: { openHub?: string; openLoc
                         );
                       })()}
                   </div>
-                  {previewText && <div className="cap-preview">{previewText}</div>}
+                  {c.is_parent ? (
+                    <SubtaskList items={c.subtasks ?? []} onOpen={setOpenHubId} />
+                  ) : previewText && <div className="cap-preview">{previewText}</div>}
                   <div className="cap-card-foot">
                     <span className="muted small">
-                      {box === "pool"
+                      {c.is_parent ? `提单人 ${formatCapsuleReporter(c)} · ${timeAgo(c.updated_at)}` : box === "pool"
                         ? `${meta?.chat_name ? `群「${meta.chat_name}」 · ` : ""}${meta?.reporter_name || meta?.sender_name || meta?.reporter_unbound ? `提出人 ${formatCapsuleReporter(c)}` : c.from_name} · ${timeAgo(c.updated_at)}`
                         : box === "inbox"
                           ? `来自 ${c.source_kind?.startsWith("feishu") || meta?.reporter_unbound ? formatCapsuleReporter(c) : c.from_name} · ${timeAgo(c.updated_at)}`
@@ -834,7 +852,7 @@ export function CapsulesPage({ openHub, openLocal }: { openHub?: string; openLoc
                           飞书原文
                         </button>
                       )}
-                      {box === "pool" && (
+                      {box === "pool" && c.can_claim !== false && (
                         <ClaimButtons claiming={claimingId === c.id} deleting={deletingId === c.id}
                           onClaim={(start) => claimPoolItem(c, start)} />
                       )}
@@ -856,7 +874,7 @@ export function CapsulesPage({ openHub, openLocal }: { openHub?: string; openLoc
                           onClick={() => cancelClaimedItem(c)}
                         >
                           <Icon name="stop" size={12} />
-                          {capsuleDisplayStatus(c) === "stopping" ? "终止中…" : cancellingId === c.id ? "取消中…" : "取消 / 停止"}
+                          {capsuleDisplayStatus(c) === "stopping" ? "终止中…" : cancellingId === c.id ? "取消中…" : c.is_parent ? "取消整单" : c.parent ? "取消子任务" : "取消 / 停止"}
                         </button>
                       )}
                       {box === "inbox" && ["open", "accepted"].includes(c.status) && c.context && (
@@ -2422,7 +2440,9 @@ function LocalCapsuleView({
   );
 }
 
-export function HubCapsuleView({ id, spaceId, me, onClose }: { id: string; spaceId: string | null; me: any; onClose: () => void }) {
+export function HubCapsuleView({ id: openId, spaceId, me, onClose }: { id: string; spaceId: string | null; me: any; onClose: () => void }) {
+  // 需求与子任务之间可直接跳转，不必关掉弹窗重开
+  const [id, setId] = useState(openId);
   const [data, setData] = useState<{ capsule: CapsuleItem; events: any[] } | null>(null);
   const [reply, setReply] = useState("");
   const [claiming, setClaiming] = useState(false);
@@ -2447,6 +2467,7 @@ export function HubCapsuleView({ id, spaceId, me, onClose }: { id: string; space
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
+  const openOther = (next: string) => { setData(null); setReply(""); setManualProjectId(""); setId(next); };
   const load = useCallback(async (opts?: { silent?: boolean }) => {
     const seq = ++reqSeqRef.current;
     try {
@@ -2696,9 +2717,8 @@ export function HubCapsuleView({ id, spaceId, me, onClose }: { id: string; space
   const cancelHere = async () => {
     if (!spaceId || cancelling) return;
     const ok = await confirmDialog(
-      "取消 / 停止胶囊",
-      <p>确认取消/停止 <b>#H-{c.no}「{c.title}」</b>？关联的未完分析/执行任务将中止，飞书群卡片与多维表状态将同步更新为已取消。</p>,
-      { danger: true, okText: "确认取消/停止" },
+      ...cancelCopy(c),
+      { danger: true, okText: c.is_parent ? "取消整单" : "确认取消/停止" },
     );
     if (!ok) return;
     setCancelling(true);
@@ -2757,6 +2777,17 @@ export function HubCapsuleView({ id, spaceId, me, onClose }: { id: string; space
     }
   };
 
+  const rename = async () => {
+    const title = (await promptDialog("修改子任务标题", c.title))?.trim();
+    if (!title || title === c.title) return;
+    try {
+      await api.hub("PATCH", `/api/capsules/${id}/title`, { title }, spaceId);
+      load();
+    } catch (e) {
+      toastError(e, "修改标题失败");
+    }
+  };
+
   const bindLocalProject = async () => {
     const pid = await addProjectFlow();
     if (pid) setManualProjectId(pid);
@@ -2768,7 +2799,7 @@ export function HubCapsuleView({ id, spaceId, me, onClose }: { id: string; space
         <span>
           <b>{c.source_kind?.startsWith("feishu") || meta?.reporter_unbound ? formatCapsuleReporter(c) : c.from_name}</b>
           {" → "}
-          <b>{c.to_name ?? "待认领池"}</b>
+          <b>{c.is_parent ? `${c.subtasks?.length ?? 0} 人协作` : c.to_name ?? c.reserved_for ?? "待认领池"}</b>
           {c.to_feishu_name && c.to_name && c.to_feishu_name !== c.to_name && (
             <span
               className="muted small"
@@ -2806,7 +2837,9 @@ export function HubCapsuleView({ id, spaceId, me, onClose }: { id: string; space
         </button>
       </div>
 
-      {meta?.assignee_unbound && meta.assignee_name && !meta.assignee_mismatch && (
+      <CollabHeader capsule={c} onOpen={openOther} />
+
+      {!c.parent && meta?.assignee_unbound && meta.assignee_name && !meta.assignee_mismatch && (
         <div className="banner warn">
           <Icon name="alert" />
           原负责人「{meta.assignee_name}」未绑定飞书或不在本项目中，认领前请先确认分工。
@@ -2952,12 +2985,16 @@ export function HubCapsuleView({ id, spaceId, me, onClose }: { id: string; space
         )}
         {isPool && (
           <>
-            <button className="btn small" disabled={claiming || deleting} onClick={() => claimHere(false)}>
-              {claiming ? "认领中…" : "认领此事项"}
-            </button>
-            <button className="btn primary small" disabled={claiming || deleting} onClick={() => claimHere(true)}>
-              认领并让 Agent 开工
-            </button>
+            {c.can_claim !== false && (
+              <>
+                <button className="btn small" disabled={claiming || deleting} onClick={() => claimHere(false)}>
+                  {claiming ? "认领中…" : "认领此事项"}
+                </button>
+                <button className="btn primary small" disabled={claiming || deleting} onClick={() => claimHere(true)}>
+                  认领并让 Agent 开工
+                </button>
+              </>
+            )}
             {canDeletePoolCapsule(c, me) && (
               <button className="btn small danger" disabled={deleting || claiming} onClick={deleteHere}>
                 <Icon name="trash" size={13} />{deleting ? "删除中…" : "删除"}
@@ -2968,11 +3005,12 @@ export function HubCapsuleView({ id, spaceId, me, onClose }: { id: string; space
         {isReceiver && c.status === "open" && (
           <>
             <button className="btn small" onClick={() => setStatus("accepted")}>仅标记接收</button>
-            <button className="btn small" onClick={() => setStatus("declined")}>退回</button>
+            {!c.parent && <button className="btn small" onClick={() => setStatus("declined")}>退回</button>}
           </>
         )}
         {isReceiver && c.status === "accepted" && <button className="btn primary small" onClick={() => setStatus("done")}>标记完成</button>}
-        {c.project_id && ["open", "accepted"].includes(c.status) && (isReceiver || me?.role === "admin") && (
+        {c.can_rename && <button className="btn small" onClick={rename}>修改标题</button>}
+        {c.project_id && (c.can_release ?? (["open", "accepted"].includes(c.status) && (isReceiver || me?.role === "admin"))) && (
           <button className="btn small" disabled={releasing || cancelling} onClick={releaseHere}>
             {releasing ? "释放中…" : "释放回待认领池"}
           </button>
@@ -2984,21 +3022,21 @@ export function HubCapsuleView({ id, spaceId, me, onClose }: { id: string; space
             onClick={cancelHere}
           >
             <Icon name="stop" size={12} />
-            {capsuleDisplayStatus(c) === "stopping" ? "终止中…" : cancelling ? "取消中…" : "取消 / 停止"}
+            {capsuleDisplayStatus(c) === "stopping" ? "终止中…" : cancelling ? "取消中…" : c.is_parent ? "取消整单" : c.parent ? "取消子任务" : "取消 / 停止"}
           </button>
         )}
-        {c.project_id && ["accepted", "done"].includes(c.status) && (
+        {!c.is_parent && c.project_id && ["accepted", "done"].includes(c.status) && (
           <button className="btn small" disabled={distilling} onClick={distillToKb}>
             <Icon name="book" size={13} />{distilling ? "沉淀中…" : "沉淀为知识词条"}
           </button>
         )}
-        {c.from_user === me?.id && ["done", "declined", "cancelled"].includes(c.status) && <button className="btn small" onClick={() => setStatus("open")}>重新打开</button>}
+        {(c.can_reopen ?? (c.from_user === me?.id && ["done", "declined", "cancelled"].includes(c.status))) && <button className="btn small" onClick={() => setStatus("open")}>重新打开</button>}
       </div>
 
       <div className="cap-events">
         {(data.events ?? []).map((e: any) => (
           <div key={e.id} className="cap-ev">
-            <b>{e.user_name}</b> <span className="muted small">{timeAgo(e.created_at)}</span>
+            <b>{e.user_name}</b> <span className="muted small">{e.subtask_no ? `#H-${e.subtask_no} · ` : ""}{timeAgo(e.created_at)}</span>
             <div>{e.kind === "status" ? `将状态改为「${STATUS_LABEL[e.body] ?? e.body}」` : e.body}</div>
           </div>
         ))}

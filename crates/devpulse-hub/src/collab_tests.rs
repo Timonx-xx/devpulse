@@ -376,6 +376,9 @@ async fn parent_closes_only_after_every_subtask_and_writes_all_people_back() {
 async fn cancel_rules_for_owner_reporter_and_whole_order() {
     let mut r = Rig::new((11, true)).await;
     let (p, k) = r.split3().await;
+    // 旧客户端的「退回」等同释放，不会让子任务停在无法收尾的状态
+    assert_eq!(r.call("c", "POST", &format!("/api/capsules/{}/status", k[2]), json!({"status":"declined"})).await.0, 200);
+    assert_eq!((r.status(&k[2]).as_str(), r.status(&p).as_str()), ("pool", "tracking"));
     // 负责人不能取消，只能释放
     assert_eq!(r.call("a", "POST", &format!("/api/capsules/{}/cancel", k[0]), json!({})).await.0, 403);
     let v = r.click("a", &k[0], "cancel_intake").await;

@@ -511,6 +511,8 @@ export interface HubProject {
   visibility: "private" | "team";
   drift_policy?: "warn_confirm" | "block";
   allow_unpushed_patch?: boolean;
+  /** 群里 @多人时拆成协作单；旧团队中心不返回，此时不显示相关入口。 */
+  multi_assignee_enabled?: boolean;
   archived_at: number | null;
   created_by: string;
   created_at: number;
@@ -1705,6 +1707,11 @@ export interface CapsuleSourceMeta {
   last_writeback?: { attempted?: boolean; ok?: boolean; stage?: string; state?: "retrying" | "blocked"; error?: string; next_retry_at?: number | null; at?: number; status_written?: string | null; desc_marked?: boolean; note_written?: boolean; degraded?: boolean; assignee_written?: boolean; assignee_skipped?: string };
   last_card_sync?: { ok?: boolean; stage?: string; revision?: number; card_message_id?: string; via?: string; error?: string; at?: number };
 }
+export interface CollabProgress { total: number; done: number; active: number; waiting: number; unclaimed: number; cancelled: number }
+export interface CollabSubtask {
+  id: string; no: number; title: string; status: string; role_label?: string | null;
+  to_user?: string | null; holder_name?: string | null; reserved?: boolean; updated_at: number;
+}
 export interface CapsuleItem {
   id: string; no: number; from_user: string; from_name: string; to_user: string | null; to_name: string | null;
   /** 接收人已绑定飞书账号的飞书实名（与 display_name 不同时用于提示，避免误判或掩盖串绑）。 */
@@ -1723,6 +1730,20 @@ export interface CapsuleItem {
   claimed_at?: number | null;
   /** 服务端计算的取消/停止权限（仅认领人/提单人/管理员为 true）；旧版 Hub 可能不返回。 */
   can_cancel?: boolean;
+  /** 多人协作单：需求（父胶囊）带进度与子任务，子任务带所属需求。普通胶囊没有这些字段。 */
+  is_parent?: boolean;
+  progress?: CollabProgress;
+  subtasks?: CollabSubtask[];
+  collab_notice?: string[];
+  parent_id?: string | null;
+  parent?: { id: string; no: number; title: string; status: string; progress: CollabProgress };
+  role_label?: string | null;
+  /** 预留给尚未绑定飞书的成员，其他人不能认领。 */
+  reserved_for?: string | null;
+  can_claim?: boolean;
+  can_release?: boolean;
+  can_reopen?: boolean;
+  can_rename?: boolean;
   /** 类别键；旧团队中心不返回 */
   category?: string | null;
   created_at: number; updated_at: number; comments: number;

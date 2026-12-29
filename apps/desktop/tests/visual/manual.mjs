@@ -29,7 +29,7 @@ export function buildManual(now) {
     local_path: id === "p3" ? null : `D:\\work\\${slug}`, default_workspace_mode: "worktree", worktree_preflight: null, group_id: null, merged_ids: [],
   }));
   const hubProjects = projDef.map(([id, name, slug], i) => ({
-    id, slug, name, repo_key: slug, sanitized_remote: `git.example.com/demo/${slug}`, visibility: i === 1 ? "private" : "team", drift_policy: i === 1 ? "block" : "warn_confirm",
+    id, slug, name, repo_key: slug, sanitized_remote: `git.example.com/demo/${slug}`, multi_assignee_enabled: true, visibility: i === 1 ? "private" : "team", drift_policy: i === 1 ? "block" : "warn_confirm",
     allow_unpushed_patch: false, archived_at: null, created_by: "m1", created_at: ago(40 * D), updated_at: ago(D), my_role: "maintainer", is_member: true, member_count: 5 - i, default_env_key: "prod", active_env_count: 2,
   }));
 
@@ -278,11 +278,22 @@ export function buildManual(now) {
     agents_readiness_check: { selected_agent: "codex", selected_ready: true, selected_name: "Codex", selected_enabled: true, selected_found: true, selected_state: "ready", selected_reason: null, selected_install_hint: null, selected_login_hint: null, ready_agents: agentDef.slice(0, 3).map(([id, name, vendor, , version]) => ({ id, name, vendor, version, account_summary: null })), installed_unready: [], recommended_agent: "codex", summary: "3 个 Agent 已就绪" },
   };
   const hub = {
-    "GET /api/projects": { projects: hubProjects }, "GET /api/contacts": { users: contacts }, "GET /api/activity": { activity }, "GET /api/invites": { invites }, "GET /api/audit": { logs, has_more: false }, "GET /api/health": { version: "0.2.128", schema: 9, features: ["store", "audit"] }, "GET /api/team/owner/transfer": { transfer: null }, "GET /api/team": { name: "全链路演练团队" },
+    "GET /api/projects": { projects: hubProjects }, "GET /api/contacts": { users: contacts }, "GET /api/activity": { activity }, "GET /api/invites": { invites }, "GET /api/audit": { logs, has_more: false }, "GET /api/health": { version: "0.2.130", schema: 10, features: ["store", "audit", "capsule_subtasks"] }, "GET /api/team/owner/transfer": { transfer: null }, "GET /api/team": { name: "全链路演练团队" },
     "GET /api/admin/storage": storage, "GET /api/capsule-storage/policy": storage.policy, "GET /api/store/items": { items: store, next_offset: null }, "GET /api/store/moderation": { items: [] }, "GET /api/capsules?box=pool": { capsules: caps }, "GET /api/capsules?box=inbox": { capsules: [claimed] }, "GET /api/capsules?box=outbox": { capsules: [] }, "GET /api/capsules/c12": { capsule: claimed, comments: [], events: [] },
     "GET /api/projects/p1/envs": envs, "GET /api/projects/p1/members": { members: contacts.map((u, i) => ({ user_id: u.id, username: u.username, display_name: u.display_name, role: u.role, project_role: i < 2 ? "maintainer" : "developer", added_at: ago(9 * D), disabled: false })) },
     "GET /api/projects/p1/feishu-bindings": { bindings: [] }, "GET /api/projects/p1/requirements/batches": { batches }, "POST /api/feishu/probe-doc": { probe: { ok: true, status: "ok", doc_type: "bitable", title: "支付网关缺陷跟踪表", subtable_count: 2, can_write: true, error_code: null, detail: null, fix_url: null } }, ...teamHub(0),
   };
+
+  // 多人协作单：一个需求拆成三个子任务
+  const collabProgress = { total: 3, done: 1, active: 1, waiting: 1, unclaimed: 0, cancelled: 0 };
+  const sub = (id, no, title, status, holder_name, o = {}) => ({ id, no, title, status, holder_name, updated_at: ago(H), ...o });
+  const collab = {
+    ...claimed, id: "c20", no: 20, title: "支付失败自动重试", body: "支付失败自动重试 @研发小博 前端 重试按钮 @研发爱丽丝 后端 幂等重试 @测试戴安娜 测试", status: "tracking", to_user: null, to_name: null, claimed_at: null, context: null, category: "requirement",
+    is_parent: true, progress: collabProgress, collab_notice: [], can_cancel: true, can_claim: false, can_release: false, can_reopen: false,
+    subtasks: [sub("c21", 21, "前端：重试按钮", "done", "研发小博"), sub("c22", 22, "后端：幂等重试", "accepted", "研发爱丽丝"), sub("c23", 23, "测试：支付失败自动重试", "pool", "测试戴安娜", { reserved: true })],
+  };
+  hub["GET /api/capsules?box=collab"] = { capsules: [collab] };
+  hub["GET /api/capsules/c20"] = { capsule: collab, comments: [], events: [] };
 
   // ---- 界面 ----
   const js = JSON.stringify;
@@ -306,6 +317,7 @@ export function buildManual(now) {
     v("09", team), v("10", team, [click("通讯录")]), v("11", team, [click("共享中心"), click("审计日志"), css(".audit-filter button")]),
     v("12", { kind: "capsules" }, [click("提单或发送胶囊"), under("内容", "订单导出超过 10 万行时金额列偶发为空"), under("目标", "修复对账单大批量导出时金额列为空，保证 10 万行以上全量准确。"), under("进展", "已在测试环境复现：前 8 万行正常，超过后流式分页缓存被提前清空。"), under("卡点与下一步", "怀疑 src/export.rs 缓冲区复用未重置，建议先查 write_row() 第 142 行附近。"), under("验收标准", "1. 导出 12 万行测试账单金额列无空值\n2. 导出耗时 <= 15 秒且补充回归单测")]),
     v("13", { kind: "capsules" }, [click("待认领池"), click("缺陷")]), v("14", { kind: "capsules" }, [click("待认领池")]), v("15", { kind: "capsules", hubId: "c12", at: 1 }, [], { cmd: role(1), hub: { "GET /api/capsules?box=pool": { capsules: caps.slice(1) } } }),
+    v("59", { kind: "capsules" }, [click("协作需求")]), v("60", { kind: "capsules", hubId: "c20", at: 1 }),
     v("16", fs, [], personal(botNone, "none")), v("17", fs, [click("开始个人绑定")], personal(botNone, "none")), v("18", fs, [click("开始个人绑定"), click("显示二维码")], personal(botNone, "none")),
     v("19", fs, [], { ...personal(botCfg(), "single", { feishu_bot_verify_status: ping("sent") }), ls: flow("personal") }), v("20", fs, [], personal(botCfg(), "single", { feishu_list_bindings: fsBindings.slice(0, 1) })),
     v("21", fs, [], { cmd: role(1), hub: teamHub(1, { "GET /api/feishu/oauth/binding": unbound }), ls: flow(TEAM) }), v("22", fs, [], { cmd: role(1), hub: teamHub(1, { "GET /api/feishu/bot/verify/status": ping("idle") }), ls: flow(TEAM) }), v("23", fs, [], { cmd: role(1), hub: teamHub(1) }),

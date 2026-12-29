@@ -15,7 +15,7 @@ export function useTeamActivity(spaceId: string | null, connected: boolean, scop
     let seq = 0;
     const load = () => {
       const mine = ++seq;
-      api.hub("GET", `/api/activity?limit=60&scope=${scope}`, undefined, spaceId)
+      api.hub("GET", `/api/activity?limit=60&view=tree&scope=${scope}`, undefined, spaceId)
         .then((r) => { if (!off && mine === seq) setData({ key, items: r?.activity ?? [], status: "ready" }); })
         .catch(() => { if (!off && mine === seq) setData((d) => ({ key, items: d.key === key ? d.items : [], status: "error" })); });
     };

@@ -5802,7 +5802,7 @@ async fn handle_capsule_card_action(
                 consume_current_rev(&tx)?;
                 cancel_active_dispatch_in_tx(&tx, &mut user_events)?;
                 crate::collab::keep_after_stop(&tx, &capsule_id).map_err(|e| e.to_string())?;
-                audit_card(&tx, "feishu_dispatch.stop", ("role_label", "负责人"));
+                audit_card(&tx, "capsule.agent_stop", ("role_label", "负责人"));
                 let snap = render_single_capsule_card(&tx, &capsule_id).map_err(|e| e.to_string())?;
                 let Some((card, ..)) = snap else {
                     return Ok(ActionOutcome::Reject("warning", "该提单卡片不存在或已清理".into()));
@@ -6265,7 +6265,7 @@ async fn handle_hub_confirm_action(hub: &Hub, api: &FeishuBotApi, action: Inboun
                 let _ = crate::audit::log(
                     &tx,
                     &audit_actor,
-                    if keep { "feishu_dispatch.stop" } else { "capsule.cancel" },
+                    if keep { "capsule.agent_stop" } else { "capsule.cancel" },
                     audit_target,
                     dispatch_project_id.as_deref().filter(|s| !s.is_empty()),
                     json!({
