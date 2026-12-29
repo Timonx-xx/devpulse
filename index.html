@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>DevPulse 新手图文入门手册（v0.2.131）</title>
+<title>DevPulse 新手图文入门手册（v0.2.132）</title>
 <style>
 :root {
   --bg: #f8fafc;
@@ -779,7 +779,7 @@ pre {
       <span class="brand-badge">&lt;/&gt;</span>
       <span>DevPulse 新手入门</span>
     </a>
-    <span class="ver-pill">v0.2.131</span>
+    <span class="ver-pill">v0.2.132</span>
   </div>
   <div class="topbar-right">
     <a class="gh-btn" href="https://github.com/Timonx-xx/devpulse" target="_blank" rel="noopener noreferrer" title="返回 DevPulse GitHub 仓库并点个 Star">
@@ -878,7 +878,7 @@ pre {
         </ol>
       </div>
       <div class="hero-meta">
-        <span>对应版本：DevPulse v0.2.131（已同步管理员重置密码、本人改密、飞书派活脱敏隐私说明与初始化口令说明）</span>
+        <span>对应版本：DevPulse v0.2.132（新增 macOS Apple Silicon 安装包与首次打开方法）</span>
         <span>截图来自演示环境，人名、项目、群名都是虚构的；图 7-16 为 v0.2.130 新增的协作需求页，其余界面截图沿用 v0.2.128；图 7-12、7-13 是飞书里的卡片，沿用此前截图</span>
       </div>
     </div>
@@ -981,11 +981,24 @@ pre {
         如果你是产品、测试或运营同学，只需要提单和查知识库，可以直接安装客户端，不用配 Git 或下载代码。
       </p>
 
-      <h3>第一步：下载并安装（Windows x64）</h3>
+      <h3>第一步：下载并安装</h3>
+      <p><strong>Windows x64</strong></p>
       <ol class="steps">
-        <li>从团队分享的地址或官方 GitHub Releases 下载安装包 <code>DevPulse_&lt;版本号&gt;_x64-setup.exe</code>（安装包体积轻量；macOS 目前可通过源码编译运行）。</li>
+        <li>从团队分享的地址或官方 GitHub Releases 下载安装包 <code>DevPulse_&lt;版本号&gt;_x64-setup.exe</code>。</li>
         <li>双击安装程序。如果弹出蓝色的 Windows SmartScreen 提示「Windows 已保护你的电脑」（因为当前安装包尚未购买商业代码签名证书），点 <span class="ui">更多信息</span> → <span class="ui">仍要运行</span> 即可继续（请不要关闭系统本身的 SmartScreen 防护）。</li>
         <li>按向导点「下一步」完成安装。如果系统缺少 WebView2 运行组件，安装程序会自动引导联网补装。</li>
+      </ol>
+
+      <p id="mac-install"><strong>macOS（Apple Silicon，macOS 13 以上）</strong></p>
+      <ol class="steps">
+        <li>从同一页面下载 <code>DevPulse_&lt;版本号&gt;_aarch64.dmg</code>，打开后把 DevPulse 拖入「应用程序」，再从「应用程序」里启动。Intel 芯片的 Mac 暂时需要从源码运行。</li>
+        <li>第一次打开会提示无法验证 DevPulse，因为安装包没有 Apple 开发者签名。确认是从官方页面下载的，然后按系统版本放行一次：
+          <ul>
+            <li><strong>macOS 15 及以上</strong>：在提示里点 <span class="ui">完成</span>，打开 <span class="ui">系统设置 → 隐私与安全性</span>，向下滚动，点 DevPulse 旁的 <span class="ui">仍要打开</span>。</li>
+            <li><strong>macOS 13 / 14</strong>：在「应用程序」里右键点 DevPulse，选 <span class="ui">打开</span>，再点 <span class="ui">打开</span>。</li>
+          </ul>
+        </li>
+        <li>以后在应用内更新即可，不用重新下载 dmg。</li>
       </ol>
 
       <div class="callout tip">
@@ -2556,7 +2569,7 @@ pre {
 
       <h3>遇到卡点怎么反馈？（自动脱敏，一键复制发群里）</h3>
       <p>
-        万一遇到首装扫不到 Agent、派活报错或界面异常，不需要自己东拼西凑截日志。在<strong>左下角空间菜单</strong>、<strong>设置 → 关于</strong>、<strong>系统托盘</strong>、<strong>任务失败卡片</strong>或<strong>首装检查卡片</strong>里，都有 <span class="ui">反馈与诊断</span> 入口：
+        万一遇到首装扫不到 Agent、派活报错或界面异常，不需要自己东拼西凑截日志。在<strong>左下角空间菜单</strong>、<strong>设置 → 关于</strong>、<strong>系统托盘</strong>（macOS 为顶部菜单栏图标）、<strong>任务失败卡片</strong>或<strong>首装检查卡片</strong>里，都有 <span class="ui">反馈与诊断</span> 入口：
       </p>
       <ol class="steps">
         <li>点开 <span class="ui">反馈与环境诊断</span>，选好问题类型（首装引导卡住 / 派活执行失败 / 界面或功能异常 / 使用建议），简单写一两句你看到的现象。</li>
@@ -2625,9 +2638,11 @@ pre {
       </details>
 
       <details class="faq">
-        <summary>4. 双击 Windows 安装包提示「Windows 已保护你的电脑」？</summary>
+        <summary>4. 安装包被 Windows 或 macOS 拦截，打不开怎么办？</summary>
         <div class="faq-body">
-          <p>这是因为当前安装包尚未购买商业代码签名证书。点击蓝屏窗口里的 <span class="ui">更多信息</span> → <span class="ui">仍要运行</span> 即可正常安装（如果右键文件属性底部有「解除锁定」勾选框，可先勾选确定再双击）。如遇公司电脑策略不允许放行，请将安装包交由 IT 协助加白。</p>
+          <p><strong>Windows 提示「Windows 已保护你的电脑」</strong>：当前安装包尚未购买商业代码签名证书。点击蓝屏窗口里的 <span class="ui">更多信息</span> → <span class="ui">仍要运行</span> 即可正常安装（如果右键文件属性底部有「解除锁定」勾选框，可先勾选确定再双击）。如遇公司电脑策略不允许放行，请将安装包交由 IT 协助加白。</p>
+          <p><strong>macOS 提示无法验证或「已损坏」</strong>：先按<a class="ref-link" href="#mac-install">第 1 节</a>的步骤放行。「仍要打开」按钮只在尝试打开后的约 1 小时内出现，没看到就再打开一次应用。仍然不行时，确认安装包来自官方页面，再在终端运行 <code>xattr -dr com.apple.quarantine /Applications/DevPulse.app</code>。</p>
+          <p><strong>macOS 点更新时提示还没安装到「应用程序」</strong>：说明是直接从 dmg 或「下载」文件夹运行的。退出后拖入「应用程序」，从那里重新打开再更新。</p>
         </div>
       </details>
 
@@ -3089,7 +3104,7 @@ pre {
       </div>
 
       <p>
-        点击左下角空间名称 → <span class="ui">设置…</span>（或按 <kbd>⌘</kbd>+<kbd>,</kbd> / <kbd>Ctrl</kbd>+<kbd>,</kbd>）进入设置页。
+        点击左下角空间名称 → <span class="ui">设置…</span>（或按 <kbd>⌘</kbd>+<kbd>,</kbd> / <kbd>Ctrl</kbd>+<kbd>,</kbd>）进入设置页。macOS 上「系统托盘」在界面里显示为「菜单栏」。
         左侧共有 <strong>10 个设置子页</strong>（其中第 9 项「多设备同步」默认隐藏，仅在开启专家模式「多设备同步」开关后露出）。
         下面按左侧导航顺序把<strong>每一个开关、下拉框、输入框和按钮全部列清</strong>，方便随查随用。
       </p>
