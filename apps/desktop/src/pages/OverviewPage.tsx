@@ -3,12 +3,13 @@ import { needsConfirmation } from "../taskGroups";
 import { useEffect, useState, type ReactNode } from "react";
 import { ProjectDot } from "../components/SessionInfo";
 import { api, timeAgo, type SyncStatus, type Task, type TaskBrief } from "../api";
-import { actions, activeSpaceOf, activeTeamOf, onPulse, scopedProjectsOf, toastError, useStore, type Live } from "../store";
+import { actions, activeSpaceOf, activeTeamOf, onPulse, scopedProjectsOf, toastError, useStore } from "../store";
 import { Icon } from "../components/Icon";
 import { TeamActivityFeed, TeamActivityRow } from "../components/TeamActivityFeed";
 import { useTeamActivity } from "../overview/useTeamActivity";
 import type { ActivityScope } from "../activityFeed";
 import { Toolbar } from "../components/Toolbar";
+import { runningStep } from "../liveStep";
 import { clock, useNow } from "../time";
 import { LinkMap, type Pick } from "../overview/LinkMap";
 import { bucketName, bucketOf, indexProjects, orderedSpaces } from "../overview/linkModel";
@@ -56,14 +57,6 @@ export function OverviewPage() {
       </div>
     </div>
   );
-}
-
-/** 当前步骤的一句话描述（来自实时事件，没有则不显示）。 */
-function stepOf(l: Live | undefined): string | null {
-  const it: any = l && Object.values(l.running)[0];
-  if (!it) return null;
-  if (it.type === "commandExecution") return `运行 ${String(it.command ?? "").replace(/^\S*sh\s+-\w*c\s+/, "").slice(0, 48)}`;
-  return it.type === "fileChange" ? "修改文件" : it.type === "webSearch" ? "搜索网页" : null;
 }
 
 /** 历史分组默认只列最近几条，标题写真实总数，可就地展开。 */
@@ -178,7 +171,7 @@ function LiveView() {
               const clockEnd = isStopping ? (progress?.progress?.frozenAt ?? now) : now;
               const step = isStopping
                 ? "终止中（正在回收子进程…）"
-                : stepOf(progress) || progress?.plan?.plan?.find((x: any) => x.status === "inProgress")?.step ||
+                : runningStep(progress) || progress?.plan?.plan?.find((x: any) => x.status === "inProgress")?.step ||
                   Object.values(progress?.deltas ?? {}).findLast(d => d.kind === "agent")?.text.slice(-70) || "执行中";
               return (
                 <button key={t.id} type="button" className="lrow" onClick={() => open(t)}>

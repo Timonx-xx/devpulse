@@ -388,7 +388,7 @@ export function Sidebar() {
           <Icon name="chevronDown" size={13} className="space-sw-chev" />
         </button>
       </div>
-      {hovered && <TaskHoverCard task={hovered} el={hover.target!.el} project={placeOf(hovered)} now={now} />}
+      {hovered && <TaskHoverCard task={hovered} el={hover.target!.el} project={placeOf(hovered)} now={now} onEnter={hover.keep} onLeave={hover.leave} />}
       {menu && <TaskMenu {...menu} onClose={() => setMenu(null)} />}
       {groupMenuOpen && groupBtnRef.current && (
         <Menu anchor={{ el: groupBtnRef.current, align: "right" }} onClose={() => setGroupMenuOpen(false)}>

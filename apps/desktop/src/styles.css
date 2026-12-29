@@ -373,8 +373,8 @@ h3 { font-size: var(--fs-body); margin: 24px 0 8px; padding: 0 2px; display: fle
 
 /* ---------- 浮层 ---------- */
 /* 任务悬停卡片：纯展示，不接收指针，避免挡住条目间移动 */
-.thc { position: fixed; z-index: 120; width: min(312px, calc(100vw - 16px)); max-height: calc(100vh - 16px); overflow: hidden; padding: 12px; border-radius: var(--r-lg); pointer-events: none; animation: pop var(--t-mid) var(--ease); }
-.thc-h { display: flex; gap: 8px; } .thc-h > .agent-mark { --mark-size: 18px; margin: 1px 0 0; }
+.thc { position: fixed; z-index: 120; width: min(336px, calc(100vw - 16px)); max-height: calc(100vh - 16px); overflow: hidden; padding: 12px; border-radius: var(--r-lg); animation: pop var(--t-mid) var(--ease); }
+.thc-h { display: flex; gap: 8px; } .thc-h > .agent-mark { --mark-size: 20px; margin: 0; }
 .thc-ht { flex: 1; min-width: 0; }
 .thc-feishu { display: flex; align-items: center; gap: 6px; margin-bottom: 2px; font-size: var(--fs-caption); line-height: 16px; color: var(--text-secondary); min-width: 0; white-space: nowrap; }
 .thc-feishu .source-mark { margin: 0; flex: none; }
@@ -384,7 +384,7 @@ h3 { font-size: var(--fs-body); margin: 24px 0 8px; padding: 0 2px; display: fle
 .thc-feishu-reporter { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--text-secondary); }
 .thc-t { font-size: var(--fs-reading); font-weight: var(--fw-strong); line-height: 19px; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; }
 .thc-place { display: flex; align-items: center; gap: 6px; margin-top: 1px; font-size: var(--fs-caption); line-height: 17px; color: var(--text-secondary); white-space: nowrap; } .thc-place :is(.source-mark,.project-dot) { margin: 0; flex: none; } .thc-place > span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.thc-box { margin-top: 12px; padding: 8px 8px 8px; border-radius: var(--r-md); background: var(--fill-hover); border: 1px solid var(--border-subtle); font-size: var(--fs-body); line-height: 17px; }
+.thc-box { margin-top: 12px; padding: 8px 12px; border-radius: var(--r-md); background: var(--fill-hover); border: 1px solid var(--border-subtle); font-size: var(--fs-body); line-height: 17px; }
 .thc-box.bad { background: var(--danger-subtle); border-color: var(--danger-border); }
 .thc-box.warn { background: var(--warning-subtle); border-color: var(--warning-border); }
 .thc-box.ok, .thc-box.pushed { background: var(--git-pushed-bg); border-color: var(--git-pushed-border); }
@@ -405,6 +405,12 @@ h3 { font-size: var(--fs-body); margin: 24px 0 8px; padding: 0 2px; display: fle
 .thc-line { display: flex; align-items: flex-start; gap: 6px; margin-top: 6px; min-width: 0; } .thc-line > .icon { margin-top: 2px; color: var(--text-tertiary); }
 .thc-line code { flex: none; font-size: var(--fs-caption); color: var(--text-secondary); } .thc-line code.br-c { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-primary); }
 .thc-line > span { flex: 1; min-width: 0; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; color: var(--text-primary); }
+.thc-box + .thc-box { margin-top: 8px; }
+.thc-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.thc-br { align-items: center; } .thc-br > .icon { margin-top: 0; } .thc .thc-line > .thc-to { display: inline; flex: none; color: var(--text-tertiary); }
+.thc-act { flex: none; display: grid; place-items: center; width: 20px; height: 20px; margin: -2px 0; padding: 0; border: 0; border-radius: var(--r-xs); background: none; color: var(--text-tertiary); transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease); }
+.thc-act:hover:where(:not(:disabled)) { background: var(--fill-hover); color: var(--text-primary); } .thc-act:active:where(:not(:disabled)) { background: var(--fill-pressed); transition-duration: var(--t-press); }
+.thc-note { margin-top: 6px; font-size: var(--fs-caption); line-height: 16px; color: var(--text-secondary); }
 .thc-foot { margin-top: 8px; font-size: var(--fs-caption); line-height: 16px; color: var(--text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .menu-scrim { position: fixed; inset: 0; z-index: 150; }
 .menu { position: fixed; min-width: 190px; max-width: 360px; max-height: min(440px, calc(100vh - 16px)); overflow-y: auto; padding: 4px; border-radius: var(--r-lg); animation: pop var(--t-mid) var(--ease); }

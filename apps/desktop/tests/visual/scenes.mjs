@@ -22,12 +22,19 @@ export function overviewScenes(now) {
     ["pool", "风控规则灰度阈值热更新", "进入待认领池", "研发阿北", 95, "manual", 23], ["kb", "对账延迟复盘", "沉淀到知识库", "林舟", 1500, "manual", null],
   ].map(([kind, title, summary, actor, ago, source_kind, capsule_no], i) => ({ id: `v${i}`, ref_id: `v${i}`, badge: capsule_no ? `#H-${capsule_no}` : "", status: "accepted", source_url: null, kind, title, summary, actor_name: actor, actor_id: "m1", related_to_me: true, project_name: "支付网关", project_id: "p1", source_kind, at: now - ago * M }));
   const end = "document.querySelector('.page-body').scrollTop = 1e6";
+  const glance = (git_state, extra = {}) => ({ branch: "dp/export-empty-col", files: 6, additions: 255, deletions: 12, commits: 4, last_commit: { hash: "8c1f0e2d9a", short: "8c1f0e2", parents: [], author: "林舟", committed_at: now, refs: [], subject: "fix(export): 分块写入时保留跨块列映射，补齐大批量导出回归用例" }, dirty_files: 0, commits_ahead: 4, target_ref: "main", git_state, ...extra });
+  const glances = { "task_glance:t1": glance("unpushed"), "task_glance:d1": glance("merged", { branch: "fix/pay-idempotent" }), "task_glance:d2": glance("pushed", { branch: "feat/limit" }), "task_glance:d3": glance("dirty", { branch: "dp/perm", dirty_files: 3, commits: 0, last_commit: null }) };
+  const linked = projects.map((p) => ({ ...p, remote_url: `https://github.com/example/${p.id}.git` }));
+  const hover = (title) => `[...document.querySelectorAll(".side .row")].find((r) => r.textContent.includes(${JSON.stringify(title)}))?.dispatchEvent(new KeyboardEvent("keyup", { key: "Tab", bubbles: true }))`;
+  const card = (name, title) => v(name, { ...busy, ...glances, list_projects: linked }, {}, hover(title));
   return [
+    card("card-running", "订单导出"), card("card-merged", "补齐支付回调"), card("card-pushed", "风控规则"), card("card-dirty", "权限矩阵"),
     v("overview-multi", busy),
     v("overview-multi-end", busy, {}, end),
     v("overview-pick", busy, {}, node("支付网关")),
     v("overview-spaces-menu", busy, {}, "document.querySelector('.space-sw')?.click()"),
     v("overview-offline", { ...busy, hub_spaces: [hub("sp-team", "演练团队", false), hub("sp-b", "外包协作组")] }),
+    ["team-activity", { kind: "team", tab: "activity", at: 1 }, null, { cmd: { ...base, ...busy }, hub: { "GET /api/activity": { activity: acts } } }],
     v("overview-idle", { ...one, list_projects: projects.slice(0, 1).concat(project("s2", "sp-local", "脚本工具")), list_tasks: [task("i1", "sp-local", "s1", "done", "首页改版", 90)], task_briefs: [brief("i1", "codex", "completed", "main")] }, { space: "sp-local" }),
     v("overview-empty", { ...one, list_projects: [], list_tasks: [], task_briefs: [] }, { space: "sp-local" }),
   ];

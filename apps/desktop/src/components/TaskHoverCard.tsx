@@ -3,9 +3,14 @@ import { sourceOf } from "../taskSource";
 import { ProjectDot, SourceMark } from "./SessionInfo";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { agentOf } from "../agent";
 import { api, timeAgo, type Task, type TaskBrief, type TaskGlance, type TaskDetail } from "../api";
-import { actions, liveOf, useStore, type Live } from "../store";
+import { actions, liveOf, toastError, useStore, type Live } from "../store";
+import { copyTextToClipboard } from "../diagnostics";
+import { deliveryUrl } from "../remoteUrl";
+import { runningStep } from "../liveStep";
+import { indexProjects } from "../overview/linkModel";
 import { clock } from "../time";
 import { taskSignal } from "../taskGroups";
 import { Icon, type IconName } from "./Icon";
@@ -13,7 +18,8 @@ import { STATUS_TEXT } from "./Status";
 
 export const HOVER_CARD_ID = "task-hover-card";
 const OPEN_MS = 350;
-const CLOSE_MS = 80;
+/** 留出从任务行移进卡片的时间。 */
+const CLOSE_MS = 180;
 
 /** 悬停意图：首次停留片刻才出现，已打开时在条目间即时切换。 */
 export function useHoverCard() {
@@ -31,6 +37,7 @@ export function useHoverCard() {
     clearTimeout(timer.current);
     timer.current = setTimeout(() => setTarget(null), CLOSE_MS);
   }, []);
+  const keep = useCallback(() => clearTimeout(timer.current), []);
   const hide = useCallback(() => {
     clearTimeout(timer.current);
     setTarget(null);
@@ -49,7 +56,7 @@ export function useHoverCard() {
       window.removeEventListener("resize", hide);
     };
   }, [target, hide]);
-  return { target, show, leave, hide };
+  return { target, show, leave, keep, hide };
 }
 
 type Tone = "run" | "warn" | "bad" | "ok" | "mute";
@@ -100,7 +107,7 @@ function useProgress(id: string, local: boolean, stamp: string) {
   const plan = live.plan?.plan;
   const step = Array.isArray(plan) && plan.find((p) => p.status === "inProgress")?.step;
   const stream = Object.values(live.deltas).findLast((d) => d.kind === "agent")?.text;
-  return (typeof step === "string" && step) || stream?.slice(-240) ||
+  return (typeof step === "string" && step) || runningStep(live) || stream?.slice(-240) ||
     (detail ? lastReply(detail) : reply?.key === key ? reply.text : undefined);
 }
 
@@ -126,12 +133,49 @@ function useGlance(id: string, local: boolean, stamp: string) {
   return { failed: !!mine?.failed, glance: mine ? mine.value : cache.get(id) };
 }
 
-export function TaskHoverCard({ task, el, project, now }: { task: Task; el: HTMLElement; project: string; now: number }) {
+type Delivery = { tone: "dirty" | "unpushed" | "pushed" | "merged"; icon: IconName; label: string; note: string };
+
+/** Git 四态：运行中也展示，与任务进展互不覆盖。 */
+function deliveryOf(g: TaskGlance): Delivery | null {
+  const own = !!g.branch && g.branch !== g.target_ref;
+  switch (g.git_state) {
+    case "dirty": return { tone: "dirty", icon: "gitDirty", label: `${Math.max(1, g.dirty_files ?? g.files ?? 1)} 个文件改动未提交`, note: g.commits > 0 ? `另有 ${g.commits} 次提交` : "改动只在这台电脑的工作区" };
+    case "unpushed": return { tone: "unpushed", icon: "gitUnpushed", label: `${Math.max(1, g.commits_ahead ?? g.commits ?? 1)} 个本地提交待推送`, note: "只在这台电脑上，推送后其他人才能看到" };
+    case "merged": return { tone: "merged", icon: "merge", label: g.target_ref ? `已合并至 ${g.target_ref}` : "已合并", note: "可以归档这个任务" };
+    case "pushed": return { tone: "pushed", icon: "gitPushed", label: "已提交并推送", note: own && g.target_ref ? `还没有合并到 ${g.target_ref}` : "已与远端同步" };
+    // 旧版本返回的数据没有交付状态，有提交时仍给出数量
+    case undefined: return g.commits > 0 && g.last_commit ? { tone: "unpushed", icon: "gitUnpushed", label: `${g.commits} 个本地提交`, note: "" } : null;
+    default: return null;
+  }
+}
+
+/** 卡片内的小按钮：仅供鼠标快捷操作，不抢走任务行的焦点。 */
+function CopyButton({ text, label }: { text: string; label: string }) {
+  const [done, setDone] = useState(false);
+  useEffect(() => {
+    if (!done) return;
+    const t = setTimeout(() => setDone(false), 1200);
+    return () => clearTimeout(t);
+  }, [done]);
+  return (
+    <button type="button" className="thc-act" tabIndex={-1} title={done ? "已复制" : label} aria-label={done ? "已复制" : label}
+      onClick={() => { copyTextToClipboard(text).then((ok) => (ok ? setDone(true) : toastError("复制失败"))); }}>
+      <Icon name={done ? "check" : "copy"} size={13} />
+    </button>
+  );
+}
+
+export function TaskHoverCard({ task, el, project, now, onEnter, onLeave }: {
+  task: Task; el: HTMLElement; project: string; now: number;
+  /** 指针移进卡片时保持打开，移出后收起。 */
+  onEnter?: () => void; onLeave?: () => void;
+}) {
   const brief = useStore((s) => s.briefs[task.id]);
   const live = useStore((s) => liveOf(s, task.id));
   const agents = useStore((s) => s.agents);
   const devices = useStore((s) => s.devices);
   const deviceId = useStore((s) => s.deviceId);
+  const projects = useStore((s) => s.projects);
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
 
@@ -152,33 +196,37 @@ export function TaskHoverCard({ task, el, project, now }: { task: Task; el: HTML
 
   const [status, tone] = statusOf(task, brief, live);
   const stoppingFrozen = status === "终止中" ? (live.progress?.frozenAt ?? now) : null;
+  const started = brief?.started_at ?? live.progress?.startedAt;
+  const elapsed = tone === "run" && brief?.started_at ? now - brief.started_at : stoppingFrozen != null && started ? stoppingFrozen - started : null;
   const agent = agentOf(brief, agents);
   const machine = brief ? devices[brief.exec_device] ?? (local ? "本机" : "其他设备") : "暂无会话";
-  const branch = (local && glance?.branch) || brief?.branch;
-  const commit = glance?.last_commit;
+  const branch = (local && glance?.branch) || brief?.branch || null;
+  const commit = glance && glance.commits > 0 ? glance.last_commit : null;
   const pending = local && glance === undefined && !failed;
   const absent = !brief ? "暂无会话" : !local ? "仅在执行设备上可见" : pending ? "读取中…" : null;
 
-  const committed = local && !!glance && glance.commits > 0 && !!commit;
-  const gitState = local ? glance?.git_state : undefined;
-  // 复刻 Hermesh GitDeliveryBox 四态（仅已结束任务切换为 Git 交付头，运行/待处理/失败仍优先展示状态与进展）
-  const delivery: { tone: "dirty" | "unpushed" | "pushed" | "merged"; icon: IconName; label: string } | null =
-    tone !== "mute" || !local || !glance ? null
-      : gitState === "dirty" ? { tone: "dirty", icon: "gitDirty", label: `${Math.max(1, glance.dirty_files ?? glance.files ?? 1)} 个文件改动未提交` }
-      : gitState === "unpushed" ? { tone: "unpushed", icon: "gitUnpushed", label: `${Math.max(1, glance.commits_ahead ?? glance.commits ?? 1)} 个本地提交待推送` }
-      : gitState === "merged" ? { tone: "merged", icon: "merge", label: glance.target_ref ? `已合并至 ${glance.target_ref}` : "已合并" }
-      : gitState === "pushed" ? { tone: "pushed", icon: "gitPushed", label: "已提交并推送" }
-      : committed ? { tone: "unpushed", icon: "gitUnpushed", label: `${glance.commits} 个本地提交` }
-      : null;
-  // 失败原因、实时进展优先；已结束且已有 Git 交付信息（提交/推送/合并）时聚焦交付摘要
-  const settled = !!delivery && (delivery.tone === "pushed" || delivery.tone === "merged" || delivery.tone === "unpushed");
-  const summary = (tone === "bad" && brief?.failure_message) || (settled ? null : progress && plainText(progress)) || absent;
+  const delivery = local && glance ? deliveryOf(glance) : null;
+  const target = glance?.target_ref && glance.target_ref !== branch ? glance.target_ref : null;
   const changed = local && !!glance && (glance.files > 0 || glance.additions + glance.deletions > 0);
+  const stat = changed && <span className="thc-n"><b className="add">+{glance.additions}</b><b className="del">−{glance.deletions}</b><DiffStat add={glance.additions} del={glance.deletions} /></span>;
+  const url = delivery ? deliveryUrl(task.project_id ? indexProjects(projects).get(task.project_id)?.remote_url : null, branch, target, delivery.tone === "pushed") : null;
+  // 已结束且代码已提交时，交付信息就是结果，不再重复最后一段回复
+  const settled = tone === "mute" && !!delivery && delivery.tone !== "dirty";
+  const summary = (tone === "bad" && brief?.failure_message) || (settled ? null : progress && plainText(progress)) || absent;
+  const branchLine = branch && (
+    <div className="thc-line thc-br"><Icon name="branch" size={13} /><code className="br-c" title={branch}>{branch}</code>
+      {delivery && <CopyButton text={branch} label="复制分支名" />}
+      {delivery && target && <><span className="thc-to" aria-label="目标分支">→</span><code className="thc-target">{target}</code></>}
+      {url && <button type="button" className="thc-act" tabIndex={-1} title={url.includes("/compare/") ? "在浏览器中对比分支" : "在浏览器中打开仓库"} aria-label={url.includes("/compare/") ? "在浏览器中对比分支" : "在浏览器中打开仓库"}
+        onClick={() => { openUrl(url).catch(toastError); }}><Icon name="external" size={13} /></button>}
+    </div>
+  );
   const origin = sourceOf(task, brief?.source);
   const isFeishu = origin?.kind === "feishu";
   const feishuGroup = origin?.group || (origin?.name ? "飞书单聊" : "飞书来源");
   return createPortal(
-    <div ref={ref} id={HOVER_CARD_ID} role="tooltip" className="thc glass" style={pos ?? { left: 0, top: 0, visibility: "hidden" }}>
+    <div ref={ref} id={HOVER_CARD_ID} role="tooltip" className="thc glass" style={pos ?? { left: 0, top: 0, visibility: "hidden" }}
+      onPointerEnter={onEnter} onPointerLeave={onLeave} onMouseDown={(e) => e.preventDefault()}>
       <div className="thc-h">
         <AgentMark engine={brief?.engine} />
         <div className="thc-ht">
@@ -193,21 +241,27 @@ export function TaskHoverCard({ task, el, project, now }: { task: Task; el: HTML
           <div className="thc-place">{!isFeishu && <SourceMark source={origin} />}<ProjectDot id={task.project_id} /><span>{project} · {machine} · {timeAgo(task.last_activity_at)}</span></div>
         </div>
       </div>
-      <div className={"thc-box " + (delivery ? delivery.tone : tone)}>
-        <div className="thc-st">
-          {delivery ? <Icon name={delivery.icon} size={14} /> : tone === "bad" ? <Icon name="alert" size={14} /> : tone === "warn" ? <Icon name="shield" size={14} /> : null}
-          {delivery ? delivery.label : status}
-          {tone === "run" && brief?.started_at && <span className="thc-n-t">{clock(Math.max(0, now - brief.started_at))}</span>}
-          {stoppingFrozen != null && (brief?.started_at ?? live.progress?.startedAt) && (
-            <span className="thc-n-t">{clock(Math.max(0, stoppingFrozen - (brief?.started_at ?? live.progress!.startedAt)))}</span>
-          )}
-          {changed && <span className="thc-n"><b className="add">+{glance.additions}</b><b className="del">−{glance.deletions}</b><DiffStat add={glance.additions} del={glance.deletions} /></span>}
+      {!settled && (
+        <div className={"thc-box " + tone}>
+          <div className="thc-st">
+            {tone === "bad" ? <Icon name="alert" size={14} /> : tone === "warn" ? <Icon name="shield" size={14} /> : tone === "run" ? <span className="run-dots" aria-hidden="true"><i /><i /><i /></span> : null}
+            {status}
+            {elapsed != null && <span className="thc-n-t">{clock(Math.max(0, elapsed))}</span>}
+            {!delivery && stat}
+          </div>
+          {summary && <div className="thc-progress">{summary}</div>}
+          {!delivery && !summary && branchLine}
         </div>
-        {summary && <div className="thc-progress">{summary}</div>}
-        {branch && (delivery || !summary) && <div className="thc-line"><Icon name="branch" size={13} /><code className="br-c">{branch}</code></div>}
-        {settled && commit && <div className="thc-line"><Icon name="commit" size={13} /><code>{commit.short}</code><span>{commit.subject}</span></div>}
-        {(agent || changed) && <div className="thc-foot">{[agent?.name, brief?.model, changed && `${glance.files} 个文件`, committed && `${glance.commits} 次提交`].filter(Boolean).join(" · ")}</div>}
-      </div>
+      )}
+      {delivery && glance && (
+        <div className={"thc-box thc-git " + delivery.tone}>
+          <div className="thc-st"><Icon name={delivery.icon} size={14} /><span className="thc-label">{delivery.label}</span>{stat}</div>
+          {branchLine}
+          {commit && <div className="thc-line"><Icon name="commit" size={13} /><code>{commit.short}</code><span>{commit.subject}</span><CopyButton text={commit.hash} label="复制提交号" /></div>}
+          {delivery.note && <div className="thc-note">{delivery.note}</div>}
+        </div>
+      )}
+      {(agent || changed) && <div className="thc-foot">{[agent?.name, brief?.model, changed && `${glance.files} 个文件`, local && glance && glance.commits > 0 && `${glance.commits} 次提交`].filter(Boolean).join(" · ")}</div>}
     </div>,
     document.body,
   );

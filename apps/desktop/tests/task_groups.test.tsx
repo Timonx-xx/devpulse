@@ -375,4 +375,35 @@ test("任务列表图标复刻 Hermesh 语义：状态优先级、已推送/已�
   expect(document.querySelector(".thc-box.pushed .thc-st")?.textContent).toContain("已提交并推送");
   await hover("已合并任务");
   expect(document.querySelector(".thc-box.merged .thc-st")?.textContent).toContain("已合并至 main");
+  expect(document.querySelector(".thc-target")?.textContent).toBe("main");
+  expect(document.querySelector(".thc-note")?.textContent).toBe("可以归档这个任务");
+});
+
+test("悬浮卡：运行中同时显示进展与代码交付，可移入卡片复制分支", async () => {
+  const t = task("跑着", "solo", 1, { status: "active" });
+  data.briefs = [{ task_id: t.id, engine: "codex", exec_device: "d", turn_status: "running", started_at: Date.now() - 5000 }];
+  data.glances = { 跑着: { branch: "devpulse/u1", files: 1, additions: 8, deletions: 0, commits: 2, last_commit: { hash: "23456789", short: "2345678", parents: [], author: "dev", committed_at: 1, refs: [], subject: "feat: local" }, dirty_files: 0, commits_ahead: 2, target_ref: "main", git_state: "unpushed" } };
+  const ui = await open([t]);
+  const row = container.querySelector(".row")!;
+  await ui.run(() => row.dispatchEvent(new KeyboardEvent("keyup", { key: "Tab", bubbles: true })));
+  const card = () => document.querySelector<HTMLElement>(".thc");
+  expect(card()!.querySelector(".thc-box.run")?.textContent).toContain("当前进展");
+  const git = card()!.querySelector(".thc-box.unpushed")!;
+  expect(git.textContent).toContain("2 个本地提交待推送");
+  expect(git.querySelector(".br-c")?.textContent).toBe("devpulse/u1");
+  expect(git.querySelector(".thc-target")?.textContent).toBe("main");
+  expect(git.textContent).toContain("2345678feat: local");
+  expect(card()!.querySelectorAll(".thc-n")).toHaveLength(1);
+
+  const wait = (ms: number) => ui.run(() => new Promise<void>((ok) => setTimeout(ok, ms)));
+  await ui.run(() => { row.dispatchEvent(new FocusEvent("focusout", { bubbles: true })); });
+  await ui.run(() => { card()!.dispatchEvent(new PointerEvent("pointerover", { bubbles: true })); });
+  await wait(260);
+  expect(card()).toBeTruthy();
+  await ui.click(git.querySelector('[aria-label="复制分支名"]'));
+  await wait(20);
+  expect(git.querySelector('[aria-label="已复制"]')).toBeTruthy();
+  await ui.run(() => { card()!.dispatchEvent(new PointerEvent("pointerout", { bubbles: true, relatedTarget: document.body })); });
+  await wait(260);
+  expect(card()).toBeNull();
 });
