@@ -220,4 +220,33 @@ describe("设计系统静态门禁（docs/design-system.md §7.1）", () => {
     expect(stylesCss).toMatch(/\.cap-preview-box > :is\([^)]*\.banner[^)]*\.cap-ctx[^)]*\),\s*\.cap-preview-box > \*\s*\{\s*margin:\s*0;\s*\}/);
     expect(stylesCss).toMatch(/\.hero \.select\s*\{[^}]*height:\s*32px;/);
   });
+
+  test("浏览与导航列表选中项只保留底色、禁止 --border-selected 或 box-shadow 描边", () => {
+    const browseSelectedSelectors = [
+      ".nav.sel",
+      ".side .nav.sel",
+      ".row.sel",
+      ".space-sw[aria-expanded=true]",
+      ".set-nav .nav.sel",
+      ".kb-row.sel",
+      ".gb-all.on",
+      ".br.on",
+      ".git-row.on",
+      ".sp-file.sel",
+      ".commit-file-row.sel",
+      ".store-files button.on",
+      ".sp-row[aria-selected=true]",
+    ];
+    for (const sel of browseSelectedSelectors) {
+      const escaped = sel.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const re = new RegExp(`(?<![\\w.-])${escaped}\\s*\\{([^}]*)\\}`, "g");
+      const matches = [...stylesCss.matchAll(re)];
+      expect(matches.length, `缺少 ${sel}`).toBeGreaterThan(0);
+      for (const [, body] of matches) {
+        expect(body, `${sel} 不应包含描边`).not.toContain("--border-selected");
+        expect(body, `${sel} 不应包含 box-shadow`).not.toMatch(/\bbox-shadow\s*:/);
+        expect(body, `${sel} 不应包含 border`).not.toMatch(/\bborder(?:-[a-z]+)?\s*:/);
+      }
+    }
+  });
 });

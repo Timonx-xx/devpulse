@@ -83,6 +83,22 @@ const MEASURE = `(() => {
       }
     }
   }
+  const browseSel = [
+    ...document.querySelectorAll(
+      ".nav.sel, .side .nav.sel, .row.sel, .space-sw[aria-expanded=true], .set-nav .nav.sel, .kb-row.sel, .gb-all.on, .br.on, .git-row.on, .sp-file.sel, .commit-file-row.sel, .store-files button.on, .sp-row[aria-selected=true]"
+    ),
+  ];
+  const browseSelStrokes = [];
+  for (const el of browseSel) {
+    const r = el.getBoundingClientRect();
+    if (!r.width || !r.height) continue;
+    const cs = getComputedStyle(el);
+    const hasShadow = cs.boxShadow && cs.boxShadow !== "none";
+    const hasBorder = ["borderTopWidth", "borderRightWidth", "borderBottomWidth", "borderLeftWidth"].some((k) => parseFloat(cs[k]) > 0);
+    if (hasShadow || hasBorder) {
+      browseSelStrokes.push(\`\${el.className || el.tagName}(shadow=\${cs.boxShadow},border=\${cs.borderTopWidth})\`);
+    }
+  }
   const rows = [...document.querySelectorAll(".side .row")];
   const foot = document.querySelector(".side-foot")?.getBoundingClientRect().top ?? innerHeight;
   const brief = (o) => Object.fromEntries(Object.entries(o).sort((a, b) => parseFloat(a[0]) - parseFloat(b[0])).map(([k, v]) => [k, [...new Set(v)].slice(0, 6)]));
@@ -90,6 +106,8 @@ const MEASURE = `(() => {
     fonts: brief(fonts), heights: brief(heights), stdHeights: brief(stdHeights),
     theme: document.documentElement.dataset.theme || "",
     bgRgb: getComputedStyle(document.body).backgroundColor,
+    browseSelCount: browseSel.length,
+    browseSelStrokes,
     firstTaskY: Math.round(rows[0]?.getBoundingClientRect().top ?? 0),
     tasksVisible: rows.filter((e) => e.getBoundingClientRect().bottom <= foot).length,
     overflowX: document.documentElement.scrollWidth > innerWidth,
@@ -198,6 +216,7 @@ async function capture(theme, [name, view, action, scene = {}]) {
     fs.writeFileSync(path.join(outDir, `${name}-${theme}.png`), Buffer.from(shot.data, "base64"));
     if (m.fatal) failures.push(`${name}/${theme}: 进入兜底页`);
     if (m.overflowX) failures.push(`${name}/${theme}: 横向溢出`);
+    if (m.browseSelStrokes?.length) failures.push(`${name}/${theme}: 浏览/导航列表选中项仍带描边 ${m.browseSelStrokes.join(", ")}`);
     if (m.theme !== theme) failures.push(`${name}/${theme}: 实际主题为 ${m.theme || "(空)"}，与预期 ${theme} 不符`);
     const rgb = m.bgRgb?.match(/\d+/g)?.map(Number);
     if (rgb && rgb.length >= 3) {

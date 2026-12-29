@@ -49,7 +49,14 @@ const FILTER_CHIP_SELECTORS = [
   ".kbqa-att-btn.on",
 ] as const;
 
+const S1A_RAIL_SELECTORS = [
+  ".side .nav.sel",
+  ".row.sel",
+  ".space-sw[aria-expanded=true]",
+] as const;
+
 const S1B_BROWSE_SELECTORS = [
+  ".nav.sel",
   ".set-nav .nav.sel",
   ".kb-row.sel",
   ".gb-all.on",
@@ -133,24 +140,36 @@ describe("全站双轨选中态体系与对比度回归守护", () => {
     }
   });
 
-  test("S1a 侧栏与 S1b 主区浏览列表选中态统一采用中性选中底 + 1px --border-selected 内描边", () => {
-    for (const sel of [".side .nav.sel", ".row.sel"]) {
+  test("S1a 侧栏与 S1b 主区/浮层浏览列表选中态只保留中性底色、去掉描边（含深浅主题）", () => {
+    const assertNoStroke = (sel: string, expectedBgToken: string) => {
       const escaped = sel.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      const matches = [...stylesCss.matchAll(new RegExp(`${escaped}\\s*\\{([^}]*)\\}`, "g"))];
+      const matches = [...stylesCss.matchAll(new RegExp(`(?<![\\w.-])${escaped}\\s*\\{([^}]*)\\}`, "g"))];
       expect(matches.length, `缺少 ${sel} 规则`).toBeGreaterThan(0);
       const lastBody = matches[matches.length - 1][1];
-      expect(lastBody, `${sel} 应使用 --bg-rail-selected`).toContain("var(--bg-rail-selected)");
-      expect(lastBody, `${sel} 应带 --border-selected 内描边`).toContain("var(--border-selected)");
-    }
+      expect(lastBody, `${sel} 应使用 ${expectedBgToken}`).toContain(`var(${expectedBgToken})`);
+      expect(lastBody, `${sel} 选中态禁止使用 --border-selected 描边`).not.toContain("var(--border-selected)");
+      expect(lastBody, `${sel} 选中态禁止使用 box-shadow 描边`).not.toMatch(/\bbox-shadow\s*:/);
+      expect(lastBody, `${sel} 选中态禁止使用 border 描边`).not.toMatch(/\bborder(?:-[a-z]+)?\s*:/);
 
-    for (const sel of S1B_BROWSE_SELECTORS) {
-      const escaped = sel.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      const matches = [...stylesCss.matchAll(new RegExp(`${escaped}\\s*\\{([^}]*)\\}`, "g"))];
-      expect(matches.length, `缺少 ${sel} 规则`).toBeGreaterThan(0);
-      const lastBody = matches[matches.length - 1][1];
-      expect(lastBody, `${sel} 应使用 --fill-selected`).toContain("var(--fill-selected)");
-      expect(lastBody, `${sel} 应带 --border-selected 内描边`).toContain("var(--border-selected)");
-    }
+      // 深色主题同样不得为浏览/导航列表选中项补回描边
+      const darkMatches = [
+        ...stylesCss.matchAll(new RegExp(`:root\\[data-theme="dark"\\][^\\{\\n]*${escaped}[^\\{\\n]*\\{([^}]*)\\}`, "g")),
+      ];
+      for (const m of darkMatches) {
+        expect(m[1], `深色主题 ${sel} 禁止补回描边`).not.toMatch(/\b(box-shadow|border(?:-[a-z]+)?)\s*:/);
+      }
+    };
+
+    for (const sel of S1A_RAIL_SELECTORS) assertNoStroke(sel, "--bg-rail-selected");
+    for (const sel of S1B_BROWSE_SELECTORS) assertNoStroke(sel, "--fill-selected");
+
+    // 浮层菜单单选项同样只留底色无描边
+    const menuMatch = stylesCss.match(
+      /\.menu button:is\(\[aria-checked=true\]\[role=menuitemradio\], \[aria-selected=true\]\)\s*\{([^}]*)\}/,
+    );
+    expect(menuMatch, "缺少菜单单选项选中规则").not.toBeNull();
+    expect(menuMatch![1]).toContain("var(--fill-selected)");
+    expect(menuMatch![1]).not.toMatch(/\b(box-shadow|border(?:-[a-z]+)?)\s*:/);
   });
 
   test("S3b 可选定方案/配置卡统一采用 --accent-subtle + --accent-border-strong", () => {
