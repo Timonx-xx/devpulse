@@ -76,3 +76,27 @@ describe("macOS（WKWebView）校准", () => {
     expect(bars.filter((r) => !r.includes(':where(html:not([data-os="mac"]))') && !/display:\s*none/.test(r))).toEqual([]);
   });
 });
+
+describe("macos.css 色阶", () => {
+  const css = macos;
+  const vars = (sel: string) => Object.fromEntries([...css.slice(css.indexOf(sel + " {")).split("}")[0].matchAll(/--([\w-]+):\s*(#[0-9a-f]{6})/g)].map((m) => [m[1], m[2]]));
+  const lum = (h: string) => {
+    const [r, g, b] = [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16) / 255).map((v) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const ratio = (a: string, b: string) => (Math.max(lum(a), lum(b)) + 0.05) / (Math.min(lum(a), lum(b)) + 0.05);
+
+  test.each([["浅色", 'html[data-os="mac"]'], ["深色", 'html[data-os="mac"][data-theme="dark"]']])("%s：三级文字不低于 4.5:1，且逐级拉开", (_, sel) => {
+    const v = vars(sel);
+    for (const bg of ["bg-canvas", "bg-surface", "bg-popover", "bg-bubble"]) {
+      const [p, s, t] = ["text-primary", "text-secondary", "text-tertiary"].map((k) => ratio(v[k], v[bg]));
+      expect(t, bg).toBeGreaterThanOrEqual(4.5);
+      expect(s / t, bg).toBeGreaterThan(1.3);
+      expect(p / s, bg).toBeGreaterThan(1.7);
+    }
+  });
+
+  test("菜单与搜索面板用实底，不依赖 backdrop-filter", () => {
+    expect(css).toMatch(/\.glass:not\(\.dialog, \.side, \.nt-card, \.cmp\) \{ background: var\(--bg-popover\)/);
+  });
+});
