@@ -575,7 +575,7 @@ pub struct BuildSnapshotReq {
 }
 
 /// 导出指定项目列表及公共层的非 L0 业务投影（严格不含 `password_hash`、`tokens`、`invites`、`capsule_patch_attachments`）。
-fn export_public_l1_payload(db: &Connection, private_project_ids: &HashSet<String>) -> Result<Value, ApiError> {
+pub(crate) fn export_public_l1_payload(db: &Connection, private_project_ids: &HashSet<String>) -> Result<Value, ApiError> {
     let (team_id, team_name) = projects::load_team_meta(db)?;
     let team_closed: Option<i64> = db
         .query_row("SELECT closed_at FROM team_closure WHERE id=1", [], |r| r.get(0))
@@ -713,7 +713,8 @@ fn export_public_l1_payload(db: &Connection, private_project_ids: &HashSet<Strin
     let mut cap_st = db.prepare(
         "SELECT id, no, from_user, to_user, title, body, project_remote, task_title, context_json,
                 status, source_kind, source_ref, source_url, source_meta_json, claimed_at,
-                created_at, updated_at, project_id, category
+                created_at, updated_at, project_id, category,
+                reporter_open_id, reporter_name, intended_assignee_open_id
          FROM capsules ORDER BY no ASC",
     )?;
     let mut public_capsules = Vec::new();
@@ -743,6 +744,9 @@ fn export_public_l1_payload(db: &Connection, private_project_ids: &HashSet<Strin
                 "source_meta_json": r.get::<_, Option<String>>(13)?,
                 "claimed_at": r.get::<_, Option<i64>>(14)?,
                 "category": r.get::<_, Option<String>>(18)?,
+                "reporter_open_id": r.get::<_, Option<String>>(19)?,
+                "reporter_name": r.get::<_, Option<String>>(20)?,
+                "intended_assignee_open_id": r.get::<_, Option<String>>(21)?,
                 "created_at": r.get::<_, i64>(15)?,
                 "updated_at": r.get::<_, i64>(16)?,
                 "project_id": project_id,
@@ -979,7 +983,8 @@ fn export_private_project_l2_payload(db: &Connection, project_id: &str) -> Resul
     let mut cap_st = db.prepare(
         "SELECT id, no, from_user, to_user, title, body, project_remote, task_title, context_json,
                 status, source_kind, source_ref, source_url, source_meta_json, claimed_at,
-                created_at, updated_at, project_id, category
+                created_at, updated_at, project_id, category,
+                reporter_open_id, reporter_name, intended_assignee_open_id
          FROM capsules WHERE project_id=?1 ORDER BY no ASC",
     )?;
     let mut capsules = Vec::new();
@@ -1005,6 +1010,9 @@ fn export_private_project_l2_payload(db: &Connection, project_id: &str) -> Resul
                 "source_meta_json": r.get::<_, Option<String>>(13)?,
                 "claimed_at": r.get::<_, Option<i64>>(14)?,
                 "category": r.get::<_, Option<String>>(18)?,
+                "reporter_open_id": r.get::<_, Option<String>>(19)?,
+                "reporter_name": r.get::<_, Option<String>>(20)?,
+                "intended_assignee_open_id": r.get::<_, Option<String>>(21)?,
                 "created_at": r.get::<_, i64>(15)?,
                 "updated_at": r.get::<_, i64>(16)?,
                 "project_id": r.get::<_, Option<String>>(17)?,
@@ -1066,7 +1074,8 @@ fn export_direct_capsules_l2(
     let mut st = db.prepare(
         "SELECT id, no, from_user, to_user, title, body, project_remote, task_title, context_json,
                 status, source_kind, source_ref, source_url, source_meta_json, claimed_at,
-                created_at, updated_at, project_id, category
+                created_at, updated_at, project_id, category,
+                reporter_open_id, reporter_name, intended_assignee_open_id
          FROM capsules WHERE to_user IS NOT NULL ORDER BY no ASC",
     )?;
     let mut out = Vec::new();
@@ -1099,6 +1108,9 @@ fn export_direct_capsules_l2(
                     "source_meta_json": r.get::<_, Option<String>>(13)?,
                     "claimed_at": r.get::<_, Option<i64>>(14)?,
                     "category": r.get::<_, Option<String>>(18)?,
+                    "reporter_open_id": r.get::<_, Option<String>>(19)?,
+                    "reporter_name": r.get::<_, Option<String>>(20)?,
+                    "intended_assignee_open_id": r.get::<_, Option<String>>(21)?,
                     "created_at": r.get::<_, i64>(15)?,
                     "updated_at": r.get::<_, i64>(16)?,
                     "project_id": project_id,

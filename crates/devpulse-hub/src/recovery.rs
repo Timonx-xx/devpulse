@@ -519,12 +519,19 @@ fn materialize_capsules(tx: &Connection, capsules: &[Value], events: &[Value]) -
     let mut count = 0usize;
     let now = now_ms();
     for c in capsules {
+        // 旧版副本没有单独导出提单人与预留人，从来源快照里补回
+        let meta: Value = c["source_meta_json"]
+            .as_str()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or(Value::Null);
+        let identity = |key: &str| c[key].as_str().or_else(|| meta[key].as_str()).filter(|s| !s.is_empty());
         tx.execute(
             "INSERT OR REPLACE INTO capsules(
                id, no, from_user, to_user, title, body, project_remote, task_title, context_json,
                status, source_kind, source_ref, source_url, source_meta_json, claimed_at,
-               created_at, updated_at, project_id, category
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
+               created_at, updated_at, project_id, category,
+               reporter_open_id, reporter_name, intended_assignee_open_id
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
             params![
                 c["id"].as_str().unwrap_or_default(),
                 c["no"].as_i64().unwrap_or(0),
@@ -549,6 +556,9 @@ fn materialize_capsules(tx: &Connection, capsules: &[Value], events: &[Value]) -
                     .as_str()
                     .and_then(devpulse_core::capsule_category::parse_key)
                     .or_else(|| devpulse_core::capsule_category::from_title(c["title"].as_str().unwrap_or_default())),
+                identity("reporter_open_id"),
+                identity("reporter_name"),
+                identity("intended_assignee_open_id"),
             ],
         )?;
         count += 1;
@@ -1347,6 +1357,38 @@ mod tests {
         split_secret_shamir, verify_snapshot_bundle,
     };
     use std::collections::HashMap;
+
+    #[test]
+    fn backup_round_trip_keeps_reporter_and_reserved_assignee() {
+        let src = Hub::open(std::path::Path::new(":memory:")).unwrap();
+        src.db()
+            .execute(
+                "INSERT INTO capsules(id,no,from_user,title,body,status,source_kind,source_meta_json,reporter_open_id,reporter_name,intended_assignee_open_id,created_at,updated_at)
+                 VALUES ('c1',1,'feishu-sync','t','b','pool','feishu_record','{}','ou_rep','小美','ou_dev',1,1)",
+                [],
+            )
+            .unwrap();
+        let payload = crate::replica::export_public_l1_payload(&src.db(), &Default::default()).unwrap();
+        let mut caps = payload["capsules"].as_array().unwrap().clone();
+        // 旧版副本：没有单独字段，只有来源快照
+        caps.push(json!({
+            "id": "c2", "no": 2, "from_user": "feishu-sync", "title": "t", "status": "pool",
+            "source_meta_json": r#"{"reporter_open_id":"ou_old","reporter_name":"老单","intended_assignee_open_id":null}"#,
+        }));
+        let dst = Hub::open(std::path::Path::new(":memory:")).unwrap();
+        materialize_capsules(&dst.db(), &caps, &[]).unwrap();
+        let read = |id: &str| -> (Option<String>, Option<String>, Option<String>) {
+            dst.db()
+                .query_row(
+                    "SELECT reporter_open_id,reporter_name,intended_assignee_open_id FROM capsules WHERE id=?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap()
+        };
+        assert_eq!(read("c1"), (Some("ou_rep".into()), Some("小美".into()), Some("ou_dev".into())));
+        assert_eq!(read("c2"), (Some("ou_old".into()), Some("老单".into()), None));
+    }
 
     async fn spawn_test_hub(hub: Hub) -> (String, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
