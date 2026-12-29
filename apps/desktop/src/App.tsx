@@ -1,5 +1,6 @@
 import { useEffect, useState, type CSSProperties } from "react";
 import { listen } from "@tauri-apps/api/event";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, formatBytes, onEngineEvent, onHubEvent, type AutoArchiveReport, type RollbackNotice, type StorageInfo, type UpdateConfig, type UpdateProgress, type WorktreeQuotaCleanReport } from "./api";
 import { startAutoUpdateScheduler } from "./autoUpdate";
 import { actions, dismissToast, getState, toast, useStore, pulse } from "./store";
@@ -17,7 +18,7 @@ import { DocsPage } from "./pages/DocsPage";
 import { CapsulesPage } from "./pages/CapsulesPage";
 import { FeishuPage } from "./pages/FeishuPage";
 import { TeamPage } from "./pages/TeamPage";
-import { SettingsPage } from "./pages/SettingsPage";
+import { BEGINNER_MANUAL_URL, SettingsPage } from "./pages/SettingsPage";
 import { ModalHost } from "./components/Modals";
 import { FeedbackHost, openFeedbackDialog } from "./components/FeedbackDialog";
 import { cacheBootAppMeta, recordClientDiagnosticEvent } from "./diagnostics";
@@ -27,6 +28,7 @@ import { AgentSetupRequiredModal } from "./components/AgentReadyGuard";
 import { OPEN_SEARCH, type SearchSource } from "./search";
 import { UpdateBanner } from "./components/UpdateBanner";
 import { detectIsMac, isEditableTarget } from "./shortcuts";
+import { isMacUi } from "./macos";
 
 export default function App() {
   const view = useStore((s) => s.view);
@@ -162,6 +164,18 @@ export default function App() {
           openFeedbackDialog(taskId ? { taskId } : undefined);
           break;
         }
+        case "settings":
+          actions.go({ kind: "settings" });
+          break;
+        case "search":
+          setSearch((v) => (v ? null : {}));
+          break;
+        case "toggle_side":
+          layout.toggleSide();
+          break;
+        case "manual":
+          openUrl(BEGINNER_MANUAL_URL).catch(() => {});
+          break;
         case "check_update":
           actions.go({ kind: "settings", pane: "about" });
           actions.checkUpdate(false).catch(() => {});
@@ -380,12 +394,12 @@ export default function App() {
                   }
                 }}
               >
-                最小化到托盘
+                {isMacUi() ? "保留在菜单栏" : "最小化到托盘"}
               </button>
             </>
           }
         >
-          <p>点击关闭按钮时，希望最小化到系统托盘继续在后台运行（保持任务、飞书连接与系统通知），还是直接退出程序？</p>
+          <p>点击关闭按钮时，希望{isMacUi() ? "保留在菜单栏" : "最小化到系统托盘"}继续在后台运行（保持任务、飞书连接与系统通知），还是直接退出程序？</p>
           <label className="small" style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 12, cursor: "pointer" }}>
             <input type="checkbox" checked={closeRemember} onChange={(e) => setCloseRemember(e.target.checked)} />
             记住我的选择，以后不再询问（可随时在「设置 → 外观与常规」中修改）

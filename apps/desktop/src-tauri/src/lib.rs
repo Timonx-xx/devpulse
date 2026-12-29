@@ -1,5 +1,7 @@
 //! DevPulse 桌面壳：Tauri 命令层，把 UI 请求转发给 core（本地 SQLite）与 runner（派活引擎 / git）。
 
+#[cfg(target_os = "macos")]
+mod app_menu;
 mod archive;
 mod backup;
 mod autostart;
@@ -3783,6 +3785,12 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<CheckMenuItem<tauri::Wry>> {
             } => show_main_window(tray.app_handle()),
             _ => {}
         });
+    // macOS 菜单栏使用单色模板图标，随深浅菜单栏自动反色
+    #[cfg(target_os = "macos")]
+    {
+        builder = builder.icon(tauri::include_image!("icons/tray-template.png")).icon_as_template(true);
+    }
+    #[cfg(not(target_os = "macos"))]
     if let Some(icon) = app.default_window_icon().cloned() {
         builder = builder.icon(icon);
     }
@@ -3885,6 +3893,10 @@ pub fn run() {
                 });
             }
             notify::init(app.handle(), &config_dir);
+            #[cfg(target_os = "macos")]
+            if let Err(e) = app_menu::install(app) {
+                devpulse_runner::oplog::warn("menu", &format!("初始化菜单栏失败：{e}"));
+            }
             let (tray_ready, tray_autostart) = match setup_tray(app) {
                 Ok(item) => (true, Some(item)),
                 Err(e) => {

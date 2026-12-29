@@ -1,4 +1,4 @@
-import { SHORTCUT_GROUPS, detectIsMac, formatShortcutKeys } from "../shortcuts";
+import { detectIsMac, formatShortcutKeys, shortcutGroups } from "../shortcuts";
 import { Dialog } from "./Dialog";
 
 export function ShortcutsDialog({
@@ -28,7 +28,7 @@ export function ShortcutsDialog({
         </span>
       </div>
       <div className="shortcuts-groups">
-        {SHORTCUT_GROUPS.map((group) => (
+        {shortcutGroups(isMac).map((group) => (
           <section key={group.id} className="shortcuts-group">
             <h4>{group.title}</h4>
             <div className="shortcuts-list">

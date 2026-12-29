@@ -1,0 +1,78 @@
+// @vitest-environment happy-dom
+import { readFileSync } from "node:fs";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { formatShortcutKeys, shortcutGroups } from "../src/shortcuts";
+import { initMacos, isImeCommitKey, keepsNativeMenu, trayName } from "../src/macos";
+
+const styles = readFileSync("src/styles.css", "utf8");
+const macos = readFileSync("src/macos.css", "utf8");
+
+const root = document.documentElement;
+beforeEach(() => { document.body.innerHTML = ""; });
+afterEach(() => { delete root.dataset.os; delete root.dataset.material; });
+
+const imeEnter = () => {
+  const e = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+  Object.defineProperty(e, "keyCode", { value: 229 });
+  return e;
+};
+
+describe("macOS（WKWebView）校准", () => {
+  test("非 macOS 不注册任何行为", () => {
+    root.dataset.os = "windows";
+    const add = vi.spyOn(window, "addEventListener");
+    const addDoc = vi.spyOn(document, "addEventListener");
+    initMacos();
+    expect(add).not.toHaveBeenCalled();
+    expect(addDoc).not.toHaveBeenCalled();
+    expect(root.dataset.material).toBeUndefined();
+    expect(trayName()).toBe("系统托盘");
+    add.mockRestore();
+    addDoc.mockRestore();
+  });
+
+  test("输入法上屏的回车不触发发送，普通回车与 Chromium 组合键不受影响", () => {
+    expect(isImeCommitKey({ key: "Enter", keyCode: 229, isComposing: false })).toBe(true);
+    expect(isImeCommitKey({ key: "Enter", keyCode: 13, isComposing: false })).toBe(false);
+    expect(isImeCommitKey({ key: "Enter", keyCode: 229, isComposing: true })).toBe(false);
+
+    root.dataset.os = "mac";
+    initMacos();
+    const input = document.body.appendChild(document.createElement("textarea"));
+    const onKey = vi.fn();
+    input.addEventListener("keydown", onKey);
+    input.dispatchEvent(imeEnter());
+    expect(onKey).not.toHaveBeenCalled();
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    expect(onKey).toHaveBeenCalledTimes(1);
+  });
+
+  test("右键：输入框与可选正文保留系统菜单，其余区域屏蔽浏览器菜单", () => {
+    document.body.innerHTML = `<input id="i"><button id="b">x</button><p id="t" style="user-select:text">正文</p>`;
+    const at = (id: string) => keepsNativeMenu(document.getElementById(id));
+    expect(at("i")).toBe(true);
+    expect(at("t")).toBe(true);
+    expect(at("b")).toBe(false);
+    expect(keepsNativeMenu(null)).toBe(false);
+  });
+
+  test("快捷键清单按平台给出不同的窗口操作", () => {
+    const mac = shortcutGroups(true).find((g) => g.id === "desktop")!;
+    expect(mac.items.map((i) => i.id)).toContain("quit_app");
+    expect(JSON.stringify(mac)).not.toContain("托盘");
+    expect(JSON.stringify(shortcutGroups(false))).toContain("托盘左键");
+    expect(formatShortcutKeys(["Shift", "Enter"], true)).toEqual(["⇧", "↩"]);
+    expect(formatShortcutKeys(["Shift", "Enter"], false)).toEqual(["Shift", "Enter"]);
+  });
+
+  test("macos.css 每条规则都限定在 macOS，自定义滚动条不作用于 macOS", () => {
+    const selectors = macos.replace(/\/\*[\s\S]*?\*\//g, "").replace(/@media[^{]*\{/g, "")
+      .split("}").map((r) => r.split("{")[0].trim()).filter(Boolean);
+    expect(selectors.length).toBeGreaterThan(8);
+    expect(selectors.flatMap((s) => s.split(/,\s*(?=html)/)).filter((s) => !/^html\[data-(os="mac"|material="sidebar")\]/.test(s))).toEqual([]);
+
+    const bars = styles.replace(/\/\*[\s\S]*?\*\//g, "").match(/[^{}]*::-webkit-scrollbar[^{}]*\{[^}]*\}/g) ?? [];
+    expect(bars.length).toBeGreaterThan(6);
+    expect(bars.filter((r) => !r.includes(':where(html:not([data-os="mac"]))') && !/display:\s*none/.test(r))).toEqual([]);
+  });
+});

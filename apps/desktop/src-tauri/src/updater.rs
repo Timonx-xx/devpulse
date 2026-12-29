@@ -339,6 +339,31 @@ pub fn resolve_app_target(exe_path: &Path) -> (PathBuf, bool) {
     (exe_path.to_path_buf(), exe_path.is_dir())
 }
 
+/// macOS：应用不在可写的固定位置时无法原地替换，返回给用户的处理办法。
+/// - 直接在 DMG 里运行：所在卷只读；
+/// - 从「下载」等目录直接打开带隔离标记的应用：系统会在随机只读路径运行它（App Translocation）。
+fn blocked_install_location(exe_path: &Path) -> Option<String> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let translocated = exe_path.components().any(|c| c.as_os_str() == "AppTranslocation");
+    let (target, _) = resolve_app_target(exe_path);
+    let on_readonly_volume = exe_path.starts_with("/Volumes")
+        && target.parent().is_some_and(|dir| {
+            let probe = dir.join(format!(".devpulse-write-{}", devpulse_core::ids::new_id()));
+            match std::fs::File::create(&probe) {
+                Ok(_) => {
+                    let _ = std::fs::remove_file(&probe);
+                    false
+                }
+                Err(e) => e.kind() == std::io::ErrorKind::ReadOnlyFilesystem,
+            }
+        });
+    (translocated || on_readonly_volume).then(|| {
+        "DevPulse 还没有安装到「应用程序」文件夹，无法自动更新。请退出后把 DevPulse 拖入「应用程序」，再从那里打开并重试；也可点击「手动下载」。".to_string()
+    })
+}
+
 fn copy_entry_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     let meta = std::fs::symlink_metadata(src)
         .map_err(|e| format!("读取路径元信息失败 {}：{e}", src.display()))?;
@@ -1635,6 +1660,9 @@ pub async fn update_download_install(
         .install_lock
         .try_lock()
         .map_err(|_| "更新正在进行中，请稍候".to_string())?;
+    if let Some(msg) = std::env::current_exe().ok().and_then(|exe| blocked_install_location(&exe)) {
+        return Err(msg);
+    }
     updater.busy.send_replace(if force { BusyChoice::Force } else { BusyChoice::Wait });
 
     let cfg = {
@@ -2584,6 +2612,43 @@ mod tests {
             !decoded.to_ascii_lowercase().contains("encrypted secret key"),
             "pubkey must never contain secret key material"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_update_is_blocked_outside_a_writable_install_location() {
+        let translocated = Path::new(
+            "/private/var/folders/ab/T/AppTranslocation/0A1B/d/DevPulse.app/Contents/MacOS/devpulse-desktop",
+        );
+        assert!(blocked_install_location(translocated).is_some_and(|m| m.contains("应用程序")));
+        assert_eq!(
+            blocked_install_location(Path::new("/Applications/DevPulse.app/Contents/MacOS/devpulse-desktop")),
+            None
+        );
+        // 装在可写外置卷上的应用不受影响（不存在的卷不会被误判为只读）
+        assert_eq!(
+            blocked_install_location(Path::new("/Volumes/NoSuchDisk/DevPulse.app/Contents/MacOS/devpulse-desktop")),
+            None
+        );
+    }
+
+    #[test]
+    fn macos_material_window_never_leaks_into_shared_config() {
+        let base: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let mac: serde_json::Value = serde_json::from_str(include_str!("../tauri.macos.conf.json")).unwrap();
+        let base_win = base["app"]["windows"][0].as_object().unwrap();
+        let mac_win = mac["app"]["windows"][0].as_object().unwrap();
+        // 透明与材质只能出现在 macOS 覆盖配置，否则 Windows 窗口会变透明
+        for key in ["transparent", "windowEffects", "backgroundThrottling"] {
+            assert!(!base_win.contains_key(key), "tauri.conf.json 不应包含 {key}");
+            assert!(mac_win.contains_key(key), "tauri.macos.conf.json 缺少 {key}");
+        }
+        // 覆盖配置按数组整体替换，其余窗口参数必须与共享配置一致
+        for (key, value) in base_win {
+            assert_eq!(mac_win.get(key), Some(value), "tauri.macos.conf.json 的 {key} 与共享配置不一致");
+        }
+        // 未签名整包会被 Gatekeeper 判为「已损坏」且无法放行，至少保持 ad-hoc 签名
+        assert_eq!(base["bundle"]["macOS"]["signingIdentity"], serde_json::json!("-"));
     }
 
     #[test]

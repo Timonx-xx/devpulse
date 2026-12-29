@@ -1,0 +1,52 @@
+/*
+ * macOS（WKWebView）专属外观，只在 html[data-os="mac"] 下生效，Windows / Linux 不受影响。
+ * 侧栏底色来自窗口的系统材质（NSVisualEffectView），因此侧栏用半透明叠色而不是实色。
+ */
+
+/* ---------- 侧栏材质 ---------- */
+html[data-material="sidebar"] {
+  --bg-rail: transparent;
+  --bg-rail-hover: rgba(0, 0, 0, 0.045);
+  --bg-rail-selected: rgba(0, 0, 0, 0.09);
+  --bg-rail-selected-hover: rgba(0, 0, 0, 0.115);
+  --bg-rail-pressed: rgba(0, 0, 0, 0.13);
+  --border-rail: rgba(0, 0, 0, 0.09);
+  --bg-material-pop: rgba(252, 252, 253, 0.9);
+  --hairline: rgba(0, 0, 0, 0.14);
+}
+html[data-material="sidebar"][data-theme="dark"] {
+  --bg-rail: transparent;
+  --bg-rail-hover: rgba(255, 255, 255, 0.055);
+  --bg-rail-selected: rgba(255, 255, 255, 0.11);
+  --bg-rail-selected-hover: rgba(255, 255, 255, 0.14);
+  --bg-rail-pressed: rgba(255, 255, 255, 0.16);
+  --border-rail: rgba(0, 0, 0, 0.3);
+  --bg-material-pop: rgba(38, 41, 49, 0.9);
+  --hairline: rgba(255, 255, 255, 0.16);
+}
+html[data-material="sidebar"], html[data-material="sidebar"] body { background: transparent; }
+/* 收起侧栏后浮出的面板压在正文上，需要自带底色 */
+html[data-material="sidebar"] .side.peek { background: var(--bg-material-pop); -webkit-backdrop-filter: blur(40px) saturate(1.8); backdrop-filter: blur(40px) saturate(1.8); }
+
+/* ---------- 标题栏 ---------- */
+/* 应用名已在屏幕顶部菜单栏，红绿灯旁不再重复 */
+html[data-os="mac"] .side-brand { display: none; }
+html[data-os="mac"][data-fullscreen] :is(.side-drag, .ctool.side-hidden) { padding-left: 12px; }
+
+/* ---------- 浮层：细描边与系统菜单同款圆角 ---------- */
+html[data-material="sidebar"] .glass:not(.dialog, .side, .nt-card, .cmp) {
+  background: var(--bg-material-pop); -webkit-backdrop-filter: blur(30px) saturate(1.8); backdrop-filter: blur(30px) saturate(1.8);
+  box-shadow: 0 0 0 0.5px var(--hairline), 0 6px 16px rgba(0, 0, 0, 0.1), 0 18px 44px rgba(0, 0, 0, 0.18);
+}
+html[data-os="mac"] .menu button { min-height: 28px; border-radius: var(--r-sm); }
+
+@media (prefers-reduced-transparency: reduce) {
+  html[data-material="sidebar"] { --bg-material-pop: var(--bg-popover); }
+  html[data-material="sidebar"][data-theme="dark"] { --bg-material-pop: var(--bg-popover); }
+}
+
+/* ---------- 原生控件 ---------- */
+/* WebKit 会给搜索框套系统圆角与放大镜，数字框常驻步进箭头，与 WebView2 不一致 */
+html[data-os="mac"] input[type="search"] { appearance: none; -webkit-appearance: none; }
+html[data-os="mac"] input[type="search"]::-webkit-search-decoration { appearance: none; -webkit-appearance: none; }
+html[data-os="mac"] input[type="number"]:not(:hover, :focus)::-webkit-inner-spin-button { opacity: 0; }

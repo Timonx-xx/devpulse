@@ -48,6 +48,25 @@ export const SHORTCUT_GROUPS: ShortcutGroup[] = [
   },
 ];
 
+/** macOS 没有「托盘」，对应的是屏幕顶部菜单栏右侧的图标。 */
+const MAC_DESKTOP_GROUP: ShortcutGroup = {
+  id: "desktop",
+  title: "窗口与菜单栏",
+  items: [
+    { id: "close_window", label: "关闭窗口", desc: "按「设置 → 外观与常规」里选定的方式处理", keys: ["Mod", "W"] },
+    { id: "minimize_window", label: "最小化窗口", desc: "收到程序坞，任务继续运行", keys: ["Mod", "M"] },
+    { id: "fullscreen", label: "进入或退出全屏", desc: "也可点窗口左上角绿色按钮", keys: ["⌃", "Mod", "F"] },
+    { id: "quit_app", label: "退出 DevPulse", desc: "停止后台任务并退出", keys: ["Mod", "Q"] },
+    { id: "tray_restore", label: "唤醒主窗口", desc: "点按菜单栏右侧的 DevPulse 图标或程序坞图标", keys: ["点按图标"] },
+    { id: "tray_menu", label: "菜单栏快捷菜单", desc: "快速新建任务、开关自启、查看快捷键与检查更新", keys: ["右键图标"] },
+    { id: "question_help", label: "快速呼出快捷键清单", desc: "非输入焦点时直接按问号键", keys: ["?"] },
+  ],
+};
+
+export function shortcutGroups(isMac: boolean): ShortcutGroup[] {
+  return isMac ? SHORTCUT_GROUPS.map((g) => (g.id === "desktop" ? MAC_DESKTOP_GROUP : g)) : SHORTCUT_GROUPS;
+}
+
 export function detectIsMac(osHint?: string | null): boolean {
   if (osHint) {
     const lower = osHint.toLowerCase();
@@ -64,6 +83,8 @@ export function formatShortcutKeys(keys: string[], isMac: boolean): string[] {
   return keys.map((k) => {
     if (k === "Mod") return isMac ? "⌘" : "Ctrl";
     if (k === "Alt") return isMac ? "⌥" : "Alt";
+    if (k === "Shift" && isMac) return "⇧";
+    if (k === "Enter" && isMac) return "↩";
     return k;
   });
 }

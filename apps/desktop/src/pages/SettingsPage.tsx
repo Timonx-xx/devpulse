@@ -12,6 +12,7 @@ import {
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
+import { isMacUi, trayName } from "../macos";
 import { openUrl } from "@tauri-apps/plugin-opener";
 
 export const BEGINNER_MANUAL_URL = "https://timonx-xx.github.io/devpulse/";
@@ -146,9 +147,9 @@ export function SettingsPage({
   );
 }
 
-const CLOSE_BEHAVIOR_OPTIONS: { value: CloseBehavior; label: string; hint: string }[] = [
-  { value: "ask", label: "每次询问", hint: "关闭时选择退出或最小化" },
-  { value: "minimize", label: "最小化到系统托盘", hint: "隐藏窗口，任务和通知继续运行" },
+const closeBehaviorOptions = (): { value: CloseBehavior; label: string; hint: string }[] => [
+  { value: "ask", label: "每次询问", hint: isMacUi() ? "关闭时选择退出或保留在菜单栏" : "关闭时选择退出或最小化" },
+  { value: "minimize", label: isMacUi() ? "保留在菜单栏" : "最小化到系统托盘", hint: "隐藏窗口，任务和通知继续运行" },
   { value: "quit", label: "直接退出程序", hint: "退出并停止后台服务" },
 ];
 
@@ -223,14 +224,14 @@ function Look({
       </Group>
       <Group
         title="关闭主窗口"
-        note="最小化后，点击托盘图标可重新打开窗口。"
+        note={isMacUi() ? "窗口关闭后，点按菜单栏或程序坞的 DevPulse 图标可重新打开。" : "最小化后，点击托盘图标可重新打开窗口。"}
       >
         <Row label="关闭时" desc={savingClose ? "正在保存…" : "选择默认操作"}>
           <Select
             label="关闭主窗口行为"
             value={closeBehavior}
             onChange={updateCloseBehavior}
-            options={CLOSE_BEHAVIOR_OPTIONS}
+            options={closeBehaviorOptions()}
           />
         </Row>
       </Group>
@@ -352,7 +353,7 @@ function DesktopExperienceSection() {
       setAutostart(updated);
       toast(
         updated.enabled ? "已开启开机自启" : "已关闭开机自启",
-        updated.enabled ? (updated.start_minimized ? "开机后自动驻留系统托盘" : "开机后自动启动主窗口") : undefined,
+        updated.enabled ? (updated.start_minimized ? `开机后自动驻留${trayName()}` : "开机后自动启动主窗口") : undefined,
         "success",
       );
     } catch (e) {
@@ -396,13 +397,13 @@ function DesktopExperienceSection() {
   return (
     <Group
       title="桌面集成与快捷键"
-      note="支持系统托盘后台驻留、系统横幅通知、开机自启与高 DPI 清晰缩放。"
+      note={`支持${trayName()}后台驻留、系统横幅通知、开机自启与高 DPI 清晰缩放。`}
     >
       <label className="fr">
         <div className="fr-t">
           开机自动启动
           <small>
-            {autostart?.mechanism ? `${autostart.mechanism} · ` : ""}登录后自动启动 DevPulse（默认静默驻留托盘）
+            {autostart?.mechanism ? `${autostart.mechanism} · ` : ""}登录后自动启动 DevPulse（默认静默驻留{isMacUi() ? "菜单栏" : "托盘"}）
           </small>
         </div>
         <input
@@ -430,7 +431,7 @@ function DesktopExperienceSection() {
       </label>
       <Row label="通知与高 DPI 状态" desc={isWin ? "Windows PerMonitorV2 多屏高 DPI 与 AUMID 通知已启用" : "点击可立即测试系统通知横幅"}>
         <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-          <span className="pill">{caps?.tray_ready === false ? "托盘未就绪" : "托盘已就绪"}</span>
+          <span className="pill">{caps?.tray_ready === false ? `${isMacUi() ? "菜单栏图标" : "托盘"}未就绪` : `${isMacUi() ? "菜单栏图标" : "托盘"}已就绪`}</span>
           <span className="pill">高 DPI：{dpiLabel}</span>
           <button type="button" className="btn small" disabled={testingNotify} onClick={sendTest}>
             {testingNotify ? "发送中…" : "发送测试通知"}
