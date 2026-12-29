@@ -51,6 +51,12 @@ A local-first desktop workbench for dispatching coding agents, picking up ticket
       <br /><sub><strong>Requirement Drift Detection</strong>: deterministic path/hash checks plus read-only AI diff auditing against each acceptance criterion.</sub>
     </td>
   </tr>
+  <tr>
+    <td colspan="2">
+      <img src="docs/assets/capsules-collab.png" alt="Shared requirement list with subtask progress" />
+      <br /><sub><strong>One message, several owners</strong>: mention several teammates in a Feishu group to create a requirement with subtasks; the list shows progress and closes the requirement when all are done.</sub>
+    </td>
+  </tr>
 </table>
 
 ## What it is
@@ -76,6 +82,7 @@ It does not provide models or resell quota. Solo use needs no server. Teams can 
 - **Team**: an admin enables one shared bot in 3 steps (scan, open it to colleagues, add it to a group). Members never create their own bot and bind in 2 steps: send the prepared phrase to the bot, then confirm their identity. Feishu nicknames are filled in automatically, falling back to the existing display name.
 - **Linking tables and docs**: add the bot to the document, then paste the link. DevPulse checks access immediately and offers a direct fix when something is missing.
 - Mention the bot in a group chat to file a ticket into the Feishu Bitable and the team claim pool without starting any local agent automatically; mention both the bot and a teammate to assign directly.
+- **Split one message across people**: mention the bot plus 2–8 teammates to create one requirement with one subtask per person. Everyone claims and delivers their own part, and the requirement completes once all remaining subtasks are done. The Bitable keeps a single row listing every owner. Write `cc @someone` for people who only need to know. On by default; turn it off per project from the **Team** page. Requires Hub v0.2.130 or later.
 - Claim a ticket on its own or claim and launch read-only analysis immediately; release it back to the pool anytime with full read-back verification. When starting a task from Feishu or claiming a capsule/pool item to work on while the claimer has no ready local agent, both the Feishu card and desktop app prompt to bind/sign in an agent first (preserving the claim with a direct **Settings → Agent** entry and a **Claim only** / **Ready, start analysis** option) instead of starting and failing.
 - Even teammates who have not bound a DevPulse account can supplement details via reply or cancel their own ticket.
 
