@@ -9,7 +9,7 @@
 ## 2. 架构红线
 - 全 Rust 核心：`crates/devpulse-core`（模型 + SQLite）、`crates/devpulse-runner`（codex app-server / 派活引擎 / git）、`crates/devpulse-hub`（自托管团队中心）、`apps/desktop/src-tauri`（Tauri 壳）；UI 为 `apps/desktop/src`（React + TS）。
 - 单人零中心：本地 SQLite 即全部，不依赖任何服务器即可派活。
-- 同步状态、执行驻留、不搬资产：会话只在执行设备上运行；同步只带元数据，绝不上传代码、会话内容与本机路径。
+- 同步状态、执行驻留、不搬资产：会话只在执行设备上运行；常规同步只带元数据，绝不上传代码仓、本地普通对话与本机绝对路径（仅团队飞书派活会将 Agent 本轮最终回复与审批描述经 `devpulse-core::sanitize` 凭据脱敏后回传自托管 Hub 的 `feishu_dispatches` 以渲染飞书卡片，完整结果接口仅限执行人本人读取）。
 - 复用本机官方登录：codex 走 `codex app-server`，凭据由官方 CLI 自管，DevPulse 不读取、不转存任何凭据文件。
 - 不做拟人管家（Her）。
 

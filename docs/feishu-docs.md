@@ -40,7 +40,10 @@ covers: ["crates/devpulse-feishu/src/lib.rs", "crates/devpulse-core/src/feishu.r
      - **多维表**：负责人列写入全部成员，并保留在表里手动添加的人。人员列只允许一人时只写第一位，并在卡片提示；单选列不写入。在表里改成「已关闭」但仍有子任务未完成时，不关闭需求，只提醒提单人。
      - **关闭**：在「团队管理」页的项目菜单选择「关闭多人协作单」。关闭后多 @ 只指派给第一位，卡片提示其余人未生成子任务；已有的协作单继续流转到结束。升级前的消息和胶囊不会被拆分。
    - **单聊机器人**：直接派活到发消息人本人在线的 DevPulse 桌面端（默认先只读分析定位）。
-   - **执行驻留红线**：目标桌面端原子领取任务后在本机隔离 worktree 中调用本地 Agent 执行，**代码、对话与模型凭据绝不上传 Hub**，仅把执行摘要/审批请求回传给 Hub 渲染飞书卡片。
+   - **执行驻留与数据上传边界（如实说明）**：目标桌面端原子领取任务后在本机隔离 worktree 中调用本地 Agent 执行，**代码仓库、本地绝对路径、模型 CLI 凭据、完整思考过程与工具调用中间日志绝不上传 Hub**；但为了向飞书渲染/分片回传结果卡片、支持执行人按需分页查阅与回写协作胶囊：
+     - **上传什么**：桌面端会把本轮 Agent **最终回复正文**（只读分析报告、执行完成说明或报错摘要）与待确认审批的操作描述发往团队自托管 Hub（`POST /api/feishu/dispatches/{id}/result` 与 `/approval`）。
+     - **脱敏什么**：桌面端出站前与 Hub 入库/发卡前双重执行 `devpulse-core::sanitize::scan_and_redact_text` 凭据脱敏，自动掩码 PEM 私钥块（含未闭合块）、URI/DSN 连接串密码、主流令牌（GitHub / AWS / 阿里云 / OpenAI / Anthropic / Slack / JWT / Bearer）及硬编码 KV 敏感赋值（`api_key=` / `password=` 等）；写回胶囊与多维表的短结论还会剥离围栏代码块与 unified diff 并截断至 ≤300 字。普通技术分析说明、文件名或少量代码片段不会剥离。
+     - **存哪与谁可见**：脱敏后的完整回复存于团队自托管 Hub 的 `hub.db` SQLite 数据库 `feishu_dispatches.result_full`（只读分析待确认期间亦暂存于 `feishu_dispatch_actions.summary`，确认或结束后自动清理），通过 `GET /api/feishu/dispatches/{id}/result` 读取时**严格仅限该派活执行人本人**（他人请求返回 `403`）；短结论存于 `feishu_dispatches.result_summary` 与 `capsule_events`；同时 Hub 会把脱敏后的回复渲染为飞书卡片发往对应飞书单聊或群聊（受该飞书会话成员范围可见）。
 
 ### 0.3 卡片全周期交互、按钮权限与引用回复鉴权
 - **主控卡片状态机（`S1`–`S7c`）**：从入池（`S1` 绿卡） / 定向待接手（`S2` 蓝卡） → 已认领待分析（`S3` 靛蓝卡） → 只读分析中（`S4` 蓝卡） → 分析完成待确认（`S5` 紫/橙卡） → 修改执行中（`S6a` 绿卡） → 已完成/失败/已取消（`S7a/S7b/S7c`）；此外新增 **需绑定 Agent 引导态（`need_agent` 橙卡）**：认领人或被指派人本机无已就绪（已启用+已安装+已登录）Agent 时，Hub 与桌面端会前置拦阻启动，不创建失败任务，飞书卡片直接提示前往桌面端「设置 → Agent」绑定登录并保留认领态（提供 `[已就绪，开始分析]`、`[释放回池]`、`[取消提单]` 按钮），桌面端同步弹出绑定入口。所有按钮仅携带不透明短令牌（`hca_*` / `hexec_*` / `hcan_*`），回调走 `BEGIN IMMEDIATE` 事务 + `card_revision` CAS（<5ms 返回飞书新卡面，无阻塞外网 I/O）；并发抢单仅 1 人成功、败者自动刷新至最新卡面。超 20KB 分析报告自动把旧卡改为无按钮导航头并将按钮锚点迁移至末片新卡。
@@ -71,7 +74,8 @@ Hub 团队版飞书派活与协作接口一览：
 | `POST /api/capsules/{id}/release` | 认领人/维护者/管理员 | 桌面端将已认领/待接收任务释放回待认领池，同时中止在途分析、反向更新飞书群卡片并入队多维表释放回写 |
 | `GET /api/feishu/dispatches/pending` | 登录成员 | 成员桌面端拉取待领取的飞书派活、已决审批与取消指令 |
 | `POST /api/feishu/dispatches/{id}/claim` | 登录成员 | 原子领取派活任务（防多设备双跑）并更新进展卡片 |
-| `POST /api/feishu/dispatches/{id}/result` | 登录成员 | 回传执行结果摘要，Hub 原位改卡或超 20KB 分片并迁移按钮锚点 |
+| `POST /api/feishu/dispatches/{id}/result` | 登录成员 | 回传经凭据脱敏的本轮最终回复，Hub 服务端二次脱敏后写入 `result_summary` / `result_full` 并原位改卡或超 20KB 分片并迁移按钮锚点 |
+| `GET /api/feishu/dispatches/{id}/result` | 仅执行人本人 | 按需分页读取 `feishu_dispatches.result_full` 中的脱敏完整回复（跨成员请求严格返回 `403`） |
 | `POST /api/feishu/dispatches/{id}/approval` | 登录成员 | 上报审批请求，Hub 发出带短令牌按钮的橙色审批卡 |
 | `DELETE /api/feishu/dispatches/{id}/approvals/{approval_id}` | 登录成员 | 确认桌面端已消费飞书审批决定 |
 

@@ -100,7 +100,7 @@ It does not provide models or resell quota. Solo use needs no server. Teams can 
 ### Handoff capsules & Team Hub
 
 - Single Rust binary + SQLite (`devpulse-hub`), deployable via static binary, Docker Compose, or GHCR.
-- Accounts, invite codes, roles, project permissions, claim pool, encrypted capsule attachments, shared knowledge, action-filtered audit logs, multi-device encrypted backups, and a guided server-migration wizard.
+- Accounts, invite codes, roles, admin password reset & self password change, project permissions, claim pool, encrypted capsule attachments, shared knowledge, action-filtered audit logs, multi-device encrypted backups, and a guided server-migration wizard.
 - Non-developer teammates (PM / QA / Ops) can file tickets, split requirements, and browse shared knowledge without cloning any repository.
 
 ### Global search, notifications & Shared Center
@@ -118,6 +118,15 @@ It does not provide models or resell quota. Solo use needs no server. Teams can 
 | `crates/devpulse-feishu` | Feishu protocol, interactive cards and long connection |
 | `crates/devpulse-hub` | Self-hosted Team Hub server |
 | `apps/desktop` | Tauri 2 shell and React/TS workbench UI |
+
+## Data & Privacy
+
+- **Model providers**: local agent CLIs send prompts and relevant code directly to their configured model providers, identical to using those CLIs in a terminal. DevPulse reuses existing CLI sign-in sessions and never reads or copies CLI credential files.
+- **Local desktop sessions**: regular local tasks, multi-turn thinking traces, intermediate tool logs, Git repositories, and local file paths stay on the executing machine in SQLite (`devpulse.db`) and are not uploaded to the Hub.
+- **Team Feishu dispatch (what is uploaded, redacted, and stored)**:
+  - *Uploaded*: when a turn is triggered via team Feishu dispatch, the desktop client sends the agent's **final reply for that turn** (analysis report, completion message, or error summary) and approval action descriptions to your self-hosted Hub so it can render/split Feishu cards and update linked capsules. Full reasoning traces, intermediate tool logs, source repos, and local absolute paths are not uploaded.
+  - *Redacted*: both desktop outbound and Hub ingress run credential redaction (masking PEM private key blocks, URI/DSN credentials, GitHub/AWS/Alibaba Cloud/OpenAI/Anthropic/Slack/JWT/Bearer tokens, and hardcoded KV secret/password assignments). Short summaries written back to capsules and Bitable also strip fenced code blocks and unified diffs (≤300 chars). Ordinary technical text, filenames, or short code snippets remain intact.
+  - *Stored*: redacted full replies are stored in your self-hosted Hub's `hub.db` (`feishu_dispatches.result_full`, plus `feishu_dispatch_actions.summary` while awaiting confirmation) with strict owner-only read access (`GET /api/feishu/dispatches/{id}/result` returns `403` to others); short summaries are stored in `result_summary` / `capsule_events`; rendered cards are delivered to the originating Feishu chat.
 
 ## Quick start
 
@@ -155,7 +164,7 @@ docker compose up -d --build
 curl http://127.0.0.1:7878/api/health
 ```
 
-Native static binaries are also published on [Releases](https://github.com/Timonx-xx/devpulse/releases/latest). See [Hub deployment](docs/hub-deploy.md).
+Native static binaries are also published on [Releases](https://github.com/Timonx-xx/devpulse/releases/latest). `DEVPULSE_HUB_SETUP_TOKEN` is optional: **you may leave it unset for trusted intranet deployments**, and **setting a strong random token is recommended for public-facing deployments or before server migration**. See [Hub deployment](docs/hub-deploy.md).
 
 ## Documentation & Community
 
