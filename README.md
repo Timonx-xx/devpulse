@@ -58,6 +58,16 @@
       <br /><sub><strong>一条群消息分给多人</strong>：飞书群里 @ 多位成员自动建需求和子任务，列表显示每项进度，全部完成后需求自动完成。</sub>
     </td>
   </tr>
+  <tr>
+    <td width="50%">
+      <img src="docs/assets/macos-task-light.png" alt="macOS 浅色：任务等待审批" />
+      <br /><sub><strong>macOS 浅色</strong>：等待审批的任务，命令与原因直接显示，任务进度收在输入框上方。</sub>
+    </td>
+    <td width="50%">
+      <img src="docs/assets/macos-task-dark.png" alt="macOS 深色：任务运行中" />
+      <br /><sub><strong>macOS 深色</strong>：运行中的任务，长时间没有输出时可以重试、取消或导出诊断。</sub>
+    </td>
+  </tr>
 </table>
 
 ## 这是什么

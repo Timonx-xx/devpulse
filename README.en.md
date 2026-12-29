@@ -58,6 +58,16 @@ A local-first desktop workbench for dispatching coding agents, picking up ticket
       <br /><sub><strong>One message, several owners</strong>: mention several teammates in a Feishu group to create a requirement with subtasks; the list shows progress and closes the requirement when all are done.</sub>
     </td>
   </tr>
+  <tr>
+    <td width="50%">
+      <img src="docs/assets/macos-task-light.png" alt="macOS light theme: task awaiting approval" />
+      <br /><sub><strong>macOS, light</strong>: a task awaiting approval shows the command and reason inline, with progress docked above the composer.</sub>
+    </td>
+    <td width="50%">
+      <img src="docs/assets/macos-task-dark.png" alt="macOS dark theme: running task" />
+      <br /><sub><strong>macOS, dark</strong>: a running task; when output stalls you can retry, cancel, or export diagnostics.</sub>
+    </td>
+  </tr>
 </table>
 
 ## What it is
