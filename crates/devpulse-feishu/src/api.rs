@@ -124,6 +124,19 @@ pub struct BotIdentity {
     pub app_name: String,
 }
 
+/// 通过 `GET /open-apis/im/v1/messages/{message_id}` 拉取到的单条消息摘要。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchedMessage {
+    pub message_id: String,
+    pub msg_type: String,
+    pub sender_open_id: Option<String>,
+    pub sender_type: String,
+    pub sender_name: Option<String>,
+    pub text: String,
+    pub image_count: usize,
+    pub deleted: bool,
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct WsClientConfig {
     #[serde(rename = "PingInterval", default)]
@@ -370,6 +383,118 @@ impl FeishuBotApi {
         let sender_type = sender.and_then(|s| s.get("sender_type")).and_then(Value::as_str);
         let sender_id = sender.and_then(|s| s.get("id")).and_then(Value::as_str);
         sender_type == Some("app") && sender_id == Some(self.creds.app_id.as_str())
+    }
+
+    /// 按 `message_id` 拉取单条飞书消息原文（文本/图文/图片说明/发送人），用于群引用提单补全上下文。
+    pub async fn get_message(
+        &self,
+        message_id: &str,
+        chat_id: Option<&str>,
+    ) -> Result<FetchedMessage, FeishuApiError> {
+        let mid = message_id.trim();
+        if mid.is_empty() {
+            return Err(FeishuApiError::Other("缺少被引用消息 ID".into()));
+        }
+        let path = format!(
+            "/open-apis/im/v1/messages/{}?user_id_type=open_id",
+            url_encode_seg(mid)
+        );
+        let v = self.call_json(reqwest::Method::GET, &path, None).await?;
+        let Some(item) = v.pointer("/items/0") else {
+            return Err(FeishuApiError::Other("未找到被引用消息".into()));
+        };
+        let deleted = item.get("deleted").and_then(Value::as_bool).unwrap_or(false);
+        let msg_type = item
+            .get("msg_type")
+            .or_else(|| item.get("message_type"))
+            .and_then(Value::as_str)
+            .unwrap_or("text")
+            .to_string();
+        let sender = item.get("sender");
+        let sender_type = sender
+            .and_then(|s| s.get("sender_type"))
+            .and_then(Value::as_str)
+            .unwrap_or("user")
+            .to_string();
+        let sender_id = sender
+            .and_then(|s| s.get("id"))
+            .or_else(|| sender.and_then(|s| s.pointer("/sender_id/open_id")))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let sender_open_id = if sender_type == "user" {
+            sender_id.clone()
+        } else {
+            None
+        };
+
+        let mut mentions = Vec::new();
+        if let Some(arr) = item.get("mentions").and_then(Value::as_array) {
+            for m in arr {
+                let key = m.get("key").and_then(Value::as_str).unwrap_or("").to_string();
+                let oid = m
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .or_else(|| m.pointer("/id/open_id").and_then(Value::as_str))
+                    .unwrap_or("")
+                    .to_string();
+                let name = m.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                if !oid.is_empty() && !name.is_empty() {
+                    self.cache_user_name(&oid, &name);
+                }
+                mentions.push(crate::ws::MentionInfo { key, open_id: oid, name });
+            }
+        }
+
+        let effective_chat_id = chat_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| item.get("chat_id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()));
+
+        let sender_name = if sender_type == "user" {
+            match sender_open_id.as_deref() {
+                Some(oid) => self.resolve_member_name(effective_chat_id, oid).await,
+                None => None,
+            }
+        } else if sender_type == "app" {
+            if sender_id.as_deref() == Some(self.creds.app_id.as_str()) {
+                self.cached_bot()
+                    .map(|b| b.app_name)
+                    .filter(|s| !s.trim().is_empty())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let raw_content = item
+            .pointer("/body/content")
+            .or_else(|| item.get("content"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let (text, image_count) = if deleted {
+            (String::new(), 0)
+        } else {
+            crate::ws::extract_quoted_message_text(&msg_type, raw_content, &mentions)
+        };
+
+        Ok(FetchedMessage {
+            message_id: item
+                .get("message_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(mid)
+                .to_string(),
+            msg_type,
+            sender_open_id,
+            sender_type,
+            sender_name,
+            text,
+            image_count,
+            deleted,
+        })
     }
 
     pub async fn tenant_token(&self, force_refresh: bool) -> Result<String, FeishuApiError> {
@@ -3142,6 +3267,119 @@ mod tests {
         assert_eq!(del.len(), 2);
         assert_eq!(del[0], ("AppBitable".into(), "bitable".into(), "cmt_94".into(), "cmt_94_r2".into()));
         assert_eq!(del[1], ("LegacyDoc".into(), "doc".into(), "cmt_93".into(), "cmt_93_r2".into()));
+
+        srv.abort();
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn get_message_fetches_text_image_post_sender_deleted_and_permission_error() {
+        use axum::{
+            Json, Router,
+            extract::Path as AxumPath,
+            routing::{get, post},
+        };
+
+        let app = Router::new()
+            .route(
+                "/open-apis/auth/v3/tenant_access_token/internal",
+                post(|| async {
+                    Json(json!({"code": 0, "tenant_access_token": "tok_gm", "expire": 7200}))
+                }),
+            )
+            .route(
+                "/open-apis/im/v1/chats/{cid}/members",
+                get(|| async {
+                    Json(json!({
+                        "code": 0,
+                        "data": {
+                            "has_more": false,
+                            "items": [
+                                {"member_id": "ou_zhang", "name": "张三"},
+                                {"member_id": "ou_li", "name": "李四"}
+                            ]
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/open-apis/im/v1/messages/{mid}",
+                get(|AxumPath(mid): AxumPath<String>| async move {
+                    match mid.as_str() {
+                        "om_text" => Json(json!({
+                            "code": 0,
+                            "data": {
+                                "items": [{
+                                    "message_id": "om_text",
+                                    "chat_id": "oc_grp1",
+                                    "msg_type": "text",
+                                    "deleted": false,
+                                    "sender": {"id": "ou_zhang", "id_type": "open_id", "sender_type": "user"},
+                                    "body": {"content": "{\"text\":\"@_user_1 导出 CSV 金额列为空\"}"},
+                                    "mentions": [{"key": "@_user_1", "id": "ou_li", "id_type": "open_id", "name": "李四"}]
+                                }]
+                            }
+                        })),
+                        "om_img" => Json(json!({
+                            "code": 0,
+                            "data": {
+                                "items": [{
+                                    "message_id": "om_img",
+                                    "chat_id": "oc_grp1",
+                                    "msg_type": "image",
+                                    "deleted": false,
+                                    "sender": {"id": "ou_li", "id_type": "open_id", "sender_type": "user"},
+                                    "body": {"content": "{\"image_key\":\"img_v3_abc\"}"}
+                                }]
+                            }
+                        })),
+                        "om_deleted" => Json(json!({
+                            "code": 0,
+                            "data": {
+                                "items": [{
+                                    "message_id": "om_deleted",
+                                    "msg_type": "text",
+                                    "deleted": true,
+                                    "sender": {"id": "ou_zhang", "id_type": "open_id", "sender_type": "user"},
+                                    "body": {"content": "{\"text\":\"\"}"}
+                                }]
+                            }
+                        })),
+                        "om_denied" => Json(json!({
+                            "code": 99991672,
+                            "msg": "Access denied: im:message:readonly"
+                        })),
+                        _ => Json(json!({"code": 0, "data": {"items": []}})),
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let api = FeishuBotApi::with_base("cli_gm", "sec_gm", Brand::Feishu, format!("http://{addr}"));
+
+        let m_text = api.get_message("om_text", Some("oc_grp1")).await.unwrap();
+        assert_eq!(m_text.sender_name.as_deref(), Some("张三"));
+        assert_eq!(m_text.text, "@李四 导出 CSV 金额列为空");
+        assert!(!m_text.deleted);
+        assert_eq!(m_text.image_count, 0);
+
+        let m_img = api.get_message("om_img", Some("oc_grp1")).await.unwrap();
+        assert_eq!(m_img.sender_name.as_deref(), Some("李四"));
+        assert_eq!(m_img.text, "[图片（原图见飞书群消息）]");
+        assert_eq!(m_img.image_count, 1);
+
+        let m_del = api.get_message("om_deleted", Some("oc_grp1")).await.unwrap();
+        assert!(m_del.deleted);
+        assert!(m_del.text.is_empty());
+
+        let err_denied = api.get_message("om_denied", Some("oc_grp1")).await.unwrap_err();
+        assert!(matches!(err_denied, FeishuApiError::NotAllowed(_)));
+
+        let err_missing = api.get_message("om_missing", Some("oc_grp1")).await.unwrap_err();
+        assert!(matches!(err_missing, FeishuApiError::Other(_)));
 
         srv.abort();
         let _ = srv.await;

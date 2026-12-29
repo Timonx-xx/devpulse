@@ -893,7 +893,7 @@ pub fn extract_message_text(
     crate::sanitize_feishu_text(&text)
 }
 
-fn extract_post_text(v: &Value) -> String {
+fn extract_post_text_with_images(v: &Value) -> (String, usize) {
     let node = if v.get("content").is_some() {
         v
     } else if let Some(zh) = v.get("zh_cn") {
@@ -904,6 +904,7 @@ fn extract_post_text(v: &Value) -> String {
         v
     };
     let mut lines = Vec::new();
+    let mut image_count = 0usize;
     if let Some(title) = node.get("title").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
         lines.push(title.trim().to_string());
     }
@@ -936,10 +937,45 @@ fn extract_post_text(v: &Value) -> String {
                             line.push_str(&format!("@{uname}"));
                         }
                     }
+                    "img" => {
+                        image_count += 1;
+                        let desc = el
+                            .get("alt")
+                            .or_else(|| el.get("text"))
+                            .or_else(|| el.get("title"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        if !line.is_empty() && !line.ends_with(char::is_whitespace) {
+                            line.push(' ');
+                        }
+                        if let Some(d) = desc {
+                            line.push_str(&format!("[图片：{d}]"));
+                        } else {
+                            line.push_str("[图片]");
+                        }
+                    }
+                    "media" => {
+                        let name = el
+                            .get("file_name")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        if !line.is_empty() && !line.ends_with(char::is_whitespace) {
+                            line.push(' ');
+                        }
+                        match name {
+                            Some(n) => line.push_str(&format!("[视频：{n}]")),
+                            None => line.push_str("[视频]"),
+                        }
+                    }
                     "code_block" => {
                         let lang = el.get("language").and_then(Value::as_str).unwrap_or("");
                         let body = el.get("text").and_then(Value::as_str).unwrap_or("");
                         line.push_str(&format!("```{lang}\n{body}\n```"));
+                    }
+                    "hr" => {
+                        line.push_str("---");
                     }
                     _ => {}
                 }
@@ -947,33 +983,208 @@ fn extract_post_text(v: &Value) -> String {
             lines.push(line);
         }
     }
-    lines.join("\n")
+    (lines.join("\n"), image_count)
+}
+
+fn extract_post_text(v: &Value) -> String {
+    extract_post_text_with_images(v).0
+}
+
+fn collect_card_json2_lines(elems: &[Value], lines: &mut Vec<String>) {
+    for el in elems {
+        let tag = el.get("tag").and_then(Value::as_str).unwrap_or("");
+        match tag {
+            "markdown" | "lark_md" | "plain_text" => {
+                if let Some(t) = el.get("content").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                    lines.push(t.to_string());
+                }
+            }
+            "div" => {
+                if let Some(t) = el
+                    .pointer("/text/content")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    lines.push(t.to_string());
+                }
+                if let Some(fields) = el.get("fields").and_then(Value::as_array) {
+                    for f in fields {
+                        if let Some(t) = f
+                            .pointer("/text/content")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            lines.push(t.to_string());
+                        }
+                    }
+                }
+            }
+            "column_set" => {
+                if let Some(cols) = el.get("columns").and_then(Value::as_array) {
+                    for col in cols {
+                        if let Some(sub) = col.get("elements").and_then(Value::as_array) {
+                            collect_card_json2_lines(sub, lines);
+                        }
+                    }
+                }
+            }
+            "note" => {
+                if let Some(sub) = el.get("elements").and_then(Value::as_array) {
+                    collect_card_json2_lines(sub, lines);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn extract_interactive_text(v: &Value) -> String {
     let mut lines = Vec::new();
+    // 兼容飞书 IM 拉取返回的简化卡片结构（title + elements[][]）
     if let Some(t) = v.get("title").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
         lines.push(t.trim().to_string());
     }
     if let Some(rows) = v.get("elements").and_then(Value::as_array) {
         for row in rows {
-            let Some(elems) = row.as_array() else { continue };
-            let mut line = String::new();
-            for el in elems {
-                if let Some(t) = el.get("text").and_then(Value::as_str) {
-                    line.push_str(t);
+            if let Some(elems) = row.as_array() {
+                let mut line = String::new();
+                for el in elems {
+                    if let Some(t) = el.get("text").and_then(Value::as_str) {
+                        line.push_str(t);
+                    }
+                }
+                if !line.trim().is_empty() {
+                    lines.push(line.trim().to_string());
                 }
             }
-            if !line.trim().is_empty() {
-                lines.push(line.trim().to_string());
-            }
         }
+        if lines.is_empty() {
+            collect_card_json2_lines(rows, &mut lines);
+        }
+    }
+    // 兼容卡片 JSON 2.0 结构（header.title.content + body.elements[]）
+    if let Some(t) = v
+        .pointer("/header/title/content")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !lines.iter().any(|l| l == t) {
+            lines.push(t.to_string());
+        }
+    }
+    if let Some(body_elems) = v.pointer("/body/elements").and_then(Value::as_array) {
+        collect_card_json2_lines(body_elems, &mut lines);
     }
     if lines.is_empty() {
         "[卡片消息]".into()
     } else {
         lines.join("\n")
     }
+}
+
+/// 从 `GET /open-apis/im/v1/messages/{message_id}` 拉取到的单条被引用消息内容提取可读文本与图片数量。
+/// 与入站事件不同，引用原文保留全部 `@人名` 替换结果（不删除被引用消息里的 `@机器人` 语义），
+/// 并对纯图片、富文本图文、文件、音视频、卡片、合并转发等给出清晰说明。
+pub fn extract_quoted_message_text(
+    msg_type: &str,
+    raw_content: &str,
+    mentions: &[MentionInfo],
+) -> (String, usize) {
+    let v: Value = serde_json::from_str(raw_content).unwrap_or(Value::Null);
+    let mut image_count = 0usize;
+    let mut text = match msg_type {
+        "text" => v.get("text").and_then(Value::as_str).unwrap_or("").to_string(),
+        "post" => {
+            let (raw_post, imgs) = extract_post_text_with_images(&v);
+            image_count = imgs;
+            let stripped_imgs = raw_post.replace("[图片]", "").trim().to_string();
+            if imgs > 0 && stripped_imgs.is_empty() {
+                if imgs == 1 {
+                    "[图片（原图见飞书群消息）]".into()
+                } else {
+                    format!("[共 {imgs} 张图片（原图见飞书群消息）]")
+                }
+            } else {
+                raw_post
+            }
+        }
+        "image" => {
+            image_count = 1;
+            let desc = v
+                .get("alt")
+                .or_else(|| v.get("description"))
+                .or_else(|| v.get("title"))
+                .or_else(|| v.get("caption"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match desc {
+                Some(d) => format!("[图片：{d}（原图见飞书群消息）]"),
+                None => "[图片（原图见飞书群消息）]".into(),
+            }
+        }
+        "file" => {
+            let name = v
+                .get("file_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match name {
+                Some(n) => format!("[文件：{n}]"),
+                None => "[文件]".into(),
+            }
+        }
+        "media" => {
+            let name = v
+                .get("file_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match name {
+                Some(n) => format!("[视频：{n}]"),
+                None => "[视频]".into(),
+            }
+        }
+        "audio" => "[语音消息]".into(),
+        "interactive" => extract_interactive_text(&v),
+        "merge_forward" => "[合并转发消息（请在飞书群查看详情）]".into(),
+        "share_chat" => "[分享群聊]".into(),
+        "share_user" => "[分享名片]".into(),
+        "sticker" => "[表情包]".into(),
+        other => {
+            if let Some(t) = v.get("text").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                t.to_string()
+            } else if !other.trim().is_empty() {
+                format!("[飞书消息（类型：{other}）]")
+            } else {
+                String::new()
+            }
+        }
+    };
+
+    for mn in mentions {
+        if mn.key.is_empty() {
+            continue;
+        }
+        let replacement = if !mn.name.is_empty() {
+            format!("@{}", mn.name)
+        } else {
+            String::new()
+        };
+        text = text.replace(&mn.key, &replacement);
+    }
+
+    if !mentions.is_empty() {
+        text = text
+            .lines()
+            .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    (crate::sanitize_feishu_text(&text), image_count)
 }
 
 #[cfg(test)]
@@ -1018,6 +1229,55 @@ mod tests {
             "ou_bot",
         );
         assert_eq!(cleaned, "帮我看下 @小周 提的登录报错");
+    }
+
+    #[test]
+    fn extracts_quoted_message_text_for_text_post_image_and_card_json2() {
+        let mentions = vec![MentionInfo {
+            key: "@_user_1".into(),
+            open_id: "ou_bob".into(),
+            name: "小博".into(),
+        }];
+        let (txt, imgs) = extract_quoted_message_text(
+            "text",
+            r#"{"text":"@_user_1 结算页点击支付报 502"}"#,
+            &mentions,
+        );
+        assert_eq!(txt, "@小博 结算页点击支付报 502");
+        assert_eq!(imgs, 0);
+
+        let (img_txt, img_cnt) = extract_quoted_message_text(
+            "image",
+            r#"{"image_key":"img_v3_01"}"#,
+            &[],
+        );
+        assert_eq!(img_txt, "[图片（原图见飞书群消息）]");
+        assert_eq!(img_cnt, 1);
+
+        let (post_txt, post_imgs) = extract_quoted_message_text(
+            "post",
+            r#"{"title":"支付超时报错","content":[[{"tag":"text","text":"订单页一直转圈"},{"tag":"img","image_key":"img_1"}]]}"#,
+            &[],
+        );
+        assert_eq!(post_imgs, 1);
+        assert!(post_txt.contains("支付超时报错"));
+        assert!(post_txt.contains("订单页一直转圈 [图片]"));
+
+        let (post_only_imgs, only_cnt) = extract_quoted_message_text(
+            "post",
+            r#"{"content":[[{"tag":"img","image_key":"img_1"},{"tag":"img","image_key":"img_2"}]]}"#,
+            &[],
+        );
+        assert_eq!(only_cnt, 2);
+        assert_eq!(post_only_imgs, "[共 2 张图片（原图见飞书群消息）]");
+
+        let (card_txt, _) = extract_quoted_message_text(
+            "interactive",
+            r#"{"schema":"2.0","header":{"title":{"content":"监控告警"}},"body":{"elements":[{"tag":"markdown","content":"订单服务 5xx 飙升"}]}}"#,
+            &[],
+        );
+        assert!(card_txt.contains("监控告警"));
+        assert!(card_txt.contains("订单服务 5xx 飙升"));
     }
 
     #[tokio::test]

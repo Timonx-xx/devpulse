@@ -565,7 +565,7 @@ pub fn pool_intake_card_with_group(
     let mut lines = vec![format!("**{}**", truncate_title(title, 64))];
     let p = preview.trim();
     if !p.is_empty() && p != title.trim() {
-        lines.push(truncate_title(p, 240));
+        lines.push(truncate_preview_markdown(p, 240));
     }
     let mut meta = vec![format!("提单人：{reporter_name}")];
     if let Some(g) = group_label.map(str::trim).filter(|s| !s.is_empty()) {
@@ -648,7 +648,7 @@ pub fn directed_intake_card_with_group(
     let mut lines = vec![format!("**{}**", truncate_title(title, 64))];
     let p = preview.trim();
     if !p.is_empty() && p != title.trim() {
-        lines.push(truncate_title(p, 240));
+        lines.push(truncate_preview_markdown(p, 240));
     }
     let assign_hint = if assignee_unbound {
         format!("主指派：**@{assignee_name}**（尚未绑定 DevPulse 飞书账号，请先在桌面端绑定飞书后点击接手，或由本人/提单人退回待认领池）")
@@ -700,7 +700,7 @@ pub fn claimed_idle_card(
     let mut lines = vec![format!("**{}**", truncate_title(title, 64))];
     let p = preview.trim();
     if !p.is_empty() && p != title.trim() {
-        lines.push(truncate_title(p, 200));
+        lines.push(truncate_preview_markdown(p, 200));
     }
     let mut meta = vec![format!("认领人：**{claimer_name}**（桌面端处理中，或点下方启动只读分析）")];
     if let Some(url) = source_url.filter(|s| !s.trim().is_empty()) {
@@ -1000,6 +1000,45 @@ fn truncate_title(s: &str, max_chars: usize) -> String {
     }
 }
 
+/// 截断卡片正文预览：保留换行与引用块（`> ...`）段落结构，避免多行引用被压成单行。
+fn truncate_preview_markdown(s: &str, max_chars: usize) -> String {
+    let mut normalized = Vec::new();
+    let mut prev_empty = false;
+    for raw_line in s.replace("\r\n", "\n").replace('\r', "\n").lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            if !normalized.is_empty() && !prev_empty {
+                normalized.push(String::new());
+                prev_empty = true;
+            }
+            continue;
+        }
+        prev_empty = false;
+        let line = if let Some(rest) = trimmed.strip_prefix('>') {
+            let body: String = rest.split_whitespace().collect::<Vec<_>>().join(" ");
+            if body.is_empty() {
+                ">".to_string()
+            } else {
+                format!("> {body}")
+            }
+        } else {
+            trimmed.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        normalized.push(line);
+    }
+    while normalized.last().is_some_and(String::is_empty) {
+        normalized.pop();
+    }
+    let clean = normalized.join("\n");
+    let mut chars = clean.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{}…", head.trim_end())
+    } else {
+        head
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1147,6 +1186,21 @@ mod tests {
         );
         assert!(s1_with_notice.markdown.contains("版本：v1.1"));
         assert!(s1_with_notice.markdown.contains("提示：版本「v1.9」在「版本」列中无对应选项，已留空"));
+
+        let s1_with_quote = pool_intake_card_with_group(
+            15,
+            "支付网关",
+            "结算页点击支付报 502",
+            "> 张三：结算页点击支付报 502\n\n帮我看下",
+            "产品小美",
+            None,
+            None,
+            None,
+            "hca_1".into(),
+            "hca_2".into(),
+            "hca_3".into(),
+        );
+        assert!(s1_with_quote.markdown.contains("> 张三：结算页点击支付报 502\n\n帮我看下"));
 
         let dm_place = ChatPlace { kind: ChatKind::Dm, id: "ou_user".into(), name: None };
         let ping = verify_ping_card("团队助手", "团队版", "verify_tok_1".into());
