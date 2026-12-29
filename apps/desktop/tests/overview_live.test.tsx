@@ -18,6 +18,7 @@ vi.mock("../src/api", async (orig) => {
 });
 
 import { OverviewPage } from "../src/pages/OverviewPage";
+import { Sidebar } from "../src/components/Sidebar";
 import { actions, getState } from "../src/store";
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
@@ -113,4 +114,16 @@ test("空状态：加载中不提前说没有任务；没有项目与没有任�
   await act(async () => seed({ tasks: [], projects: [] }));
   expect(section("任务").textContent).toContain("添加一个本地仓库后，就能在这里派活。");
   expect(section("待处理")).toBeNull();
+});
+
+test("侧栏切换器提示其他空间的任务：待确认优先，菜单写明各空间数量", async () => {
+  await act(async () => root.render(<Sidebar />));
+  const sw = el.querySelector(".space-sw")!;
+  expect(sw.querySelector(":scope > .dot-w")!.getAttribute("aria-label")).toBe("其他空间：1 个任务等待你确认，1 个任务运行中");
+  await click(sw);
+  expect([...document.querySelectorAll(".space-menu-item")].map((n) => n.textContent)).toEqual(["个人空间1 运行中", "我的团队1 运行中", "外包协作组1 待确认"]);
+  await act(async () => seed({ activeSpaceId: "b" }));
+  expect(sw.querySelector(":scope > .dot-u")!.getAttribute("aria-label")).toBe("其他空间：2 个任务运行中");
+  await act(async () => seed({ tasks: [] }));
+  expect(sw.querySelector(":scope > .dot")).toBeNull();
 });

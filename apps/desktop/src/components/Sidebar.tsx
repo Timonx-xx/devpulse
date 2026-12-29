@@ -1,6 +1,6 @@
 import { sourceOf } from "../taskSource";
 import { SourceMark } from "./SessionInfo";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { agentOf } from "../agent";
 import { api, timeAgo, type Task } from "../api";
 import { actions, activeSpaceOf, activeTeamOf, localSpaceOf, scopedProjectsOf, scopedTasksOf, toast, toastError, useStore, type View } from "../store";
@@ -17,6 +17,7 @@ import { NavLight, type NavTone } from "./Status";
 import { SideToggle } from "./Toolbar";
 import { NotificationBell } from "./NotificationCenter";
 import { openSearch } from "../search";
+import { linkCounts } from "../overview/linkModel";
 import { reopenOnboardingWizard } from "../onboarding";
 import { mentionLabel, mentionSourcesOf } from "../mentions";
 import { detectIsMac, formatShortcutKeys } from "../shortcuts";
@@ -141,6 +142,21 @@ export function Sidebar() {
   const overviewLight = confirming ? { tone: "attention" as const, label: `${confirming} 个任务等待你确认` }
     : unreadCount ? { tone: "unread" as const, label: `${unreadCount} 个任务有未读结果` }
     : runningCount ? { tone: "running" as const, label: `${runningCount} 个任务运行中` } : null;
+  // 其他空间的任务不在下方列表里，在切换器上提示：待确认 > 运行中
+  const allTasks = useStore((s) => s.tasks);
+  const spaceCounts = useMemo(() => {
+    const by = new Map<string, Task[]>();
+    for (const t of allTasks) by.set(t.space_id, [...(by.get(t.space_id) ?? []), t]);
+    return new Map([...by].map(([id, list]) => [id, linkCounts(list, briefs)]));
+  }, [allTasks, briefs]);
+  const elsewhere = [localSpace?.id, ...hubSpaces.map((h) => h.space_id)].filter((id) => id && id !== activeSpace?.id).map((id) => spaceCounts.get(id!));
+  const elseWaiting = elsewhere.reduce((n, c) => n + (c?.waiting ?? 0), 0);
+  const elseRunning = elsewhere.reduce((n, c) => n + (c?.running ?? 0), 0);
+  const elseLabel = [elseWaiting && `${elseWaiting} 个任务等待你确认`, elseRunning && `${elseRunning} 个任务运行中`].filter(Boolean).join("，");
+  const spaceItem = (id: string, name: string, dot?: ReactNode) => {
+    const c = spaceCounts.get(id);
+    return <span className="space-menu-item"><span>{name}</span>{c && (c.waiting > 0 || c.running > 0) && <span className="space-menu-n">{c.label}</span>}{dot}</span>;
+  };
   const projectName = (id: string | null) => id && (projects.find((p) => p.id === id || p.merged_ids?.includes(id)) ??
     allProjects.find((p) => p.id === id || p.merged_ids?.includes(id)))?.name;
 
@@ -368,6 +384,7 @@ export function Sidebar() {
         >
           {spaceIcon}
           <span className="space-sw-name">{activeSpace?.name ?? "个人空间"}</span>
+          {elseLabel && <span className={"dot " + (elseWaiting ? "dot-w" : "dot-u")} role="img" aria-label={`其他空间：${elseLabel}`} title={`其他空间：${elseLabel}`} />}
           <Icon name="chevronDown" size={13} className="space-sw-chev" />
         </button>
       </div>
@@ -409,7 +426,7 @@ export function Sidebar() {
                 actions.selectSpace(localSpace.id);
               }}
             >
-              个人空间
+              {spaceItem(localSpace.id, "个人空间")}
             </MenuItem>
           )}
           {hubSpaces.length > 0 && <hr />}
@@ -422,10 +439,7 @@ export function Sidebar() {
                 actions.selectSpace(hs.space_id);
               }}
             >
-              <span className="space-menu-item">
-                <span>{hs.name}</span>
-                <span className={"dot " + (hs.connected ? "dot-ok" : "dot-w")} role="img" aria-label={linkText(hs.connected)} title={linkText(hs.connected)} />
-              </span>
+              {spaceItem(hs.space_id, hs.name, <span className={"dot " + (hs.connected ? "dot-ok" : "dot-w")} role="img" aria-label={linkText(hs.connected)} title={linkText(hs.connected)} />)}
             </MenuItem>
           ))}
           <hr />

@@ -1723,7 +1723,7 @@ mark.dp-hl.dp-hl-flash { box-shadow: 0 0 0 2px var(--accent), 0 0 0 5px var(--ac
 .space-sw-name { flex: 1; min-width: 0; font-size: var(--fs-reading); font-weight: var(--fw-title); line-height: 20px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .space-sw-chev { flex: none; color: var(--text-tertiary); transform: rotate(180deg); }
 .space-card { display: flex; align-items: center; gap: 8px; padding: 8px 8px 8px; } .space-card .space-sw-ic { width: 30px; height: 30px; } .space-card b, .space-card small { display: block; line-height: 17px; } .space-card b { font-size: var(--fs-body); font-weight: var(--fw-strong); } .space-card small { font-size: var(--fs-caption); color: var(--text-tertiary); }
-.space-menu-item { display: inline-flex; align-items: center; gap: 8px; width: 100%; justify-content: space-between; }
+.space-menu-item { display: inline-flex; align-items: center; gap: 8px; width: 100%; } .space-menu-item > span:first-child { flex: 1; } .space-menu-n { flex: none; font-size: var(--fs-caption); color: var(--text-secondary); font-variant-numeric: tabular-nums; }
 /* 团队协同只留间隔，标题文字保留给读屏 */
 .side-label-team { height: 8px; padding: 0; overflow: hidden; font-size: var(--fs-caption); line-height: 8px; color: transparent; }
 .side-label-team + .nav { margin-top: 0; }
