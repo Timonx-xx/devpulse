@@ -16,7 +16,7 @@
   - 从访达启动时，复制中文不再丢失。
   - 用 Homebrew 安装 Grok 时附带的 `agent` 命令不再被当作 Cursor 探测，Agent 扫描缓存恢复生效。
   - 窗口在后台时不再被系统降频，任务状态保持更新。
-- **5. 构建与测试**：CI 新增 macOS 任务（单元测试、打包、签名与启动校验）；Release 新增 macOS 构建，失败时不阻断 Windows 与 Hub；界面巡检支持真实 WKWebView。
+- **5. 构建与测试**：CI 新增 macOS 任务（单元测试、打包、签名与启动校验）；Release 新增 macOS 构建并在 Windows 与 Hub 之后单独追加，排队或失败都不影响两者发布；界面巡检支持真实 WKWebView。
 - **Windows**：外观与行为不变，macOS 样式与窗口配置均单独隔离。
 
 ## devpulse：管理员重置密码、本人改密与飞书派活脱敏隐私说明修正（v0.2.131）（Hub 同步：必须同步升级 Hub，先升 Hub 再升桌面端，Schema 仍为 v10，无需改库迁移）

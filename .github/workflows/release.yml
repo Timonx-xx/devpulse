@@ -539,13 +539,13 @@ jobs:
 
   publish-release:
     name: Assemble Checksums & Publish GitHub Release
-    needs: [prepare, build-hub, release-windows, release-macos]
+    needs: [prepare, build-hub, release-windows]
     if: >-
       always() &&
       needs.prepare.result == 'success' &&
       (needs.build-hub.result == 'success' || needs.build-hub.result == 'skipped') &&
       (needs.release-windows.result == 'success' || needs.release-windows.result == 'skipped') &&
-      (needs.build-hub.result == 'success' || needs.release-windows.result == 'success' || needs.release-macos.result == 'success')
+      (needs.build-hub.result == 'success' || needs.release-windows.result == 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -555,43 +555,12 @@ jobs:
           ref: ${{ needs.prepare.outputs.commit }}
           persist-credentials: false
 
-      # macOS 构建失败不阻断 Windows 与 Hub 发布，修复后用 targets=macos 对同一标签补发
-      - name: Warn when macOS build is missing
-        if: needs.release-macos.result == 'failure' || needs.release-macos.result == 'cancelled'
-        run: echo "::warning::macOS 安装包构建失败，本次 Release 不含 macOS；修复后以 targets=macos 对同一标签补发。"
-
       - name: Download Windows desktop artifacts
         if: needs.release-windows.result == 'success'
         uses: actions/download-artifact@v4
         with:
           name: desktop-windows
           path: release-assets
-
-      - name: Download macOS desktop artifacts
-        if: needs.release-macos.result == 'success'
-        uses: actions/download-artifact@v4
-        with:
-          name: desktop-macos
-          path: macos-staged
-
-      - name: Merge macOS entries into latest.json
-        if: needs.release-macos.result == 'success'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.prepare.outputs.tag }}
-        run: |
-          set -euo pipefail
-          mkdir -p release-assets published
-          # 单独补发 macOS 时，以线上清单为底，保留已有的 Windows 条目
-          if gh release view "$TAG" --repo "${{ github.repository }}" --json assets --jq '.assets[].name' 2>/dev/null | grep -qx latest.json; then
-            gh release download "$TAG" --repo "${{ github.repository }}" --pattern latest.json --dir published --clobber
-          fi
-          mv macos-staged/latest.json macos-latest.json
-          cp macos-staged/* release-assets/
-          node apps/desktop/scripts/merge-latest-json.mjs merged-latest.json \
-            published/latest.json release-assets/latest.json macos-latest.json
-          mv merged-latest.json release-assets/latest.json
-          jq -r '.platforms | keys[]' release-assets/latest.json
 
       - name: Download Hub x86_64 artifact
         if: needs.build-hub.result == 'success'
@@ -704,3 +673,59 @@ jobs:
             fi
             gh "${ARGS[@]}"
           fi
+
+  # 与 Windows / Hub 分开发布：macOS 排队或失败都不拖住主发布；失败后用 targets=macos 对同一标签补发
+  publish-macos:
+    name: Append macOS Assets to GitHub Release
+    needs: [prepare, release-macos, publish-release]
+    if: >-
+      always() &&
+      needs.release-macos.result == 'success' &&
+      (needs.publish-release.result == 'success' ||
+       (needs.prepare.outputs.build_hub != 'true' && needs.prepare.outputs.build_windows != 'true'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - name: Checkout release scripts
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
+
+      - name: Download macOS desktop artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: desktop-macos
+          path: macos-staged
+
+      - name: Merge latest.json and upload macOS assets
+        env:
+          IS_PRE: ${{ needs.prepare.outputs.prerelease }}
+          NOTES: ${{ inputs.notes }}
+        run: |
+          set -euo pipefail
+          mkdir -p published
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            ARGS=(release create "$TAG" --title "DevPulse ${TAG}")
+            if [ -n "$(printf '%s' "$NOTES" | xargs)" ]; then ARGS+=(--notes "$NOTES"); else ARGS+=(--generate-notes); fi
+            if [ "$IS_PRE" = "true" ]; then ARGS+=(--prerelease); else ARGS+=(--latest); fi
+            gh "${ARGS[@]}"
+          fi
+          # 以线上清单为底，只增改 darwin 条目
+          if gh release view "$TAG" --json assets --jq '.assets[].name' | grep -qx latest.json; then
+            gh release download "$TAG" --pattern latest.json --dir published --clobber
+          fi
+          mv macos-staged/latest.json macos-latest.json
+          node apps/desktop/scripts/merge-latest-json.mjs latest.json published/latest.json macos-latest.json
+          if [ -f published/latest.json ]; then
+            jq -e --slurpfile old published/latest.json \
+              '.platforms["windows-x86_64"] == $old[0].platforms["windows-x86_64"]' latest.json
+          fi
+          # 先传安装包再换清单，避免客户端读到尚不存在的下载地址
+          gh release upload "$TAG" macos-staged/* --clobber
+          gh release upload "$TAG" latest.json --clobber
+          jq -r '.platforms | keys[]' latest.json
