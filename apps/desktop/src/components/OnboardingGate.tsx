@@ -2,11 +2,12 @@ import { useEffect, useMemo, useState } from "react";
 import { useAgentReadiness, useSelectedAgent } from "../agentReadiness";
 import { completeOnboarding, enableNewUserSampleTasks, queueSampleRun, dismissSampleTasks, type SampleTaskTemplate } from "../onboarding";
 import { EnvCheckPage } from "../pages/EnvCheckPage";
+import { api } from "../api";
 import { addProjectFlow } from "../pages/NewTaskPage";
 import { scanReposFlow } from "./RepoScanDialog";
 import { buildPilotFunnel, humanizePilotError, type PilotActionKind } from "../pilot";
 import { validProjectId } from "../projects";
-import { activeSpaceOf, scopedProjectsOf, useStore, type View } from "../store";
+import { actions, activeSpaceOf, scopedProjectsOf, toastError, useStore, type View } from "../store";
 import { openFeedbackDialog } from "./FeedbackDialog";
 import { Icon } from "./Icon";
 import { OnboardingWizard } from "./OnboardingWizard";
@@ -28,7 +29,10 @@ export function OnboardingGate({ mode, onExit }: { mode: OnboardingMode; onExit:
   const tasks = useStore((s) => s.tasks);
   const briefs = useStore((s) => s.briefs);
 
-  const { agentId, selectAgent } = useSelectedAgent();
+  const { agentId: enabledId, selectAgent } = useSelectedAgent();
+  /** 点了还没安装的 Agent：只用来展示安装指引，装好后自动选中 */
+  const [pendingId, setPendingId] = useState("");
+  const agentId = pendingId || enabledId;
   const ready = useAgentReadiness(agentId);
   const { lastFailure, setLastFailure, envCheck, activeDisc, activeName } = ready;
   const [projectId, setProjectId] = useState(() => localStorage.getItem("dp.lastProject") ?? "");
@@ -38,6 +42,27 @@ export function OnboardingGate({ mode, onExit }: { mode: OnboardingMode; onExit:
   useEffect(() => {
     setProjectId((cur) => validProjectId(projects, cur));
   }, [projects, projectId]);
+
+  /** 内置 Agent 默认停用，选中已安装的即启用 */
+  const chooseAgent = async (id: string) => {
+    if (!discovered.find((d) => d.id === id)?.found) {
+      setPendingId(id);
+      return;
+    }
+    try {
+      if (!agents.find((a) => a.id === id)?.enabled) {
+        actions.patchDiscoveredAgentEnabled(id, true, await api.agentsToggle(id, true));
+      }
+      selectAgent(id);
+      setPendingId("");
+    } catch (e) {
+      toastError(e, "启用 Agent 失败");
+    }
+  };
+  const pendingFound = Boolean(pendingId) && Boolean(discovered.find((d) => d.id === pendingId)?.found);
+  useEffect(() => {
+    if (pendingFound) void chooseAgent(pendingId);
+  }, [pendingFound]);
 
   const funnel = buildPilotFunnel({
     env: envCheck,
@@ -153,7 +178,8 @@ export function OnboardingGate({ mode, onExit }: { mode: OnboardingMode; onExit:
             agents={agents}
             discovered={discovered}
             selectedAgentId={agentId}
-            onSelectAgent={selectAgent}
+            onSelectAgent={(id) => void chooseAgent(id)}
+            scanning={ready.agentsScanning}
             agentReady={ready.agentReady}
             agentProbing={ready.agentProbing}
             agentHint={ready.agentHint}

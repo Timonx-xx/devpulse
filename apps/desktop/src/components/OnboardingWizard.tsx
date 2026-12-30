@@ -20,6 +20,8 @@ export interface OnboardingWizardProps {
   onSelectAgent: (id: string) => void;
   agentReady: boolean | null;
   agentProbing: boolean;
+  /** 正在扫描本机 Agent */
+  scanning?: boolean;
   agentHint: HumanErrorHint | null;
   funnel: PilotFunnelState;
   projects: ProjectView[];
@@ -63,6 +65,7 @@ export function OnboardingWizard({
   onSelectAgent,
   agentReady,
   agentProbing,
+  scanning = false,
   agentHint,
   funnel,
   projects,
@@ -97,7 +100,8 @@ export function OnboardingWizard({
   const installedCount = useMemo(() => discovered.filter((d) => d.found).length, [discovered]);
 
   const sortedAgents = useMemo(() => {
-    const list = agents.filter((a) => a.enabled);
+    // 新装时没有任何已启用的 Agent，因此以本机扫描结果为准；扫描完成前先列已启用的
+    const list: { id: string; name: string }[] = discovered.length ? discovered : agents.filter((a) => a.enabled);
     const rank = (id: string) => {
       const idx = FEATURED_AGENT_ORDER.indexOf(id);
       return idx === -1 ? 999 : idx;
@@ -111,10 +115,17 @@ export function OnboardingWizard({
       if (ar !== br) return ar - br;
       return a.name.localeCompare(b.name);
     });
-  }, [agents, discMap]);
+  }, [agents, discovered, discMap]);
 
-  const visibleAgents = showAllAgents ? sortedAgents : sortedAgents.slice(0, 4);
+  // 已安装的全部列出，不足 4 个时用常用的未安装 Agent 补齐
+  const foldedCount = Math.max(4, installedCount);
+  const visibleAgents = showAllAgents ? sortedAgents : sortedAgents.slice(0, foldedCount);
   const selectedDisc = discMap.get(selectedAgentId);
+  const selectedName = selectedDisc?.name ?? agentDisplayName(selectedAgentId, agents);
+  /** 本机有可用的 Agent 却没选时，停在第 1 步；一个都没装则允许先往下看 */
+  const mustPickAgent = installedCount > 0 && !selectedDisc?.found;
+  /** 示例能否派出去；还在检测时放行，由新任务页复核 */
+  const canRun = Boolean(selectedAgentId) && selectedDisc?.found !== false && agentReady !== false;
   const selectedProject = projects.find((p) => p.id === selectedProjectId) ?? null;
   const hasLocalRepo = !scratch && Boolean(selectedProject?.local_path);
   const samples = useMemo(() => sampleTasksForMode(hasLocalRepo, inTeam), [hasLocalRepo, inTeam]);
@@ -282,6 +293,17 @@ export function OnboardingWizard({
             </div>
           </div>
 
+          {discovered.length > 0 && installedCount === 0 && (
+            <div className="small" role="status">
+              本机还没有可用的 Agent。选一个，按下方命令安装并登录，完成后点「重新检测」。
+            </div>
+          )}
+          {sortedAgents.length === 0 && (
+            <div className="muted small" role="status">
+              {scanning ? <><span className="spin" />正在扫描本机 Agent…</> : "没有扫描到 Agent，请点「重新检测」。"}
+            </div>
+          )}
+
           <div className="ob-agent-grid" role="radiogroup" aria-label="选择默认 Agent">
             {visibleAgents.map((a) => {
               const disc = discMap.get(a.id);
@@ -297,9 +319,9 @@ export function OnboardingWizard({
                 >
                   <div className="ob-choice-top">
                     <AgentMark engine={a.id} />
-                    <b>{agentDisplayName(a.id, agents)}</b>
+                    <b>{a.name}</b>
                     <span className={"pill " + (disc?.found ? "team-st-ok" : "")}>
-                      {disc?.found ? (disc.version ? `已安装` : "已检测") : "未检测"}
+                      {disc?.found ? "已安装" : disc ? "未安装" : "未检测"}
                     </span>
                   </div>
                   <div className="ob-choice-desc muted small">
@@ -314,7 +336,7 @@ export function OnboardingWizard({
             })}
           </div>
 
-          {sortedAgents.length > 4 && (
+          {sortedAgents.length > foldedCount && (
             <button type="button" className="link small" onClick={() => setShowAllAgents((v) => !v)}>
               {showAllAgents ? "收起其他 Agent" : `展开全部 ${sortedAgents.length} 个 Agent`}
             </button>
@@ -323,8 +345,9 @@ export function OnboardingWizard({
           {agentReady !== true && selectedDisc && !selectedDisc.found && (
             <div className="ob-inline-fix">
               <div className="small">
-                未检测到 <b>{agentDisplayName(selectedAgentId, agents)}</b>，可一键在终端安装，或切换上方已安装的 Agent：
+                本机还没有安装 <b>{selectedName}</b>，可在终端安装{installedCount > 0 ? "，或改选上方已安装的 Agent" : ""}：
               </div>
+              {selectedDisc.note && <div className="small" role="note">{selectedDisc.note}</div>}
               <AgentSetup
                 agentId={selectedAgentId}
                 action="install"
@@ -349,9 +372,11 @@ export function OnboardingWizard({
               有团队中心地址和邀请码？先加入团队 →
             </button>
             <div className="spacer" />
+            {mustPickAgent && <span className="muted small">请先选一个已安装的 Agent</span>}
             <button
               type="button"
               className="btn small primary"
+              disabled={mustPickAgent}
               onClick={() => setStep(2)}
             >
               下一步：选项目
@@ -456,7 +481,7 @@ export function OnboardingWizard({
               <p className="muted small">
                 以下示例默认开启「先只读分析」，不会改动任何文件。当前目标：
                 <b>{scratch ? "随便聊聊（临时会话）" : selectedProject?.name ?? "未选项目（将用临时会话）"}</b>
-                {" · "}Agent：<b>{agentDisplayName(selectedAgentId, agents)}</b>
+                {" · "}Agent：<b>{selectedName}</b>
               </p>
             </div>
           </div>
@@ -490,6 +515,17 @@ export function OnboardingWizard({
             </div>
           )}
 
+          {!canRun && (
+            <div className="ob-inline-fix" role="status">
+              <div className="small">
+                {!selectedAgentId ? "还没有选择 Agent，示例暂时不能运行。"
+                  : selectedDisc?.found === false ? `本机还没有安装 ${selectedName}，示例暂时不能运行。`
+                    : `${selectedName} 还没有就绪，登录后才能运行示例。`}
+                <button type="button" className="link small" onClick={() => setStep(1)}>回第 1 步处理</button>
+              </div>
+            </div>
+          )}
+
           <div className="ob-foot">
             <button type="button" className="btn small" onClick={() => setStep(2)}>
               上一步
@@ -512,7 +548,7 @@ export function OnboardingWizard({
             <button
               type="button"
               className="btn small primary"
-              disabled={busy || !activeSample}
+              disabled={busy || !activeSample || !canRun}
               onClick={() => activeSample && onApplySample(activeSample, true)}
             >
               <Icon name="arrowUp" size={12} />立即运行示例
