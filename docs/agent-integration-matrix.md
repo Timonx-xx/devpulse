@@ -43,7 +43,7 @@
    - 终端执行 `npm i -g @tencent-ai/codebuddy-code`，首次交互运行 `codebuddy` 选择站点（国内站/国际站/企业域/iOA）完成浏览器登录与欢迎确认。
    - 在 DevPulse「设置 → Agent」展开 CodeBuddy 点「测试探测」，核对三阶段状态（`进程启动 → ACP 握手 → session/new`）与模型列表；如版本需 `--serve --acp` 在配置面板修改后复测；派发只读任务核对流式输出、停止按钮与多轮续接。
 5. **Claude Code & OpenCode Windows 一键安装验证**
-   - 通过 DevPulse「在终端执行」分别验证 `npm.cmd i -g @anthropic-ai/claude-code` 与 `npm.cmd i -g opencode-ai`，随后执行 `claude login` 完成浏览器登录与目录信任，回 DevPulse 核对 `Claude.ai (...)` 摘要且无邮箱泄露。
+   - 通过 DevPulse「在终端执行」分别验证 `npm.cmd i -g @anthropic-ai/claude-code` 与 `npm.cmd i -g opencode-ai`，随后执行 `claude auth login` 完成浏览器登录与目录信任，回 DevPulse 核对 `Claude.ai (...)` 摘要且无邮箱泄露。
 
 ### 2. 未安装内置 CLI 的 macOS / Windows 复核
 1. **Gemini CLI**：安装 `@google/gemini-cli`（新旧任一版本），终端先跑 `gemini` 完成 Google OAuth 登录，回 DevPulse 核对 `--acp` 正常握手（旧版自动回退 `--experimental-acp`）。

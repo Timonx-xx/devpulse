@@ -276,7 +276,7 @@ fn extra_dirs() -> Vec<PathBuf> {
         if cfg!(target_os = "macos") {
             v.push(PathBuf::from("/Applications/Antigravity.app/Contents/Resources/app/bin"));
             v.push(PathBuf::from("/Applications/Cursor.app/Contents/Resources/app/resources/app/bin"));
-            v.push(PathBuf::from("/Applications/Claude.app/Contents/MacOS"));
+            // 不加 Claude.app：里面是桌面应用主程序 `Claude`，不区分大小写的磁盘上会被当成 `claude` 命令
             v.push(PathBuf::from("/Applications/Visual Studio Code.app/Contents/Resources/app/bin"));
         }
         if let Some(h) = &home {

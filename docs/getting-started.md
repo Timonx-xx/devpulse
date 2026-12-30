@@ -78,7 +78,7 @@ DevPulse **不再预设默认 Agent（不会默认跑 Codex）**；新任务页�
 | 想用 | 安装并登录 |
 | --- | --- |
 | ChatGPT（Codex） | `npm i -g @openai/codex`，然后 `codex login`。登录的是 ChatGPT 账号，应用里会显示 Codex / ChatGPT。 |
-| Claude Code | `npm i -g @anthropic-ai/claude-code`（或官方安装脚本），然后 `claude login`。 |
+| Claude Code | `npm i -g @anthropic-ai/claude-code`（或官方安装脚本），然后 `claude auth login`。 |
 | Gemini | `npm i -g @google/gemini-cli`，然后按终端提示完成 `gemini` 登录。 |
 | Grok | 安装官方 Grok CLI（Mac 可用 `brew install grok`），然后 `grok login`。 |
 | WorkBuddy Code | 在「设置 → Agent」找到 CodeBuddy。默认命令为 `codebuddy --acp`，请先确认已登录且本机 CLI 支持该参数。此项尚未做真机派活验收。 |

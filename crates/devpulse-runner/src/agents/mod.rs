@@ -270,7 +270,7 @@ pub const BUILTIN_AGENTS: &[BuiltinAgentSpec] = &[
         acp_args: &[],
         extra_home_paths: &[".local/bin/claude", ".claude/local/claude", ".claude/bin/claude"],
         install_hint: "curl -fsSL https://claude.ai/install.sh | bash",
-        login_hint: "claude login",
+        login_hint: "claude auth login",
         default_models: CLAUDE_MODELS,
     },
     // 3. Antigravity (Google) — ACP 统一驱动
@@ -715,6 +715,8 @@ pub struct AgentDiscovery {
     pub version: Option<String>,
     pub install_hint: String,
     pub login_hint: String,
+    /// 未安装时的补充说明，例如只装了同名桌面应用。
+    pub note: Option<String>,
     pub default_model: Option<String>,
     pub default_effort: Option<String>,
     pub custom_models: Vec<String>,
@@ -1295,7 +1297,31 @@ pub(crate) fn is_binary_compatible_with_agent(agent_id: &str, bin: &Path, versio
             return false;
         }
     }
+    if agent_id.eq_ignore_ascii_case("claude") && is_claude_desktop_binary(bin) {
+        return false;
+    }
     true
+}
+
+/// 是否为 Claude 桌面应用的主程序（`Claude.app/Contents/MacOS/Claude`），它不是 Claude Code CLI。
+/// 桌面应用自带的 CLI 同样打包成 `claude.app`，但位于 `claude-code/<版本>/` 下，需要放行。
+fn is_claude_desktop_binary(bin: &Path) -> bool {
+    let is_desktop = |p: &Path| {
+        let low = p.to_string_lossy().to_ascii_lowercase();
+        low.ends_with("/claude.app/contents/macos/claude") && !low.split('/').any(|seg| seg == "claude-code")
+    };
+    // 同时看真实路径，避免软链绕过
+    is_desktop(bin) || std::fs::canonicalize(bin).is_ok_and(|p| is_desktop(&p))
+}
+
+/// Agent 未安装时的补充说明：只装了 Claude 桌面应用的 Mac 需要另装 Claude Code。
+pub(crate) fn missing_note(agent_id: &str, found: bool) -> Option<String> {
+    if found || !cfg!(target_os = "macos") || !agent_id.eq_ignore_ascii_case("claude") {
+        return None;
+    }
+    let user_app = crate::env::home_dir().map(|h| h.join("Applications/Claude.app"));
+    let has_desktop = Path::new("/Applications/Claude.app").is_dir() || user_app.is_some_and(|p| p.is_dir());
+    has_desktop.then(|| "本机装的是 Claude 桌面应用，DevPulse 需要的是命令行工具 Claude Code，请另行安装，两者可以共存。".to_string())
 }
 
 /// 定位某个 Agent 的本机可执行文件（优先自定义覆盖路径，codex 走原生包穿透，其余扫 PATH + 常见安装目录）。
@@ -1376,6 +1402,7 @@ pub async fn scan_all(configs: Vec<AgentConfig>) -> Vec<AgentDiscovery> {
                 builtin: cfg.builtin,
                 enabled: cfg.enabled,
                 found: bin.is_some(),
+                note: missing_note(&cfg.id, bin.is_some()),
                 binary_path: bin.map(|p| crate::storage::display_path(&p)),
                 command: cfg.command.clone(),
                 args: cfg.effective_args(),
@@ -1496,7 +1523,7 @@ fn parse_claude_auth_status(exit_ok: bool, raw: &str) -> (ProbeState, Option<Str
             return (
                 ProbeState::NotLoggedIn,
                 None,
-                Some("Claude 未登录，请在终端执行 claude login 完成浏览器登录".into()),
+                Some("Claude 未登录，请在终端执行 claude auth login 完成浏览器登录".into()),
             );
         }
     }
@@ -1505,7 +1532,7 @@ fn parse_claude_auth_status(exit_ok: bool, raw: &str) -> (ProbeState, Option<Str
             return (
                 ProbeState::NotLoggedIn,
                 None,
-                Some("Claude 未登录，请在终端执行 claude login 完成浏览器登录".into()),
+                Some("Claude 未登录，请在终端执行 claude auth login 完成浏览器登录".into()),
             );
         }
         let summary = first_clean_line(trimmed)
@@ -1519,7 +1546,7 @@ fn parse_claude_auth_status(exit_ok: bool, raw: &str) -> (ProbeState, Option<Str
     }
     let st = auth_failure_state(trimmed);
     let err = match st {
-        ProbeState::NotLoggedIn => Some("Claude 未登录，请在终端执行 claude login 完成浏览器登录".into()),
+        ProbeState::NotLoggedIn => Some("Claude 未登录，请在终端执行 claude auth login 完成浏览器登录".into()),
         _ => first_clean_line(trimmed)
             .filter(|l| !l.starts_with('{'))
             .or_else(|| Some("Claude 登录状态查询失败".into())),
@@ -1950,12 +1977,12 @@ where
                 login_check: Some(acp::LoginCheckStatus {
                     status: if out.ok { "logged_in".into() } else if out.state == ProbeState::NotLoggedIn { "not_logged_in".into() } else { "unknown".into() },
                     summary: out.account_summary.clone().or_else(|| out.error.clone()).unwrap_or_default(),
-                    command: Some("claude login".into()),
+                    command: Some("claude auth login".into()),
                 }),
                 proxy_check: Some(proxy_check),
                 stderr_excerpt: None,
                 log_file_path: None,
-                suggestions: if out.ok { Vec::new() } else { vec!["在终端运行 `claude login` 完成浏览器登录与首次目录信任".into()] },
+                suggestions: if out.ok { Vec::new() } else { vec!["在终端运行 `claude auth login` 完成浏览器登录与首次目录信任".into()] },
             });
         }
         DriverKind::GrokStream => {
@@ -2428,7 +2455,7 @@ mod tests {
         let (st2, summary2, err2) = parse_claude_auth_status(true, out_json);
         assert_eq!(st2, ProbeState::NotLoggedIn);
         assert!(summary2.is_none());
-        assert!(err2.unwrap().contains("claude login"));
+        assert!(err2.unwrap().contains("claude auth login"));
     }
 
     #[test]
@@ -2511,6 +2538,35 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn claude_rejects_desktop_app_but_accepts_real_cli() {
+        for p in ["/Applications/Claude.app/Contents/MacOS/claude", "/Users/dev/Applications/Claude.app/Contents/MacOS/Claude"] {
+            // 版本号像 CLI 也不放行，旧缓存里的误检结果随之失效
+            assert!(!is_binary_compatible_with_agent("claude", Path::new(p), Some("20.3155.2")), "{p}");
+        }
+        for p in [
+            "/Users/dev/.local/bin/claude",
+            "/opt/homebrew/bin/claude",
+            "/Users/dev/Library/Application Support/Claude/claude-code/2.1.358/ab12/claude.app/Contents/MacOS/claude",
+        ] {
+            assert!(is_binary_compatible_with_agent("claude", Path::new(p), None), "{p}");
+        }
+        assert!(missing_note("claude", true).is_none());
+        assert!(missing_note("codex", false).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_rejects_symlink_to_desktop_app() {
+        let tmp = std::env::temp_dir().join(format!("dp-claude-link-{}", devpulse_core::ids::new_id()));
+        let app = tmp.join("Claude.app/Contents/MacOS");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join("Claude"), "").unwrap();
+        std::os::unix::fs::symlink(app.join("Claude"), tmp.join("claude-link")).unwrap();
+        assert!(!is_binary_compatible_with_agent("claude", &tmp.join("claude-link"), None));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     #[cfg(unix)]
     #[test]
     fn cursor_rejects_homebrew_agent_symlink_to_grok_build() {
@@ -2564,6 +2620,7 @@ mod tests {
             version: found.then(|| "1.0.0".into()),
             install_hint: format!("install {id}"),
             login_hint: format!("{id} login"),
+            note: None,
             default_model: None,
             default_effort: None,
             custom_models: Vec::new(),

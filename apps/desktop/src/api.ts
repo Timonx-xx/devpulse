@@ -704,6 +704,8 @@ export interface AgentDiscovery {
   version: string | null;
   install_hint: string;
   login_hint: string;
+  /** 未安装时的补充说明，例如只装了同名桌面应用 */
+  note?: string | null;
   default_model: string | null;
   default_effort: string | null;
   custom_models: string[];

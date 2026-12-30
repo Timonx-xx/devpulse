@@ -132,6 +132,7 @@ fn build_discovery_item(
         builtin: cfg.builtin,
         enabled: cfg.enabled,
         found: binary_path.is_some(),
+        note: super::missing_note(&cfg.id, binary_path.is_some()),
         binary_path,
         command: cfg.command.clone(),
         args: cfg.effective_args(),

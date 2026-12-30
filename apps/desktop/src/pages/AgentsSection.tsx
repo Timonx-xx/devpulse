@@ -1052,6 +1052,7 @@ function AgentDetailPage({
         </Row>
         {!item.found && (
           <div className="agent-detail-block">
+            {item.note && <div className="small" role="note">{item.note}</div>}
             <AgentSetup
               key={item.id + "-install"}
               agentId={item.id}
