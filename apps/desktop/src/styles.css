@@ -3011,3 +3011,44 @@ button:is(.route-node, .route-more):active:where(:not(:disabled)) { background: 
 .sc-acts { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
 .sc-dock { flex: none; padding: 0 12px 12px; } .sc-dock .cmp { max-width: none; } .sc-dock .cmp textarea { padding: 12px 12px 2px; }
 .sp-diff-h:has(.btn) { display: flex; align-items: center; justify-content: space-between; gap: 8px; } .sp-diff-h > code { min-width: 0; overflow: hidden; text-overflow: ellipsis; } .sp-diff-h > .btn { flex: none; }
+
+/* ---------- 同题赛马 ---------- */
+.menu-hint { margin: 4px 0 0; padding: 4px 12px; font-size: var(--fs-caption); color: var(--text-tertiary); }
+.race-add { gap: 4px; color: var(--text-secondary); font-weight: var(--fw-regular); }
+@container pane (max-width: 520px) { .race-add > span { display: none; } }
+.race-roster { margin: 0 12px 8px; padding: 8px 12px; border: 1px solid var(--border-subtle); border-radius: var(--r-lg); background: var(--bg-surface); }
+.race-roster-h { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: var(--fs-caption); line-height: 20px; color: var(--text-secondary); }
+.race-roster-h > .icon { flex: none; color: var(--accent-text); } .race-roster-h b { flex: none; font-weight: var(--fw-medium); color: var(--text-primary); } .race-roster-h > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .race-roster-h > .bad { color: var(--danger-text); } .race-roster-h > .link { flex: none; font-size: inherit; }
+.race-lanes { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.race-lane { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; height: 28px; padding: 0 6px 0 8px; border: 1px solid var(--accent-border); border-radius: var(--r-pill); background: var(--accent-subtle); color: var(--accent-text); font-size: var(--fs-caption); }
+.race-lane > i { font-style: normal; font-variant-numeric: tabular-nums; } .race-lane .agent-mark { margin: 0; } .race-lane-n { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.race-lane .select { height: 24px; padding: 0 4px; background: none; border: 0; box-shadow: none; font-size: var(--fs-caption); color: var(--text-secondary); } .race-lane .select-v { max-width: 160px; }
+.race-bar { container: racebar / inline-size; flex: none; display: flex; align-items: center; gap: 12px; min-width: 0; min-height: 48px; padding: 6px 12px 6px 16px; border-bottom: 1px solid var(--border-subtle); background: var(--bg-surface); }
+.race-title { flex: 0 1 200px; display: flex; align-items: center; gap: 8px; min-width: 88px; } .race-title > .icon { flex: none; color: var(--accent-text); } .race-title > span { min-width: 0; } .race-title :is(b, small) { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .race-title b { font-size: var(--fs-body); font-weight: var(--fw-medium); line-height: 18px; } .race-title small { font-size: var(--fs-caption); line-height: 16px; color: var(--text-tertiary); }
+.race-cards { flex: 1; display: flex; gap: 6px; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+.race-card { flex: 0 0 auto; display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px; border: 1px solid var(--border-subtle); border-radius: var(--r-md); background: none; color: var(--text-primary); font-size: var(--fs-caption); white-space: nowrap; }
+.race-card:hover:where(:not(:disabled)) { background: var(--fill-hover); } .race-card.on { border-color: var(--accent-border-strong); background: var(--accent-subtle); } .race-card:focus-visible { outline: 2px solid var(--focus-ring-color); outline-offset: -2px; } .race-card.off { border-style: dashed; } .race-card.out { color: var(--text-tertiary); }
+.race-card .agent-mark { margin: 0; } .race-card-n { font-weight: var(--fw-medium); } .race-card em { font-style: normal; color: var(--text-secondary); } .race-card em.ok { color: var(--success-text); } .race-card em.bad { color: var(--danger-text); }
+.race-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--light-idle); } .race-ok { flex: none; color: var(--success-text); } .race-dot.wait { background: var(--warning-text); } .race-card em.wait { color: var(--warning-text); }
+.race-dot.run { background: var(--light-running); } .race-dot.ok { background: var(--success-text); } .race-dot.bad { background: var(--danger-text); }
+.race-facts { display: inline-flex; align-items: center; gap: 8px; color: var(--text-secondary); font-size: var(--fs-caption); font-variant-numeric: tabular-nums; white-space: nowrap; } .race-facts b { font-weight: var(--fw-regular); } .race-facts .ok { color: var(--success-text); } .race-facts .bad { color: var(--danger-text); }
+/* 空间不足时先收起可在悬停提示里看到的次要信息，失败与待审批始终可见 */
+@container racebar (max-width: 1240px) { .race-card em:is(.ok, .idle), .race-card :is(.race-tok, .race-card-n > span) { display: none; } }
+@container racebar (max-width: 1120px) { .race-card time { display: none; } .race-title { flex-basis: 120px; } }
+.race-acts { flex: none; display: flex; align-items: center; gap: 6px; }
+.race-chip { flex: none; gap: 4px; color: var(--accent-text); } .race-chip-t { margin-left: 4px; color: var(--text-secondary); }
+@container pane (max-width: 640px) { .race-chip-t { display: none; } }
+.race-scrim { align-items: stretch; justify-content: stretch; padding: 40px 24px 24px; }
+.race-drawer { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; border-radius: var(--r-xl); overflow: hidden; background: var(--bg-dialog); box-shadow: var(--shadow-dialog); }
+.race-drawer-h { flex: none; display: flex; align-items: center; gap: 12px; height: 48px; padding: 0 12px 0 20px; border-bottom: 1px solid var(--border-subtle); } .race-drawer-h b { flex: none; font-weight: var(--fw-strong); } .race-drawer-h > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.race-drawer-b { flex: 1; display: flex; min-height: 0; }
+.race-files { flex: 0 0 240px; padding: 8px; border-right: 1px solid var(--border-subtle); overflow-y: auto; }
+.race-file { display: flex; align-items: center; gap: 8px; width: 100%; height: 32px; padding: 0 8px; border: 0; border-radius: var(--r-md); background: none; color: var(--text-primary); font-size: var(--fs-caption); text-align: left; } .race-file:hover:where(:not(:disabled)) { background: var(--fill-hover); } .race-file[aria-selected="true"] { background: var(--accent-subtle); color: var(--accent-text); } .race-file:focus-visible { outline: 2px solid var(--focus-ring-color); outline-offset: -2px; }
+.race-file-p { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; } .race-file-n { flex: none; display: flex; gap: 2px; } .race-file-n i { display: grid; place-items: center; width: 16px; height: 16px; border-radius: var(--r-xs); background: var(--fill-subtle); color: var(--text-secondary); font-size: var(--fs-micro); font-style: normal; }
+.race-pair { flex: 1; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); min-width: 0; } .race-side { display: flex; flex-direction: column; min-width: 0; min-height: 0; } .race-side + .race-side { border-left: 1px solid var(--border-subtle); }
+.race-side > header { flex: none; display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; min-height: 40px; padding: 4px 12px; border-bottom: 1px solid var(--border-subtle); } .race-side > header > .race-facts { flex: 1; } .race-diff { flex: 1; min-height: 0; overflow: auto; } .race-side > footer { flex: none; padding: 8px 12px; border-top: 1px solid var(--border-subtle); }
+.race-group-h { display: flex; align-items: center; height: 28px; padding: 0 8px 0 4px; color: var(--text-secondary); font-size: var(--fs-caption); }
+.race-group-h button { border: 0; background: none; color: inherit; font-size: inherit; border-radius: var(--r-sm); } .race-group-h button:focus-visible { outline: 2px solid var(--focus-ring-color); outline-offset: -2px; } .race-group-h button:hover:where(:not(:disabled)) { color: var(--text-primary); }
+.race-group-fold { flex: none; display: grid; place-items: center; width: 20px; height: 24px; padding: 0; } .race-group-fold[aria-expanded="true"] .sec-chev { transform: rotate(90deg); } .race-group-fold .sec-chev { opacity: 1; }
+.race-group-t { flex: 1; display: flex; align-items: center; gap: 6px; min-width: 0; height: 24px; padding: 0 4px; text-align: left; } .race-group-t > .icon { flex: none; color: var(--accent-text); } .race-group-t > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .race-group-t small { flex: none; font-size: inherit; color: var(--text-tertiary); }
+.race-group > .row { margin-left: 12px; }

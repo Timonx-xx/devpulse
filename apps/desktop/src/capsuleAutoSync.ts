@@ -97,6 +97,10 @@ export async function syncCompletedTurnToCapsule(
     const spaceId = src?.space_id?.trim();
     if (!detail || !capsuleId || !spaceId) return null;
 
+    // 赛马各路共用同一胶囊：只有选定的方案才回写
+    const lane = opts?.force ? undefined : (await Promise.resolve(api.raceMemberships?.()).catch(() => undefined))?.[taskId];
+    if (lane && lane.status !== "abandoned" && lane.disposition !== "winner") return null;
+
     const capsuleNo = src?.capsule_no ?? null;
     const label = capsuleNo ? `#H-${capsuleNo}` : "关联胶囊";
     const summary = extractTurnSummary(detail, turn.id);

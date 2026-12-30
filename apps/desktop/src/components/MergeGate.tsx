@@ -1,5 +1,6 @@
 import { useState, type ReactNode } from "react";
 import { api, type HookFinding, type TaskDetail } from "../api";
+import { raceOpen, settleRace } from "../race";
 import { toast, toastError } from "../store";
 import { DriftPreActionDialog } from "./DriftWidgets";
 import { confirmMerge, needsDriftGate } from "./MergeConfirm";
@@ -16,6 +17,9 @@ export function useMergeGate(detail: TaskDetail, onMerged?: (target: string) => 
     if (r.ok) {
       toast("合并完成", r.message, "success");
       onMerged?.(target);
+      // 从任务页直接合并也算选定胜者，与赛马栏走同一条收尾
+      const lane = (await Promise.resolve(api.raceMemberships?.()).catch(() => undefined))?.[task.id];
+      if (lane && raceOpen(lane.status)) await settleRace(lane.race_id, task.id, { target: target === "当前分支" ? null : target, undoRef: r.undo_ref ?? null });
     } else toast("合并冲突", `${r.message}：${r.conflicts.join(", ")}（可在“代码与分支”中中止或撤销）`, "warn");
   };
   const open = async () => {

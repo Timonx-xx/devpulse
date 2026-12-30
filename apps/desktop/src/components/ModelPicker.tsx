@@ -225,10 +225,13 @@ const DRIVER_SHORT: Record<string, string> = {
 export function AgentPicker({
   value,
   onChange,
+  onAdd,
   disabled,
   block,
 }: {
   value: string;
+  /** 按住 Shift 点选时调用：加入同题对比，不改变当前选择 */
+  onAdd?: (agentId: string) => void;
   onChange: (agentId: string, cfg?: AgentConfig) => void;
   disabled?: boolean;
   block?: boolean;
@@ -327,7 +330,8 @@ export function AgentPicker({
                 type="button"
                 role="option"
                 aria-selected={a.id === value}
-                onClick={() => {
+                onClick={(e) => {
+                  if (e.shiftKey && onAdd) return onAdd(a.id);
                   onChange(a.id, a);
                   setOpen(false);
                 }}
@@ -360,6 +364,7 @@ export function AgentPicker({
               </span>
             </button>
           )}
+          {onAdd && list.length > 0 && <p className="menu-hint">按住 Shift 点选，加入同题对比</p>}
         </Menu>
       )}
     </>
@@ -371,9 +376,12 @@ export function ModelPicker({
   agentId = "",
   value,
   onChange,
+  onAdd,
   block,
 }: {
   agentId?: string;
+  /** 按住 Shift 点选时调用：加入同题对比，不改变当前选择 */
+  onAdd?: (v: ModelChoice) => void;
   value: ModelChoice;
   onChange: (v: ModelChoice) => void;
   block?: boolean;
@@ -444,7 +452,8 @@ export function ModelPicker({
                     type="button"
                     role="option"
                     aria-selected={!value.model}
-                    onClick={() => {
+                    onClick={(e) => {
+                      if (e.shiftKey && onAdd) return onAdd({ model: null, effort: null });
                       onChange({ model: null, effort: null });
                       setOpen(false);
                     }}
@@ -471,11 +480,10 @@ export function ModelPicker({
                       type="button"
                       role="option"
                       aria-selected={value.model === m.id}
-                      onClick={() => {
-                        onChange({
-                          model: m.id,
-                          effort: m.efforts.some((e) => e.id === value.effort) ? value.effort : m.default_effort,
-                        });
+                      onClick={(ev) => {
+                        const next = { model: m.id, effort: m.efforts.some((e) => e.id === value.effort) ? value.effort : m.default_effort };
+                        if (ev.shiftKey && onAdd) return onAdd(next);
+                        onChange(next);
                         if (m.efforts.length === 0) setOpen(false);
                       }}
                     >
@@ -503,6 +511,7 @@ export function ModelPicker({
                       选用
                     </button>
                   </div>
+                  {onAdd && <p className="menu-hint">按住 Shift 点选，加入同题对比</p>}
                 </div>
               )}
             </div>
@@ -516,7 +525,8 @@ export function ModelPicker({
                     role="option"
                     aria-selected={effort === e.id}
                     title={e.description}
-                    onClick={() => {
+                    onClick={(ev) => {
+                      if (ev.shiftKey && onAdd) return onAdd({ model: cur.id, effort: e.id });
                       onChange({ model: cur.id, effort: e.id });
                       setOpen(false);
                     }}

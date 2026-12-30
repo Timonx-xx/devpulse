@@ -5,6 +5,7 @@ import { api, formatBytes, onEngineEvent, onHubEvent, type AutoArchiveReport, ty
 import { startAutoUpdateScheduler } from "./autoUpdate";
 import { actions, dismissToast, feishuEntryVisible, getState, toast, useStore, pulse } from "./store";
 import { type CanvasView } from "./splitLayout";
+import { RaceArena } from "./components/RaceArenaBar";
 import { BackToSplit, SplitCanvas, SplitDropLayer } from "./components/SplitCanvas";
 import { layout, sideHidden, useLayout } from "./layout";
 import { Icon } from "./components/Icon";
@@ -344,7 +345,7 @@ export default function App() {
   switch (view.kind) {
     case "task":
     case "new":
-      page = <SplitCanvas view={view} render={canvasPage} />;
+      page = <SplitCanvas view={view} render={canvasPage} header={<RaceArena />} />;
       break;
     case "overview":
       page = <OverviewPage />;

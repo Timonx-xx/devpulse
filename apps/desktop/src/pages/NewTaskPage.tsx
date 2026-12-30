@@ -20,7 +20,11 @@ import { confirmDialog } from "../components/Modals";
 import { Select } from "../components/Select";
 import { AttachStrip, useAttachments } from "../components/Attach";
 import { AgentMark } from "../components/AgentMark";
-import { AgentPicker, ModelPicker, useAgentModel } from "../components/ModelPicker";
+import { AgentPicker, fetchModelsCached, ModelPicker, useAgentModel } from "../components/ModelPicker";
+import { RaceAddButton, RaceRosterStrip } from "../components/RaceRosterStrip";
+import { agentDisplayName } from "../agent";
+import { choiceKey, loadChoice } from "../modelChoice";
+import { MAX_LANES, newLane, openRace, rememberRaceFeishu, type RaceLane } from "../race";
 import { Toolbar } from "../components/Toolbar";
 import { usePane } from "../pane";
 import { buildPilotFunnel, humanizePilotError, type PilotActionKind } from "../pilot";
@@ -176,7 +180,11 @@ export function NewTaskPage({
 
   const [projectId, setProjectId] = useState<string>(initialProject ?? localStorage.getItem("dp.lastProject") ?? "");
   const [scratch, setScratch] = useState(!!initialScratch);
-  const [inPlace, setInPlace] = useState(false);
+  const [inPlaceChoice, setInPlace] = useState(false);
+  // 同题赛马：第一路就是当前选择，这里只存额外加入的各路；为空时与普通任务完全一致
+  const [extraLanes, setExtraLanes] = useState<RaceLane[]>([]);
+  const racing = extraLanes.length > 0;
+  const inPlace = inPlaceChoice && !racing;
   const machine = useStore((s) => formatDeviceName(s.deviceId ? s.devices[s.deviceId] : null, { id: s.deviceId, isLocal: true }));
   const [readOnly, setReadOnly] = useState(!!fromFeishu || !!initialReadOnly);
   const [baseRef, setBaseRef] = useState<string | null>(initialBaseRef ?? null);
@@ -249,6 +257,31 @@ export function NewTaskPage({
     selectedProject?.default_workspace_mode === "in_place" ||
     (!!selectedPreflight && !selectedPreflight.supported)
   );
+  const lanes: RaceLane[] = racing ? [{ key: "main", engine: agentId, choice: modelChoice }, ...extraLanes] : [];
+  const raceBlocked = racing && !scratch && worktreeDegraded ? "这个项目暂时不能建立独立工作区，无法赛马" : null;
+  const addLane = (lane: RaceLane) => {
+    if (!agentId) return;
+    if (extraLanes.length + 2 > MAX_LANES) {
+      toast(`最多 ${MAX_LANES} 路同题对比`, "先移除一路再添加", "warn");
+      return;
+    }
+    setExtraLanes((l) => [...l, lane]);
+  };
+  const removeLane = (i: number) => {
+    if (i > 0) return setExtraLanes((l) => l.filter((_, k) => k !== i - 1));
+    // 移除第一路时由第二路顶上，成为当前选择
+    const [next, ...rest] = extraLanes;
+    promote.current = next;
+    onSelectAgent(next.engine);
+    setExtraLanes(rest);
+  };
+  const promote = useRef<RaceLane | null>(null);
+  useEffect(() => {
+    const p = promote.current;
+    if (!p || p.engine !== agentId) return;
+    promote.current = null;
+    onChangeModel(p.choice);
+  }, [agentId, extraLanes]);
   const [recheckingWorktree, setRecheckingWorktree] = useState(false);
   const lastBoundDefaultRef = useRef<string>("");
 
@@ -497,6 +530,30 @@ export function NewTaskPage({
     }
   };
 
+  /** 逐路核对能否开赛，有问题时提示并返回 true。第一路由下方的就绪检查负责。 */
+  const laneProblem = async () => {
+    const hasImage = att.list.some((a) => a.kind === "image");
+    for (const [i, l] of extraLanes.entries()) {
+      const who = `#${i + 2} ${agentDisplayName(l.engine, getState().agents)}`;
+      if (l.engine !== agentId) {
+        const rep = await checkLocalAgentReadiness(l.engine).catch(() => null);
+        if (!rep?.selected_ready) {
+          toast(`${who} 尚未就绪`, "请先完成安装和登录，或从对比中移除", "warn");
+          return true;
+        }
+      }
+      if (hasImage) {
+        const list = await fetchModelsCached(l.engine).catch(() => []);
+        const m = list.find((x) => (l.choice.model ? x.id === l.choice.model : x.is_default));
+        if (m && !m.images) {
+          toast(`${who} 的模型不支持图片`, "请换一个模型，或移除图片", "warn");
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
   const start = async (override?: {
     prompt?: string;
     scratch?: boolean;
@@ -509,7 +566,7 @@ export function NewTaskPage({
     const nextReadOnly = override?.readOnly ?? readOnly;
     const nextProject = projects.find((p) => p.id === nextProjectId) ?? null;
     const nextHasLocalRepo = !!nextProject?.local_path;
-    if (!nextPrompt.trim() || busy || noImage) return;
+    if (!nextPrompt.trim() || busy || noImage || (racing && raceBlocked)) return;
     if (!nextScratch && !nextProjectId) {
       toast("请先选择项目", "或切换为临时会话", "warn");
       return;
@@ -558,6 +615,10 @@ export function NewTaskPage({
     setBusy(true);
     setLastFailure(null);
     setReadinessGuard(null);
+    if (racing && (await laneProblem())) {
+      setBusy(false);
+      return;
+    }
     try {
       localStorage.setItem("dp.lastProject", nextProjectId);
       localStorage.setItem("dp.lastAgent", agentId);
@@ -614,16 +675,39 @@ export function NewTaskPage({
                 : {}),
             }
           : { kind: "desktop" };
-      const d = await api.createTask(
+      const taskTitle = fromCapsule
+        ? `#H-${fromCapsule.no} ${fromCapsule.title}`
+        : linkedCapsule
+          ? `#H-${linkedCapsule.no} ${fromFeishu!.title}`
+          : fromFeishu
+            ? fromFeishu.title
+            : null;
+      const race = racing
+        ? await api.raceCreate({
+            input: {
+              source: taskSource,
+              title: taskTitle,
+              project_id: nextScratch ? null : nextProjectId,
+              space_id: activeSpace?.id ?? null,
+              scratch: nextScratch,
+              base_ref: !nextScratch && nextHasLocalRepo ? baseRef : null,
+            },
+            first: {
+              text: nextPrompt,
+              attachments: att.list.map((a) => a.path),
+              read_only: nextReadOnly,
+              pinned_kb: pinnedKb,
+              excluded_kb: excludedKb,
+              task_profile: taskProfileOverride,
+              slot_overrides: Object.keys(slotOverrides).length ? slotOverrides : null,
+            },
+            contestants: [{ engine: agentId, model: mc.model, effort: mc.effort }, ...extraLanes.map((l) => ({ engine: l.engine, model: l.choice.model, effort: l.choice.effort }))],
+          })
+        : null;
+      const d = race ? null : await api.createTask(
         {
           source: taskSource,
-          title: fromCapsule
-            ? `#H-${fromCapsule.no} ${fromCapsule.title}`
-            : linkedCapsule
-              ? `#H-${linkedCapsule.no} ${fromFeishu!.title}`
-              : fromFeishu
-                ? fromFeishu.title
-                : null,
+          title: taskTitle,
           project_id: nextScratch ? null : nextProjectId,
           space_id: activeSpace?.id ?? null,
           scratch: nextScratch,
@@ -643,27 +727,28 @@ export function NewTaskPage({
           slot_overrides: slotOverrides,
         },
       );
+      const ids = race ? race.entries.map((x) => x.task_id) : [d!.task.id];
       if (fromFeishu) {
-        await api.feishuSetItemStatus(fromFeishu.itemId, "converted", d.task.id).catch(() => {});
+        // 赛马先挂到第一路，选定胜者后改挂到胜出任务
+        await api.feishuSetItemStatus(fromFeishu.itemId, "converted", ids[0]).catch(() => {});
+        if (race) rememberRaceFeishu(race.group.id, fromFeishu.itemId);
         actions.refreshFeishuMentions().catch(() => {});
       }
-      if (!nextScratch && reqDraft) {
-        await api.driftTaskSpecSave({ task_id: d.task.id, ...reqDraft }).catch(() => {});
-      } else if (!nextScratch && fromFeishu?.itemType === "requirement") {
-        await api
-          .driftTaskSpecSave({
-            task_id: d.task.id,
-            source: "feishu",
-            requirement_title: fromFeishu.title,
-            feishu_item_id: fromFeishu.itemId,
-          })
-          .catch(() => {});
-      }
+      const spec = nextScratch
+        ? null
+        : reqDraft
+          ? { ...reqDraft }
+          : fromFeishu?.itemType === "requirement"
+            ? { source: "feishu" as const, requirement_title: fromFeishu.title, feishu_item_id: fromFeishu.itemId }
+            : null;
+      // 各路用同一份需求与验收标准
+      if (spec) await Promise.all(ids.map((task_id) => api.driftTaskSpecSave({ task_id, ...spec }).catch(() => {})));
       setSampleTasksState(dismissSampleTasks());
       await actions.refresh();
+      if (race) return void (await openRace(race.group.id));
       // 分屏时原位换成新任务；启动期间焦点可能已移到别的格
-      if (pane.slotId) actions.replaceSlot(pane.slotId, { kind: "task", id: d.task.id });
-      else actions.go({ kind: "task", id: d.task.id });
+      if (pane.slotId) actions.replaceSlot(pane.slotId, { kind: "task", id: ids[0] });
+      else actions.go({ kind: "task", id: ids[0] });
     } catch (e) {
       const raw = errText(e);
       setLastFailure({ stage: "dispatch", raw });
@@ -1077,12 +1162,23 @@ export function NewTaskPage({
               )}
             </div>
           )}
+          {racing && (
+            <RaceRosterStrip
+              lanes={lanes}
+              blocked={raceBlocked}
+              isolated={!scratch && hasLocalRepo}
+              onModel={(i, c) => (i === 0 ? onChangeModel(c) : setExtraLanes((l) => l.map((x, k) => (k === i - 1 ? { ...x, choice: c } : x))))}
+              onRemove={removeLane}
+              onClear={() => setExtraLanes([])}
+            />
+          )}
           {noImage && <p className="att-warn"><Icon name="alert" size={13} />{chosen!.name} 不支持图片，请切换模型或移除图片</p>}
           <div className="nt-bar">
             <div className="bar-start">
               <button className="btn icon ghost attach" title="添加图片或文件" aria-label="添加图片或文件" onClick={att.choose}><Icon name="plus" size={18} /></button>
-              <AgentPicker value={agentId} onChange={onSelectAgent} />
-              <ModelPicker agentId={agentId} value={modelChoice} onChange={onChangeModel} />
+              <AgentPicker value={agentId} onChange={onSelectAgent} onAdd={(id) => addLane(newLane(id, id === agentId ? modelChoice : loadChoice(choiceKey(id)) ?? { model: null, effort: null }))} />
+              <ModelPicker agentId={agentId} value={modelChoice} onChange={onChangeModel} onAdd={(c) => addLane(newLane(agentId, c))} />
+              <RaceAddButton engine={agentId} choice={modelChoice} count={extraLanes.length + 1} onAdd={addLane} />
             </div>
             <div className="bar-end">
               {prompt.length >= COUNT_FROM && <span className="cnt">{prompt.length.toLocaleString()} 字</span>}
@@ -1103,14 +1199,14 @@ export function NewTaskPage({
                 ) : null}
                 <Icon name="chevron" size={11} className={"nt-adv-chev" + (advancedOpen ? " rot" : "")} />
               </button>
-              <button className="btn primary send" title="开始" aria-label={busy ? "启动中" : "开始"} disabled={busy || !prompt.trim() || noImage} onClick={() => start()}>{busy ? <span className="spin" /> : <Icon name="arrowUp" />}</button>
+              <button className="btn primary send" title="开始" aria-label={busy ? "启动中" : "开始"} disabled={busy || !prompt.trim() || noImage || !!raceBlocked} onClick={() => start()}>{busy ? <span className="spin" /> : <Icon name="arrowUp" />}</button>
             </div>
           </div>
         </div>
         {advancedOpen && (
           <div className="nt-adv-panel" data-testid="nt-advanced-panel">
             <div className="nt-ws">
-              {!scratch && hasLocalRepo && (
+              {!scratch && hasLocalRepo && !racing && (
                 <Select
                   label="工作方式" icon="branch" value={inPlace ? "in_place" : "worktree"} onChange={(v) => setInPlace(v === "in_place")}
                   options={[

@@ -213,6 +213,7 @@ const server = await createServer({
     },
     transformIndexHtml: (html) => html.replace("<head>", '<head><script src="/__visual/mock.js"></script>'),
     transform(code, id) {
+      if (id.endsWith("/src/race.tsx")) return `${code}\n;window.__openRace = openRace;`;
       if (id.endsWith("/src/store.ts")) return `${code}\n;window.__go = (view) => actions.go(view); window.__toast = toast; window.__actions = actions;`;
     },
   }],

@@ -2706,6 +2706,7 @@ export type EngineEvent =
   | { type: "session_updated"; task_id: string; session: Session }
   | { type: "turn_updated"; task_id: string; turn: Turn }
   | { type: "quota_changed" }
+  | { type: "race_updated"; race_id: string; status: RaceGroup["status"] }
   | { type: "usage_updated"; task_id: string; usage: TurnUsage }
   | { type: "item_appended"; task_id: string; item: TurnItem }
   | { type: "job_updated"; task_id: string; job: TaskJob }
@@ -2810,6 +2811,59 @@ export interface SideMessage {
   status: "streaming" | "completed" | "interrupted" | "failed"; error: string | null; citations: string[]; usage: QaUsage | null;
   created_at: number; updated_at: number;
 }
+export interface RaceGroup {
+  id: string;
+  space_id: string;
+  project_id: string | null;
+  title: string;
+  prompt: string;
+  base_ref: string | null;
+  base_commit: string | null;
+  scratch: boolean;
+  read_only_start: boolean;
+  status: "running" | "ready_to_pick" | "merged" | "picked" | "abandoned";
+  winner_task_id: string | null;
+  target_branch: string | null;
+  undo_ref: string | null;
+  losers_cleaned_at: number | null;
+  created_at: number;
+  updated_at: number;
+}
+export interface RaceEntryScorecard {
+  ordinal: number;
+  task_id: string;
+  engine: string;
+  model: string | null;
+  effort: string | null;
+  disposition: "pending" | "winner" | "discarded";
+  task_status: Task["status"];
+  turn_status: Turn["status"] | null;
+  busy: boolean;
+  branch: string | null;
+  cwd_exists: boolean;
+  archived: boolean;
+  /** 已结束回合的累计用时；进行中的部分按 running_since 计 */
+  elapsed_ms: number;
+  running_since: number | null;
+  total_tokens: number;
+  changed_files: number;
+  additions: number;
+  deletions: number;
+  dirty_count: number;
+  test_passed: number;
+  test_failed: number;
+  drift_status: string | null;
+}
+export interface RaceGroupDetail { group: RaceGroup; entries: RaceEntryScorecard[] }
+export interface RaceMembership { race_id: string; ordinal: number; total: number; disposition: RaceEntryScorecard["disposition"]; status: RaceGroup["status"]; title: string }
+export interface RaceFileRow { path: string; cells: { ordinal: number; status: string; additions: number; deletions: number; binary: boolean }[] }
+export interface RaceCleanupReport { cleaned: number; snapshots: number; kept: { task_id: string; ordinal: number; reason: string }[] }
+export interface CreateRaceRequest {
+  input: { source?: TaskSource; title?: string | null; project_id?: string | null; space_id?: string | null; scratch?: boolean; base_ref?: string | null };
+  first: { text: string; attachments: string[]; read_only: boolean; pinned_kb: string[]; excluded_kb: string[]; task_profile: TaskProfile | null; slot_overrides: Record<string, string> | null };
+  contestants: { engine: string; model: string | null; effort: string | null }[];
+}
+
 export interface SideChatDetail { chat: SideChat; messages: SideMessage[] }
 export type SideChatEvent =
   | { type: "status"; chat_id: string; message_id: string; text: string }
@@ -3018,6 +3072,17 @@ export const api = {
   taskPlaces: (taskId: string) => invoke<TaskPlaces>("task_places", { taskId }),
   taskOpenFolder: (taskId: string, place: "project" | "worktree") => invoke<void>("task_open_folder", { taskId, place }),
   taskOpenTerminal: (taskId: string) => invoke<void>("task_open_terminal", { taskId }),
+  raceCreate: (req: CreateRaceRequest) => invoke<RaceGroupDetail>("race_create", { req }),
+  raceDetail: (raceId: string) => invoke<RaceGroupDetail>("race_detail", { raceId }),
+  raceMemberships: () => invoke<Record<string, RaceMembership>>("race_memberships"),
+  raceCompareFiles: (raceId: string) => invoke<RaceFileRow[]>("race_compare_files", { raceId }),
+  raceFileDiff: (raceId: string, taskId: string, path: string) => invoke<string>("race_file_diff", { raceId, taskId, path }),
+  raceTakeFile: (raceId: string, fromTask: string, toTask: string, path: string) => invoke<void>("race_take_file", { raceId, fromTask, toTask, path }),
+  racePickWinner: (raceId: string, taskId: string, targetBranch: string | null, undoRef: string | null) =>
+    invoke<RaceGroupDetail>("race_pick_winner", { raceId, taskId, targetBranch, undoRef }),
+  raceCleanupLosers: (raceId: string) => invoke<RaceCleanupReport>("race_cleanup_losers", { raceId }),
+  raceUndoMerge: (raceId: string) => invoke<{ detail: RaceGroupDetail; message: string; warnings: string[] }>("race_undo_merge", { raceId }),
+  raceAbandon: (raceId: string) => invoke<RaceGroup>("race_abandon", { raceId }),
   sidechatList: (taskId: string) => invoke<SideChat[]>("sidechat_list", { taskId }),
   sidechatDetail: (chatId: string) => invoke<SideChatDetail>("sidechat_detail", { chatId }),
   sidechatAsk: (req: { task_id: string; chat_id: string | null; agent: string; model: string | null; effort: string | null; question: string; context: SideContext | null }) =>

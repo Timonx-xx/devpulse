@@ -1,3 +1,4 @@
+import { liveRace, openRace } from "../race";
 import { sourceOf } from "../taskSource";
 import { SourceMark } from "./SessionInfo";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
@@ -91,6 +92,8 @@ export function Sidebar() {
   const [filter, setFilter] = useState("");
   const [searching, setSearching] = useState(false);
   const briefs = useStore((s) => s.briefs);
+  const races = useStore((s) => s.races);
+  const [raceFolded, setRaceFolded] = useState<ReadonlySet<string>>(new Set());
   const gitMarks = useStore((s) => s.gitMarks);
   const liveMap = useStore((s) => s.live);
   const agents = useStore((s) => s.agents);
@@ -327,6 +330,31 @@ export function Sidebar() {
       </div>
     );
   };
+  /** 同场赛马的任务收在一个组头下，点组头并排打开整场。 */
+  const rows = (list: Task[], opts: (t: Task) => { place?: boolean; pin?: boolean }) => {
+    const seen = new Set<string>();
+    return list.map((t) => {
+      const lane = liveRace(races?.[t.id]);
+      const mates = lane ? list.filter((x) => races[x.id]?.race_id === lane.race_id) : [];
+      if (!lane || mates.length < 2) return row(t, opts(t));
+      if (seen.has(lane.race_id)) return null;
+      seen.add(lane.race_id);
+      const folded = !query && raceFolded.has(lane.race_id);
+      const running = mates.filter((x) => x.status === "active").length;
+      return (
+        <div key={"race:" + lane.race_id} className="race-group" role="group" aria-label={`赛马：${lane.title}`}>
+          <div className="race-group-h">
+            <button type="button" className="race-group-fold" aria-expanded={!folded} aria-label={folded ? "展开参赛方案" : "收起参赛方案"} onClick={() => setRaceFolded((s) => { const n = new Set(s); if (!n.delete(lane.race_id)) n.add(lane.race_id); return n; })}><Icon name="chevron" size={12} className="sec-chev" /></button>
+            <button type="button" className="race-group-t" title="并排查看全部方案" onClick={() => { hover.hide(); void openRace(lane.race_id); }}>
+              <Icon name="flag" size={12} /><span>{lane.title}</span>
+              <small>{running > 0 ? `${mates.length - running}/${mates.length}` : lane.status === "ready_to_pick" ? "待选优" : `${mates.length} 路`}</small>
+            </button>
+          </div>
+          {!folded && [...mates].sort((a, b) => races[a.id].ordinal - races[b.id].ordinal).map((x) => row(x, opts(x)))}
+        </div>
+      );
+    });
+  };
   const moreDone = (key: string, list: Task[]) => {
     const extra = list.length - capDone(list, false).length;
     const open = doneExpanded.has(key);
@@ -417,7 +445,7 @@ export function Sidebar() {
                   <span className="sec-n" title={`共 ${g.tasks.length} 个任务`}>{g.tasks.length}</span>
                 </span>
               </button>
-              {open && capDone(g.tasks, doneExpanded.has(g.key)).map((t) => row(t, { place: by !== "project" || g.key === NO_PROJECT, pin: t.pinned && !t.archived_at }))}
+              {open && rows(capDone(g.tasks, doneExpanded.has(g.key)), (t) => ({ place: by !== "project" || g.key === NO_PROJECT, pin: t.pinned && !t.archived_at }))}
               {open && moreDone(g.key, g.tasks)}
             </div>
           );
@@ -440,7 +468,7 @@ export function Sidebar() {
                   <span className="sec-n">{list.length}</span>
                 </span>
               </button>
-              {open && shown.map((t) => row(t, {}))}
+              {open && rows(shown, () => ({}))}
               {open && b === "done" && moreDone(b, list)}
             </div>
           );

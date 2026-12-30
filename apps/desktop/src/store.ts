@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react";
-import { api, type AgentConfig, type AgentDiscovery, type AgentProbe, type AgentUpgradeResult, type AgentVersionInfo, type DiffLineTotals, type EngineEvent, type HubSpaceState, type ProjectView, type RollbackNotice, type Space, type Task, type EngineSettings, type TaskBrief, type TaskDetail, type TaskGitMark, type TaskJob, type UpdateCheckResult, type UpdateConfig, type UpdateProgress, errText, type FeishuMentionSource } from "./api";
+import { api, type AgentConfig, type AgentDiscovery, type AgentProbe, type AgentUpgradeResult, type AgentVersionInfo, type DiffLineTotals, type EngineEvent, type HubSpaceState, type ProjectView, type RaceMembership, type RollbackNotice, type Space, type Task, type EngineSettings, type TaskBrief, type TaskDetail, type TaskGitMark, type TaskJob, type UpdateCheckResult, type UpdateConfig, type UpdateProgress, errText, type FeishuMentionSource } from "./api";
 import type { LiveNotificationRecord } from "./notifications";
 import { cleanDeviceName, resolveLocalDeviceName } from "./deviceName";
 import { recordClientDiagnosticEvent } from "./diagnostics";
@@ -78,6 +78,10 @@ interface State {
   tasksLoaded: boolean;
   briefs: Record<string, TaskBrief>;
   gitMarks: Record<string, TaskGitMark>;
+  /** 任务 ID → 所属赛马 */
+  races: Record<string, RaceMembership>;
+  /** 赛马有变化时递增，赛马栏据此刷新 */
+  raceTick: Record<string, number>;
   diffTotals: Record<string, DiffLineTotals>;
   settings: EngineSettings | null;
   agents: AgentConfig[];
@@ -157,6 +161,8 @@ let state: State = {
   tasksLoaded: false,
   briefs: {},
   gitMarks: {},
+  races: {},
+  raceTick: {},
   diffTotals: {},
   settings: null,
   agents: [],
@@ -365,6 +371,7 @@ export const actions = {
     await Promise.all([
       loadBriefs(),
       loadGitMarks(),
+      actions.refreshRaces(),
       loadDevices(),
       api.getSettings().then((settings) => set({ settings })).catch(() => {}),
       api.agentsList().then((agents) => set({ agents })).catch(() => {}),
@@ -374,6 +381,11 @@ export const actions = {
   },
   refreshGitMarks() {
     refreshGitMarks();
+  },
+  async refreshRaces() {
+    if (typeof api.raceMemberships !== "function") return;
+    const races = await Promise.resolve(api.raceMemberships()).catch(() => null);
+    if (races && typeof races === "object") set({ races });
   },
   async refreshSpaces() {
     const [spaces, hubSpaces, projects] = await Promise.all([
@@ -1065,6 +1077,10 @@ export const actions = {
           });
         }
         markUnread(e.task_id);
+        break;
+      case "race_updated":
+        set((s) => ({ raceTick: { ...s.raceTick, [e.race_id]: (s.raceTick[e.race_id] ?? 0) + 1 } }));
+        void actions.refreshRaces();
         break;
       case "job_updated":
         set((s) => ({ jobs: { ...s.jobs, [e.task_id]: mergeJobs(s.jobs[e.task_id] ?? [], [e.job]) } }));

@@ -33,6 +33,7 @@ import { detectIsMac } from "../shortcuts";
 import { OpenLocationButtons, OpenLocationItems, OpenTerminalItem, useTaskPlaces } from "../components/OpenLocation";
 import { SideChatPanel, type SideSeed } from "../components/SideChatPanel";
 import { SplitButton } from "../components/SplitCanvas";
+import { liveRace, openRace } from "../race";
 import { AttachStrip, useAttachments } from "../components/Attach";
 import { DriftPreActionDialog, TaskRequirementBar, VERDICT_META } from "../components/DriftWidgets";
 import { KbContextBill, type L2ExpandedItem } from "../components/KbContextBill";
@@ -504,6 +505,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
             {detail.workspace_fallback ? "直接改原目录 · 已降级" : "直接改原目录"}
           </span>
         )}
+        <RaceChip taskId={task.id} />
         <div className="spacer" data-tauri-drag-region />
         <span className="drift-slot" ref={setDriftSlot} />
         {!foreign && session.workspace_mode === "empty_dir" && session.cwd && (
@@ -887,6 +889,18 @@ export function TaskPage({ taskId }: { taskId: string }) {
         />
       )}
     </div>
+  );
+}
+
+/** 所属赛马与序号；已在赛马分屏里时不重复显示。 */
+function RaceChip({ taskId }: { taskId: string }) {
+  const lane = liveRace(useStore((s) => s.races?.[taskId]));
+  const inArena = useStore((s) => !!lane && s.split?.raceId === lane.race_id);
+  if (!lane || inArena) return null;
+  return (
+    <button type="button" className="btn small ghost race-chip" title={`${lane.title}：并排查看全部方案`} onClick={() => void openRace(lane.race_id, taskId)}>
+      <Icon name="flag" size={13} />赛马 #{lane.ordinal}/{lane.total}<span className="race-chip-t">查看对比</span>
+    </button>
   );
 }
 
