@@ -454,10 +454,10 @@ html[data-os="windows"] .scrim { -webkit-backdrop-filter: none; backdrop-filter:
 :root[data-theme="dark"] .dialog .cap-handover-item.missing { background: var(--bg-bubble); border: 1px dashed var(--border-default); }
 .dialog-f { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; padding: 12px 20px 16px; border-top: 1px solid var(--border-subtle); }
 .findings { padding: 0; list-style: none; } .findings li { display: flex; gap: 6px; margin: 6px 0; } .findings li .icon { margin-top: 2px; color: var(--warning-text); } .findings li.block, .findings li.block .icon { color: var(--danger-text); }
-.mainwrap:has(.cmp-dock, .nt-dock) .toasts { bottom: 156px; }   /* 不挡输入框的发送按钮 */
-.toasts { position: fixed; right: 20px; bottom: 20px; display: flex; flex-direction: column; gap: 8px; z-index: 200; }
-.toast { display: flex; gap: 8px; width: 320px; border-radius: var(--r-lg); padding: 12px 12px; font-size: var(--fs-body); line-height: 19px; animation: toast var(--t-slow) var(--ease); }
-@keyframes toast { from { opacity: 0; transform: translateY(8px); } }
+.toasts { position: fixed; top: calc(var(--bar-h) + 12px); right: 16px; display: flex; flex-direction: column-reverse; align-items: flex-end; gap: 8px; z-index: 200; pointer-events: none; max-width: calc(100vw - 32px); }
+.mainwrap:has(.content > .banner) .toasts { top: calc(var(--bar-h) + 60px); }   /* 有顶部横幅（如发现新版本）时再让出横幅高度，不挡顶栏操作 */
+.toast { pointer-events: auto; cursor: pointer; display: flex; gap: 8px; width: min(320px, calc(100vw - 32px)); border-radius: var(--r-lg); padding: 12px 12px; font-size: var(--fs-body); line-height: 19px; animation: toast var(--t-slow) var(--ease); }
+@keyframes toast { from { opacity: 0; transform: translateY(-8px); } }
 .toast > .icon { margin-top: 2px; color: var(--accent-text); } .toast.success > .icon { color: var(--success-text); } .toast.error > .icon { color: var(--danger-text); } .toast.warn > .icon { color: var(--warning-text); }
 .toast > div, .toast-main { flex: 1; min-width: 0; } .toast-t { font-weight: var(--fw-strong); } .toast-b { color: var(--text-secondary); font-size: var(--fs-body); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 120px; overflow: hidden; }
 .toast.toast-task { align-items: flex-start; padding: 12px 12px; }

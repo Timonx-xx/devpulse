@@ -338,6 +338,7 @@ html[data-os="mac"] .btn.danger:not(.primary, .icon, :disabled) { box-shadow: 0 
 html[data-os="mac"] .seg button.on { box-shadow: 0 0 0 0.5px var(--edge), 0 1px 2px rgba(0, 0, 0, 0.08); }
 /* 侧栏收起时更新提示在最顶部，让开红绿灯 */
 html[data-os="mac"]:not([data-fullscreen]) .no-side .content > .banner:first-child { margin-top: 40px; }
+html[data-os="mac"]:not([data-fullscreen]) .no-side:has(.content > .banner) .toasts { top: calc(var(--bar-h) + 96px); }
 html[data-os="mac"] .look-w.light { --ls: #ececee; --lw: #ffffff; --lc: #efeff1; --la: #dcdcdf; }
 html[data-os="mac"] .look-w.dark { --ls: #29292c; --lw: #1b1b1e; --lc: #2a2a2e; --la: #404045; }
 html[data-os="mac"] .look-w u { top: 12px; height: 16px; }

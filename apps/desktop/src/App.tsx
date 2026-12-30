@@ -406,7 +406,7 @@ export default function App() {
           </label>
         </Dialog>
       )}
-      <div className="toasts">
+      <div className="toasts" aria-live="polite" aria-atomic="false">
         {toasts.map((t) => {
           const isRichTask = !!t.taskId && (!!t.engine || hasVisibleDiff(t.additions, t.deletions));
           const showDiff = hasVisibleDiff(t.additions, t.deletions);
