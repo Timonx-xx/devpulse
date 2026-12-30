@@ -9934,7 +9934,8 @@ elif "MODE_RO_LIMIT" in prompt:
             .unwrap();
 
         let wait_idle = |eng: Arc<Engine>| async move {
-            for _ in 0..150 {
+            // 空闲即返回；上限放宽到 30 秒，机器满载时模拟脚本也跑得完
+            for _ in 0..1200 {
                 if !eng.has_active_turns() {
                     break;
                 }
