@@ -1,20 +1,20 @@
 ---
 category: guide
 tags: ["安装", "首装", "SmartScreen", "macOS", "Gatekeeper", "Agent", "团队中心", "飞书", "反馈", "诊断"]
-covers: ["README.md", "apps/desktop/src/pilot.ts", "apps/desktop/src/components/PilotChecklist.tsx", "apps/desktop/src/components/FeedbackDialog.tsx", "apps/desktop/src/pages/NewTaskPage.tsx", "apps/desktop/src/pages/TeamPage.tsx", "apps/desktop/src/pages/FeishuBotSection.tsx", "apps/desktop/src/components/FeishuBindGuide.tsx"]
+covers: ["README.md", "apps/desktop/src/pilot.ts", "apps/desktop/src/components/PilotChecklist.tsx", "apps/desktop/src/components/OnboardingGate.tsx", "apps/desktop/src/components/UpdateDialog.tsx", "apps/desktop/src/components/FeedbackDialog.tsx", "apps/desktop/src/pages/NewTaskPage.tsx", "apps/desktop/src/pages/TeamPage.tsx", "apps/desktop/src/pages/FeishuBotSection.tsx", "apps/desktop/src/components/FeishuBindGuide.tsx"]
 ---
 
 # 首装引导
 
 > 带真实界面截图的零门槛版见 **[DevPulse 新手图文入门手册（在线版）](https://timonx-xx.github.io/devpulse/)**，也可在桌面端 **设置 → 关于 → 打开新手入门手册** 一键直达。
 
-按顺序做完即可开始派活。首次打开应用时，新任务页顶部会自动显示 **4 步「首装就绪检查」**（Git 环境 → 执行 Agent → 项目/工作区 → 首次成功派活），卡在哪一步会直接给出中文排查建议与一键操作。个人使用不必部署团队中心；飞书绑定放在最后。
+按顺序做完即可开始派活。首次打开应用时，会先全屏显示 **3 步引导**（选 Agent → 选项目 → 示例任务），走完或跳过后才进入主界面；卡在哪一步会直接给出中文排查建议与一键操作。个人使用不必部署团队中心；飞书绑定放在最后。
 
 ## 1. 下载并安装
 
 先装好 **Git**，并确认终端里能运行 `git --version`。Windows 上 DevPulse 首次启动和环境检测会自动为未配置的 Git 开启长路径支持（`git config --global core.longpaths true`）；若本机曾显式关闭或 `.gitconfig` 权限受限，首装检查与「环境自检中心」也会提供一键开启按钮。
 
-从 [GitHub Releases](https://github.com/Timonx-xx/devpulse/releases) 下载 Windows x64 安装包 `DevPulse_<版本>_x64-setup.exe`。双击后按提示安装到当前用户。缺少 WebView2 时安装器会引导联网安装。装好后到「设置 → 关于」检查更新。
+从 [GitHub Releases](https://github.com/Timonx-xx/devpulse/releases) 下载 Windows x64 安装包 `DevPulse_<版本>_x64-setup.exe`。双击后按提示安装到当前用户。缺少 WebView2 时安装器会引导联网安装。之后的版本在应用内更新，见[更新 DevPulse](#6-更新-devpulse)。
 
 macOS（Apple Silicon，macOS 13 以上）下载 `DevPulse_<版本>_aarch64.dmg`，打开后把 DevPulse 拖入「应用程序」，再从「应用程序」里启动，不要直接在 dmg 窗口里运行。Intel 机型暂无预编译包，参考[从源码运行](../README.md#从源码运行)。
 
@@ -59,11 +59,19 @@ xattr -dr com.apple.quarantine /Applications/DevPulse.app
 - 任务关联的需求与偏离检测在标题栏右侧，点击可查看报告或编辑需求。
 - 任务进度与会话汇总默认收成一行，点击展开；搜索筛选点搜索框右侧的按钮打开。
 
-其他功能与操作和 Windows 相同；应用内提示通知（如检查更新、任务完成与诊断复制提示）在 macOS 与 Windows 上均统一出现在**右上角顶栏下方**，点击可立即关闭或直达对应任务，不遮挡底部输入框与操作按钮。
+其他功能与操作和 Windows 相同；应用内提示通知（如任务完成与诊断复制提示）在 macOS 与 Windows 上均统一出现在**右上角顶栏下方**，点击可立即关闭或直达对应任务，不遮挡底部输入框与操作按钮。
 
 ## 3. 首次启动，选一个已登录的 Agent
 
-打开 DevPulse。DevPulse **不再预设默认 Agent（不会默认跑 Codex）**；新任务页会自动检查 **Git 环境** 与本机已安装的 **执行 Agent**。在执行 Agent 下拉里选本机已经启用并登录的一个即可，**Codex（ChatGPT）、Claude Code、Gemini、Grok、OpenCode 都可以**，不必改成某一种。若未选择 Agent，或所选 Agent 未安装/未启用/未登录，点击发送时会先弹出明确引导（支持一键切换本机已就绪的 Agent 或直达 **设置 → Agent** 绑定登录），不会直接建失败任务。
+第一次打开 DevPulse 会看到全屏欢迎页，点 **开始设置**，依次完成三步：
+
+1. **选 Agent**：选一个本机已安装并登录的，右上角显示「已就绪」即可继续；没装好时就地给出安装与登录命令。
+2. **选项目**：选择或添加本地 Git 仓库，也可以选「暂不选项目 · 随便聊聊」。
+3. **示例任务**：点 **立即运行示例** 直接跑通第一单（只读，不改文件），或 **填入输入框自己改**，或 **进入主界面**。
+
+引导期间不能切到其他页面，随时可点 **跳过引导**。「环境自检」在引导里打开，看完点 **返回引导** 回到原来的步骤；点「加入团队」会结束引导并打开连接页。以后想再走一遍，到 **设置 → 外观与常规 → 重新打开首次向导**，关闭后回到设置。
+
+DevPulse **不再预设默认 Agent（不会默认跑 Codex）**；新任务页会自动检查 **Git 环境** 与本机已安装的 **执行 Agent**。在执行 Agent 下拉里选本机已经启用并登录的一个即可，**Codex（ChatGPT）、Claude Code、Gemini、Grok、OpenCode 都可以**，不必改成某一种。若未选择 Agent，或所选 Agent 未安装/未启用/未登录，点击发送时会先弹出明确引导（支持一键切换本机已就绪的 Agent 或直达 **设置 → Agent** 绑定登录），不会直接建失败任务。
 
 选之前先在终端装好并登录对应命令（装哪一个用哪一个）：
 
@@ -78,7 +86,7 @@ xattr -dr com.apple.quarantine /Applications/DevPulse.app
 
 DevPulse 只调用本机这些命令，不读取、不保存你的模型密钥。
 
-装完若下拉里没有它：在首装检查卡点 **重新检测**，或打开 **设置 → Agent** 点扫描并开启对应开关。Windows 刚装完 CLI 仍扫不到时，请确认该命令在新开的终端里能直接运行（已写入用户 PATH），然后重启一次 DevPulse。
+装完若下拉里没有它：在引导第 1 步点 **重新检测**，或打开 **设置 → Agent** 点扫描并开启对应开关。Windows 刚装完 CLI 仍扫不到时，请确认该命令在新开的终端里能直接运行（已写入用户 PATH），然后重启一次 DevPulse。
 
 > 想快速验证首条任务但手头暂无仓库时，可先勾选输入框下方的 **临时会话**，发一句测试消息即可完成首装闭环。
 
@@ -137,7 +145,17 @@ DevPulse 只调用本机这些命令，不读取、不保存你的模型密钥�
 
 **从旧版升级**：原有聊天和文档同步照常工作，不会自动替换。聊天和文档在用两个不同应用时，总览底部可以检查并合并成一个，全部文档都能读到才会合并，合并后可在高级设置里回退。
 
-## 6. 常见问题
+## 6. 更新 DevPulse
+
+启动时和之后每 6 小时会自动检查。发现新版时弹窗显示版本号和更新内容：
+
+- **安装并重启**：校验签名后安装并自动重启，数据和设置不变。有任务在运行时会先询问，可以等任务结束后再更新。下载时点 **后台更新** 可收起弹窗，进度显示在页面顶部。
+- **稍后**：本次运行期间不再为这个版本弹窗，下次启动会再提醒。
+- **忽略此版本**：不再自动提醒这个版本，手动检查时仍能看到。
+
+手动检查：**设置 → 关于 → 检查更新**，或托盘 / 菜单栏图标里的 **检查更新**（macOS 也可用屏幕顶部的 DevPulse 菜单）。已是最新时会弹窗写明当前版本，检查失败会说明原因并提供 **重试** 和 **手动下载**。不想自动检查，可在同一页关闭。
+
+## 7. 常见问题
 
 **安装包一点就没反应，或仍提示已保护你的电脑。**
 

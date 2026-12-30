@@ -26,6 +26,18 @@ Tauri Updater 使用免费的 **Ed25519（minisign）** 非对称密钥对校验
 
 ---
 
+## 更新说明从哪里来
+
+应用内更新弹窗展示的内容，优先取 GitHub Release 正文，取不到时用 `latest.json` 的 `notes`。两者默认都来自根目录 `CHANGELOG.md` 中 `### [v<版本>](…)` 那一节，因此**打标签前先写好这一节**，写给使用者看。预览：
+
+```bash
+cd apps/desktop && node scripts/generate-latest-json.mjs --tag v0.2.136 --print-notes
+```
+
+发布后补充到 Release 正文的「macOS 首次打开」「下载哪个文件」等段落不会出现在弹窗里。该版本缺少变更记录时，Release 正文改用 GitHub 自动生成的说明。
+
+---
+
 ## 推荐方式一：GitHub Actions 自动构建发布（Windows / macOS 桌面 + Hub Linux 静态二进制，优先）
 
 仓库已提供 `.github/workflows/release.yml`（每提交 CI 见 `.github/workflows/ci.yml`，完整基建与本机限流规范见 [ci-and-dev-infra.md](ci-and-dev-infra.md)）：
