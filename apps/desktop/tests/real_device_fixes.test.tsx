@@ -98,6 +98,7 @@ vi.mock("../src/api", async (orig) => {
 vi.mock("../src/store", () => ({
   useStore: (sel: (s: any) => any) => sel(mockState),
   getState: () => mockState,
+  onPulse: () => () => {},
   activeSpaceOf: (s: any) => s.spaces.find((x: any) => x.id === s.activeSpaceId) ?? s.spaces[0],
   activeTeamOf: (s: any) => {
     const sp = s.spaces.find((x: any) => x.id === s.activeSpaceId);

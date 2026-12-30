@@ -45,14 +45,13 @@ test("专家模式默认全关，每项独立开关互不干扰，总开关支�
   expect(isAllExpertOn(getExpertFlags())).toBe(false);
   expect(countExpertOn(getExpertFlags())).toBe(0);
 
-  // 单独开启 tokenBill，不影响其余四项
+  // 单独开启 tokenBill，不影响其余三项
   setExpertFlag("tokenBill", true);
   expect(getExpertFlags()).toEqual({
     tokenBill: true,
     injectionDetails: false,
     ruleConflicts: false,
     acpTimeout: false,
-    multiDeviceSync: false,
   });
   expect(isAnyExpertOn(getExpertFlags())).toBe(true);
   expect(isAllExpertOn(getExpertFlags())).toBe(false);
@@ -73,7 +72,7 @@ test("专家模式默认全关，每项独立开关互不干扰，总开关支�
   expect(countExpertOn(getExpertFlags())).toBe(0);
 });
 
-test("设置页外观与常规提供总开关与 5 个独立子开关，多设备同步默认不露出并支持部分开启时一键全部关闭", async () => {
+test("设置页外观与常规提供总开关与 4 个独立子开关；多设备同步是常驻设置项，不再属于专家选项；支持部分开启时一键全部关闭", async () => {
   vi.spyOn(api, "getSettings").mockResolvedValue({
     default_agent: "codex",
     auto_archive_enabled: true,
@@ -97,26 +96,24 @@ test("设置页外观与常规提供总开关与 5 个独立子开关，多设�
   } as never);
 
   await act(async () => {
-    root.render(<SettingsPage initial="sync" />);
+    root.render(<SettingsPage initial="general" />);
   });
 
-  await act(async () => { [...el.querySelectorAll("button")].find((b) => b.textContent === "查看 5 项")!.click(); });
+  await act(async () => { [...el.querySelectorAll("button")].find((b) => b.textContent === "查看 4 项")!.click(); });
   const master = el.querySelector<HTMLInputElement>('input[aria-label="专家模式总开关"]')!;
   const subToken = el.querySelector<HTMLInputElement>('input[aria-label="Token 用量账单"]')!;
   const subInjection = el.querySelector<HTMLInputElement>('input[aria-label="知识注入细目与任务类型"]')!;
   const subConflicts = el.querySelector<HTMLInputElement>('input[aria-label="规则冲突裁决明细"]')!;
   const subAcp = el.querySelector<HTMLInputElement>('input[aria-label="ACP 启动与超时参数"]')!;
-  const subSync = el.querySelector<HTMLInputElement>('input[aria-label="多设备同步（实验性）"]')!;
 
-  // 默认全部关闭，且设置侧栏不露出「多设备同步」
+  // 默认全部关闭，「多设备同步」始终在设置侧栏
   expect(master.checked).toBe(false);
   expect(subToken.checked).toBe(false);
   expect(subInjection.checked).toBe(false);
   expect(subConflicts.checked).toBe(false);
   expect(subAcp.checked).toBe(false);
-  expect(subSync.checked).toBe(false);
-  expect(el.textContent).toContain("默认全关（0/5 项）");
-  expect([...el.querySelectorAll(".set-nav .nav-l")].map((n) => n.textContent)).not.toContain("多设备同步");
+  expect(el.textContent).toContain("默认全关（0/4 项）");
+  expect([...el.querySelectorAll(".set-nav .nav-l")].map((n) => n.textContent)).toContain("多设备同步");
 
   // 单独打开「Token 用量账单」
   await act(async () => {
@@ -125,15 +122,7 @@ test("设置页外观与常规提供总开关与 5 个独立子开关，多设�
   expect(getExpertFlags().tokenBill).toBe(true);
   expect(getExpertFlags().injectionDetails).toBe(false);
   expect(master.checked).toBe(false);
-  expect(el.textContent).toContain("已开启 1/5 项");
-  expect([...el.querySelectorAll(".set-nav .nav-l")].map((n) => n.textContent)).not.toContain("多设备同步");
-
-  // 单独打开「多设备同步（实验性）」后设置侧栏才露出入口
-  await act(async () => {
-    subSync.click();
-  });
-  expect(getExpertFlags().multiDeviceSync).toBe(true);
-  expect(el.querySelector(".set-nav .sel")?.textContent).toBe("外观与常规");
+  expect(el.textContent).toContain("已开启 1/4 项");
   expect([...el.querySelectorAll(".set-nav .nav-l")].map((n) => n.textContent)).toContain("多设备同步");
 
   // 部分开启时出现「全部关闭」按钮，点击一键全关
@@ -143,7 +132,7 @@ test("设置页外观与常规提供总开关与 5 个独立子开关，多设�
     closeAllBtn.click();
   });
   expect(countExpertOn(getExpertFlags())).toBe(0);
-  expect([...el.querySelectorAll(".set-nav .nav-l")].map((n) => n.textContent)).not.toContain("多设备同步");
+  expect([...el.querySelectorAll(".set-nav .nav-l")].map((n) => n.textContent)).toContain("多设备同步");
 
   // 点击总开关一键全开
   await act(async () => {
@@ -154,8 +143,7 @@ test("设置页外观与常规提供总开关与 5 个独立子开关，多设�
   expect(subInjection.checked).toBe(true);
   expect(subConflicts.checked).toBe(true);
   expect(subAcp.checked).toBe(true);
-  expect(subSync.checked).toBe(true);
-  expect(el.textContent).toContain("已全部开启（5/5 项）");
+  expect(el.textContent).toContain("已全部开启（4/4 项）");
   expect([...el.querySelectorAll(".set-nav .nav-l")].map((n) => n.textContent)).toContain("多设备同步");
 
   // 再次点击总开关一键全关
@@ -165,13 +153,11 @@ test("设置页外观与常规提供总开关与 5 个独立子开关，多设�
   expect(countExpertOn(getExpertFlags())).toBe(0);
   expect(subToken.checked).toBe(false);
   expect(subAcp.checked).toBe(false);
-  expect(subSync.checked).toBe(false);
-  expect([...el.querySelectorAll(".set-nav .nav-l")].map((n) => n.textContent)).not.toContain("多设备同步");
+  expect([...el.querySelectorAll(".set-nav .nav-l")].map((n) => n.textContent)).toContain("多设备同步");
 });
 
-test("概览链路图不出现多设备同步入口，开启专家开关后也只在设置页提供", async () => {
+test("概览链路图不出现多设备同步入口，只在设置页提供", async () => {
   await act(async () => {
-    setExpertFlag("multiDeviceSync", true);
     root.render(
       <LinkMap tasks={[]} briefs={{}} projects={[]} spaces={[]} hubSpaces={[]} activeSpaceId={null} devices={{}} localId="dev-1"
         engines={["codex"]} pick={null} onPick={() => {}} onOpenSpace={() => {}} onAddProject={() => {}} />,

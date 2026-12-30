@@ -105,6 +105,7 @@ html[data-os="mac"] .side-drag { padding-left: 78px; }   /* 让位给红绿灯 *
 .sec-h:hover:where(:not(:disabled)) > .sec-chev, .sec-h:focus-visible > .sec-chev, .sec-h[aria-expanded=false] > .sec-chev { opacity: 1; }
 .sec-name { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } .sec-proj .opt-badge { margin-left: 0; }
 .sec-stat { flex: none; display: inline-flex; align-items: center; gap: 6px; margin-left: auto; padding-left: 4px; } .sec-run { display: inline-flex; align-items: center; gap: 4px; color: var(--accent-text); font-variant-numeric: tabular-nums; } .sec-run .run-dots i { background: var(--light-unread); }
+.side-sync, .side-sync .icon { color: var(--warning-text); }
 .side-scroll { container-type: inline-size; } @container (max-width: 235px) { .sec-proj .opt-badge { display: none; } }
 /* 组内数量只在悬停、聚焦或折叠时出现，平时不抢视线 */
 .sec-n { color: var(--text-tertiary); font-variant-numeric: tabular-nums; opacity: 0; transition: opacity var(--t-fast) var(--ease); }

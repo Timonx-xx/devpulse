@@ -12,8 +12,6 @@ export interface ExpertFlags {
   ruleConflicts: boolean;
   /** ACP 启动握手与会话创建超时参数 */
   acpTimeout: boolean;
-  /** 多设备同步入口（实验性，默认在普通界面隐藏） */
-  multiDeviceSync: boolean;
 }
 
 export type ExpertFlagKey = keyof ExpertFlags;
@@ -23,7 +21,6 @@ export const DEFAULT_EXPERT_FLAGS: Readonly<ExpertFlags> = Object.freeze({
   injectionDetails: false,
   ruleConflicts: false,
   acpTimeout: false,
-  multiDeviceSync: false,
 });
 
 export const EXPERT_FLAG_META: ReadonlyArray<{
@@ -51,14 +48,9 @@ export const EXPERT_FLAG_META: ReadonlyArray<{
     label: "ACP 启动与超时参数",
     desc: "在「设置 → Agent」查看各 ACP Agent 的历史启动耗时、冷启动自适应档案与探活诊断日志（超时自动适应，无需手动调秒）",
   },
-  {
-    key: "multiDeviceSync",
-    label: "多设备同步（实验性）",
-    desc: "在设置侧栏与概览链路中显示多设备同步入口（默认隐藏，普通界面不露出）",
-  },
 ];
 
-const FLAG_KEYS: ExpertFlagKey[] = ["tokenBill", "injectionDetails", "ruleConflicts", "acpTimeout", "multiDeviceSync"];
+const FLAG_KEYS: ExpertFlagKey[] = ["tokenBill", "injectionDetails", "ruleConflicts", "acpTimeout"];
 
 function allFlags(on: boolean): ExpertFlags {
   return {
@@ -66,7 +58,6 @@ function allFlags(on: boolean): ExpertFlags {
     injectionDetails: on,
     ruleConflicts: on,
     acpTimeout: on,
-    multiDeviceSync: on,
   };
 }
 
@@ -96,7 +87,6 @@ function readStoredFlags(): ExpertFlags {
         injectionDetails: parsed.injectionDetails === true,
         ruleConflicts: parsed.ruleConflicts === true,
         acpTimeout: parsed.acpTimeout === true,
-        multiDeviceSync: parsed.multiDeviceSync === true,
       };
       return cachedFlags;
     } catch {
@@ -190,7 +180,6 @@ export function resolveExpertFlags(
     injectionDetails: override.injectionDetails ?? global.injectionDetails,
     ruleConflicts: override.ruleConflicts ?? global.ruleConflicts,
     acpTimeout: override.acpTimeout ?? global.acpTimeout,
-    multiDeviceSync: override.multiDeviceSync ?? global.multiDeviceSync,
   };
 }
 

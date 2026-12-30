@@ -101,7 +101,7 @@ export function SyncSection() {
     }));
   };
 
-  const note = "默认只同步项目名称和任务进度，代码、对话和本机路径留在本机。";
+  const note = "实验性功能。通过你自己的 GitHub 私有仓同步项目名称、设备名称和任务进度，任务标题可选；代码、对话和本机路径留在本机。";
   if (!st) return null;
 
   const shareRow = (
@@ -210,7 +210,7 @@ export function SyncSection() {
         </Group>
       )}
 
-      <Group title="其他设备">{others.length === 0 ? <Row label={<span className="muted">还没有其他设备</span>} /> : others.map(([id, d]) => <Row key={id} label={d.name || id}>{timeAgo(d.last_push_at)}</Row>)}</Group>
+      <Group title="其他设备">{others.length === 0 ? <Row label={<span className="muted">还没有其他设备</span>} /> : others.map(([id, d]) => <Row key={id} label={d.name || id}>{d.last_push_at ? `最近同步 ${timeAgo(d.last_push_at)}` : "尚未同步"}</Row>)}</Group>
     </>
   );
 }

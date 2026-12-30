@@ -6,7 +6,6 @@ import {
   isAnyExpertOn,
   setAllExpertFlags,
   setExpertFlag,
-  useExpertFlag,
   useExpertFlags,
 } from "../expertMode";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
@@ -79,26 +78,14 @@ export function SettingsPage({
   agentTab?: "rules" | "skills" | "mcp" | "conflicts";
   focusAt?: number;
 }) {
-  const showMultiDeviceSync = useExpertFlag("multiDeviceSync");
-  const visiblePanes = useMemo(
-    () => (showMultiDeviceSync ? PANES : PANES.filter(([k]) => k !== "sync")),
-    [showMultiDeviceSync],
-  );
-  const [pane, setPane] = useState<Pane>(() => {
-    const resolved = resolvePane(initial);
-    return resolved === "sync" && !showMultiDeviceSync ? DEFAULT_PANE : resolved;
-  });
+  const [pane, setPane] = useState<Pane>(() => resolvePane(initial));
   const [s, setS] = useState<EngineSettings | null>(null);
   const [syncConflicts, setSyncConflicts] = useState(0);
   const [navW, setNavW] = usePaneWidth("dp.setNavWidth", NAV);
   const saved = useRef("");
   useEffect(() => {
-    // 专家选项只改变导航可见性，不能重新跳回进入设置时的初始页。
     setPane(resolvePane(initial));
   }, [initial]);
-  useEffect(() => {
-    if (pane === "sync" && !showMultiDeviceSync) setPane(DEFAULT_PANE);
-  }, [pane, showMultiDeviceSync]);
   useEffect(() => {
     api.getSettings().then((v) => { saved.current = JSON.stringify(v); setS(v); }).catch(toastError);
     const checkSync = () => api.syncStatus().then((st) => setSyncConflicts(st.conflicts?.length ?? 0)).catch(() => {});
@@ -137,7 +124,7 @@ export function SettingsPage({
   const slot = useSideSlot();
   const nav = (
         <nav className="set-nav" aria-label="设置分类">
-          {visiblePanes.map(([k, label, icon]) => (
+          {PANES.map(([k, label, icon]) => (
             <button key={k} className={"nav" + (pane === k ? " sel" : "") + (GAP_BEFORE.has(k) ? " gap" : "")} aria-current={pane === k ? "page" : undefined} onClick={() => setPane(k)}><Icon name={icon} /><span className="nav-l">{label}</span>{k === "sync" && syncConflicts > 0 && <NavLight tone="attention" label={`${syncConflicts} 项同步冲突需要你选择保留哪一份`} />}</button>
           ))}
         </nav>
@@ -287,7 +274,7 @@ function Look({
                 setAllExpertFlags(next);
                 toast(
                   next ? "已一键开启全部专家选项" : "已一键关闭全部专家选项",
-                  next ? "token 账单、注入细目、规则冲突明细、ACP 超时与多设备同步均已展示" : "已切回简洁人话模式",
+                  next ? "token 账单、注入细目、规则冲突明细与 ACP 超时均已展示" : "已切回简洁人话模式",
                   "info",
                 );
               }}
