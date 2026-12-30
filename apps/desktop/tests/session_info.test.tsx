@@ -36,7 +36,7 @@ test("顶部是任务名与位置，下面依次为当前进展、改动卡、�
   expect(el.querySelector(".si-h p")!.textContent).toBe("支付网关 · 本机 · 15 分钟前");
   expect([...el.querySelectorAll(".thc-box")].map((b) => b.className)).toEqual(["thc-box run", "thc-box thc-git dirty"]);
   expect(el.querySelector(".run .thc-progress")!.textContent).toBe("正在验证构建");
-  expect(el.querySelector(".thc-git")!.textContent).toBe("3 个文件改动未提交+128−34fix/pay→main改动只在这台电脑的工作区");
+  expect(el.querySelector(".thc-git")!.textContent).toBe("3 个文件未提交+128−34fix/pay→main改动只在这台电脑的工作区");
   expect(el.querySelector("section")).toBeNull();
 });
 

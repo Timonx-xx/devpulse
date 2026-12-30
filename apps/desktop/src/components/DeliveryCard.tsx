@@ -24,7 +24,7 @@ type Delivery = { tone: "dirty" | "unpushed" | "pushed" | "merged"; icon: IconNa
 export function deliveryOf(g: TaskGlance): Delivery | null {
   const own = !!g.branch && g.branch !== g.target_ref;
   switch (g.git_state) {
-    case "dirty": return { tone: "dirty", icon: "gitDirty", label: `${Math.max(1, g.dirty_files ?? g.files ?? 1)} 个文件改动未提交`, note: g.commits > 0 ? `另有 ${g.commits} 次提交` : "改动只在这台电脑的工作区" };
+    case "dirty": return { tone: "dirty", icon: "gitDirty", label: `${Math.max(1, g.dirty_files ?? g.files ?? 1)} 个文件未提交`, note: g.commits > 0 ? `分支上已有 ${g.commits} 次提交` : "改动只在这台电脑的工作区" };
     case "unpushed": return { tone: "unpushed", icon: "gitUnpushed", label: `${Math.max(1, g.commits_ahead ?? g.commits ?? 1)} 个本地提交待推送`, note: "只在这台电脑上，推送后其他人才能看到" };
     case "merged": return { tone: "merged", icon: "merge", label: g.target_ref ? `已合并至 ${g.target_ref}` : "已合并", note: "可以归档这个任务" };
     case "pushed": return { tone: "pushed", icon: "gitPushed", label: "已提交并推送", note: own && g.target_ref ? `还没有合并到 ${g.target_ref}` : "已与远端同步" };

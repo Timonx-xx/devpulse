@@ -387,7 +387,7 @@ test("任务列表图标复刻 Hermesh 语义：状态优先级、已推送/已�
   // 6. 悬停卡片展示 Hermesh 四态 GitDeliveryBox
   const hover = (title: string) => ui.run(() => row(title).dispatchEvent(new KeyboardEvent("keyup", { key: "Tab", bubbles: true })));
   await hover("未提交任务");
-  expect(document.querySelector(".thc-box.dirty .thc-st")?.textContent).toContain("3 个文件改动未提交");
+  expect(document.querySelector(".thc-box.dirty .thc-st")?.textContent).toContain("3 个文件未提交");
   await hover("本地待推任务");
   expect(document.querySelector(".thc-box.unpushed .thc-st")?.textContent).toContain("2 个本地提交待推送");
   await hover("已推送任务");

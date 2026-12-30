@@ -401,6 +401,8 @@ h3 { font-size: var(--fs-body); margin: 24px 0 8px; padding: 0 2px; display: fle
 .thc-box.merged .thc-st { color: var(--git-merged); }
 .thc-box.unpushed .thc-st { color: var(--git-unpushed); }
 .thc-box.dirty .thc-st { color: var(--git-dirty); }
+/* 右侧栏较窄：放不下时增删行数换到下一行，不截断交付状态 */
+.thc-git .thc-st { flex-wrap: wrap; } .thc-git .thc-label { max-width: calc(100% - 20px); }
 .thc-st > .task-light i { background: var(--light-unread); }
 .thc-n { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; font-family: var(--mono); font-size: var(--fs-caption); font-weight: var(--fw-medium); white-space: nowrap; }
 .thc-n b { font-weight: var(--fw-medium); } .thc-n-t { font-weight: var(--fw-regular); color: var(--text-tertiary); }
