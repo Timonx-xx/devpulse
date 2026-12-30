@@ -8,6 +8,7 @@
 html[data-os="mac"] {
   --bg-canvas: #ffffff;
   --bg-surface: #f7f7f8;
+  --bg-group: #ffffff;
   --bg-bubble: #f4f4f6;
   --bg-editor: #f7f7f8;
   --bg-code: #efeff1;
@@ -36,6 +37,7 @@ html[data-os="mac"] {
 html[data-os="mac"][data-theme="dark"] {
   --bg-canvas: #1b1b1e;
   --bg-surface: #222225;
+  --bg-group: #212124;
   --bg-bubble: #27272b;
   --bg-editor: #161618;
   --bg-code: #2a2a2e;
@@ -197,10 +199,10 @@ html[data-os="mac"] .drift-card { max-width: 320px; padding: 8px 10px 6px; }
 html[data-os="mac"] .drift-card :is(b, small) { display: block; overflow-wrap: anywhere; line-height: 18px; }
 html[data-os="mac"] .drift-card small { font-size: var(--fs-caption); color: var(--text-tertiary); }
 html[data-os="mac"] .drift-card small.bad { color: var(--danger-text); }
-/* 会话信息：不套卡片，用留白与细线分组 */
-html[data-os="mac"] .session-info section { padding: 0 4px 10px; border: 0; border-radius: 0; background: none; }
-html[data-os="mac"] .session-info section + section { margin-top: 0; padding-top: 14px; border-top: 0.5px solid var(--border-default); }
-html[data-os="mac"] .session-info h3 { color: var(--text-tertiary); font-size: var(--fs-caption); font-weight: var(--fw-medium); }
+/* 会话信息：白底细描边的分组卡，标题用主文字色 */
+html[data-os="mac"] .sidepanel.session-info { padding: 16px 16px 20px 0; }
+html[data-os="mac"] .session-info section { padding: 12px 14px 8px; border-width: 0.5px; border-color: var(--border-default); border-radius: 14px; background: var(--bg-group); }
+html[data-os="mac"] .session-info h3 { color: var(--text-primary); font-size: var(--fs-body); font-weight: var(--fw-strong); }
 html[data-os="mac"] .session-info .si-r { min-height: 28px; }
 /* 进度：一行摘要，等待审批时停用蓝色 */
 html[data-os="mac"] .tcheck-dock { border-color: var(--border-subtle); background: var(--bg-surface); box-shadow: none; }
@@ -292,7 +294,43 @@ html[data-os="mac"] .sp-more-f { position: relative; }
 html[data-os="mac"] .sp-more-f .dot { position: absolute; top: 4px; right: 4px; width: 6px; height: 6px; }
 
 /* ---------- 概览 ---------- */
+/* 浅色图表用色取自文字色，大块填充显沉；调亮一档，仍不低于 3:1 */
+html[data-os="mac"]:not([data-theme="dark"]) { --series-1: #4b63f2; --series-2: #2e9a62; --series-3: #c9751c; }
 html[data-os="mac"] .route-map { border-width: 0.5px; background: var(--bg-surface); }
+
+/* ---------- 分组卡、标签与筛选 ---------- */
+/* 内容卡统一为画布色加细描边，灰底只留给可编辑、可选中和代码 */
+/* 用 :where 压低优先级，选中、警告、错误等状态样式照常生效 */
+html[data-os="mac"] :where(.fg-card, .capsule-card, .ov-card, .ov-panel, .skel-card, .feishu-bind-card, .feishu-item-card, .team-mode, .team-overview-card, .team-policy-card, .agent-uninstalled-card, .agent-detail-hero, .pilot-card, .req-card, .jobs-panel, .fw, .fs-card, .content .card, .content .list, .cap-sec, .cap-tier-box) { background: var(--bg-group); border: 0.5px solid var(--border-default); }
+html[data-os="mac"] :where(.capsule-card, .feishu-bind-card, .team-mode):hover { background: var(--bg-surface); border-color: var(--border-strong); }
+html[data-os="mac"] .fg { margin-bottom: 28px; }
+html[data-os="mac"] .fg h3 { margin: 0 2px 8px; color: var(--text-primary); font-weight: var(--fw-strong); }
+html[data-os="mac"] .fg-note { margin: 8px 2px 0; }
+html[data-os="mac"] .fr { padding: 9px 14px; }
+html[data-os="mac"] .capsule-card { gap: 7px; margin-top: 8px; margin-bottom: 8px; padding: 12px 14px; }
+html[data-os="mac"] .team-proj-item { padding: 11px 14px; border-bottom-width: 0.5px; }
+html[data-os="mac"] .team-proj-item:last-child { border-bottom: 0; }
+/* 筛选只用填充表示选中，不描边、不铺蓝 */
+html[data-os="mac"] :is(.team-chip, .us-pop) { box-shadow: none; background: none; }
+html[data-os="mac"] :is(.team-chip, .us-pop):hover:not(:disabled) { background: var(--fill-hover); color: var(--text-primary); }
+html[data-os="mac"] :is(.team-chip, .us-pop).on { background: var(--fill-selected); color: var(--text-primary); }
+html[data-os="mac"] .team-chip { height: 24px; padding: 0 10px; }
+html[data-os="mac"] .team-chip.on em { color: inherit; }
+html[data-os="mac"] .us-pop { background: var(--fill-hover); }
+html[data-os="mac"] .feishu-all-btn { border-color: transparent; background: none; }
+html[data-os="mac"] .feishu-all-btn.sel { border-color: transparent; background: var(--fill-selected); font-weight: var(--fw-medium); }
+html[data-os="mac"] .feishu-all-btn.sel .icon { color: var(--text-primary); }
+html[data-os="mac"] .feishu-all-btn .feishu-count { background: none; color: var(--text-tertiary); }
+/* 中性标签再退一档，彩色只留给类别与状态 */
+html[data-os="mac"] :where(.cap-pill, .cap-tag, .opt-badge) { background: var(--fill-hover); }
+html[data-os="mac"] .banner.warn:not(.live-status-card .banner) { background: var(--bg-group); border-color: var(--border-default); }
+html[data-os="mac"] .banner.warn:not(:has(> .icon), .live-status-card .banner)::before { content: ""; flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--light-attention); }
+/* 合并边框的表格会把半透明线画两遍，改用等效实色 */
+html[data-os="mac"] table { --border-subtle: #ebebed; --border-default: #e3e3e6; }
+html[data-os="mac"][data-theme="dark"] table { --border-subtle: #2c2c30; --border-default: #35353a; }
+
+/* Codex 官方图标自带白底，深色下收成圆角图标，不露方块 */
+html[data-os="mac"][data-theme="dark"] .agent-mark[data-engine="codex"] img { border-radius: 24%; }
 
 /* ---------- 其他页面 ---------- */
 /* 破坏性操作先弱后强：平时只有红字，悬停才铺底 */
