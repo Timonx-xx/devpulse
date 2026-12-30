@@ -260,6 +260,7 @@ export function buildManual(now) {
     update_check: { ...update, has_update: false, latest: null }, update_config: { repo: "Timonx-xx/devpulse", default_repo: "Timonx-xx/devpulse", include_prerelease: false, auto_check: true, check_interval_hours: 6, dismissed_tag: null, manual_download_url: "" }, update_rollback_status: null,
     hub_stream_status: [{ space_id: TEAM, mode: "sse", connected: true, last_seq: 42, error: null }], capsule_queue: [], capsule_attachment_cache_read: null, hub_sync_projects: projects,
     "task_detail:t1": analysis, "task_detail:t3": edited, task_highlights_list: [],
+    race_memberships: {}, sidechat_list: [], sidechat_detail: null,
     diff_file: "@@ -40,6 +40,10 @@ pub async fn handle_callback(req: CallbackReq)\n     let order = load_order(&req).await?;\n+    let key = make_idempotency_key(&req.order_no, &req.event_id);\n+    if store.check_and_mark(&key).await? {\n+        return Ok(StatusCode::OK);\n+    }\n     let client = HttpClient::builder()\n-        .timeout(Duration::from_secs(60))\n+        .connect_timeout(Duration::from_secs(5))\n+        .timeout(Duration::from_secs(15))\n         .build()?;\n",
     drift_task_spec_get: null, "drift_task_spec_get:t3": spec, drift_reports_list: [], "drift_reports_list:t3": [report], drift_candidates: [], drift_policy_get: { mode: "warn_confirm", source: "default", locked_by_admin: false, reason: "" },
     diff_stat: files, "diff_stat:t1": [], task_report: { branch: "feat/pay-idempotent", files, commits: [], truncated: false }, "task_report:t1": { branch: "dp/pay-sign-window", files: [], commits: [], truncated: false },
@@ -295,6 +296,48 @@ export function buildManual(now) {
   };
   hub["GET /api/capsules?box=collab"] = { capsules: [collab] };
   hub["GET /api/capsules/c20"] = { capsule: collab, comments: [], events: [] };
+
+  // ---- 分屏、赛马、边聊 ----
+  const raceTitle = "支付回调补齐幂等键与超时退避";
+  const racePrompt = "支付回调超时重试会重复入账，请定位根因、补齐幂等键，重试总超时控制在 15 秒内，并补充回归单测。";
+  // [任务, Agent, 模型, 耗时, Token, 文件, 增, 删, 结论]
+  const laneDef = [
+    ["r1", "codex", "gpt-5.4", 6.4 * MIN, 162000, 3, 74, 18, "已按 `order_no + event_id` 增加联合幂等键，命中重复通知直接返回 200。\n\n1. `src/callback.rs` 入账前先查重\n2. `src/config.rs` 连接超时 5s、总超时 15s\n3. 新增 3 条重复回调用例，`cargo test` 全部通过"],
+    ["r2", "claude", "claude-sonnet", 8.2 * MIN, 224000, 4, 112, 21, "根因是重试时没有去重。改为在数据库层加唯一约束，由写入结果判断是否重复。\n\n1. 新增 `migrations/0012_callback_key.sql`\n2. `src/callback.rs` 捕获唯一键冲突并返回 200\n3. 重试改为指数退避，上限 15s"],
+  ];
+  const raceTasks = laneDef.map(([id]) => ({ ...tasks[2], id, title: raceTitle, last_activity_at: ago(MIN), updated_at: ago(MIN) }));
+  const raceBriefs = laneDef.map(([task_id, engine, model, ms, , , additions, deletions]) => ({ ...briefs[2], task_id, engine, model, branch: `dp/pay-callback-${task_id}`, started_at: ago(ms + MIN), ended_at: ago(MIN), additions, deletions }));
+  const raceDetail = {
+    group: { id: "race1", space_id: TEAM, project_id: "p1", title: raceTitle, prompt: racePrompt, base_ref: "main", base_commit: "1dc6d8f0a1b2", scratch: false, read_only_start: false, status: "running", winner_task_id: null, target_branch: null, undo_ref: null, losers_cleaned_at: null, ...stamp },
+    entries: laneDef.map(([task_id, engine, model, elapsed_ms, total_tokens, changed_files, additions, deletions], i) => ({
+      ordinal: i + 1, task_id, engine, model, effort: null, disposition: "pending", task_status: "done", turn_status: "completed", busy: false, branch: `dp/pay-callback-${task_id}`, cwd_exists: true, archived: false,
+      elapsed_ms, running_since: null, total_tokens, changed_files, additions, deletions, dirty_count: changed_files, test_passed: 1, test_failed: 0, drift_status: null,
+    })),
+  };
+  const raceDiff = {
+    r1: "@@ -40,5 +40,9 @@ pub async fn handle_callback(req: CallbackReq)\n     let order = load_order(&req).await?;\n+    let key = make_key(&req.order_no, &req.event_id);\n+    if store.check_and_mark(&key).await? {\n+        return Ok(StatusCode::OK);\n+    }\n     book(&order).await?;\n     notify(&order).await?;\n     Ok(StatusCode::OK)\n }\n",
+    r2: "@@ -40,5 +40,8 @@ pub async fn handle_callback(req: CallbackReq)\n     let order = load_order(&req).await?;\n-    book(&order).await?;\n+    match book_once(&order, &req.event_id).await {\n+        Err(e) if e.is_unique_violation() => return Ok(StatusCode::OK),\n+        other => other?,\n+    };\n     notify(&order).await?;\n     Ok(StatusCode::OK)\n }\n",
+  };
+  const raceCell = (ordinal, status, additions, deletions) => ({ ordinal, status, additions, deletions, binary: false });
+  const raceCmd = {
+    list_tasks: [...raceTasks, ...tasks], task_briefs: [...raceBriefs, ...briefs], race_detail: raceDetail,
+    race_memberships: Object.fromEntries(laneDef.map(([id], i) => [id, { race_id: "race1", ordinal: i + 1, total: laneDef.length, disposition: "pending", status: "running", title: raceTitle }])),
+    race_compare_files: [["src/callback.rs", [raceCell(1, "M", 22, 6), raceCell(2, "M", 38, 11)]], ["src/config.rs", [raceCell(1, "M", 6, 7)]], ["src/retry.rs", [raceCell(2, "M", 24, 10)]], ["migrations/0012_callback_key.sql", [raceCell(2, "A", 12, 0)]], ["tests/callback_idempotent.rs", [raceCell(1, "A", 46, 5), raceCell(2, "A", 38, 0)]]].map(([path, cells]) => ({ path, cells })),
+    ...Object.fromEntries(laneDef.flatMap(([id, engine, model, ms, tok, n, additions, deletions, text]) => [
+      [`task_glance:${id}`, { branch: `dp/pay-callback-${id}`, files: n, additions, deletions, commits: 0, last_commit: null, dirty_files: n, commits_ahead: 0, target_ref: "main", git_state: "dirty" }],
+      [`race_file_diff:${id}`, raceDiff[id]],
+      [`task_detail:${id}`, { source: null, fork: null, task: raceTasks.find((x) => x.id === id), sessions: [session(id, engine, `dp/pay-callback-${id}`)], turns: [{ ...turn("u1", "completed", "x"), started_at: ago(ms + MIN), ended_at: ago(MIN) }], usage: [{ ...usage[0], model, input: tok - 9000, output: 7800, reasoning: 1200, total: tok, calls: 11 }], items: [item(1, "user_message", say(racePrompt)), item(2, "agent_message", { text })] }],
+    ])),
+  };
+  const sideChat = { id: "sc1", task_id: "t1", title: "重试时会不会重复通知商户", agent: "codex", model: null, effort: null, context: null, created_at: ago(5 * MIN), updated_at: ago(MIN), question_count: 1, streaming: false };
+  const sideMsg = (id, ordinal, role, content, o = {}) => ({ id, chat_id: "sc1", ordinal, role, content, reasoning: null, status: "completed", error: null, citations: [], usage: null, created_at: ago(5 * MIN), updated_at: ago(MIN), ...o });
+  const sideCmd = {
+    sidechat_list: [sideChat],
+    sidechat_detail: { chat: sideChat, messages: [
+      sideMsg("q1", 1, "user", "只按 order_no 去重的话，重试时会不会重复通知商户？"),
+      sideMsg("a1", 2, "assistant", "会。`src/callback.rs` 里先入账再通知，去重只挡住入账，通知仍会再发一次。\n\n- 入账与通知都应放在幂等判断之后\n- 命中重复时直接返回 200，不再调用 `notify()`", { citations: ["src/callback.rs", "src/notify.rs"], usage: { calls: 3, input: 5200, cached: 3000, output: 310, reasoning: 120, total: 5630 } }),
+    ] },
+  };
 
   // ---- 界面 ----
   const js = JSON.stringify;
@@ -334,6 +377,10 @@ export function buildManual(now) {
     v("47", { kind: "task", id: "t3" }, [css('[title^="改动面板"]'), click("src/callback.rs")], { cmd: { task_highlights_list: [{ id: "h1", task_id: "t3", turn_id: "u1", item_id: "i2", turn_ordinal: 1, source_role: "agent", agent_id: "codex", quote, prefix: "幂等键校验，", suffix: "。", start_offset: 0, end_offset: 0, color: "amber", created_at: ago(MIN) }] } }),
     v("48", docsV, [click("项目历史")]), v("49", docsV, [click("健康度")]), v("50", team, [click("存储治理")]), v("51", team, [click("邀请码")]), v("52", team, [click("动态")]),
     v("53", pane("general"), [scrollTo("专家模式")], { cmd: { get_settings: { ...settings } }, ls: { "dp.expertFlags": js({ multiDeviceSync: true }) } }), v("54", pane("env_check")), v("55", pane("storage")), v("56", fs, [click("开始个人绑定")], personal(botNone, "none")), v("57", pane("connectors")), v("58", pane("sync"), [], { cmd: { sync_status: sync }, ls: { "dp.expertFlags": js({ multiDeviceSync: true }) } }),
+    // 分屏、边聊、赛马
+    v("61", { kind: "task", id: "t1" }, [`window.__actions.splitOpen({ kind: "task", id: "t3" }, "right")`]),
+    v("62", { kind: "task", id: "t1" }, [css('button[aria-label^="边聊"]')], { cmd: sideCmd }),
+    v("63", { kind: "task", id: "r1" }, [`window.__openRace("race1")`], { cmd: raceCmd }), v("64", { kind: "task", id: "r1" }, [`window.__openRace("race1")`, click("改动对比", ".race-bar button")], { cmd: raceCmd }),
   ];
   return { cmd, hub, views };
 }

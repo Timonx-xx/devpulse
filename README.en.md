@@ -44,6 +44,16 @@ A local-first desktop workbench for dispatching coding agents, picking up ticket
   </tr>
   <tr>
     <td width="50%">
+      <img src="docs/assets/race-compare.png" alt="Comparing changes from two agents on the same task" />
+      <br /><sub><strong>Race mode</strong>: give several agents the same task, compare changes file by file, and pick the one to merge.</sub>
+    </td>
+    <td width="50%">
+      <img src="docs/assets/side-chat.png" alt="Side chat next to a running task" />
+      <br /><sub><strong>Side chat</strong>: ask read-only questions without interrupting the task, then bring the answer back or turn it into a new task.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
       <img src="docs/assets/capsules-pool.png" alt="Collaboration capsule detail with release-to-pool and restore" />
       <br /><sub><strong>Handoff Capsules &amp; Pool</strong>: claim, restore an isolated workspace, release back to the pool, cancel, or archive to the knowledge base.</sub>
     </td>
@@ -85,6 +95,13 @@ It does not provide models or resell quota. Solo use needs no server. Teams can 
 - Run tasks in an isolated Git worktree by default, directly in the project folder, or in a scratch session. Binding a local repository immediately preflights worktree readiness (Git/worktree support, lock files, path permissions, free disk space) to pick the default mode, with a second safeguard check at task creation; if worktrees are unavailable, DevPulse automatically falls back to in-place editing without failing the turn, clearly displays machine, branch, active mode, fallback reason, and branch-protection notice, and lets you re-check to restore worktree isolation once fixed.
 - Send follow-ups, steer a running turn, approve commands, or stop. Switching agents keeps the workspace and starts a fresh agent session.
 - At the end of each turn, the session footer shows a diff summary with a single primary action (View Changes / Commit / Merge); suspected secret files are excluded by default, and pushing is a separate step with force push disabled. You can also scan local Git repositories for one-click import and export any session to redacted Markdown.
+
+### Split view, race mode and side chat
+
+- **Split view**: show up to 4 sessions side by side. Press `⌘\` / `Ctrl+\`, `Alt`-click a task in the sidebar, or drag it to an edge of the main area. Closing a pane only hides the view; the task keeps running.
+- **Race mode** (「对比」 on the new task page): give the same task to 2–4 agents or models. Every lane starts from the same commit in its own worktree. Compare changes file by file, pick one to merge, and clean up the rest; a merge can be undone and re-picked. DevPulse does not score or recommend. Each lane uses its own quota.
+- **Side chat** (「边聊」): press `⌘⇧;` / `Ctrl+Shift+;` to ask about the code while a task runs. It is read-only and never interrupts the task. Bring an answer back to the main chat or turn it into a separate task.
+- **Open folder and terminal**: from the task page, open the project folder or worktree in Finder / File Explorer, or start a terminal in the project root.
 
 ### Feishu binding, tickets and claiming
 
