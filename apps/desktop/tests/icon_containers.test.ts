@@ -75,8 +75,8 @@ describe("全站 SVG 图标资产与容器防裁切/尺寸/object-fit 门禁", (
     expect(stylesCss).toMatch(/\.side-brand::before\s*\{[^}]*flex:\s*none;/);
     expect(stylesCss).toMatch(/\.lrow\s*>\s*\.icon\s*\{\s*width:\s*22px;\s*height:\s*22px;\s*\}/);
 
-    // 会话信息面板首列与附件缩略图使用 flex 居中，防止空 span 单色遮罩图标在 grid auto 轨道下塌陷为 0×0
-    expect(stylesCss).toMatch(/\.si-r\s*>\s*:first-child\s*\{[^}]*display:\s*flex;/);
+    // 会话信息面板的行内图标不被长文字挤压；附件缩略图用 flex 居中，防止单色遮罩图标塌陷为 0×0
+    expect(stylesCss).toMatch(/\.si-r :is\(\.agent-mark, \.source-mark, \.avatar\)\s*\{[^}]*flex:\s*none;/);
     expect(stylesCss).toMatch(/\.att-p\s*\{[^}]*display:\s*flex;/);
 
     // 附件缩略图与大图预览 object-fit 完整

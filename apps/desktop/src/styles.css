@@ -408,7 +408,7 @@ h3 { font-size: var(--fs-body); margin: 24px 0 8px; padding: 0 2px; display: fle
 .thc-line > span { flex: 1; min-width: 0; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; color: var(--text-primary); }
 .thc-box + .thc-box { margin-top: 8px; }
 .thc-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.thc-br { align-items: center; } .thc-br > .icon { margin-top: 0; } .thc .thc-line > .thc-to { display: inline; flex: none; color: var(--text-tertiary); }
+.thc-br { align-items: center; } .thc-br > .icon { margin-top: 0; } .thc-line > span.thc-to { display: inline; flex: none; color: var(--text-tertiary); }
 .thc-act { flex: none; display: grid; place-items: center; width: 20px; height: 20px; margin: -2px 0; padding: 0; border: 0; border-radius: var(--r-xs); background: none; color: var(--text-tertiary); transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease); }
 .thc-act:hover:where(:not(:disabled)) { background: var(--fill-hover); color: var(--text-primary); } .thc-act:active:where(:not(:disabled)) { background: var(--fill-pressed); transition-duration: var(--t-press); }
 .thc-note { margin-top: 6px; font-size: var(--fs-caption); line-height: 16px; color: var(--text-secondary); }
@@ -2331,11 +2331,15 @@ button.kbh-row:hover:not(:disabled), button.kbh-stale:hover:where(:not(:disabled
 
 .taskpage.with-info { grid-template-columns: minmax(0,1fr) var(--info); }
 .sidepanel.session-info { display: block; overflow: auto; padding: 20px 20px 20px 0; border: 0; background: none; font-size: var(--fs-body); font-variant-numeric: tabular-nums; }
-.session-info section { padding: 12px 16px 8px; border: 1px solid var(--border-subtle); border-radius: var(--r-lg); background: var(--bg-surface); } .session-info section + section { margin-top: 8px; }
-.session-info h3 { display: flex; align-items: center; margin: 0 0 6px; padding: 0; font-size: var(--fs-body); line-height: 18px; } .session-info h3 .btn { margin: -5px -8px -5px auto; }
-.si-r { display: flex; align-items: center; gap: 8px; min-height: 30px; line-height: 19px; } .si-r > :first-child { flex: none; width: 16px; height: 16px; margin: 0; display: flex; align-items: center; justify-content: center; color: var(--text-secondary); } .si-r > .agent-mark { color: var(--text-primary); } .si-r > .si-d i { margin: 0; width: 8px; height: 8px; }
-.si-r > span:last-child { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .si-r small { font-size: inherit; color: var(--text-secondary); }
-.si-r > .avatar { color: hsl(var(--h) var(--avatar-fg-sl)); } .si-r .avatar { width: 18px; height: 18px; font-size: var(--fs-micro); }
+.si-h { display: flex; align-items: flex-start; gap: 8px; } .si-h > div { flex: 1; min-width: 0; } .si-h .btn { margin: -4px -4px 0 0; }
+.si-h h3 { margin: 0; font-size: var(--fs-reading); font-weight: var(--fw-strong); line-height: 19px; color: var(--text-primary); display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; }
+.si-h p { display: flex; align-items: center; gap: 6px; margin: 2px 0 0; font-size: var(--fs-caption); line-height: 17px; color: var(--text-secondary); white-space: nowrap; } .si-h p .project-dot { flex: none; margin: 0; } .si-h p span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.si-rows { margin-top: 12px; }
+.si-r { display: flex; align-items: center; gap: 8px; min-height: 26px; line-height: 18px; } .si-r > small { flex: none; width: 60px; font-size: var(--fs-caption); color: var(--text-tertiary); }
+.si-r > span { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; } .si-r > span > span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .si-r :is(.agent-mark, .source-mark, .avatar) { flex: none; margin: 0; }
+.si-note { margin: 8px 0 0; font-size: var(--fs-caption); line-height: 17px; color: var(--text-secondary); }
+.thc-box.run .thc-progress { font-family: var(--mono); font-size: var(--fs-caption); line-height: 17px; }
+.si-r .avatar { width: 18px; height: 18px; font-size: var(--fs-micro); }
 .agent-mark, .source-mark, .project-dot { display: inline-flex; align-items: center; justify-content: center; margin-right: 6px; vertical-align: middle; line-height: 0; }
 .agent-mark { --mark-size: 16px; flex: none; width: var(--mark-size); height: var(--mark-size); color: var(--text-primary); }
 .agent-mark > * { display: block; width: 100%; height: 100%; min-width: 0; min-height: 0; max-width: 100%; max-height: 100%; object-fit: contain; object-position: center; }

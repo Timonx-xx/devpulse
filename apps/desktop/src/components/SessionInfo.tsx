@@ -1,6 +1,8 @@
 import type { ReactNode } from "react";
 import { AgentMark } from "./AgentMark";
-import type { TaskDetail, TaskSource } from "../api";
+import { timeAgo, type TaskDetail, type TaskGlance, type TaskSource } from "../api";
+import { plainText, useProgress } from "../progress";
+import { BranchLine, DeliveryCard, deliveryOf } from "./DeliveryCard";
 import { agentDisplayName } from "../agent";
 import { useStore } from "../store";
 import { resolveTaskExecutionView } from "../taskState";
@@ -50,11 +52,32 @@ export function SourceMark({ source }: { source?: TaskSource | null }) {
 
 const MODE: Record<string, string> = { worktree: "隔离工作区", empty_dir: "空工作区（免仓库）", in_place: "直接改项目目录", scratch_dir: "临时目录" };
 
-function Line({ icon, title, children }: { icon: ReactNode; title?: string; children: ReactNode }) {
-  return <div className="si-r" title={title}>{icon}<span>{children}</span></div>;
+function Row({ label, icon, title, children }: { label: string; icon?: ReactNode; title?: string; children: ReactNode }) {
+  return <div className="si-r" title={title}><small>{label}</small> <span>{icon}<span>{children}</span></span></div>;
 }
 
-export function SessionInfo({ detail, project, close }: { detail: TaskDetail; project: string; close: () => void }) {
+/** 运行中的当前进展，单独成块；计时与进展同源于实时事件。 */
+function RunBox({ taskId, elapsed }: { taskId: string; elapsed: number }) {
+  const progress = useProgress(taskId, true, "");
+  return <div className="thc-box run">
+    <div className="thc-st"><span className="run-dots" aria-hidden="true"><i /><i /><i /></span>当前进展<span className="thc-n-t">{clock(elapsed)}</span></div>
+    <div className="thc-progress">{progress ? plainText(progress) : "执行中"}</div>
+  </div>;
+}
+
+/** 改动与分支去向。工作区干净、读取中、已释放或在其他设备上时，也说明分支和原因。 */
+function Changes({ glance, branch, remoteUrl, local }: { glance?: TaskGlance | null; branch: string | null; remoteUrl?: string | null; local: boolean }) {
+  if (local && glance && deliveryOf(glance)) return <DeliveryCard glance={glance} branch={glance.branch ?? branch} remoteUrl={remoteUrl} />;
+  if (!branch) return null;
+  const target = glance?.target_ref && glance.target_ref !== branch ? glance.target_ref : null;
+  const note = !local ? "改动详情仅在执行设备上可见" : glance ? "工作区没有改动" : glance === null ? "当前工作区不可用" : "读取改动…";
+  return <div className="thc-box thc-git"><BranchLine branch={branch} target={target} copy /><div className="thc-note">{note}</div></div>;
+}
+
+/** 右侧栏：任务与位置 → 当前进展 → 改动 → 执行参数，全部平铺，不再分三张卡。 */
+export function SessionInfo({ detail, project, glance, remoteUrl, close }: {
+  detail: TaskDetail; project: string; glance?: TaskGlance | null; remoteUrl?: string | null; close: () => void;
+}) {
   const { task, turns, usage, sessions } = detail;
   const s = sessions.at(-1)!;
   const devices = useStore(x => x.devices);
@@ -73,34 +96,28 @@ export function SessionInfo({ detail, project, close }: { detail: TaskDetail; pr
   }, 0);
   const src = taskSource(detail);
   const name = src?.name?.trim();
-
   const status = execView.statusLabel;
+  const machine = local ? "本机" : devices[s.exec_device] || "其他设备";
+  const fallback = detail.workspace_fallback;
   return <aside aria-label="会话信息" className="sidepanel session-info">
-    <section><h3>环境<button className="btn icon ghost mini" title="关闭" aria-label="关闭会话信息" onClick={close}><Icon name="x" size={14} /></button></h3>
-      <Line icon={src ? <SourceMark source={src} /> : <Icon name="user" />}>{src ? sourceCaption(src) : "来源未记录"}</Line>
-      {name && <Line icon={<Avatar name={name} />}>{name} <small>发起</small></Line>}
-      <Line icon={<AgentMark engine={s.engine} />}>{agentDisplayName(s.engine, agents)} <small>执行</small></Line>
-      <Line icon={<Icon name="device" />}>{devices[s.exec_device] || (local ? "本机" : "其他设备")}</Line>
-      <Line icon={task.project_id ? <span className="si-d"><ProjectDot id={task.project_id} /></span> : <Icon name="circle" />}>{project}</Line>
-      <Line icon={<Icon name="branch" />} title={s.branch ?? undefined}>{s.branch ?? "无分支"}</Line>
-      {MODE[s.workspace_mode] && (
-        <Line icon={<Icon name="folder" />} title={detail.workspace_fallback?.reason ?? undefined}>
-          {workspaceModeLabel(s.workspace_mode, !!detail.workspace_fallback)}
-        </Line>
-      )}
-      {detail.workspace_fallback && (
-        <Line icon={<Icon name="shield" />} title={detail.workspace_fallback.branch_protection_notice}>
-          <small>{detail.workspace_fallback.reason}</small>
-        </Line>
-      )}
-    </section>
-    <section><h3>上下文</h3>
-      <Line icon={<Icon name="cpu" />}>{bill?.model || <small>模型未上报</small>}</Line>
-      <Line icon={<Icon name="gauge" />}><small>推理强度</small> {bill?.effort || "未上报"}</Line>
-    </section>
-    <section><h3>任务</h3>
-      <Line icon={<Icon name="circle" />}><span data-state={status}>{status}</span></Line>
-      <Line icon={<Icon name="clock" />}><small>累计用时</small> {turns.some(t => t.started_at != null) ? clock(elapsed) : "—"}</Line>
-    </section>
+    <header className="si-h">
+      <div><h3>{task.title}</h3>
+        <p><ProjectDot id={task.project_id} /><span title={devices[s.exec_device]}>{[project, machine, task.last_activity_at && timeAgo(task.last_activity_at)].filter(Boolean).join(" · ")}</span></p></div>
+      <button className="btn icon ghost mini" title="关闭" aria-label="关闭会话信息" onClick={close}><Icon name="x" size={14} /></button>
+    </header>
+    {active && last?.status === "running" && !execView.isStopping && <RunBox taskId={task.id} elapsed={last.started_at ? Math.max(0, clockNow - last.started_at) : 0} />}
+    <Changes glance={glance} branch={s.branch} remoteUrl={remoteUrl} local={local} />
+    <div className="si-rows">
+      <Row label="状态"><span data-state={status}>{status}</span></Row>
+      <Row label="累计用时">{turns.some(t => t.started_at != null) ? clock(elapsed) : "—"}</Row>
+      <Row label="Agent" icon={<AgentMark engine={s.engine} />}>{agentDisplayName(s.engine, agents)}</Row>
+      <Row label="模型">{bill?.model || "未上报"}</Row>
+      <Row label="推理强度">{bill?.effort || "未上报"}</Row>
+      {MODE[s.workspace_mode] && <Row label="工作区" title={fallback?.reason ?? undefined}>{workspaceModeLabel(s.workspace_mode, !!fallback)}</Row>}
+      <Row label="设备">{devices[s.exec_device] || machine}</Row>
+      <Row label="来源" icon={src && <SourceMark source={src} />}>{src ? sourceCaption(src) : "未记录"}</Row>
+      {name && <Row label="发起人" icon={<Avatar name={name} />}>{name}</Row>}
+    </div>
+    {fallback && <p className="si-note" title={fallback.branch_protection_notice}>{fallback.reason}</p>}
   </aside>;
 }

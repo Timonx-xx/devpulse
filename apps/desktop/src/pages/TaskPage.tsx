@@ -762,7 +762,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
       </div>
       {(panel === "info" || panel === "jobs" || panel === "highlights") && <Splitter className="info-split" label="调整右侧面板宽度" cssVar="--info-w" edge="right" size={INFO} width={infoW} onCommit={setInfoW} limit={infoLimit} current={sidePanelWidth} />}
       {panel === "changes" && !foreign && <Splitter className="chg-split" label="调整改动面板宽度" cssVar="--chg-w" edge="right" size={CHANGES} width={chgW} onCommit={setChgW} limit={chgLimit} current={sidePanelWidth} />}
-      {panel === "info" && <SessionInfo detail={detail} project={task.scratch ? "临时会话" : project?.name ?? "独立任务"} close={() => setPanel(null)} />}
+      {panel === "info" && <SessionInfo detail={detail} glance={glance} remoteUrl={project?.remote_url} project={task.scratch ? "临时会话" : project?.name ?? "独立任务"} close={() => setPanel(null)} />}
       {panel === "jobs" && <JobsPanel taskId={task.id} jobs={jobs} foreign={foreign} onClose={() => setPanel(null)} />}
       {panel === "highlights" && !foreign && (
         <HighlightsPanel

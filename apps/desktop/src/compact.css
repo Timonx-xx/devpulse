@@ -62,9 +62,6 @@ html[data-os] .drift-card small { font-size: var(--fs-caption); color: var(--tex
 html[data-os] .drift-card small.bad { color: var(--danger-text); }
 /* 会话信息：白底细描边的分组卡，标题用主文字色 */
 html[data-os] .sidepanel.session-info { padding: 16px 16px 20px 0; }
-html[data-os] .session-info section { padding: 12px 14px 8px; border-width: var(--hair); border-color: var(--border-default); border-radius: 14px; background: var(--bg-group); }
-html[data-os] .session-info h3 { color: var(--text-primary); font-size: var(--fs-body); font-weight: var(--fw-strong); }
-html[data-os] .session-info .si-r { min-height: 28px; }
 /* 进度：一行摘要，等待审批时停用蓝色 */
 html[data-os] .tcheck-dock { border-color: var(--border-subtle); background: var(--bg-surface); box-shadow: none; }
 html[data-os] .tcheck-head { min-height: 34px; }

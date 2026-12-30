@@ -18,7 +18,7 @@ import { Icon, type IconName } from "./Icon";
 import { Select } from "./Select";
 import { FeishuLogo, isFeishuSourceKind, resolveCapsuleSourceDisplay } from "./SourceBadge";
 import { STATUS_TEXT } from "./Status";
-import { plainText } from "./TaskHoverCard";
+import { plainText } from "../progress";
 
 /** 「全部」视图里每组最多显示的条数，完整列表切到对应来源查看。 */
 const PREVIEW = { task: 30, capsule: 6, feishu: 6, doc: 6, store: 6 } satisfies Record<SearchSource, number>;
