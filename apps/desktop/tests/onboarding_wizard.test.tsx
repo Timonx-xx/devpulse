@@ -89,6 +89,7 @@ test("首次欢迎页展示品牌视觉、一句话价值与「开始设置」�
         onSelectProject={onSelectProject}
         onSelectScratch={onSelectScratch}
         onAddProject={async () => null}
+        onScanProjects={async () => null}
         onAction={vi.fn()}
         onOpenEnvCheck={onOpenEnvCheck}
         onOpenTeamConnect={onOpenTeamConnect}
