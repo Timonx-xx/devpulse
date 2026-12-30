@@ -1720,6 +1720,14 @@ mark.dp-hl.dp-hl-flash { box-shadow: 0 0 0 2px var(--accent), 0 0 0 5px var(--ac
 .update-card-h { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .update-meta { display: flex; flex-wrap: wrap; gap: 6px 16px; margin-bottom: 8px; font-size: var(--fs-body); color: var(--text-secondary); }
 .update-notes { max-height: 360px; overflow-y: auto; padding: 8px 12px; border-radius: var(--r-md); background: var(--fill-hover); font-size: var(--fs-body); }
+.dialog .update-notes { max-height: min(320px, 40vh); }
+.dialog .update-prog { max-width: none; } .dialog .update-prog-wrap { margin: 0 0 12px; }
+.update-notes > .md > :first-child { margin-top: 0; }
+.update-ver { display: inline-flex; align-items: center; gap: 6px; }
+.update-tail { margin: 8px 0 0; } .update-tail .link { margin-left: 6px; }
+.update-skip { margin-right: auto; }
+.update-state { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 20px 0 12px; text-align: center; }
+.update-state p { margin: 0; } .update-state strong { font-size: var(--fs-heading); }
 .update-notes.compact { max-height: 220px; margin-top: 4px; }
 
 /* ---------- M1 多空间切换器与团队项目管理 ---------- */

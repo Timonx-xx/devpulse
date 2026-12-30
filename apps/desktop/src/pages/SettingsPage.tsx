@@ -1937,7 +1937,7 @@ export function About({ onOpenStorage }: { onOpenStorage: () => void }) {
         <label className="fr">
           <div className="fr-t">
             自动检查更新
-            <small>启动时及每 {checkIntervalHours} 小时后台静默检查，发现新版顶部非打扰提示并支持一键升级</small>
+            <small>启动时及每 {checkIntervalHours} 小时后台检查，发现新版时弹窗展示更新内容，可安装或稍后再说</small>
           </div>
           <input
             type="checkbox"

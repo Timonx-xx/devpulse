@@ -1,7 +1,6 @@
 import { useSyncExternalStore } from "react";
 import { api, type AgentConfig, type AgentDiscovery, type AgentProbe, type AgentUpgradeResult, type AgentVersionInfo, type DiffLineTotals, type EngineEvent, type HubSpaceState, type ProjectView, type RollbackNotice, type Space, type Task, type EngineSettings, type TaskBrief, type TaskDetail, type TaskGitMark, type TaskJob, type UpdateCheckResult, type UpdateConfig, type UpdateProgress, errText, type FeishuMentionSource } from "./api";
 import type { LiveNotificationRecord } from "./notifications";
-import { displayVersion } from "./version";
 import { cleanDeviceName, resolveLocalDeviceName } from "./deviceName";
 import { recordClientDiagnosticEvent } from "./diagnostics";
 import { markTaskViewed } from "./newTaskLayout";
@@ -13,6 +12,7 @@ export type View =
       projectId?: string;
       scratch?: boolean;
       prompt?: string;
+      readOnly?: boolean;
       baseRef?: string;
       fromCapsule?: { source?: import("./api").TaskSource; id?: string; spaceId?: string; no: number; title: string; note?: string };
       fromFeishu?: { author?: string | null; itemId: string; externalId?: string | null; tableId?: string | null; sourceKind?: string | null; title: string; sourceUrl: string; bindingTitle: string; tableName?: string | null; itemType: string };
@@ -54,6 +54,8 @@ export interface Live {
   progress: LiveProgress | null;
   diffTick: number;
 }
+
+export type UpdateDialogPhase = "checking" | "available" | "latest" | "error";
 
 export interface Toast {
   id: number;
@@ -119,7 +121,8 @@ interface State {
   updateManualUrl: string | null;
   updateProgress: UpdateProgress | null;
   updateRollback: RollbackNotice | null;
-  updateBannerHidden: boolean;
+  /** 更新弹窗；manual 为用户主动检查，否则是后台发现新版 */
+  updateDialog: { manual: boolean; phase: UpdateDialogPhase } | null;
 }
 
 function safeStorageGet(key: string): string | null {
@@ -180,7 +183,7 @@ let state: State = {
   updateManualUrl: null,
   updateProgress: null,
   updateRollback: null,
-  updateBannerHidden: false,
+  updateDialog: null,
 };
 const subs = new Set<() => void>();
 
@@ -542,12 +545,12 @@ export const actions = {
     set({ updateProgress });
   },
   setUpdateRollback(updateRollback: RollbackNotice | null) {
-    set({ updateRollback, updateBannerHidden: false });
+    set({ updateRollback });
   },
   async loadUpdateRollback() {
     try {
       const notice = await api.updateRollbackStatus?.();
-      if (notice) set({ updateRollback: notice, updateBannerHidden: false });
+      if (notice) set({ updateRollback: notice });
     } catch {
       /* 静默 */
     }
@@ -571,32 +574,38 @@ export const actions = {
     window.dispatchEvent(new CustomEvent<UpdateConfig>("dp-update-config-changed", { detail: updated }));
     return updated;
   },
+  /**
+   * 检查更新。手动检查（silent=false）立即弹窗并在同一弹窗里给出结果；
+   * 后台检查只在首次发现某个新版本且未被忽略时弹窗，无新版或失败都不打扰。
+   */
   async checkUpdate(silent = false): Promise<UpdateCheckResult | null> {
+    if (state.updateInstalling) {
+      if (!silent) set({ updateDialog: { manual: true, phase: "available" } });
+      return state.updateCheck;
+    }
+    if (!silent) set({ updateDialog: { manual: true, phase: "checking" }, updateError: null });
+    // 后台检查正在进行时不重复请求，由它把结果写进已打开的弹窗
     if (state.updateChecking) return state.updateCheck;
     const prevTag = state.updateCheck?.latest?.tag_name ?? null;
-    set({ updateChecking: true, ...(silent ? {} : { updateError: null }) });
+    set({ updateChecking: true });
+    const asked = () => state.updateDialog?.phase === "checking";
     try {
       const res = await api.updateCheck();
-      const manualUrl = res.latest?.html_url ?? res.manual_download_url;
-      const nextTag = res.has_update && res.latest ? res.latest.tag_name : null;
-      const discoveredNewerTag = Boolean(nextTag && nextTag !== prevTag);
+      const found = Boolean(res.has_update && res.latest);
+      const newlyFound = found && !res.dismissed && res.latest!.tag_name !== prevTag;
       set({
         updateCheck: res,
         updateChecking: false,
         updateError: null,
         updateInstallError: null,
-        updateManualUrl: manualUrl,
-        updateBannerHidden: !silent ? false : discoveredNewerTag ? false : state.updateBannerHidden,
+        updateProgress: null,
+        updateManualUrl: res.latest?.html_url ?? res.manual_download_url,
+        ...(asked()
+          ? { updateDialog: { manual: true, phase: found ? ("available" as const) : ("latest" as const) } }
+          : newlyFound
+            ? { updateDialog: { manual: false, phase: "available" as const } }
+            : {}),
       });
-      if (!silent) {
-        if (res.has_update && res.latest) {
-          toast("发现新版本", `${displayVersion(res.latest.tag_name)} 已可更新`, "info");
-        } else {
-          toast("已是最新版本", `当前为 DevPulse ${displayVersion(res.current_version)}`, "success");
-        }
-      } else if (res.has_update && res.latest && !res.dismissed && discoveredNewerTag) {
-        toast("发现新版本", `${displayVersion(res.latest.tag_name)} 已可更新，可在顶部横幅一键升级`, "info");
-      }
       return res;
     } catch (e) {
       const msg = errText(e);
@@ -605,14 +614,18 @@ export const actions = {
         state.updateConfig?.manual_download_url ??
         (await api.updateConfig().then((c) => c.manual_download_url).catch(() => null)) ??
         "https://github.com/Timonx-xx/devpulse/releases/latest";
+      if (!silent) recordClientDiagnosticEvent("error", "ui", `检查更新失败: ${msg}`);
       set({
         updateChecking: false,
-        updateError: silent ? state.updateError : msg,
         updateManualUrl: fallbackUrl,
+        ...(asked() ? { updateError: msg, updateDialog: { manual: true, phase: "error" as const } } : {}),
       });
-      if (!silent) toastError(e, "检查更新失败");
       return null;
     }
+  },
+  /** 收起弹窗；正在安装时转为顶部进度条继续。 */
+  closeUpdateDialog() {
+    set({ updateDialog: null });
   },
   /** 不带参数时，若有任务在运行会先询问；wait 等任务结束后安装，force 直接安装。 */
   async installUpdate(whenBusy?: "wait" | "force") {
@@ -628,12 +641,13 @@ export const actions = {
       updateBusyTasks: null,
       updateInstalling: true,
       updateInstallError: null,
-      updateBannerHidden: false,
+      // 等任务结束可能要很久，收起弹窗改用顶部进度条，不挡住工作
+      updateDialog: whenBusy === "wait" ? null : { manual: true, phase: "available" },
       updateProgress: { stage: "checking", downloaded: 0, total: null, percent: null, message: "正在读取更新清单（latest.json）…" },
     });
     try {
       const res = await api.updateDownloadInstall(whenBusy === "force");
-      toast("更新已安装", res.message, "success");
+      if (!state.updateDialog) toast("更新已安装", res.message, "success");
       set({
         updateInstalling: false,
         updateInstallError: null,
@@ -658,7 +672,8 @@ export const actions = {
         state.updateManualUrl ??
         (await api.updateConfig().then((c) => c.manual_download_url).catch(() => null)) ??
         "https://github.com/Timonx-xx/devpulse/releases/latest";
-      toastError(e, "应用内更新失败");
+      if (state.updateDialog) recordClientDiagnosticEvent("error", "ui", `应用内更新失败: ${msg}`);
+      else toastError(e, "应用内更新失败");
       set({
         updateInstalling: false,
         updateInstallError: msg,
@@ -683,7 +698,7 @@ export const actions = {
   async dismissUpdate(persist = false) {
     const tag = state.updateCheck?.latest?.tag_name;
     set((s) => ({
-      updateBannerHidden: true,
+      updateDialog: null,
       updateInstallError: null,
       updateCheck: persist && s.updateCheck ? { ...s.updateCheck, dismissed: true } : s.updateCheck,
     }));

@@ -9,9 +9,10 @@ import {
   STARTUP_UPDATE_CHECK_DELAY_MS,
   startAutoUpdateScheduler,
 } from "../src/autoUpdate";
-import { displayVersion } from "../src/version";
-import { actions } from "../src/store";
+import { displayVersion, releaseHighlights } from "../src/version";
+import { actions, getState } from "../src/store";
 import { UpdateBanner } from "../src/components/UpdateBanner";
+import { UpdateDialog } from "../src/components/UpdateDialog";
 import { About } from "../src/pages/SettingsPage";
 
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(() => Promise.resolve(() => {})) }));
@@ -43,6 +44,11 @@ vi.mock("../src/api", () => ({
   timeAgo: () => "刚刚",
 }));
 vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+
+const UpdateUi = () => <><UpdateBanner /><UpdateDialog /></>;
+const page = () => document.body.textContent ?? "";
+const button = (label: string) => [...document.querySelectorAll("button")].find((b) => b.textContent?.trim() === label);
+const dialog = () => document.querySelector('[role="dialog"]');
 
 let container: HTMLDivElement;
 let root: ReturnType<typeof createRoot>;
@@ -98,13 +104,12 @@ test("发现签名更新时一键触发静默安装；失败时显示可读中�
 
   await act(async () => {
     await actions.checkUpdate(true);
-    root.render(<UpdateBanner />);
+    root.render(<UpdateUi />);
   });
 
-  expect(container.textContent).toContain("发现新版本 v0.2.29");
-  expect(container.textContent).toContain("签名校验 · 静默重启");
-  const installBtn = [...container.querySelectorAll("button")].find((b) =>
-    b.textContent?.includes("一键更新并重启"),
+  expect(dialog()?.getAttribute("aria-label")).toBe("发现新版本 v0.2.29");
+  const installBtn = [...document.querySelectorAll("button")].find((b) =>
+    b.textContent?.includes("安装并重启"),
   );
   expect(installBtn).toBeTruthy();
 
@@ -114,10 +119,10 @@ test("发现签名更新时一键触发静默安装；失败时显示可读中�
   });
 
   expect(api.updateDownloadInstall).toHaveBeenCalledTimes(1);
-  expect(container.textContent).toContain("应用内更新失败");
-  expect(container.textContent).toContain("更新包数字签名校验未通过");
+  expect(dialog()?.getAttribute("aria-label")).toBe("更新失败");
+  expect(page()).toContain("更新包数字签名校验未通过");
 
-  const manualBtn = [...container.querySelectorAll("button")].find((b) =>
+  const manualBtn = [...document.querySelectorAll("button")].find((b) =>
     b.textContent?.includes("手动下载安装包"),
   );
   expect(manualBtn).toBeTruthy();
@@ -232,10 +237,10 @@ test("Release 暂未包含当前平台签名包时直接展示手动下载入口
 
   await act(async () => {
     await actions.checkUpdate(false);
-    root.render(<UpdateBanner />);
+    root.render(<UpdateUi />);
   });
 
-  const manualBtn = [...container.querySelectorAll("button")].find((b) =>
+  const manualBtn = [...document.querySelectorAll("button")].find((b) =>
     b.textContent?.includes("手动下载安装包"),
   );
   expect(manualBtn).toBeTruthy();
@@ -391,7 +396,7 @@ test("有任务运行时先询问：可等任务结束后更新或仍要更新�
       [...document.querySelectorAll("button")].find((b) => b.textContent?.trim() === label)!.click();
       await Promise.resolve();
     });
-  await act(async () => root.render(<UpdateBanner />));
+  await act(async () => root.render(<UpdateUi />));
   vi.mocked(api.updateRunningTasks).mockResolvedValue(["编译固件"]);
 
   await act(() => actions.installUpdate());
@@ -592,7 +597,7 @@ test("关闭自动检查启动时完全不发起启动检查与定时检查", as
   }
 });
 
-test("定时静默检查发现同版本不重复打扰已稍后提醒的横幅，发现更新版本自动非打扰提示一键升级", async () => {
+test("后台检查发现新版自动弹窗；点稍后不再重复弹，出现更新的版本才再弹", async () => {
   const makeCheck = (tag: string, ver: string) => ({
     current_version: "0.2.84",
     current_tag: "v0.2.84",
@@ -626,31 +631,25 @@ test("定时静默检查发现同版本不重复打扰已稍后提醒的横幅�
     .mockResolvedValueOnce(makeCheck("v0.2.85", "0.2.85"))
     .mockResolvedValueOnce(makeCheck("v0.2.86", "0.2.86"));
 
-  // 首次定时检查发现 v0.2.85 -> 顶部出现非打扰横幅
   await act(async () => {
+    root.render(<UpdateUi />);
     await actions.checkUpdate(true);
-    root.render(<UpdateBanner />);
   });
-  expect(container.textContent).toContain("发现新版本 v0.2.85");
-  expect(container.textContent).toContain("一键更新并重启");
+  expect(dialog()?.getAttribute("aria-label")).toBe("发现新版本 v0.2.85");
+  expect(page()).toContain("v0.2.84");
+  expect(page()).toContain("新版特性");
+  // 后台弹出不抢焦点，避免正在输入时按回车误装
+  expect(document.activeElement).not.toBe(button("安装并重启"));
 
-  // 用户点「稍后提醒」关闭本次横幅
-  const dismissBtn = container.querySelector('button[aria-label="稍后提醒"]') as HTMLButtonElement;
-  await act(async () => dismissBtn.click());
+  await act(async () => button("稍后")!.click());
+  expect(dialog()).toBeNull();
   expect(container.textContent).toBe("");
 
-  // 6 小时后定时自检仍是 v0.2.85 -> 保持隐藏，不反复打扰
-  await act(async () => {
-    await actions.checkUpdate(true);
-  });
-  expect(container.textContent).toBe("");
+  await act(async () => void (await actions.checkUpdate(true)));
+  expect(dialog()).toBeNull();
 
-  // 再过 6 小时定时自检发现更新的 v0.2.86 -> 自动重新出现非打扰横幅并支持一键升级
-  await act(async () => {
-    await actions.checkUpdate(true);
-  });
-  expect(container.textContent).toContain("发现新版本 v0.2.86");
-  expect(container.textContent).toContain("一键更新并重启");
+  await act(async () => void (await actions.checkUpdate(true)));
+  expect(dialog()?.getAttribute("aria-label")).toBe("发现新版本 v0.2.86");
 });
 
 test("启动自动检查失败时按退避重试并在网络恢复后立即补检，不静默等待 6 小时", async () => {
@@ -706,4 +705,103 @@ test("启动自动检查失败时按退避重试并在网络恢复后立即补�
   } finally {
     vi.useRealTimers();
   }
+});
+
+const checkResult = (o: Record<string, unknown> = {}) => ({
+  current_version: "0.2.134", current_tag: "v0.2.134", current_commit: null, repo: "Timonx-xx/devpulse", include_prerelease: false,
+  has_update: false, dismissed: false, checked_at: 1, manual_download_url: "https://example.com/releases", latest: null, ...o,
+}) as never;
+const release = (tag: string) => ({
+  tag_name: tag, version: tag.slice(1), name: tag, body: "- 引导改为全屏", html_url: `https://example.com/${tag}`, published_at: null, prerelease: false,
+  asset: { name: "a.exe", size: 1, download_url: "https://example.com/a.exe", target: "windows", signed: true },
+});
+
+test("手动检查：先显示检查中，已是最新也弹窗写明当前版本，不再用 toast", async () => {
+  let done!: (v: never) => void;
+  const toastsBefore = getState().toasts.length;
+  vi.mocked(api.updateCheck).mockReturnValueOnce(new Promise((r) => (done = r)));
+  await act(async () => root.render(<UpdateUi />));
+  await act(async () => void actions.checkUpdate(false));
+  expect(dialog()?.textContent).toContain("正在检查新版本");
+  await act(async () => done(checkResult()));
+  expect(dialog()?.textContent).toContain("已是最新版本");
+  expect(dialog()?.textContent).toContain("v0.2.134");
+  expect(getState().toasts).toHaveLength(toastsBefore);
+  await act(async () => button("好的")!.click());
+  expect(dialog()).toBeNull();
+});
+
+test("手动检查失败弹窗说明原因并可重试；后台检查无新版或失败都不弹", async () => {
+  await act(async () => root.render(<UpdateUi />));
+  vi.mocked(api.updateCheck).mockRejectedValueOnce(new Error("无法连接到 GitHub 更新服务器"));
+  await act(async () => void (await actions.checkUpdate(false)));
+  expect(dialog()?.getAttribute("aria-label")).toBe("检查更新失败");
+  expect(dialog()?.textContent).toContain("无法连接到 GitHub 更新服务器");
+  vi.mocked(api.updateCheck).mockResolvedValueOnce(checkResult());
+  await act(async () => button("重试")!.click());
+  expect(dialog()?.textContent).toContain("已是最新版本");
+  await act(async () => button("好的")!.click());
+
+  vi.mocked(api.updateCheck).mockResolvedValueOnce(checkResult());
+  await act(async () => void (await actions.checkUpdate(true)));
+  vi.mocked(api.updateCheck).mockRejectedValueOnce(new Error("断网"));
+  await act(async () => void (await actions.checkUpdate(true)));
+  expect(dialog()).toBeNull();
+});
+
+test("后台检查途中手动点检查，结果写进同一弹窗且不重复请求", async () => {
+  let done!: (v: never) => void;
+  vi.mocked(api.updateCheck).mockReturnValueOnce(new Promise((r) => (done = r)));
+  await act(async () => root.render(<UpdateUi />));
+  await act(async () => void actions.checkUpdate(true));
+  expect(dialog()).toBeNull();
+  await act(async () => void actions.checkUpdate(false));
+  await act(async () => done(checkResult()));
+  expect(api.updateCheck).toHaveBeenCalledTimes(1);
+  expect(dialog()?.textContent).toContain("已是最新版本");
+});
+
+test("已忽略的版本后台不弹，手动检查仍弹出；引导期间后台新版延后到引导结束", async () => {
+  vi.mocked(api.updateCheck).mockResolvedValueOnce(checkResult({ has_update: true, dismissed: true, latest: release("v0.2.140") }));
+  await act(async () => root.render(<UpdateDialog deferAuto />));
+  await act(async () => void (await actions.checkUpdate(true)));
+  expect(getState().updateDialog).toBeNull();
+  vi.mocked(api.updateCheck).mockResolvedValueOnce(checkResult({ has_update: true, dismissed: true, latest: release("v0.2.140") }));
+  await act(async () => void (await actions.checkUpdate(false)));
+  expect(dialog()?.getAttribute("aria-label")).toBe("发现新版本 v0.2.140");
+  expect(button("忽略此版本")).toBeUndefined();
+  await act(async () => button("稍后")!.click());
+
+  vi.mocked(api.updateCheck).mockResolvedValueOnce(checkResult({ has_update: true, latest: release("v0.2.141") }));
+  await act(async () => void (await actions.checkUpdate(true)));
+  expect(dialog()).toBeNull();
+  await act(async () => root.render(<UpdateDialog />));
+  expect(dialog()?.getAttribute("aria-label")).toBe("发现新版本 v0.2.141");
+  await act(async () => button("忽略此版本")!.click());
+  expect(api.updateDismiss).toHaveBeenCalledWith("v0.2.141");
+  expect(dialog()).toBeNull();
+});
+
+test("安装进度在弹窗内显示，收起后转到顶部进度条", async () => {
+  vi.mocked(api.updateCheck).mockResolvedValueOnce(checkResult({ has_update: true, latest: release("v0.2.142") }));
+  let fail!: (e: Error) => void;
+  vi.mocked(api.updateDownloadInstall).mockReturnValueOnce(new Promise((_, r) => (fail = r)));
+  await act(async () => root.render(<UpdateUi />));
+  await act(async () => void (await actions.checkUpdate(false)));
+  await act(async () => button("安装并重启")!.click());
+  await act(async () => actions.setUpdateProgress({ stage: "downloading", downloaded: 4, total: 10, percent: 40, message: "正在下载更新包…" }));
+  expect(dialog()?.textContent).toContain("正在下载更新包… 40%");
+  expect(container.querySelector(".banner")).toBeNull();
+  await act(async () => button("后台更新")!.click());
+  expect(dialog()).toBeNull();
+  expect(container.querySelector(".banner.update")?.textContent).toContain("40%");
+  await act(async () => fail(new Error("磁盘已满")));
+  expect(container.querySelector(".banner.warn")?.textContent).toContain("磁盘已满");
+});
+
+test("更新内容去掉占位文字、安装与下载段落", () => {
+  expect(releaseHighlights("DevPulse v0.2.134")).toBe("");
+  expect(releaseHighlights(null)).toBe("");
+  expect(releaseHighlights("## 引导\r\n- 全屏\n\n### macOS 首次打开\n放行\n### 下载哪个文件\n表")).toBe("## 引导\n- 全屏");
+  expect(releaseHighlights("- a\n\n**Full Changelog**: https://x")).toBe("- a");
 });

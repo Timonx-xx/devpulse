@@ -27,6 +27,7 @@ import { SearchPanel } from "./components/SearchPanel";
 import { AgentSetupRequiredModal } from "./components/AgentReadyGuard";
 import { OPEN_SEARCH, type SearchSource } from "./search";
 import { UpdateBanner } from "./components/UpdateBanner";
+import { UpdateDialog } from "./components/UpdateDialog";
 import { detectIsMac, isEditableTarget } from "./shortcuts";
 import { isMacUi } from "./macos";
 
@@ -177,7 +178,6 @@ export default function App() {
           openUrl(BEGINNER_MANUAL_URL).catch(() => {});
           break;
         case "check_update":
-          actions.go({ kind: "settings", pane: "about" });
           actions.checkUpdate(false).catch(() => {});
           break;
       }
@@ -226,7 +226,7 @@ export default function App() {
         window.dispatchEvent(new CustomEvent("dp-worktree-quota-cleaned"));
       }
     });
-    // 启动时及每 6 小时自动静默检查更新（可在「设置 → 关于」关闭）；网络/代理瞬时失败时自动退避重试并在联网恢复后补检
+    // 启动时及每 6 小时自动检查更新，发现新版弹窗提示（可在「设置 → 关于」关闭）；网络/代理瞬时失败时自动退避重试并在联网恢复后补检
     const autoUpdater = startAutoUpdateScheduler({
       loadConfig: () => actions.loadUpdateConfig(),
       checkSilent: async () => (await actions.checkUpdate(true)) !== null,
@@ -340,6 +340,7 @@ export default function App() {
       </section>
       <SideResizer />
       {hidden && peek && <div className="peek-scrim" onMouseDown={layout.endPeek} />}
+      <UpdateDialog />
       <ModalHost />
       <FeedbackHost />
       {search && <SearchPanel source={search.source} onClose={() => setSearch(null)} />}
