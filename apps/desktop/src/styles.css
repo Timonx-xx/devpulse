@@ -2956,3 +2956,44 @@ button:is(.route-node, .route-more):active:where(:not(:disabled)) { background: 
 .agent-ready-guard-desc { font-size: var(--fs-body); line-height: 1.55; color: var(--text-secondary); }
 .agent-ready-guard-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
 .select.agent.placeholder .select-v { color: var(--text-tertiary); }
+/* ---------- 主窗口分屏 ---------- */
+/* 未分屏时外层不参与布局，页面仍是 .content 的直接弹性子项 */
+.split-root.solo, .split-root.solo > .split-cell { display: contents; }
+.split-root:not(.solo) { position: relative; flex: 1; min-width: 0; min-height: 0; }
+.split-root:not(.solo) > .split-cell { position: absolute; display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; container: pane / inline-size; background: var(--bg-canvas); }
+.split-root > .split-cell[hidden] { display: none; }
+.split-cell.bl { border-left: 1px solid var(--border-default); } .split-cell.bt { border-top: 1px solid var(--border-default); }
+.split-root:not(.solo) > .split-cell .ctool { padding-right: 8px; }
+.split-root:not(.solo) > .split-cell.focused .ctool { box-shadow: inset 0 2px 0 var(--accent-border-strong); }
+.split-root:not(.solo) > .split-cell:not(.focused) .ctool { background: var(--bg-surface); }
+.split-root:not(.solo) > .split-cell:not(.focused) .ctool-title { font-weight: var(--fw-medium); color: var(--text-secondary); }
+.pane-ctl { flex: none; display: inline-flex; margin-left: auto; padding-left: 4px; border-left: 1px solid var(--border-subtle); } .pane-ctl .btn.icon { width: 26px; }
+.split-handle { position: absolute; z-index: 7; touch-action: none; outline: none; } .split-handle.x { width: 9px; margin-left: -4px; cursor: col-resize; } .split-handle.y { height: 9px; margin-top: -4px; cursor: row-resize; }
+.split-handle::after { content: ""; position: absolute; background: transparent; transition: background var(--t-fast) var(--ease); } .split-handle.x::after { inset: 0 3px 0 4px; } .split-handle.y::after { inset: 4px 0 3px; }
+.split-handle:hover::after, .split-handle:active::after, .split-handle:focus-visible::after { background: var(--border-selected); }
+.pane-scrim { display: none; }
+@container pane (max-width: 760px) {
+  .taskpage:is(.with-info, .with-panel) { grid-template-columns: minmax(0, 1fr); }
+  .taskpage > .side-resizer, .conv-split { display: none; }
+  .taskpage > .sidepanel { position: absolute; z-index: 6; inset: var(--bar-h) 0 0 auto; width: min(400px, calc(100% - 28px)); margin: 0; border: 0; border-left: 1px solid var(--border-default); border-radius: 0; background: var(--bg-canvas); box-shadow: var(--shadow-drawer); }
+  .taskpage > .sidepanel.session-info { padding: 16px; }
+  .taskpage > .pane-scrim { display: block; position: absolute; z-index: 5; inset: var(--bar-h) 0 0; background: var(--bg-scrim); }
+  .thread { max-width: none; }
+  .cscroll { padding-left: 16px; padding-right: 16px; }
+  .taskpage .crumb, .taskpage .ws-mode-pill, .taskpage .ctool > :is(.tb-fold, .drift-slot, .split-open) { display: none; }
+  .taskpage .ctool { gap: 4px; } .taskpage .ctool-title { flex: 1; } .taskpage .ctool > .spacer { display: none; }
+  .nt-stage { max-width: 100%; }
+}
+.slot-picker-b { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 12px; width: min(440px, 100%); margin: 0 auto; padding: 24px 20px; } .slot-picker-b > .btn { justify-content: center; }
+.slot-picker-b .side-filter { flex: none; height: 32px; }
+.slot-list { flex: 1; min-height: 0; overflow-y: auto; margin: 0 -8px; } .slot-list > p { padding: 0 8px; }
+.slot-item { display: flex; align-items: center; gap: 8px; width: 100%; height: 36px; padding: 0 8px; border: 0; border-radius: var(--r-md); background: none; color: var(--text-primary); text-align: left; transition: background var(--t-fast) var(--ease); }
+.slot-item:hover:where(:not(:disabled)) { background: var(--fill-hover); } .slot-item:active:where(:not(:disabled)) { background: var(--fill-pressed); transition-duration: var(--t-press); } .slot-item:focus-visible { outline: 2px solid var(--focus-ring-color); outline-offset: -2px; }
+.slot-item .agent-mark { margin: 0; } .slot-item-t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .slot-item small { flex: none; font-size: var(--fs-caption); color: var(--text-tertiary); }
+.row-pane { flex: none; display: grid; place-items: center; width: 16px; height: 16px; margin-right: 6px; border-radius: var(--r-xs); background: var(--fill-subtle); color: var(--text-secondary); font-size: var(--fs-micro); font-variant-numeric: tabular-nums; line-height: 1; } .row-pane.on { background: var(--accent-subtle); color: var(--accent-text); }
+.split-back { position: absolute; z-index: 20; right: 20px; bottom: 16px; display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 12px; border: 1px solid var(--accent-border); border-radius: var(--r-pill); background: var(--bg-popover); color: var(--accent-text); font-size: var(--fs-caption); font-weight: var(--fw-medium); box-shadow: var(--shadow-popover); } .split-back:hover:where(:not(:disabled)) { background: var(--bg-surface); } .split-back:focus-visible { outline: 2px solid var(--focus-ring-color); outline-offset: 2px; }
+.split-drag { position: fixed; inset: 0; z-index: 90; pointer-events: none; cursor: grabbing; }
+.split-zone { position: fixed; display: grid; place-items: center; border: 2px solid var(--accent-border-strong); border-radius: var(--r-lg); background: var(--accent-subtle); transition: left var(--t-fast) var(--ease), top var(--t-fast) var(--ease), width var(--t-fast) var(--ease), height var(--t-fast) var(--ease); }
+.split-zone > span { padding: 4px 12px; border-radius: var(--r-pill); background: var(--bg-popover); color: var(--accent-text); font-size: var(--fs-caption); font-weight: var(--fw-medium); box-shadow: var(--shadow-popover); }
+.split-zone.full { border-color: var(--border-strong); background: var(--fill-subtle); } .split-zone.full > span { color: var(--text-secondary); }
+.split-ghost { position: fixed; max-width: 240px; padding: 6px 12px; border-radius: var(--r-md); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-caption); color: var(--text-primary); }

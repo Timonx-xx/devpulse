@@ -4,15 +4,19 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { api, type Attachment } from "../api";
 import { toast, toastError } from "../store";
+import { usePane } from "../pane";
 import { Icon } from "./Icon";
 
 const MAX = 10;
 export const fmtSize = (n: number) => (n < 1024 ? `${n} B` : n < 1048576 ? `${Math.round(n / 1024)} KB` : `${(n / 1048576).toFixed(1)} MB`);
 
-/** 输入框附件：选择、拖放、粘贴图片。同一时刻只应有一个输入框挂载它。 */
+/** 输入框附件：选择、拖放、粘贴图片。分屏时拖入的文件只进焦点格。 */
 export function useAttachments() {
   const [list, setList] = useState<Attachment[]>([]);
   const [over, setOver] = useState(false);
+  const { focused } = usePane();
+  const active = useRef(focused);
+  active.current = focused;
   const cur = useRef(list);
   cur.current = list;
   const push = (more: Attachment[]) => {
@@ -33,6 +37,7 @@ export function useAttachments() {
     let off = false;
     let un: (() => void) | undefined;
     getCurrentWebview().onDragDropEvent(({ payload: p }) => {
+      if (!active.current) return setOver(false);
       if (p.type === "enter" || p.type === "over") setOver(true);
       else setOver(false);
       if (p.type === "drop" && p.paths.length) add(p.paths);

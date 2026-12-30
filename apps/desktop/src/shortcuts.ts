@@ -38,6 +38,18 @@ export const SHORTCUT_GROUPS: ShortcutGroup[] = [
     ],
   },
   {
+    id: "split",
+    title: "分屏",
+    items: [
+      { id: "split_right", label: "向右分屏", desc: "新开一格挑选或新建会话，最多 4 格；在其他页面时回到分屏", keys: ["Mod", "\\"] },
+      { id: "split_down", label: "向下分屏", desc: "把当前格上下拆开", keys: ["Mod", "Shift", "\\"] },
+      { id: "split_focus", label: "切换窗格", desc: "按左栏角标的数字直达；用 [ 或 ] 代替数字可依次切换", keys: ["Mod", "Alt", "1~4"] },
+      { id: "split_max", label: "放大 / 还原当前格", desc: "其余窗格保持原样，再按一次还原", keys: ["Mod", "Shift", "Enter"] },
+      { id: "split_close", label: "关闭当前格", desc: "只关视图，任务继续运行；仅分屏时有效", keys: ["Mod", "W"] },
+      { id: "split_open", label: "并排打开任务", desc: "点击左栏任务，也可用鼠标中键，或直接拖到主区边缘", keys: ["Alt", "点击"] },
+    ],
+  },
+  {
     id: "desktop",
     title: "桌面与系统托盘",
     items: [
@@ -53,7 +65,7 @@ const MAC_DESKTOP_GROUP: ShortcutGroup = {
   id: "desktop",
   title: "窗口与菜单栏",
   items: [
-    { id: "close_window", label: "关闭窗口", desc: "按「设置 → 外观与常规」里选定的方式处理", keys: ["Mod", "W"] },
+    { id: "close_window", label: "关闭窗口", desc: "按「设置 → 外观与常规」里选定的方式处理；分屏时先关闭当前格", keys: ["Mod", "W"] },
     { id: "minimize_window", label: "最小化窗口", desc: "收到程序坞，任务继续运行", keys: ["Mod", "M"] },
     { id: "fullscreen", label: "进入或退出全屏", desc: "也可点窗口左上角绿色按钮", keys: ["⌃", "Mod", "F"] },
     { id: "quit_app", label: "退出 DevPulse", desc: "停止后台任务并退出", keys: ["Mod", "Q"] },

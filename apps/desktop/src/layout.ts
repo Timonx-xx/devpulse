@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from "react";
+import { NARROW_WITH_COLUMNS } from "./splitLayout";
 
 /** 左栏布局状态：宽度可拖、可收起；窗口变窄时自动让位，手动呼出时悬浮覆盖。 */
 export const SIDE = { min: 200, max: 420, def: 288 } as const;
@@ -6,7 +7,7 @@ const NARROW = 820;
 /** 改动面板打开时，左栏需要更宽的窗口才能并存。 */
 const NARROW_WITH_PANEL = 1080;
 
-interface Layout { width: number; collapsed: boolean; panel: boolean; peek: boolean; win: number }
+interface Layout { width: number; collapsed: boolean; panel: boolean; /** 主区左右两列并排 */ columns: boolean; peek: boolean; win: number }
 
 export const clampSide = (w: number) => Math.round(Math.min(SIDE.max, Math.max(SIDE.min, w)));
 
@@ -21,6 +22,7 @@ let st: Layout = {
   width: clampSide(Number(safeGet("dp.sideWidth")) || SIDE.def),
   collapsed: safeGet("dp.sideCollapsed") === "1",
   panel: false,
+  columns: false,
   peek: false,
   win: window.innerWidth,
 };
@@ -36,7 +38,7 @@ function syncPanel() {
   if (st.panel !== panel) set({ panel, peek: false });
 }
 
-const cramped = (l: Layout) => l.win < (l.panel ? NARROW_WITH_PANEL : NARROW);
+const cramped = (l: Layout) => l.win < (l.columns ? NARROW_WITH_COLUMNS : l.panel ? NARROW_WITH_PANEL : NARROW);
 export const sideHidden = (l: Layout) => l.collapsed || cramped(l);
 
 window.addEventListener("resize", () => {
@@ -64,6 +66,9 @@ export const layout = {
   },
   endPeek() {
     if (st.peek) set({ peek: false });
+  },
+  setColumns(columns: boolean) {
+    if (st.columns !== columns) set({ columns, peek: false });
   },
   /** 登记一个打开着的右侧面板，返回释放函数；多个窗格各自登记，全部释放后左栏才恢复。 */
   acquirePanel(): () => void {

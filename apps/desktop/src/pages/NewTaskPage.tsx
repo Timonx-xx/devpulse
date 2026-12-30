@@ -22,6 +22,7 @@ import { AttachStrip, useAttachments } from "../components/Attach";
 import { AgentMark } from "../components/AgentMark";
 import { AgentPicker, ModelPicker, useAgentModel } from "../components/ModelPicker";
 import { Toolbar } from "../components/Toolbar";
+import { usePane } from "../pane";
 import { buildPilotFunnel, humanizePilotError, type PilotActionKind } from "../pilot";
 import { projectOptions, validProjectId } from "../projects";
 import { agentState, codexState } from "../agentProbe";
@@ -202,6 +203,7 @@ export function NewTaskPage({
   const att = useAttachments();
   const autoScaffolded = useRef(new Set<string>());
   const scrollRef = useRef<HTMLDivElement>(null);
+  const pane = usePane();
   const [canvasLayout, setCanvasLayout] = useState<NewTaskCanvasLayout>(() => computeNewTaskCanvasLayout(0));
 
   useLayoutEffect(() => {
@@ -659,7 +661,9 @@ export function NewTaskPage({
       }
       setSampleTasksState(dismissSampleTasks());
       await actions.refresh();
-      actions.go({ kind: "task", id: d.task.id });
+      // 分屏时原位换成新任务；启动期间焦点可能已移到别的格
+      if (pane.slotId) actions.replaceSlot(pane.slotId, { kind: "task", id: d.task.id });
+      else actions.go({ kind: "task", id: d.task.id });
     } catch (e) {
       const raw = errText(e);
       setLastFailure({ stage: "dispatch", raw });
@@ -1015,7 +1019,7 @@ export function NewTaskPage({
             onPaste={att.onPaste}
             onChange={(e) => setPrompt(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) start();
+              if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.shiftKey) start();
             }}
           />
           {((!scratch && hasLocalRepo && inPlace) || readOnly || scratch || (!scratch && reqDraft)) && (

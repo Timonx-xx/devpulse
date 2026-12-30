@@ -22,6 +22,7 @@ import { createServer } from "vite";
 import { buildFixtures } from "./fixtures.mjs";
 import { buildManual } from "./manual.mjs";
 import { gateScenes, overviewScenes } from "./scenes.mjs";
+import { workbenchScenes } from "./workbench.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, "../..");
@@ -54,6 +55,7 @@ const VIEWS = (manual?.views ?? [
   ["task-approval", { kind: "task", id: "t1" }],
   ["task-running", { kind: "task", id: "t2" }],
   ["task-done", { kind: "task", id: "t3" }],
+  ...workbenchScenes(),
   ["git", { kind: "git" }],
   ["docs", { kind: "docs" }],
   ["capsules", { kind: "capsules" }],
@@ -211,7 +213,7 @@ const server = await createServer({
     },
     transformIndexHtml: (html) => html.replace("<head>", '<head><script src="/__visual/mock.js"></script>'),
     transform(code, id) {
-      if (id.endsWith("/src/store.ts")) return `${code}\n;window.__go = (view) => actions.go(view); window.__toast = toast;`;
+      if (id.endsWith("/src/store.ts")) return `${code}\n;window.__go = (view) => actions.go(view); window.__toast = toast; window.__actions = actions;`;
     },
   }],
 });
@@ -240,6 +242,7 @@ async function capture(theme, [name, view, action, scene = {}]) {
   const boot = `
       window.__OS = ${JSON.stringify(osName === "mac" ? "macos" : "windows")};
       ${manual ? "localStorage.clear();" : ""}
+      for (const k of Object.keys(localStorage)) if (k.startsWith("dp.split.")) localStorage.removeItem(k);   // 并发场景共用同源存储，避免互相带入布局
       localStorage.setItem("dp.theme", ${JSON.stringify(theme)});
       localStorage.setItem("dp.activeSpaceId", ${JSON.stringify(scene.space ?? "sp-team")});
       for (const [k, v] of Object.entries(${JSON.stringify(scene.ls ?? {})})) localStorage.setItem(k, v);

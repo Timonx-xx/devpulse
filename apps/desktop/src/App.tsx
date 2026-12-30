@@ -4,6 +4,8 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, formatBytes, onEngineEvent, onHubEvent, type AutoArchiveReport, type RollbackNotice, type StorageInfo, type UpdateConfig, type UpdateProgress, type WorktreeQuotaCleanReport } from "./api";
 import { startAutoUpdateScheduler } from "./autoUpdate";
 import { actions, dismissToast, feishuEntryVisible, getState, toast, useStore, pulse } from "./store";
+import { type CanvasView } from "./splitLayout";
+import { BackToSplit, SplitCanvas, SplitDropLayer } from "./components/SplitCanvas";
 import { layout, sideHidden, useLayout } from "./layout";
 import { Icon } from "./components/Icon";
 import { AgentMark } from "./components/AgentMark";
@@ -114,8 +116,28 @@ export default function App() {
       const mod = isMac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
       const key = e.key.toLowerCase();
 
+      const st = getState();
+      const onCanvas = st.view.kind === "task" || st.view.kind === "new";
+      if (mod && e.altKey && st.split && /^Digit[1-4]$/.test(e.code)) {
+        e.preventDefault();
+        actions.focusPane(Number(e.code.slice(5)));
+        return;
+      }
       if (mod && !e.altKey) {
-        if (key === "n") {
+        if (e.code === "Backslash") {
+          e.preventDefault();
+          if (st.split && !onCanvas) actions.backToSplit();
+          else actions.splitOpen({ kind: "picker" }, e.shiftKey ? "down" : "right");
+        } else if (st.split && onCanvas && !e.shiftKey && (e.code === "BracketLeft" || e.code === "BracketRight")) {
+          e.preventDefault();
+          actions.focusPane(e.code === "BracketLeft" ? "prev" : "next");
+        } else if (st.split && onCanvas && e.shiftKey && e.key === "Enter") {
+          e.preventDefault();
+          actions.toggleMaximize(st.split.focusedId);
+        } else if (st.split && onCanvas && !e.shiftKey && key === "w") {
+          e.preventDefault();   // 分屏时先关窗格，只剩一格后才是系统的关闭窗口
+          actions.closeSlot(st.split.focusedId);
+        } else if (key === "n") {
           e.preventDefault();
           actions.go({ kind: "new" });
         } else if (key === "k") {
@@ -309,13 +331,15 @@ export default function App() {
     };
   }, []);
 
+  const canvasPage = (view: CanvasView) => {
+    if (view.kind === "task") return <TaskPage key={view.id} taskId={view.id} />;
+    return <NewTaskPage key={`${view.projectId}-${view.scratch}-${view.baseRef}-${view.fromCapsule?.no}-${view.fromFeishu?.itemId}-${view.prompt?.slice(0, 32)}`} initialPrompt={view.prompt} initialReadOnly={view.readOnly} initialProject={view.projectId} initialScratch={view.scratch} initialBaseRef={view.baseRef} fromCapsule={view.fromCapsule} fromFeishu={view.fromFeishu} />;
+  };
   let page;
   switch (view.kind) {
     case "task":
-      page = <TaskPage key={view.id} taskId={view.id} />;
-      break;
     case "new":
-      page = <NewTaskPage key={`${view.projectId}-${view.scratch}-${view.baseRef}-${view.fromCapsule?.no}-${view.fromFeishu?.itemId}-${view.prompt?.slice(0, 32)}`} initialPrompt={view.prompt} initialReadOnly={view.readOnly} initialProject={view.projectId} initialScratch={view.scratch} initialBaseRef={view.baseRef} fromCapsule={view.fromCapsule} fromFeishu={view.fromFeishu} />;
+      page = <SplitCanvas view={view} render={canvasPage} />;
       break;
     case "overview":
       page = <OverviewPage />;
@@ -378,8 +402,10 @@ export default function App() {
         )}
         <UpdateBanner />
         {page}
+        <BackToSplit />
       </section>
       <SideResizer />
+      <SplitDropLayer />
       {hidden && peek && <div className="peek-scrim" onMouseDown={layout.endPeek} />}
       </>
       )}

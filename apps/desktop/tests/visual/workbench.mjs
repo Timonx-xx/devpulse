@@ -1,0 +1,15 @@
+/** 工作台巡检场景：分屏、边聊、赛马。沿用 mock.js 的任务 t1–t7。 */
+const open = (id, dir) => `window.__actions.splitOpen({ kind: "task", id: "${id}" }, "${dir}")`;
+const label = (text) => `[...document.querySelectorAll('button[aria-label^="${text}"]')].at(-1)?.click()`;
+
+export function workbenchScenes() {
+  const t = (id) => ({ kind: "task", id });
+  return [
+    ["split-2", t("t1"), open("t2", "right")],
+    ["split-4", t("t1"), [open("t2", "right"), open("t3", "down"), open("t4", "left")]],
+    ["split-drawer", t("t1"), [open("t3", "right"), label("改动")]],
+    ["split-picker", t("t1"), `window.__actions.splitOpen({ kind: "picker" }, "right")`],
+    ["split-new", t("t1"), `window.__actions.splitOpen({ kind: "new" }, "right")`],
+    ["split-back", t("t1"), [open("t2", "right"), `window.__go({ kind: "overview" })`]],
+  ];
+}

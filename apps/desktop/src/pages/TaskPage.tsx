@@ -23,10 +23,13 @@ import { openFeedbackDialog } from "../components/FeedbackDialog";
 import { humanizePilotError } from "../pilot";
 import { DiffView } from "../components/DiffView";
 import { CommitDialog, PushConfirmDialog } from "../components/CommitDialog";
-import { promptDialog } from "../components/Modals";
+import { confirmDialog, promptDialog } from "../components/Modals";
 import { useMergeGate } from "../components/MergeGate";
 import { startCapsuleFromTask } from "./CapsulesPage";
 import { layout } from "../layout";
+import { usePane } from "../pane";
+import { slotsOf } from "../splitLayout";
+import { SplitButton } from "../components/SplitCanvas";
 import { AttachStrip, useAttachments } from "../components/Attach";
 import { DriftPreActionDialog, TaskRequirementBar, VERDICT_META } from "../components/DriftWidgets";
 import { KbContextBill, type L2ExpandedItem } from "../components/KbContextBill";
@@ -63,7 +66,9 @@ export function TaskPage({ taskId }: { taskId: string }) {
   const projects = useStore((s) => s.projects);
   const agents = useStore((s) => s.agents);
   const devices = useStore((s) => s.devices);
-  const [panel, setPanel] = useState<"info" | "jobs" | "highlights" | "changes" | null>(() => window.innerWidth >= 1180 ? "info" : null);
+  const pane = usePane();
+  const split = pane.count > 1;
+  const [panel, setPanel] = useState<"info" | "jobs" | "highlights" | "changes" | null>(() => window.innerWidth >= 1180 && pane.count === 1 ? "info" : null);
   const scroller = useRef<HTMLDivElement>(null);
   const threadRef = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
@@ -131,8 +136,19 @@ export function TaskPage({ taskId }: { taskId: string }) {
 
   // 改动面板打开时左栏按需让位
   useEffect(() => {
-    if (panel) return layout.acquirePanel();
-  }, [!!panel]);
+    if (panel && !split) return layout.acquirePanel();
+  }, [!!panel, split]);
+  // 进入分屏后每格变窄，默认展开的会话信息先收起，把空间留给对话
+  useEffect(() => {
+    if (split) setPanel((p) => (p === "info" ? null : p));
+  }, [split]);
+  // 切换到本格时把光标放进输入框
+  const wasFocused = useRef(pane.focused);
+  const root = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (split && pane.focused && !wasFocused.current && !root.current?.contains(document.activeElement)) setFocusComposerSeq((n) => n + 1);
+    wasFocused.current = pane.focused;
+  }, [split, pane.focused]);
 
   const session = detail?.sessions[detail.sessions.length - 1];
   const lastTurnForState = detail?.turns[detail.turns.length - 1];
@@ -428,7 +444,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
     }
   };
   return (
-    <div className={"taskpage" + (panel === "info" || panel === "jobs" || panel === "highlights" ? " with-info" : panel ? " with-panel" : "")} style={{ ...paneVar("--info-w", infoW, INFO), ...paneVar("--chg-w", chgW, CHANGES) }}>
+    <div ref={root} onKeyDown={(e) => { if (split && panel && e.key === "Escape" && !e.defaultPrevented) setPanel(null); }} className={"taskpage" + (panel === "info" || panel === "jobs" || panel === "highlights" ? " with-info" : panel ? " with-panel" : "")} style={{ ...paneVar("--info-w", infoW, INFO), ...paneVar("--chg-w", chgW, CHANGES) }}>
       <Toolbar>
         <AgentMark engine={session.engine} />
         <div className="ctool-title" onDoubleClick={rename} title="双击重命名">
@@ -460,17 +476,17 @@ export function TaskPage({ taskId }: { taskId: string }) {
             <Icon name="folder" />
           </button>
         )}
-        <button className={"btn icon ghost" + (panel === "info" ? " on" : "")} aria-pressed={panel === "info"} onClick={() => setPanel(panel === "info" ? null : "info")} title="会话信息" aria-label="会话信息">
+        <button className={"btn icon ghost tb-fold" + (panel === "info" ? " on" : "")} aria-pressed={panel === "info"} onClick={() => setPanel(panel === "info" ? null : "info")} title="会话信息" aria-label="会话信息">
           <Icon name="info" />
         </button>
-        <button className={"btn icon ghost badged" + (panel === "jobs" ? " on" : "")} aria-pressed={panel === "jobs"} onClick={() => setPanel(panel === "jobs" ? "info" : "jobs")}
+        <button className={"btn icon ghost badged" + (runningJobs ? "" : " tb-fold") + (panel === "jobs" ? " on" : "")} aria-pressed={panel === "jobs"} onClick={() => setPanel(panel === "jobs" ? "info" : "jobs")}
           title={panel === "jobs" ? "切换到环境信息" : runningJobs ? `有 ${runningJobs} 条后台任务正在执行` : "后台任务"} aria-label={runningJobs ? `后台任务，${runningJobs} 条正在执行` : "后台任务"}>
           <Icon name="layers" />{runningJobs > 0 && <em className="badge">{runningJobs > 99 ? "99+" : runningJobs}</em>}
         </button>
         {!foreign && (highlights.length > 0 || panel === "highlights") && (
           <button
             type="button"
-            className={"btn icon ghost badged" + (panel === "highlights" ? " on" : "")}
+            className={"btn icon ghost badged tb-fold" + (panel === "highlights" ? " on" : "")}
             data-testid="highlights-toggle-btn"
             aria-pressed={panel === "highlights"}
             onClick={() => setPanel(panel === "highlights" ? null : "highlights")}
@@ -481,6 +497,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
             {highlights.length > 0 && <em className="badge">{highlights.length > 99 ? "99+" : highlights.length}</em>}
           </button>
         )}
+        <SplitButton />
         <MoreMenu
           detail={detail}
           foreign={foreign}
@@ -489,6 +506,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
           stopping={stopping}
           onForceStop={handleForceStop}
           onCompact={handleCompact}
+          onPanel={split ? setPanel : undefined}
         />
         {!foreign && session.workspace_mode !== "empty_dir" && (
           <button className={"btn icon ghost badged" + (panel === "changes" ? " on" : "")} aria-pressed={panel === "changes"} onClick={() => setPanel(panel === "changes" ? null : "changes")}
@@ -760,6 +778,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
             edge={side === "left" ? "right" : "left"} size={CONV} width={convW} onCommit={setConvW} limit={convLimit} />
         ))}
       </div>
+      {split && panel && <div className="pane-scrim" onMouseDown={() => setPanel(null)} />}
       {(panel === "info" || panel === "jobs" || panel === "highlights") && <Splitter className="info-split" label="调整右侧面板宽度" cssVar="--info-w" edge="right" size={INFO} width={infoW} onCommit={setInfoW} limit={infoLimit} current={sidePanelWidth} />}
       {panel === "changes" && !foreign && <Splitter className="chg-split" label="调整改动面板宽度" cssVar="--chg-w" edge="right" size={CHANGES} width={chgW} onCommit={setChgW} limit={chgLimit} current={sidePanelWidth} />}
       {panel === "info" && <SessionInfo detail={detail} glance={glance} remoteUrl={project?.remote_url} project={task.scratch ? "临时会话" : project?.name ?? "独立任务"} close={() => setPanel(null)} />}
@@ -1009,6 +1028,7 @@ function MoreMenu({
   stopping,
   onForceStop,
   onCompact,
+  onPanel,
 }: {
   detail: TaskDetail;
   foreign: boolean;
@@ -1017,6 +1037,8 @@ function MoreMenu({
   stopping: boolean;
   onForceStop: () => void;
   onCompact: () => void;
+  /** 分屏时窄格顶栏放不下次要按钮，从菜单打开对应面板 */
+  onPanel?: (panel: "info" | "jobs" | "highlights") => void;
 }) {
   const [open, setOpen] = useState(false);
   const btn = useRef<HTMLButtonElement>(null);
@@ -1045,6 +1067,14 @@ function MoreMenu({
                 <MenuItem icon="stop" danger disabled={stopping} onClick={act(() => onForceStop())}>
                   {stopping ? "终止中…" : "终止当前任务"}
                 </MenuItem>
+                <hr />
+              </>
+            )}
+            {onPanel && (
+              <>
+                <MenuItem icon="info" onClick={() => { setOpen(false); onPanel("info"); }}>会话信息</MenuItem>
+                <MenuItem icon="layers" onClick={() => { setOpen(false); onPanel("jobs"); }}>后台任务</MenuItem>
+                {!foreign && <MenuItem icon="bookmark" onClick={() => { setOpen(false); onPanel("highlights"); }}>会话标记</MenuItem>}
                 <hr />
               </>
             )}
@@ -1966,6 +1996,7 @@ function Composer({
       }
       setComposerGuard(null);
     }
+    if (!(running ? false : inAnalysisPhase && keepReadOnly) && !(await confirmSharedDirectory(taskId))) return;
     const payloadText = formatQuotedDispatch(quotes, t);
     setBusy(true);
     try {
@@ -2076,6 +2107,28 @@ function Composer({
         </div>
       </div>
     </div>
+  );
+}
+
+/** 分屏中另一格正直接改同一个项目目录时，发送前先确认，避免两个 Agent 互相覆盖。 */
+async function confirmSharedDirectory(taskId: string): Promise<boolean> {
+  const { split, details } = getState();
+  const cwdOf = (id: string) => {
+    const s = details?.[id]?.sessions.at(-1);
+    return s?.workspace_mode === "in_place" ? s : null;
+  };
+  const mine = cwdOf(taskId);
+  if (!mine?.cwd) return true;
+  const other = slotsOf(split).find((s) => {
+    if (s.content.kind !== "task" || s.content.id === taskId) return false;
+    const o = cwdOf(s.content.id);
+    return o?.cwd === mine.cwd && o.status === "running";
+  });
+  if (!other || other.content.kind !== "task") return true;
+  return confirmDialog(
+    "两个任务会同时改同一个目录",
+    `「${details[other.content.id].task.title}」正在直接修改这个项目目录，同时写入可能互相覆盖。建议等它完成，或改用独立工作区。`,
+    { okText: "仍然发送", danger: true },
   );
 }
 

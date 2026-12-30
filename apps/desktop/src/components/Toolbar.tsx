@@ -1,20 +1,36 @@
 import { useRef, useState, type ReactNode } from "react";
 import { contentWidth, layout, sideHidden, useLayout } from "../layout";
 import { Icon, type IconName } from "./Icon";
+import { usePane } from "../pane";
+import { actions } from "../store";
 import { Menu, MenuItem } from "./Menu";
 import { NotificationBell } from "./NotificationCenter";
 import { Select } from "./Select";
 
 /** 页面顶栏：毛玻璃底，左栏收起时在此提供展开按钮。 */
 export function Toolbar({ title, children }: { title?: ReactNode; children?: ReactNode }) {
-  const hidden = useLayout(sideHidden);
+  const pane = usePane();
+  const hidden = useLayout(sideHidden) && pane.primary;
   return (
     <div className={"ctool" + (hidden ? " side-hidden" : "")} data-tauri-drag-region>
       {hidden && <SideToggle />}
       {hidden && <NotificationBell />}
       {title && <div className="ctool-title" data-tauri-drag-region>{title}</div>}
       {children}
+      {pane.count > 1 && <PaneControls />}
     </div>
+  );
+}
+
+/** 分屏时每格顶栏右端的放大与关闭。关闭只关视图，任务继续运行。 */
+function PaneControls() {
+  const { slotId, maximized } = usePane();
+  const label = maximized ? "还原分屏" : "放大此格";
+  return (
+    <span className="pane-ctl">
+      <button type="button" className="btn icon ghost" title={label} aria-label={label} onClick={() => actions.toggleMaximize(slotId!)}><Icon name={maximized ? "minimize" : "maximize"} size={14} /></button>
+      <button type="button" className="btn icon ghost" title="关闭此格（任务继续运行）" aria-label="关闭此格" onClick={() => actions.closeSlot(slotId!)}><Icon name="x" size={14} /></button>
+    </span>
   );
 }
 

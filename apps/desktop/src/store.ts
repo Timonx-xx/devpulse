@@ -5,6 +5,11 @@ import { cleanDeviceName, resolveLocalDeviceName } from "./deviceName";
 import { recordClientDiagnosticEvent } from "./diagnostics";
 import { markTaskViewed } from "./newTaskLayout";
 import { syncCompletedTurnToCapsule } from "./capsuleAutoSync";
+import {
+  clampRatio, closeSlot, dropTasks, focusedSlot, focusSlot, isCanvasView, MAX_PANES, newSlotId, openInFocused, parseSplit, replaceSlot,
+  serializeSplit, slotsOf, splitKey, splitWith, taskIdsOf, viewOfSlot, visibleTaskIds,
+  type SlotContent, type SplitDirection, type SplitSlot, type SplitWorkspace,
+} from "./splitLayout";
 
 export type View =
   | {
@@ -87,6 +92,10 @@ interface State {
   spaces: Space[];
   hubSpaces: HubSpaceState[];
   activeSpaceId: string | null;
+  /** 主窗口分屏；只有一个窗格时为 null，此时窗格内容就是 view */
+  split: SplitWorkspace | null;
+  /** 未分屏时唯一窗格的标识：进出分屏时沿用，避免页面重新加载、输入内容丢失 */
+  soloSlotId: string;
   projects: ProjectView[];
   view: View;
   details: Record<string, TaskDetail>;
@@ -163,6 +172,8 @@ let state: State = {
   activeSpaceId: safeStorageGet("dp.activeSpaceId"),
   projects: [],
   view: { kind: "new" },
+  split: null,
+  soloSlotId: newSlotId(),
   details: {},
   live: {},
   jobs: {},
@@ -350,6 +361,7 @@ export const actions = {
       nextView = { kind: "overview" };
     }
     set({ tasks, tasksLoaded: true, projects, spaces, hubSpaces, activeSpaceId, view: nextView, pendingApprovals: new Set(pending) });
+    restoreSplit(activeSpaceId);
     await Promise.all([
       loadBriefs(),
       loadGitMarks(),
@@ -380,6 +392,7 @@ export const actions = {
       nextView = { kind: "overview" };
     }
     set({ spaces, hubSpaces, projects, activeSpaceId, view: nextView });
+    restoreSplit(activeSpaceId);
     return { spaces, hubSpaces, activeSpaceId };
   },
   selectSpace(spaceId: string, nextViewOverride?: View) {
@@ -402,6 +415,9 @@ export const actions = {
       }
     }
     set({ activeSpaceId: spaceId, view });
+    restoreSplit(spaceId);
+    // 指定了要打开的页面时在焦点格打开；否则「新任务」页让位给该空间上次的分屏
+    if (nextViewOverride && isCanvasView(nextViewOverride)) actions.go(view);
     if (target.kind === "team") {
       const hs = state.hubSpaces.find((h) => h.space_id === spaceId);
       if (hs?.connected) {
@@ -722,10 +738,10 @@ export const actions = {
   /** 多设备同步完成：刷新列表并丢弃可能过期的详情缓存。 */
   async onSynced() {
     await actions.refresh();
-    const { view, tasks } = state;
-    const open = view.kind === "task" ? view.id : null;
-    set((s) => ({ details: Object.fromEntries(Object.entries(s.details).filter(([id]) => id === open)) }));
-    if (open && tasks.some((t) => t.id === open)) await actions.loadDetail(open);
+    const { view, tasks, split } = state;
+    const open = new Set([...taskIdsOf(split), ...(view.kind === "task" ? [view.id] : [])]);
+    set((s) => ({ details: Object.fromEntries(Object.entries(s.details).filter(([id]) => open.has(id))) }));
+    await Promise.all([...open].filter((id) => tasks.some((t) => t.id === id)).map((id) => actions.loadDetail(id)));
   },
   async saveSettings(settings: EngineSettings) {
     const prev = state.settings;
@@ -803,9 +819,75 @@ export const actions = {
     set((s) => {
       const unread = { ...s.unread };
       if (view.kind === "task") delete unread[view.id];
-      return { view, unread };
+      // 分屏时在焦点格打开；已在其他格的任务只移动焦点
+      const split = s.split && isCanvasView(view) ? openInFocused(s.split, view) : s.split;
+      return { view, unread, split };
     });
+    saveSplit();
     if (view.kind === "task") actions.loadDetail(view.id);
+  },
+  /** 从某格（默认焦点格）向一侧拆出新窗格。返回是否成功。 */
+  splitOpen(content: SlotContent, dir: SplitDirection = "right", anchorId?: string): boolean {
+    const s = state;
+    // 停在概览等页面时没有可拆的窗格：有分屏就回到分屏里拆，没有就直接打开
+    if (!s.split && !isCanvasView(s.view)) {
+      actions.go(viewOfSlot(content));
+      return true;
+    }
+    const solo: SplitSlot = { id: s.soloSlotId, content: isCanvasView(s.view) ? s.view : { kind: "new" } };
+    const next = splitWith({ ws: s.split, solo, anchorId, dir, content });
+    if (next === "full") {
+      toast(`最多同时并排 ${MAX_PANES} 个会话窗格`, "先关闭一格，或把任务拖到某格中间替换它", "warn");
+      return false;
+    }
+    if (next) applySplit(next);
+    return true;
+  },
+  /** 按给定布局整体替换分屏，用于打开一场赛马。 */
+  openSplit(ws: SplitWorkspace) {
+    applySplit(ws);
+  },
+  focusSlot(id: string) {
+    if (!state.split || (state.split.focusedId === id && isCanvasView(state.view))) return;
+    applySplit(focusSlot(state.split, id));
+  },
+  /** 按序号或相对位置切换窗格。 */
+  focusPane(to: number | "next" | "prev") {
+    const all = slotsOf(state.split);
+    if (!state.split || !all.length) return;
+    const cur = all.findIndex((s) => s.id === state.split!.focusedId);
+    const i = typeof to === "number" ? to - 1 : (cur + (to === "next" ? 1 : -1) + all.length) % all.length;
+    if (all[i]) applySplit(focusSlot(state.split, all[i].id));
+  },
+  replaceSlot(id: string, content: SlotContent) {
+    if (state.split) applySplit(replaceSlot(state.split, id, content));
+    else actions.go(viewOfSlot(content));
+  },
+  /** 关闭窗格只关视图，任务照常运行。 */
+  closeSlot(id: string) {
+    if (!state.split) return;
+    const { ws, solo } = closeSlot(state.split, id);
+    if (ws) applySplit(ws);
+    else leaveSplit(solo, true);
+  },
+  toggleMaximize(id: string) {
+    const ws = state.split;
+    if (!ws) return;
+    applySplit({ ...focusSlot(ws, id), maximizedId: ws.maximizedId === id ? null : id });
+  },
+  resizeSplit(patch: { columnRatio?: number; column?: number; rowRatio?: number }) {
+    set((s) => (s.split ? {
+      split: {
+        ...s.split,
+        columnRatio: clampRatio(patch.columnRatio ?? s.split.columnRatio),
+        columns: s.split.columns.map((c, i) => (i === patch.column && patch.rowRatio !== undefined ? { ...c, rowRatio: clampRatio(patch.rowRatio) } : c)),
+      },
+    } : {}));
+    saveSplit();
+  },
+  /** 从概览等页面回到分屏现场。 */
+  backToSplit() {
+    if (state.split) applySplit(state.split);
   },
   async loadDetail(id: string) {
     try {
@@ -888,6 +970,7 @@ export const actions = {
           const view = s.view.kind === "task" && s.view.id === e.task_id ? ({ kind: "new" } as View) : s.view;
           return { tasks: s.tasks.filter((t) => t.id !== e.task_id), details, jobs, view };
         });
+        dropSplitTasks((id) => id === e.task_id);
         break;
       case "session_updated":
         patchDetail(e.task_id, (d) => {
@@ -1096,6 +1179,59 @@ async function loadDevices() {
   }
 }
 
+/** 应用分屏布局并把当前页面对齐到焦点格。 */
+function applySplit(ws: SplitWorkspace) {
+  const view = viewOfSlot(focusedSlot(ws).content);
+  set((s) => {
+    const unread = { ...s.unread };
+    for (const id of visibleTaskIds(ws, view)) delete unread[id];
+    return { split: ws, view, unread };
+  });
+  if (view.kind === "task") markTaskViewed(view.id);
+  saveSplit();
+}
+
+/** 退回单格；`show` 为真时停留在剩下的窗格，否则保持当前页面。 */
+function leaveSplit(solo: SplitSlot | null, show: boolean) {
+  const view: View = solo ? viewOfSlot(solo.content) : { kind: "new" };
+  set((s) => ({ split: null, soloSlotId: solo?.id ?? s.soloSlotId, view: show ? view : s.view }));
+  saveSplit();
+}
+
+function dropSplitTasks(gone: (taskId: string) => boolean) {
+  if (!state.split || !taskIdsOf(state.split).some(gone)) return;
+  const onCanvas = isCanvasView(state.view);
+  const { ws, solo } = dropTasks(state.split, gone);
+  if (!ws) leaveSplit(solo, onCanvas);
+  else if (onCanvas) applySplit(ws);
+  else {
+    set({ split: ws });
+    saveSplit();
+  }
+}
+
+let splitSpace: string | null = null;
+/** 各空间的分屏分别保存；切换空间或启动后首次加载时恢复。 */
+function restoreSplit(spaceId: string | null) {
+  if (spaceId && spaceId !== splitSpace) {
+    splitSpace = spaceId;
+    const split = parseSplit(safeStorageGet(splitKey(spaceId)));
+    set({ split });
+    if (split && isCanvasView(state.view)) applySplit(split);
+  }
+  // 已删除，或已不属于当前空间的任务不再占用窗格
+  const known = new Set(state.tasks.filter((t) => t.space_id === spaceId).map((t) => t.id));
+  dropSplitTasks((id) => !known.has(id));
+}
+
+function saveSplit() {
+  if (!splitSpace) return;
+  if (state.split) safeStorageSet(splitKey(splitSpace), serializeSplit(state.split));
+  else {
+    try { localStorage.removeItem(splitKey(splitSpace)); } catch { /* 忽略受限存储异常 */ }
+  }
+}
+
 let briefTimer: ReturnType<typeof setTimeout> | undefined;
 /** 事件密集时合并刷新。 */
 function refreshBriefs() {
@@ -1159,8 +1295,7 @@ function applyDelta(l: Live, e: DeltaEvent): Live {
 }
 
 function markUnread(taskId: string) {
-  const v = state.view;
-  if (v.kind === "task" && v.id === taskId && document.hasFocus()) return;
+  if (visibleTaskIds(state.split, state.view).includes(taskId) && document.hasFocus()) return;
   if (state.unread[taskId]) return;
   set((s) => ({ unread: { ...s.unread, [taskId]: true } }));
 }

@@ -23,6 +23,8 @@ import { reopenOnboardingWizard } from "../onboarding";
 import { mentionLabel, mentionSourcesOf } from "../mentions";
 import { detectIsMac, formatShortcutKeys } from "../shortcuts";
 import { setSideSlot } from "../sideSlot";
+import { beginTaskDrag } from "../splitDrag";
+import { focusedSlot, slotsOf } from "../splitLayout";
 
 type Bucket = "pinned" | "active" | "done" | "archived";
 const BUCKET_LABEL: Record<Bucket, string> = { pinned: "置顶", active: "进行中", done: "已结束", archived: "已归档" };
@@ -64,6 +66,11 @@ export function Sidebar() {
   const tasks = useStore(scopedTasksOf);
   const view = useStore((s) => s.view);
   const unread = useStore((s) => s.unread);
+  const split = useStore((s) => s.split);
+  /** 已在分屏中打开的任务 → 窗格序号 */
+  const paneNo = useMemo(() => new Map(slotsOf(split).flatMap((s, i) => (s.content.kind === "task" ? [[s.content.id, i + 1] as const] : []))), [split]);
+  /** 焦点格还没选会话 */
+  const picking = !!split && focusedSlot(split).content.kind === "picker";
   const projects = useStore(scopedProjectsOf);
   const allProjects = useStore((s) => s.projects);
   const activeSpace = useStore(activeSpaceOf);
@@ -256,7 +263,10 @@ export function Sidebar() {
         role="button"
         tabIndex={0}
         aria-describedby={hovered?.id === t.id ? HOVER_CARD_ID : undefined}
-        onClick={() => { hover.hide(); actions.go({ kind: "task", id: t.id }); }}
+        onClick={(e) => { hover.hide(); if (e.altKey) openBeside(t.id); else actions.go({ kind: "task", id: t.id }); }}
+        onMouseDown={(e) => { if (e.button === 1) e.preventDefault(); }}
+        onAuxClick={(e) => { if (e.button === 1) { hover.hide(); openBeside(t.id); } }}
+        onPointerDown={(e) => beginTaskDrag(e, t, hover.hide)}
         onPointerEnter={(e) => { if (e.pointerType !== "touch" && !menu) hover.show(t.id, e.currentTarget); }}
         onPointerLeave={hover.leave}
         onKeyUp={(e) => { if (e.key === "Tab") hover.show(t.id, e.currentTarget, true); }}
@@ -276,6 +286,7 @@ export function Sidebar() {
             <span className="row-tx">{t.title}</span>
           </div>
           <div className="row-ind">
+            {paneNo.has(t.id) && <span className={"row-pane" + (view.kind === "task" && view.id === t.id ? " on" : "")} role="img" aria-label={`已在第 ${paneNo.get(t.id)} 格打开`} title={`已在第 ${paneNo.get(t.id)} 格打开`}>{paneNo.get(t.id)}</span>}
             {signal ? <>{STATE_TEXT[signal] && <span className={"row-st" + (signal === "执行失败" ? " bad" : signal === "终止中" ? " idle" : "")} aria-hidden="true">{STATE_TEXT[signal]}</span>}<TaskLight signal={signal} /></>
               : gitBadge === "merged" ? (
                 <span className="gmark merged" role="img" aria-label="已合并" title={gitMark?.target_ref ? `已合并至 ${gitMark.target_ref}` : "已合并"}>
@@ -349,7 +360,7 @@ export function Sidebar() {
       </div>
       <div className="side-top" inert={inSettings}>
         <div className="nav-list">
-          <button className={"nav" + (view.kind === "new" ? " sel" : "")} onClick={() => actions.go({ kind: "new" })}>
+          <button className={"nav" + (view.kind === "new" && !picking ? " sel" : "")} onClick={() => actions.go({ kind: "new" })}>
             <Icon name="plus" />
             <span className="nav-l">新任务</span>
             <span className="nav-k" aria-hidden="true">{hint("N")}</span>
@@ -562,6 +573,11 @@ export function Sidebar() {
   );
 }
 
+/** 在当前窗格右侧并排打开任务。 */
+function openBeside(id: string, dir: "right" | "down" = "right") {
+  if (actions.splitOpen({ kind: "task", id }, dir)) void actions.loadDetail(id);
+}
+
 function TaskMenu({ task, x, y, onClose }: { task: Task; x: number; y: number; onClose: () => void }) {
   const run = (f: () => Promise<unknown>) => async () => {
     onClose();
@@ -573,6 +589,9 @@ function TaskMenu({ task, x, y, onClose }: { task: Task; x: number; y: number; o
   };
   return (
     <Menu anchor={{ x, y }} onClose={onClose}>
+        <MenuItem icon="columns" onClick={() => { onClose(); openBeside(task.id); }}>在右侧分屏打开</MenuItem>
+        <MenuItem icon="columns" onClick={() => { onClose(); openBeside(task.id, "down"); }}>在下方分屏打开</MenuItem>
+        <hr />
         <MenuItem icon="pin" onClick={run(() => api.updateTask(task.id, { op: "pin", pinned: !task.pinned }))}>{task.pinned ? "取消置顶" : "置顶"}</MenuItem>
         <MenuItem
           icon="pencil"
