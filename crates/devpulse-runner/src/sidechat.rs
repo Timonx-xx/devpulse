@@ -115,6 +115,26 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// `text` 中 `seen` 还没有的部分；已全部包含时为空，毫无重叠时返回全文。
+fn unseen_tail<'a>(seen: &str, text: &'a str) -> &'a str {
+    let squash = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+    let (have, full) = (squash(seen), squash(text));
+    if have.contains(&full) {
+        return "";
+    }
+    if have.is_empty() || !full.starts_with(&have) {
+        return text;
+    }
+    let mut left = have.chars().count();
+    for (i, c) in text.char_indices() {
+        if left == 0 {
+            return &text[i..];
+        }
+        left -= usize::from(!c.is_whitespace());
+    }
+    ""
+}
+
 fn clip(s: &str, max: usize) -> String {
     let t = s.trim();
     if t.chars().count() <= max {
@@ -155,11 +175,12 @@ impl Sink {
         });
     }
 
-    /// 没有流式增量的 Agent 只在结束时给全文；工具调用前后的多段正文以空行分隔。
+    /// 整段正文：只补上还没有流式收到的部分。有的 Agent 不给增量，有的在结尾把各段连起来重报一遍，
+    /// 且段间空白不一致，所以忽略空白比较。
     fn full_text(&self, text: &str) {
-        let known = lock(&self.partial).content.contains(text.trim());
-        if !known {
-            self.text("agent", &format!("{}{text}", self.gap()));
+        let rest = unseen_tail(&lock(&self.partial).content, text).to_string();
+        if !rest.trim().is_empty() {
+            self.text("agent", &format!("{}{rest}", self.gap()));
         }
     }
 
@@ -266,11 +287,8 @@ impl Engine {
         if question.is_empty() {
             return Err(EngineError::Invalid("请输入要问的内容".into()));
         }
-        let cfg = self
-            .agents_list()
-            .into_iter()
-            .find(|c| c.id == req.agent && c.enabled)
-            .ok_or_else(|| EngineError::Invalid("所选 Agent 未启用，请在「设置 → Agent」中检查".into()))?;
+        let cfg = agents::resolve_config(&lock(self.store()), &req.agent)
+            .ok_or_else(|| EngineError::Invalid("没有找到所选 Agent，请在「设置 → Agent」中检查".into()))?;
         let detail = lock(self.store()).task_detail(&req.task_id)?;
         let place = self.side_chat_place(&detail)?;
         let bin = if cfg.driver == DriverKind::CodexAppServer {
@@ -596,9 +614,12 @@ async fn side_run_stream(spec: RunSpec, sink: Arc<Sink>, mut stop: oneshot::Rece
         disabled_skills: Vec::new(),
         extra_env: vec![("GIT_OPTIONAL_LOCKS".into(), "0".into())],
     };
+    let grok = spec.cfg.driver == DriverKind::GrokStream;
     let mut on_event = |ev: stream_cli::StreamCliEvent| {
         use stream_cli::StreamCliEvent as E;
         match ev {
+            // Grok 每段结束会把整段再当作增量发一次
+            E::Delta { kind, text, .. } if grok && kind == "agent" && text.chars().count() > 8 && lock(&sink.partial).content.trim_end().ends_with(text.trim_end()) => {}
             E::Delta { kind, text, .. } => sink.text(if kind == "agent" { "agent" } else { "reasoning" }, &text),
             E::AgentText(t) => sink.full_text(&t),
             E::ToolUse { name, .. } => sink.tool(&tool_label(&name)),
@@ -778,5 +799,29 @@ async fn on_acp_event(client: &acp::AcpClient, sink: &Sink, blocked: &[String], 
             let _ = tx.send(());
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_text_only_adds_what_was_not_streamed() {
+        assert_eq!(unseen_tail("", "全文"), "全文");
+        assert_eq!(unseen_tail("先看文件。\n\n答案是 A", "答案是 A"), "");
+        assert_eq!(unseen_tail("先看文件。\n\n答案是 A", "先看文件。答案是 A"), "", "结尾重报各段");
+        assert_eq!(unseen_tail("先看文件。\n\n", "先看文件。答案是 A"), "答案是 A");
+        assert_eq!(unseen_tail("先看文件。", "另一段"), "另一段");
+    }
+
+    #[test]
+    fn citations_keep_only_existing_relative_files() {
+        let dir = std::env::temp_dir().join(format!("dp-cite-{}", ids::new_id()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/a.rs"), "").unwrap();
+        let text = "见 `src/a.rs:12`、`./src/a.rs`、`src/none.rs`、`../etc/passwd`、`/etc/hosts` 与 `let x = 1`";
+        assert_eq!(cited_files(text, &dir), vec!["src/a.rs".to_string()]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
