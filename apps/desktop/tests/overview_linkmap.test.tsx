@@ -131,27 +131,58 @@ describe("链路图排版", () => {
 });
 
 describe("只有个人空间", () => {
-  test("三列：发起方、本机、项目；不出现空间列、设备节点与同步入口", async () => {
+  test("四列：发起方、个人空间、本机、项目；没启用同步时不出现其他设备与同步入口", async () => {
     await show({
       tasks: [mkTask("t1", "p1")], briefs: { t1: mkBrief("t1", LOCAL_ID, "codex") },
       projects: [mkProject("p1", "devpulse"), mkProject("p2", "orbitly")],
       devices: { [LOCAL_ID]: "开发机 A", [REMOTE_ID_1]: "书房主机" }, engines: ["codex", "claude", "antigravity", "gemini", "grok", "kimi", "qwen"],
     });
-    expect(el.querySelector(".route-hub b")!.textContent).toBe("开发机 A");
+    expect(el.querySelector(".route-hub b")!.textContent).toBe("个人空间");
+    expect(names("device")).toEqual(["开发机 A"]);
+    expect(captions("device")).toEqual(["本机 · 1 运行中"]);
+    expect(node("device", "开发机 A").querySelector(".dot-ok")!.getAttribute("aria-label")).toBe("在线");
     expect(nodes("space")).toHaveLength(0);
     expect(names("project")).toEqual(["devpulse", "orbitly"]);
     expect(captions("project")).toEqual(["1 运行中", "暂无任务"]);
     expect(el.querySelector(".route-sum")!.textContent).toBe("1 运行中");
-    expect(el.querySelectorAll(".route-engines .agent-mark")).toHaveLength(5);
-    expect(el.querySelector(".route-engines")!.textContent).toContain("+2");
+    const agents = node("device", "开发机 A").querySelector(".route-agents")!;
+    expect(agents.querySelectorAll(".agent-mark")).toHaveLength(3);
+    expect(agents.textContent).toBe("+4");
+    expect(agents.getAttribute("aria-label")).toContain("Kimi");
     expect(el.textContent).not.toMatch(/书房主机|成员设备|同步设置|在线|默认模型/);
-    expect(el.querySelectorAll(".route-edges path.running")).toHaveLength(2);
+    expect(el.querySelectorAll(".route-edges path.running")).toHaveLength(3);
   });
 
   test("本机名为裸 ID 时回退为「本机」", async () => {
     await show({ devices: { [LOCAL_ID]: "设备 67a1e0" }, projects: [mkProject("p1", "devpulse")] });
     expect(el.innerHTML).not.toContain("67a1e0");
-    expect(el.querySelector(".route-hub b")!.textContent).toBe("本机");
+    expect(names("device")).toEqual(["本机"]);
+    expect(captions("device")).toEqual(["空闲"]);
+  });
+
+  test("启用同步后列出其他设备：只写最近同步时间，不冒充在线，连线为灰虚线", async () => {
+    await show({
+      projects: [mkProject("p1", "devpulse")], syncDevices: { [LOCAL_ID]: { name: "开发机 A", last_push_at: Date.now() }, [REMOTE_ID_1]: { name: "书房主机", last_push_at: Date.now() - 3 * 36e5 } },
+    });
+    expect(names("device")).toEqual(["开发机 A", "书房主机"]);
+    expect(captions("device")[1]).toBe("3 小时前同步");
+    expect(node("device", "书房主机").querySelector(".dot-off")!.getAttribute("aria-label")).toBe("在线状态未知");
+    expect(el.querySelectorAll(".route-edges path.off")).toHaveLength(1);
+  });
+
+  test("默认展开；收起后仍留摘要，并在重新打开后保持", async () => {
+    localStorage.clear();
+    const p = { projects: [mkProject("p1", "devpulse")], tasks: [mkTask("t1", "p1")], briefs: { t1: mkBrief("t1", LOCAL_ID) } };
+    await show(p);
+    expect(el.querySelector(".route-map")).not.toBeNull();
+    await click(el.querySelector(".route-fold")!);
+    expect(el.querySelector(".route-map")).toBeNull();
+    expect(el.querySelector(".route-sum")!.textContent).toBe("1 运行中");
+    await act(async () => root.render(null));
+    await show(p);
+    expect(el.querySelector(".route-map")).toBeNull();
+    await click(el.querySelector(".route-fold")!);
+    expect(el.querySelector(".route-map")).not.toBeNull();
   });
 
   test("没有项目时右侧为添加项目", async () => {
@@ -232,6 +263,8 @@ describe("个人与多个团队同时有任务", () => {
     expect(names("project")).toEqual(["个人站", "devpulse", "空闲项目", "商城"]);
     expect(el.querySelector(".route-sum")!.textContent).toBe("3 个空间 · 2 运行中 · 1 待确认");
     expect(names("origin")).toEqual(["我"]);
+    // 中心离线的空间连线变灰，有任务的仍按任务状态着色
+    expect(node("space", "外包协作组").classList.contains("off")).toBe(true);
   });
 
   test("点其他空间切换空间，点其他空间的项目带上所属空间", async () => {
@@ -274,6 +307,7 @@ describe("个人与多个团队同时有任务", () => {
     });
     expect(names("origin")).toEqual(["我", "林工"]);
     expect(captions("origin")).toEqual(["桌面端", "在自己电脑上发起"]);
+    expect(names("device")).toEqual(["开发机 A", "成员设备"]);
     expect(el.innerHTML).not.toContain("99ff11");
   });
 });

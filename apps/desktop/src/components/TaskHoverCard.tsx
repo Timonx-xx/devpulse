@@ -4,9 +4,9 @@ import { ProjectDot, SourceMark } from "./SessionInfo";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { agentOf } from "../agent";
-import { api, timeAgo, type Task, type TaskBrief, type TaskGlance } from "../api";
-import { actions, liveOf, useStore, type Live } from "../store";
-import { plainText, useProgress } from "../progress";
+import { timeAgo, type Task, type TaskBrief } from "../api";
+import { liveOf, useStore, type Live } from "../store";
+import { plainText, useGlance, useProgress } from "../progress";
 import { indexProjects } from "../overview/linkModel";
 import { clock } from "../time";
 import { taskSignal } from "../taskGroups";
@@ -67,28 +67,6 @@ function statusOf(t: Task, b: TaskBrief | undefined, live?: Live | null): [strin
   if (signal === "运行中") return ["当前进展", "run"];
   if (signal === "执行失败") return ["最近错误", "bad"];
   return [signal === "等待审批" ? "等待确认" : signal ?? STATUS_TEXT[t.status], "warn"];
-}
-
-/** 上次读到的结果，再次悬停时先显示旧值再刷新，避免闪动。 */
-const cache = new Map<string, TaskGlance | null>();
-
-function useGlance(id: string, local: boolean, stamp: string) {
-  const [got, setGot] = useState<{ id: string; value?: TaskGlance | null; failed?: boolean } | null>(null);
-  useEffect(() => {
-    if (!local) return;
-    let on = true;
-    api.taskGlance(id).then(
-      (value) => {
-        cache.set(id, value);
-        if (value) actions.cacheDiffTotal?.(id, { additions: value.additions, deletions: value.deletions });
-        if (on) setGot({ id, value });
-      },
-      () => { if (on) { cache.delete(id); setGot({ id, failed: true }); } },
-    );
-    return () => { on = false; };
-  }, [id, local, stamp]);
-  const mine = got?.id === id ? got : null;
-  return { failed: !!mine?.failed, glance: mine ? mine.value : cache.get(id) };
 }
 
 export function TaskHoverCard({ task, el, project, now, onEnter, onLeave }: {

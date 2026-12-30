@@ -29,7 +29,8 @@ export function overviewScenes(now) {
   const card = (name, title) => v(name, { ...busy, ...glances, list_projects: linked }, {}, hover(title));
   return [
     card("card-running", "订单导出"), card("card-merged", "补齐支付回调"), card("card-pushed", "风控规则"), card("card-dirty", "权限矩阵"),
-    v("overview-multi", busy),
+    v("overview-multi", { ...busy, task_glance: glance("dirty", { dirty_files: 3 }) }),
+    v("overview-devices", { ...busy, ...one, list_projects: projects.slice(0, 1), task_glance: glance("dirty", { branch: "main", target_ref: "main", dirty_files: 2 }), sync_status: { enabled: true, target: null, device_name: "DESKTOP-01", last_error: null, conflicts: [], devices: { dev1: { seq: 1, name: "DESKTOP-01", last_push_at: now }, dev2: { seq: 1, name: "书房主机", last_push_at: now - 180 * M } } } }, { space: "sp-local" }),
     v("overview-multi-end", busy, {}, end),
     v("overview-pick", busy, {}, node("支付网关")),
     v("overview-spaces-menu", busy, {}, "document.querySelector('.space-sw')?.click()"),

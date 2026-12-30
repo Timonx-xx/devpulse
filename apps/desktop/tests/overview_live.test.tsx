@@ -55,7 +55,7 @@ afterEach(async () => { await act(async () => root.unmount()); el.remove(); });
 const mount = () => act(async () => root.render(<OverviewPage />));
 const section = (name: string) => el.querySelector(`section[aria-label="${name}"]`)!;
 const group = (name: string) => el.querySelector(`.ov-group[aria-label="${name}"]`);
-const titles = (n: Element | null) => [...(n?.querySelectorAll(".lrow b") ?? [])].map((b) => b.textContent);
+const titles = (n: Element | null) => [...(n?.querySelectorAll(".lrow b, .run-card b") ?? [])].map((b) => b.textContent);
 const btn = (label: string, within: Element = el) => [...within.querySelectorAll("button")].find((b) => b.textContent?.trim() === label || b.querySelector("b")?.textContent === label)!;
 const click = (n: Element) => act(async () => (n as HTMLElement).click());
 
@@ -71,6 +71,20 @@ test("待处理与进行中汇总全部空间并标明归属，历史只看当�
   expect(titles(group("最近完成"))).toHaveLength(7);
   expect(el.textContent).not.toContain("外包旧任务");
   expect(group("已停止")).toBeNull();
+});
+
+test("运行卡：项目与设备、用时、进展；底部细线只反映真实计划", async () => {
+  const live = { deltas: {}, running: { i: { type: "commandExecution", command: "cargo test -p pay" } }, plan: { plan: [{ status: "completed" }, { status: "inProgress", step: "补单测" }, { status: "pending" }] }, progress: null, diffTick: 0 };
+  seed({ live: { 团队任务: live, 个人任务: { ...live, plan: null } } });
+  await mount();
+  const [a, b] = [...group("进行中")!.querySelectorAll(".run-card")];
+  expect(a.querySelector(".agent-mark")).not.toBeNull();
+  expect(a.querySelector(".rc-p")!.textContent).toBe("devpulse · 本机");
+  expect(a.querySelector(".rc-s")!.textContent).toBe("补单测");
+  expect(a.querySelector("[role=progressbar]")!.getAttribute("aria-valuenow")).toBe("1");
+  expect(b.querySelector(".rc-s")!.textContent).toBe("运行 cargo test -p pay");
+  expect(b.querySelector("[role=progressbar]")).toBeNull();
+  expect(b.querySelector(".rc-bar i")).toBeNull();
 });
 
 test("其他空间的审批直接答复，不切换空间；打开任务时才切换", async () => {

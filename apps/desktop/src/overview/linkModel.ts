@@ -21,11 +21,17 @@ export interface ProjectNode {
   key: string; spaceId: string; id: string; name: string; project: boolean; spaceName: string | null;
   lastAt: number | null; engines: string[]; counts: LinkCounts; edge: LinkState; picked: boolean;
 }
+/** 执行设备。只有本机能确定在线；其他设备只知道最近一次同步时间。 */
+export interface DeviceNode { id: string; name: string; local: boolean; syncedAt: number | null; counts: LinkCounts; edge: LinkState }
+/** 两列节点间的连线。off 为中心离线，或对端设备没有正在进行的任务、在线状态未知。 */
+export interface Link { from: string; to: string; state: LinkState; off: boolean }
 /** 收起的节点只汇总数量，待确认与运行中不能被藏起来。 */
 export interface Column<T> { shown: T[]; hidden: number; hiddenCounts: LinkCounts; expandable: boolean }
 export interface LinkGraph {
   counts: LinkCounts; liveSpaces: number; multi: boolean;
-  origins: Column<OriginNode>; spaces: Column<SpaceNode>; projects: Column<ProjectNode>;
+  origins: Column<OriginNode>; spaces: Column<SpaceNode>; devices: Column<DeviceNode>; projects: Column<ProjectNode>;
+  /** 发起方 → 中心 → 设备 → 项目 */
+  links: { origin: Link[]; center: Link[]; project: Link[] };
 }
 
 export const COLUMN_SLOTS = 4;
@@ -82,9 +88,11 @@ function fit<T extends { counts: LinkCounts }>(ranked: T[], expanded: boolean, o
   };
 }
 
-export function buildLinkGraph({ tasks: all, briefs, projects, spaces, hubSpaces, activeSpaceId, devices, localId, pick, expanded }: {
+export function buildLinkGraph({ tasks: all, briefs, projects, spaces, hubSpaces, activeSpaceId, devices, syncDevices = {}, localId, pick, expanded }: {
   tasks: Task[]; briefs: Briefs; projects: ProjectView[]; spaces: Space[]; hubSpaces: HubSpaceState[]; activeSpaceId: string | null;
-  devices: Record<string, string>; localId: string | null; pick: Pick; expanded: { origins?: boolean; spaces?: boolean; projects?: boolean };
+  devices: Record<string, string>; localId: string | null; pick: Pick; expanded: { origins?: boolean; spaces?: boolean; devices?: boolean; projects?: boolean };
+  /** 多设备同步里的设备，未启用时为空。 */
+  syncDevices?: Record<string, { name: string; last_push_at: number }>;
 }): LinkGraph {
   const list = orderedSpaces(spaces, hubSpaces);
   const rank = new Map(list.map((s, i) => [s.id, i]));
@@ -124,6 +132,20 @@ export function buildLinkGraph({ tasks: all, briefs, projects, spaces, hubSpaces
   }));
   const [self, ...others] = originNodes;
   const rankedOrigins = [self, ...others.sort((a, b) => urgency(b.counts) - urgency(a.counts))];
+
+  // 执行设备：本机始终在；其他设备来自多设备同步，或正有任务在上面执行。
+  const here = localId ?? "local";
+  const deviceOf = (t: Task) => briefs[t.id]?.exec_device || here;
+  const deviceIds = new Set([here, ...Object.keys(syncDevices), ...live.map(deviceOf)]);
+  const deviceNodes: DeviceNode[] = [...deviceIds].map((id) => {
+    const on = live.filter((t) => deviceOf(t) === id);
+    const local = id === here;
+    return {
+      id, local, name: formatDeviceName(devices[id] ?? syncDevices[id]?.name, { id, isLocal: local }),
+      syncedAt: local ? null : syncDevices[id]?.last_push_at || null, counts: linkCounts(on, briefs), edge: edgeOf(on),
+    };
+  });
+  const rankedDevices = [deviceNodes[0], ...deviceNodes.slice(1).sort((a, b) => urgency(b.counts) - urgency(a.counts) || (b.syncedAt ?? 0) - (a.syncedAt ?? 0))];
 
   // 空间
   const spaceNodes: SpaceNode[] = list.map((s) => {
@@ -168,7 +190,34 @@ export function buildLinkGraph({ tasks: all, briefs, projects, spaces, hubSpaces
   for (const p of projectsCol.shown) seen.set(p.name, (seen.get(p.name) ?? 0) + 1);
   for (const p of projectsCol.shown) if (multi && seen.get(p.name)! > 1) p.spaceName = spaceOf.get(p.spaceId)!.name;
 
+  // 连线：没有进行中任务时只画默认去向（当前空间、本机），有任务时按任务的真实去向补齐。
+  const home = activeSpaceId && rank.has(activeSpaceId) ? activeSpaceId : list[0]?.id ?? "";
+  const connect = (ts: Task[], from: (t: Task) => string, to: (t: Task) => string, base: [string, string][], off: (from: string, to: string) => boolean): Link[] => {
+    const by = new Map<string, { from: string; to: string; tasks: Task[] }>();
+    const at = (a: string, b: string) => { const k = JSON.stringify([a, b]); if (!by.has(k)) by.set(k, { from: a, to: b, tasks: [] }); return by.get(k)!; };
+    for (const [a, b] of base) at(a, b);
+    for (const t of ts) at(from(t), to(t)).tasks.push(t);
+    return [...by.values()].map((l) => ({ from: l.from, to: l.to, state: edgeOf(l.tasks), off: off(l.from, l.to) }));
+  };
+  const cut = (id: string) => !!spaceOf.get(id)?.offline;
+  const away = new Set(deviceNodes.filter((d) => !d.local && !d.counts.running && !d.counts.waiting).map((d) => d.id));
+  const personal = list.find((s) => !s.team)?.id ?? home;
+  const links = {
+    origin: [...origins].flatMap(([key, o]) => {
+      const on = o.tasks.filter((t) => isLive(t, briefs[t.id]));
+      return connect(on, () => key, (t) => t.space_id, on.length ? [] : [[key, home]], (_, to) => cut(to));
+    }),
+    center: connect(live, (t) => t.space_id, deviceOf, [
+      ...list.map((s): [string, string] => [s.id, here]), ...[...away].map((d): [string, string] => [personal, d]),
+    ], (from, to) => cut(from) || away.has(to)),
+    project: projectNodes.flatMap((p) => {
+      const on = buckets.get(p.key)!.tasks.filter((t) => isLive(t, briefs[t.id]));
+      return connect(on, deviceOf, () => p.key, on.length ? [] : [[here, p.key]], () => false);
+    }),
+  };
+
   return {
+    links, devices: fit(rankedDevices, !!expanded.devices, (a, b) => rankedDevices.indexOf(a) - rankedDevices.indexOf(b)),
     counts: linkCounts(tasks.filter(picked), briefs), multi, liveSpaces: new Set(live.map((t) => t.space_id)).size,
     origins: fit(rankedOrigins, !!expanded.origins, (a, b) => rankedOrigins.indexOf(a) - rankedOrigins.indexOf(b)),
     spaces: fit(rankedSpaces, !!expanded.spaces, (a, b) => rank.get(a.id)! - rank.get(b.id)!),

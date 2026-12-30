@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
-import { api, type TaskDetail } from "./api";
+import { api, type TaskDetail, type TaskGlance } from "./api";
 import { runningStep } from "./liveStep";
-import { liveOf, useStore } from "./store";
+import { actions, liveOf, useStore } from "./store";
 
 /** 卡片只放纯文本：去掉 Markdown 记号并合并空白。 */
 export function plainText(md: string) {
@@ -35,4 +35,26 @@ export function useProgress(id: string, local: boolean, stamp: string) {
   const stream = Object.values(live.deltas).findLast((d) => d.kind === "agent")?.text;
   return (typeof step === "string" && step) || runningStep(live) || stream?.slice(-240) ||
     (detail ? lastReply(detail) : reply?.key === key ? reply.text : undefined);
+}
+
+/** 上次读到的结果，再次悬停时先显示旧值再刷新，避免闪动。 */
+const cache = new Map<string, TaskGlance | null>();
+
+export function useGlance(id: string, local: boolean, stamp: string) {
+  const [got, setGot] = useState<{ id: string; value?: TaskGlance | null; failed?: boolean } | null>(null);
+  useEffect(() => {
+    if (!local) return;
+    let on = true;
+    api.taskGlance(id).then(
+      (value) => {
+        cache.set(id, value);
+        if (value) actions.cacheDiffTotal?.(id, { additions: value.additions, deletions: value.deletions });
+        if (on) setGot({ id, value });
+      },
+      () => { if (on) { cache.delete(id); setGot({ id, failed: true }); } },
+    );
+    return () => { on = false; };
+  }, [id, local, stamp]);
+  const mine = got?.id === id ? got : null;
+  return { failed: !!mine?.failed, glance: mine ? mine.value : cache.get(id) };
 }

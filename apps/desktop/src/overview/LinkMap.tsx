@@ -4,8 +4,7 @@ import { timeAgo, type HubSpaceState, type ProjectView, type Space, type Task, t
 import { Icon } from "../components/Icon";
 import { SourceMark } from "../components/SessionInfo";
 import { agentDisplayName } from "../agent";
-import { formatDeviceName } from "../deviceName";
-import { buildLinkGraph, type Column, type LinkCounts, type LinkState, type Pick, type ProjectNode, type SpaceNode } from "./linkModel";
+import { buildLinkGraph, type Column, type DeviceNode, type Link, type LinkCounts, type LinkState, type Pick, type ProjectNode, type SpaceNode } from "./linkModel";
 
 export { linkCounts, type Pick } from "./linkModel";
 
@@ -17,8 +16,19 @@ export const midlines = (n: number, h: number) =>
 
 export const canvasHeight = (...rows: number[]) => Math.max(LOGO_H, ...rows.map((n) => n * NODE + (n - 1) * GAP));
 
-interface Edge { from: number; to: number; state: LinkState }
+interface Edge { from: number; to: number; state: LinkState; off?: boolean }
+const OPEN_KEY = "dp.linkMap";
 const layer = (e: Edge) => (e.state === "waiting" ? 2 : e.state === "running" ? 1 : 0);
+
+/** 收起后多条连线会重合，只留最紧急的一条。 */
+function merge(edges: Edge[]): Edge[] {
+  const by = new Map<string, Edge>();
+  for (const e of edges) {
+    const k = `${e.from}:${e.to}`, old = by.get(k);
+    if (!old || layer(e) > layer(old) || (layer(e) === layer(old) && old.off && !e.off)) by.set(k, e);
+  }
+  return [...by.values()];
+}
 
 /** 连线两端接到节点中线；曲线与圆点轨迹（styles.css 的 route-move）用同一组控制点。 */
 function Edges({ edges, height }: { edges: Edge[]; height: number }) {
@@ -26,7 +36,7 @@ function Edges({ edges, height }: { edges: Edge[]; height: number }) {
   return (
     <div className="route-edges" aria-hidden="true">
       <svg viewBox={`0 0 100 ${height}`} preserveAspectRatio="none">
-        {sorted.map((e, i) => <path key={i} className={e.state} d={`M0 ${e.from} C50 ${e.from} 50 ${e.to} 100 ${e.to}`} />)}
+        {sorted.map((e, i) => <path key={i} className={e.state || (e.off ? "off" : undefined)} d={`M0 ${e.from} C50 ${e.from} 50 ${e.to} 100 ${e.to}`} />)}
       </svg>
       {sorted.filter((e) => e.state).map((e, i) => (
         <i key={i} className={`route-pt ${e.state}`} style={{ "--y0": `${e.from}px`, "--dy": `${e.to - e.from}px` } as CSSProperties} />
@@ -54,29 +64,34 @@ function More<T>({ col, unit, expanded, onToggle }: { col: Column<T>; unit: stri
 }
 
 export function LinkMap({
-  tasks, briefs, projects, spaces, hubSpaces, activeSpaceId, devices, localId, engines, pick, onPick, onOpenSpace, onAddProject,
+  tasks, briefs, projects, spaces, hubSpaces, activeSpaceId, devices, syncDevices, localId, engines, pick, onPick, onOpenSpace, onAddProject,
 }: {
   /** 全部空间的任务与项目：所有任务都在本机执行，不能只画当前空间。 */
   tasks: Task[]; briefs: Record<string, TaskBrief>; projects: ProjectView[];
   spaces: Space[]; hubSpaces: HubSpaceState[]; activeSpaceId: string | null;
-  devices: Record<string, string>; localId: string | null; engines: string[];
+  devices: Record<string, string>; syncDevices?: Record<string, { name: string; last_push_at: number }>; localId: string | null; engines: string[];
   pick: Pick; onPick: (p: Pick) => void; onOpenSpace: (id: string) => void; onAddProject: () => void;
 }) {
-  const [expanded, setExpanded] = useState<{ origins?: boolean; spaces?: boolean; projects?: boolean }>({});
+  const [expanded, setExpanded] = useState<{ origins?: boolean; spaces?: boolean; devices?: boolean; projects?: boolean }>({});
+  const [open, setOpen] = useState(() => { try { return localStorage.getItem(OPEN_KEY) !== "false"; } catch { return true; } });
+  const fold = () => { try { localStorage.setItem(OPEN_KEY, String(!open)); } catch { /* 存储受限时只在本次生效 */ } setOpen(!open); };
   const toggle = (k: keyof typeof expanded) => setExpanded((e) => ({ ...e, [k]: !e[k] }));
-  const g = buildLinkGraph({ tasks, briefs, projects, spaces, hubSpaces, activeSpaceId, devices, localId, pick, expanded });
-  const { origins, spaces: sp, projects: pr } = g;
+  const g = buildLinkGraph({ tasks, briefs, projects, spaces, hubSpaces, activeSpaceId, devices, syncDevices, localId, pick, expanded });
+  const { origins, spaces: sp, devices: dv, projects: pr } = g;
   const slots = (c: Column<unknown>) => c.shown.length + (c.expandable ? 1 : 0);
   const projectSlots = Math.max(1, slots(pr));
-  const h = canvasHeight(slots(origins), g.multi ? slots(sp) : 0, projectSlots);
-  const mid = h / 2;
-  const yo = midlines(slots(origins), h), ys = midlines(slots(sp), h), yp = midlines(projectSlots, h);
-  // 所属空间被收起时，连线从「还有 N 个空间」出发。
-  const spaceY = (id: string) => { const i = sp.shown.findIndex((s) => s.id === id); return ys[i < 0 ? ys.length - 1 : i]; };
-  const projectEdges: Edge[] = pr.shown.length
-    ? pr.shown.map((p, i) => ({ from: g.multi ? spaceY(p.spaceId) : mid, to: yp[i], state: p.edge }))
-    : [{ from: g.multi && activeSpaceId ? spaceY(activeSpaceId) : mid, to: yp[0], state: "" }];
-  const machine = formatDeviceName(localId ? devices[localId] : null, { id: localId, isLocal: true });
+  const h = canvasHeight(slots(origins), g.multi ? slots(sp) : 0, slots(dv), projectSlots);
+  // 节点被收起时，连线接到该列的「还有 N 个」。
+  const axis = (c: Column<unknown>, keys: string[]) => {
+    const ys = midlines(slots(c), h);
+    return (id: string) => { const i = keys.indexOf(id); return ys[i < 0 ? ys.length - 1 : i]; };
+  };
+  const yo = axis(origins, origins.shown.map((o) => o.key)), yd = axis(dv, dv.shown.map((d) => d.id));
+  const ys = g.multi ? axis(sp, sp.shown.map((s) => s.id)) : () => h / 2;
+  const yp = pr.shown.length ? axis(pr, pr.shown.map((p) => p.key)) : () => h / 2;
+  const edges = (links: Link[], from: (id: string) => number, to: (id: string) => number) =>
+    merge(links.map((l) => ({ from: from(l.from), to: to(l.to), state: l.state, off: l.off })));
+  const projectLinks: Link[] = pr.shown.length ? g.links.project : [{ from: dv.shown[0].id, to: "", state: "", off: false }];
   const names = engines.map((e) => agentDisplayName(e));
   const idle = !g.counts.running && !g.counts.waiting;
   const summary = [g.multi && !pick && g.liveSpaces > 1 && `${g.liveSpaces} 个空间`, g.counts.label].filter(Boolean).join(" · ");
@@ -89,6 +104,10 @@ export function LinkMap({
   const projectCaption = (p: ProjectNode) => [
     p.spaceName, p.counts.running || p.counts.waiting ? p.counts.label : p.lastAt ? timeAgo(p.lastAt) : "暂无任务",
   ].filter(Boolean).join(" · ");
+  const deviceCaption = (d: DeviceNode) => [
+    d.local && d.name !== "本机" && "本机",
+    d.counts.running || d.counts.waiting ? d.counts.label : d.local ? "空闲" : d.syncedAt ? `${timeAgo(d.syncedAt)}同步` : "尚未同步",
+  ].filter(Boolean).join(" · ");
   const spaceName = (id: string) => sp.shown.find((s) => s.id === id)?.name ?? hubSpaces.find((x) => x.space_id === id)?.name ?? "个人空间";
   const spaceBody = (s: SpaceNode): ReactNode => <>
     <span className="route-ic"><Icon name={s.team ? "team" : "user"} size={16} /></span>
@@ -97,15 +116,13 @@ export function LinkMap({
 
   return (
     <section className="route" aria-label="任务链路">
-      <h2 className="ov-sec">任务链路<span className="route-sum">{idle ? "空闲" : summary}</span>
+      <h2 className="ov-sec">
+        <button type="button" className="route-fold" aria-expanded={open} title={open ? "收起链路图" : "展开链路图"} onClick={fold}>任务链路<Icon name="chevron" size={12} /></button>
+        <span className="route-sum">{idle ? "空闲" : summary}</span>
         {pick && <button type="button" className="link route-reset" onClick={() => onPick(null)}>显示全部</button>}
-        {engines.length > 0 && <span className="route-engines" role="img" aria-label={`可用 Agent：${names.join("、")}`} title={names.join(" · ")}>
-          {engines.slice(0, 5).map((e) => <AgentMark key={e} engine={e} />)}
-          {engines.length > 5 && <span>+{engines.length - 5}</span>}
-        </span>}
       </h2>
-      <div className="route-map">
-        <div className={"routes" + (g.multi ? " multi" : "")} style={{ "--route-h": `${h}px` } as CSSProperties}>
+      {open && <div className="route-map">
+        <div className={"routes" + (g.multi ? "" : " solo")} style={{ "--route-h": `${h}px` } as CSSProperties}>
           <div className="route-col">
             {origins.shown.map((o) => (
               <div key={o.key} className="route-node origin" title={[o.name, o.caption, o.counts.label].join(" · ")}>
@@ -115,21 +132,33 @@ export function LinkMap({
             ))}
             <More col={origins} unit="发起方" expanded={!!expanded.origins} onToggle={() => toggle("origins")} />
           </div>
-          <Edges height={h} edges={origins.shown.map((o, i) => ({ from: yo[i], to: mid, state: o.edge }))} />
-          <div className="route-hub" title={`本机：${machine}`}>
+          <Edges height={h} edges={edges(g.links.origin, yo, ys)} />
+          {g.multi ? <div className="route-col">
+            {sp.shown.map((s) => s.current
+              ? <div key={s.id} className={"route-node space current" + (s.offline ? " off" : "")} aria-current="true" title={`${s.name}（当前空间）· ${spaceCaption(s)}`}>{spaceBody(s)}</div>
+              : <button key={s.id} type="button" className={"route-node space" + (s.offline ? " off" : "")} title={`切换到「${s.name}」· ${spaceCaption(s)}`} onClick={() => onOpenSpace(s.id)}>{spaceBody(s)}</button>)}
+            <More col={sp} unit="空间" expanded={!!expanded.spaces} onToggle={() => toggle("spaces")} />
+          </div> : <div className="route-hub" title="个人空间：只在本机，不依赖服务器">
             <span className="route-logo" aria-hidden="true" />
-            <b>{machine}</b>
+            <b>个人空间</b>
+          </div>}
+          <Edges height={h} edges={edges(g.links.center, ys, yd)} />
+          <div className="route-col">
+            {dv.shown.map((d) => {
+              const quiet = !d.local && !d.counts.running && !d.counts.waiting;
+              const state = d.local ? "在线" : "在线状态未知";
+              return <div key={d.id} className={"route-node device" + (quiet ? " off" : "")} title={[d.name, deviceCaption(d), state].join(" · ")}>
+                <span className={"dot " + (d.local ? "dot-ok" : "dot-off")} role="img" aria-label={state} />
+                <Text name={d.name} caption={deviceCaption(d)} />
+                {d.local && engines.length > 0 && <span className="route-agents" role="img" aria-label={`可用 Agent：${names.join("、")}`} title={names.join(" · ")}>
+                  {engines.slice(0, 3).map((e) => <AgentMark key={e} engine={e} />)}
+                  {engines.length > 3 && <small>+{engines.length - 3}</small>}
+                </span>}
+              </div>;
+            })}
+            <More col={dv} unit="设备" expanded={!!expanded.devices} onToggle={() => toggle("devices")} />
           </div>
-          {g.multi && <>
-            <Edges height={h} edges={sp.shown.map((s, i) => ({ from: mid, to: ys[i], state: s.edge }))} />
-            <div className="route-col">
-              {sp.shown.map((s) => s.current
-                ? <div key={s.id} className="route-node space current" aria-current="true" title={`${s.name}（当前空间）· ${spaceCaption(s)}`}>{spaceBody(s)}</div>
-                : <button key={s.id} type="button" className="route-node space" title={`切换到「${s.name}」· ${spaceCaption(s)}`} onClick={() => onOpenSpace(s.id)}>{spaceBody(s)}</button>)}
-              <More col={sp} unit="空间" expanded={!!expanded.spaces} onToggle={() => toggle("spaces")} />
-            </div>
-          </>}
-          <Edges height={h} edges={projectEdges} />
+          <Edges height={h} edges={edges(projectLinks, yd, yp)} />
           <div className="route-col">
             {pr.shown.map((p) => (
               <button key={p.key} type="button" className="route-node project" aria-pressed={p.picked}
@@ -147,7 +176,7 @@ export function LinkMap({
             <More col={pr} unit="项目" expanded={!!expanded.projects} onToggle={() => toggle("projects")} />
           </div>
         </div>
-      </div>
+      </div>}
     </section>
   );
 }

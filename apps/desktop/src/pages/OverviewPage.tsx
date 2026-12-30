@@ -1,7 +1,7 @@
-import { AgentMark } from "../components/AgentMark";
+import { DiffCount } from "../components/DeliveryCard";
+import { RunCard } from "../overview/RunCard";
 import { needsConfirmation } from "../taskGroups";
 import { useEffect, useState, type ReactNode } from "react";
-import { ProjectDot } from "../components/SessionInfo";
 import { api, timeAgo, type SyncStatus, type Task, type TaskBrief } from "../api";
 import { actions, activeSpaceOf, activeTeamOf, onPulse, scopedProjectsOf, toastError, useStore } from "../store";
 import { Icon } from "../components/Icon";
@@ -9,7 +9,6 @@ import { TeamActivityFeed, TeamActivityRow } from "../components/TeamActivityFee
 import { useTeamActivity } from "../overview/useTeamActivity";
 import type { ActivityScope } from "../activityFeed";
 import { Toolbar } from "../components/Toolbar";
-import { runningStep } from "../liveStep";
 import { clock, useNow } from "../time";
 import { LinkMap, type Pick } from "../overview/LinkMap";
 import { bucketName, bucketOf, indexProjects, orderedSpaces } from "../overview/linkModel";
@@ -62,7 +61,7 @@ export function OverviewPage() {
 /** 历史分组默认只列最近几条，标题写真实总数，可就地展开。 */
 const RECENT = 5;
 
-function Group({ title, tasks, limit = Infinity, children }: { title: string; tasks: Task[]; limit?: number; children: (t: Task) => ReactNode }) {
+function Group({ title, tasks, limit = Infinity, cards, children }: { title: string; tasks: Task[]; limit?: number; cards?: boolean; children: (t: Task) => ReactNode }) {
   const [all, setAll] = useState(false);
   if (!tasks.length) return null;
   return (
@@ -70,7 +69,7 @@ function Group({ title, tasks, limit = Infinity, children }: { title: string; ta
       <h3>{title}<span>{tasks.length}</span>
         {tasks.length > limit && <button type="button" className="link" aria-expanded={all} onClick={() => setAll(!all)}>{all ? "收起" : "显示全部"}</button>}
       </h3>
-      {(all ? tasks : tasks.slice(0, limit)).map(children)}
+      {cards ? <div className="run-cards">{tasks.map(children)}</div> : (all ? tasks : tasks.slice(0, limit)).map(children)}
     </div>
   );
 }
@@ -114,6 +113,10 @@ function LiveView() {
   const other = own.filter((t) => t.status === "attention" && !needsConfirmation(t, briefs[t.id]));
   const done = own.filter((t) => t.status === "done");
   const stopped = own.filter((t) => t.status === "stopped");
+  const diffTotals = useStore((s) => s.diffTotals);
+  // 最近完成只补前几条的增删行数
+  const recentIds = done.slice(0, RECENT).filter((t) => briefs[t.id]?.exec_device === localId).map((t) => t.id).join(",");
+  useEffect(() => { if (recentIds) void actions.fetchDiffTotals(recentIds.split(",")); }, [recentIds]);
   const now = useNow(working.some((t) => live[t.id]?.progress?.stage !== "stopping"));
 
   const place = (t: Task) => {
@@ -121,6 +124,11 @@ function LiveView() {
     // 任务都在本机执行，只有由其他设备执行时才写设备名。
     const device = b && b.exec_device !== localId ? cleanDeviceName(devices[b.exec_device], b.exec_device) : null;
     return [bucketName(bucketOf(t, index), index), device, b?.branch].filter(Boolean).join(" · ");
+  };
+  /** 运行卡写明「项目 · 设备」，与侧栏一致；分支单独一行。 */
+  const where = (t: Task) => {
+    const d = briefs[t.id]?.exec_device;
+    return [bucketName(bucketOf(t, index), index), d && (d === localId ? "本机" : cleanDeviceName(devices[d], d) ?? "其他设备")].filter(Boolean).join(" · ");
   };
   const tag = (t: Task) => t.space_id !== activeId && order.length > 1 && <Tag title={`所属空间：${spaceName.get(t.space_id)}`}>{spaceName.get(t.space_id)}</Tag>;
   /** 打开其他空间的任务时先切换过去，避免侧栏与正文属于不同空间。 */
@@ -157,51 +165,26 @@ function LiveView() {
         </section>
       )}
       <LinkMap tasks={tasks} briefs={briefs} projects={projects} spaces={spaces} hubSpaces={hubSpaces} activeSpaceId={activeId}
-        devices={devices} localId={localId} engines={agents.filter((a) => a.enabled).map((a) => a.id)}
+        devices={devices} syncDevices={sync?.enabled ? sync.devices : undefined} localId={localId} engines={agents.filter((a) => a.enabled).map((a) => a.id)}
         pick={pick} onPick={onPick} onOpenSpace={(id) => actions.selectSpace(id)} onAddProject={addProjectFlow} />
       <section aria-label="任务">
         <h2 className="ov-sec">任务<button type="button" className="link" onClick={() => actions.go({ kind: "new" })}>新建任务</button></h2>
         <div className="ov-panel">
           {!(working.length || other.length || done.length || stopped.length) && empty()}
-          <Group title="进行中" tasks={working}>
-            {(t) => {
-              const b = briefs[t.id];
-              const progress = live[t.id];
-              const isStopping = progress?.progress?.stage === "stopping";
-              const clockEnd = isStopping ? (progress?.progress?.frozenAt ?? now) : now;
-              const step = isStopping
-                ? "终止中（正在回收子进程…）"
-                : runningStep(progress) || progress?.plan?.plan?.find((x: any) => x.status === "inProgress")?.step ||
-                  Object.values(progress?.deltas ?? {}).findLast(d => d.kind === "agent")?.text.slice(-70) || "执行中";
-              return (
-                <button key={t.id} type="button" className="lrow" onClick={() => open(t)}>
-                  <AgentMark engine={b?.engine} />
-                  <span className="lrow-t">
-                    <b>{t.title}</b>
-                    <small className="lrow-sub">
-                      <span className="run-dots" aria-hidden="true"><i /><i /><i /></span>
-                      <span className="lrow-step">{step}</span>
-                      <span aria-hidden="true">·</span>
-                      <ProjectDot id={t.project_id} />
-                      <span className="lrow-place">{place(t)}</span>
-                    </small>
-                  </span>
-                  {tag(t)}
-                  <time>{b?.started_at ? clock(Math.max(0, clockEnd - b.started_at)) : ""}</time>
-                </button>
-              );
-            }}
+          <Group title="进行中" tasks={working} cards>
+            {(t) => <RunCard key={t.id} t={t} b={briefs[t.id]} place={where(t)} tag={tag(t)} now={now} onOpen={() => open(t)} />}
           </Group>
           <Group key={`other|${activeId}|${pick?.id}`} title="异常与中断" tasks={other}>
             {(t) => <AttentionRow key={t.id} t={t} b={briefs[t.id]} place={place(t)} onOpen={() => open(t)} />}
           </Group>
           <Group key={`done|${activeId}|${pick?.id}`} title="最近完成" tasks={done} limit={RECENT}>
             {(t) => {
-              const b = briefs[t.id];
+              const b = briefs[t.id], d = diffTotals[t.id];
               return (
                 <button key={t.id} type="button" className="lrow" onClick={() => open(t)}>
                   <Icon name="check" size={18} className="ok" />
                   <span className="lrow-t"><b>{t.title}</b><small>{place(t)}{b?.started_at && b.ended_at ? ` · 用时 ${clock(b.ended_at - b.started_at)}` : ""}</small></span>
+                  {!!d && d.additions + d.deletions > 0 && <DiffCount add={d.additions} del={d.deletions} />}
                   <time>{timeAgo(t.last_activity_at)}</time>
                 </button>
               );
