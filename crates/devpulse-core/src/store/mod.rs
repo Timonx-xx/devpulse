@@ -12,7 +12,9 @@ pub mod hub_dispatch;
 pub mod jobs;
 pub mod migrations;
 mod project_merge;
+pub mod race;
 mod requirements;
+pub mod sidechat;
 
 use std::path::{Path, PathBuf};
 
@@ -145,6 +147,7 @@ impl Store {
             }
         };
         converge_after_restart(&mut conn, &device_id)?;
+        sidechat::converge_streaming(&conn)?;
         backfill_legacy_feishu_task_titles(&mut conn, &device_id)?;
         Ok(Self { conn, device_id, local_space_id })
     }
@@ -1164,6 +1167,9 @@ impl Store {
             [format!("task_source:{id}"), format!("task_fork:{id}"), format!("hub_dispatch:{id}")],
         )?;
         tx.execute("DELETE FROM task_jobs WHERE task_id=?1", [id])?;
+        // 项目任务只打删除标记，外键级联不会触发，附属的本机记录在此显式清理
+        tx.execute("DELETE FROM race_entries WHERE task_id=?1", [id])?;
+        tx.execute("DELETE FROM task_side_chats WHERE task_id=?1", [id])?;
         if task.scratch {
             tx.execute(
                 "DELETE FROM turn_items WHERE session_id IN (SELECT id FROM sessions WHERE task_id=?1)",

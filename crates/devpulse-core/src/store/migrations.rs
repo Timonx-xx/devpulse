@@ -396,4 +396,8 @@ WHERE json_valid(raw_meta) AND (
 ALTER TABLE project_checkouts ADD COLUMN default_workspace_mode TEXT NOT NULL DEFAULT 'worktree';
 ALTER TABLE project_checkouts ADD COLUMN worktree_preflight_json TEXT;
 "#,
+    // 0019 —— 同题赛马批次与参赛条目，仅本机使用
+    super::race::SCHEMA,
+    // 0020 —— 任务附属的只读边聊与消息，仅本机使用
+    super::sidechat::SCHEMA,
 ];
