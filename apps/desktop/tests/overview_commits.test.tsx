@@ -6,6 +6,8 @@ import { api, type LocalGitCommitsOverview, type ProjectView } from "../src/api"
 import { Commits, COMMITS_INITIAL_STATE, type CommitsViewState } from "../src/overview/Commits";
 import { OverviewPage } from "../src/pages/OverviewPage";
 
+// 固定在当天中午：「今天」的用例在零点前后也成立
+vi.useFakeTimers({ toFake: ["Date"], now: new Date().setHours(12, 0, 0, 0) });
 const NOW = Date.now();
 const DAY = 86_400_000;
 
