@@ -1352,6 +1352,22 @@ fn resolve_prerelease_flag(matched_hint: Option<&ReleaseHint>) -> bool {
     matched_hint.map(|h| h.prerelease).unwrap_or(false)
 }
 
+/// 更新内容优先取 GitHub Release 正文（发布后仍可能补充），取不到时用 `latest.json` 的 `notes`；
+/// 打包脚本写入的「DevPulse <版本>」只是占位，不算更新内容。
+fn pick_release_notes(manifest_notes: Option<&str>, release_body: Option<&str>) -> String {
+    let is_placeholder = |s: &str| {
+        s.strip_prefix("DevPulse ")
+            .is_some_and(|v| parse_semver(v.trim()).is_some())
+    };
+    [release_body, manifest_notes]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|s| !s.is_empty() && !is_placeholder(s))
+        .unwrap_or_default()
+        .to_string()
+}
+
 fn build_release_info(update: &Update, repo: &str, hint: Option<&ReleaseHint>) -> (ReleaseInfo, String, String, String, bool) {
     let (derived_tag, derived_html) = derive_release_meta_from_url(&update.download_url, repo, &update.version);
     let hint_matches = hint.is_some_and(|h| {
@@ -1370,12 +1386,7 @@ fn build_release_info(update: &Update, repo: &str, hint: Option<&ReleaseHint>) -
     let name = matched_hint
         .map(|h| h.name.clone())
         .unwrap_or_else(|| format!("DevPulse {tag_name}"));
-    let body = update
-        .body
-        .clone()
-        .filter(|b| !b.trim().is_empty())
-        .or_else(|| matched_hint.map(|h| h.body.clone()))
-        .unwrap_or_default();
+    let body = pick_release_notes(update.body.as_deref(), matched_hint.map(|h| h.body.as_str()));
     let published_at = update
         .date
         .map(|d| d.to_string())
@@ -1961,6 +1972,15 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn release_notes_prefer_release_body_and_skip_placeholder() {
+        assert_eq!(pick_release_notes(Some("DevPulse v0.2.134"), Some("- 引导改为全屏")), "- 引导改为全屏");
+        assert_eq!(pick_release_notes(Some("- 清单里的说明"), None), "- 清单里的说明");
+        assert_eq!(pick_release_notes(Some("- 清单里的说明"), Some("  ")), "- 清单里的说明");
+        assert_eq!(pick_release_notes(Some("DevPulse v0.2.76-v2-rust.g03623308"), None), "");
+        assert_eq!(pick_release_notes(None, None), "");
+    }
 
     #[test]
     fn config_locks_repo_and_defaults_prerelease_off_with_legacy_reset() {

@@ -39,7 +39,7 @@ on:
           - windows
           - macos
       notes:
-        description: "可选 Release 更新说明（留空则自动生成变更说明）"
+        description: "可选 Release 更新说明（留空取 CHANGELOG.md 中该版本的内容）"
         required: false
         default: ""
         type: string
@@ -685,7 +685,11 @@ jobs:
           else
             echo "[release] 创建新 Release ${TAG}（prerelease=${IS_PRE}）..."
             ARGS=(release create "$TAG" "${FILES[@]}" --repo "${{ github.repository }}" --title "DevPulse ${TAG}")
-            if [ -n "$(printf '%s' "$NOTES" | xargs)" ]; then
+            # 未手填时取 CHANGELOG.md 中该版本的内容，与应用内更新弹窗一致
+            if [ -z "$(printf '%s' "$NOTES" | tr -d '[:space:]')" ]; then
+              NOTES="$(node apps/desktop/scripts/generate-latest-json.mjs --tag "$TAG" --repo "${{ github.repository }}" --print-notes)"
+            fi
+            if [ -n "$(printf '%s' "$NOTES" | tr -d '[:space:]')" ]; then
               ARGS+=(--notes "$NOTES")
             else
               ARGS+=(--generate-notes)
@@ -735,7 +739,10 @@ jobs:
           mkdir -p published
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             ARGS=(release create "$TAG" --title "DevPulse ${TAG}")
-            if [ -n "$(printf '%s' "$NOTES" | xargs)" ]; then ARGS+=(--notes "$NOTES"); else ARGS+=(--generate-notes); fi
+            if [ -z "$(printf '%s' "$NOTES" | tr -d '[:space:]')" ]; then
+              NOTES="$(node apps/desktop/scripts/generate-latest-json.mjs --tag "$TAG" --repo "${{ github.repository }}" --print-notes)"
+            fi
+            if [ -n "$(printf '%s' "$NOTES" | tr -d '[:space:]')" ]; then ARGS+=(--notes "$NOTES"); else ARGS+=(--generate-notes); fi
             if [ "$IS_PRE" = "true" ]; then ARGS+=(--prerelease); else ARGS+=(--latest); fi
             gh "${ARGS[@]}"
           fi

@@ -201,6 +201,26 @@ export function discoverUpdaterArtifacts(targetDir, version, onlyTarget = null, 
   return { platforms, extraFiles };
 }
 
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
+const isPlaceholderNotes = (notes) => /^DevPulse v?\d\S*$/i.test(String(notes ?? "").trim());
+
+/**
+ * 从根目录 CHANGELOG.md 取出某个版本的更新内容，供应用内更新弹窗与 Release 正文使用；没有该版本时返回空串。
+ * 仓库内相对链接改为该标签下的绝对地址。
+ */
+export function changelogNotes(tag, { repo = DEFAULT_REPO, file = path.join(REPO_ROOT, "CHANGELOG.md") } = {}) {
+  if (!fs.existsSync(file)) return "";
+  const lines = fs.readFileSync(file, "utf8").replace(/\r\n/g, "\n").split("\n");
+  const start = lines.findIndex((l) => l.startsWith(`### [${tag}](`));
+  if (start === -1) return "";
+  const rest = lines.slice(start + 1);
+  const end = rest.findIndex((l) => /^(#{1,3} |---\s*$)/.test(l));
+  return (end === -1 ? rest : rest.slice(0, end))
+    .join("\n")
+    .replace(/\]\((?!https?:|#)([^)]+)\)/g, `](https://github.com/${repo}/blob/${tag}/$1)`)
+    .trim();
+}
+
 /**
  * 构建或合并 Tauri v2 静态更新清单 `latest.json`。
  */
@@ -233,7 +253,11 @@ export function buildLatestManifest({
 
   return {
     version,
-    notes: notes || existingManifest?.notes || `DevPulse ${tag}`,
+    notes:
+      notes ||
+      (isPlaceholderNotes(existingManifest?.notes) ? "" : existingManifest?.notes) ||
+      changelogNotes(tag, { repo }) ||
+      `DevPulse ${tag}`,
     pub_date: pubDate,
     platforms: mergedPlatforms,
   };
@@ -325,6 +349,7 @@ function parseCliArgs(argv) {
     else if (arg === "--out-dir") opts.outDir = path.resolve(argv[++i] ?? "");
     else if (arg === "--notes") opts.notes = argv[++i] ?? "";
     else if (arg === "--only") opts.onlyTarget = argv[++i] ?? null;
+    else if (arg === "--print-notes") opts.printNotes = true;
     else if (arg === "--no-merge") opts.noMerge = true;
     else if (arg === "--artifact") {
       // 格式：--artifact windows-x86_64=/path/to/DevPulse_0.2.29_x64-setup.exe
@@ -341,7 +366,7 @@ function parseCliArgs(argv) {
       });
     } else if (arg === "--help" || arg === "-h") {
       console.log(
-        "用法: node scripts/generate-latest-json.mjs --tag <vX.Y.Z[-pre]> [--repo owner/repo] [--target-dir path] [--out-dir path] [--only win|mac] [--notes text] [--artifact platform=file]",
+        "用法: node scripts/generate-latest-json.mjs --tag <vX.Y.Z[-pre]> [--repo owner/repo] [--target-dir path] [--out-dir path] [--only win|mac] [--notes text] [--print-notes] [--artifact platform=file]",
       );
       process.exit(0);
     }
@@ -356,6 +381,10 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       throw new Error("请通过 --tag 或环境变量 DEVPULSE_RELEASE_TAG 指定发布标签（例如 v0.2.29-v2-rust.abc1234）");
     }
     const version = normalizeVersion(opts.tag);
+    if (opts.printNotes) {
+      console.log(changelogNotes(opts.tag, { repo: opts.repo }));
+      process.exit(0);
+    }
     const outDir =
       opts.outDir ||
       path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "dist-release", opts.tag);

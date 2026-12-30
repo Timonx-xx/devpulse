@@ -3,7 +3,9 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, expect, test } from "vitest";
 import {
+  buildLatestManifest,
   buildReleaseAssetUrl,
+  changelogNotes,
   discoverUpdaterArtifacts,
   mergeLatestManifests,
   normalizeVersion,
@@ -156,4 +158,20 @@ test("合并各平台 latest.json 保留 Windows 条目，版本不一致时拒�
   expect(mergeLatestManifests([win])).toEqual(win);
   expect(() => mergeLatestManifests([win, { ...mac, version: "0.2.9" }])).toThrow(/版本不一致/);
   expect(() => mergeLatestManifests([])).toThrow(/没有可合并/);
+});
+
+test("未手填更新说明时取 CHANGELOG.md 对应版本，旧占位文字不保留", () => {
+  const file = path.join(makeTempDir(), "CHANGELOG.md");
+  fs.writeFileSync(file, "# 变更\n\n### [v0.3.1](https://x)（标题）\n- **引导**：全屏，见[说明](docs/a.md#b)\n- [外链](https://y)\n\n### [v0.3.0](https://x)\n- 旧\n\n---\n尾注\n");
+  expect(changelogNotes("v0.3.1", { repo: "o/r", file })).toBe(
+    "- **引导**：全屏，见[说明](https://github.com/o/r/blob/v0.3.1/docs/a.md#b)\n- [外链](https://y)",
+  );
+  expect(changelogNotes("v0.3.0", { file })).toBe("- 旧");
+  expect(changelogNotes("v9.9.9", { file })).toBe("");
+
+  const artifacts = [{ platform: "windows-x86_64", signature: "s", url: "u" }];
+  const existingManifest = { version: "0.2.134", notes: "DevPulse v0.2.134", platforms: {} };
+  expect(buildLatestManifest({ tag: "v0.2.134", artifacts, existingManifest }).notes).toContain("侧栏恢复文字");
+  expect(buildLatestManifest({ tag: "v0.2.134", artifacts, notes: "手填" }).notes).toBe("手填");
+  expect(buildLatestManifest({ tag: "v9.9.9", artifacts }).notes).toBe("DevPulse v9.9.9");
 });
