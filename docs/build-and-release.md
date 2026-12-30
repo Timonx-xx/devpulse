@@ -33,7 +33,7 @@ Tauri Updater 使用免费的 **Ed25519（minisign）** 非对称密钥对校验
 - **触发条件**：推送严格 SemVer 2.0.0 标签（如 `git tag v0.2.76 && git push origin v0.2.76`），或在 GitHub Actions 页面手动触发 `workflow_dispatch`（可选 `targets`: `all` / `hub` / `windows` / `macos`）。`prepare` 阶段与 `scripts/generate-latest-json.mjs` 均会前置拦截非法 SemVer 标签。
 - **执行环境与产出资产（同一次 Release 原子发布）**：
   1. **Windows 桌面端（`windows-latest`）**：原生 MSVC 构建 NSIS 安装包（跳过 `cargo-xwin`，不占用 本机 macOS 开发机 磁盘与算力），产出 `.exe`、`.sig` 与合并后的 `latest.json`；
-  2. **macOS 桌面端（`macos-26`，Apple Silicon）**：产出首次安装用的 `DevPulse_<版本>_aarch64.dmg`，以及应用内更新用的 `.app.tar.gz` 与 `.sig`。打包后重新挂载 dmg，由 `scripts/verify-macos-app.sh` 校验整包签名、架构、版本与启动。在 Windows 与 Hub 发布之后单独追加到同一个 Release，并把 `darwin-aarch64` 条目合并进 `latest.json`，不改动 `windows-x86_64` 条目；
+  2. **macOS 桌面端（`macos-26-intel` 交叉编译 Apple Silicon `aarch64-apple-darwin`）**：使用与 `macos-26` 相同的 macOS 26 SDK（保持 Tahoe 窗口圆角与红绿灯尺寸一致），同时避开 GitHub 标准 macOS arm64 池容量拥堵导致的 15 分钟排队取消问题。产出首次安装用的 `DevPulse_<版本>_aarch64.dmg`，以及应用内更新用的 `.app.tar.gz` 与 `.sig`。打包后重新挂载 dmg，校验 `Applications` 软链、整包 ad-hoc 签名、`arm64` 架构、版本号、非系统动态库依赖及更新包签名一致性（真实启动冒烟由 `ci.yml` 的原生 `macos-26-intel` 任务覆盖）。在 Windows 与 Hub 发布之后单独追加到同一个 Release，并把 `darwin-aarch64` 条目合并进 `latest.json`，不改动 `windows-x86_64` 条目；
   3. **Hub Linux 静态二进制（`ubuntu-24.04` + `ubuntu-24.04-arm`）**：分别构建 `x86_64-unknown-linux-musl` 与 `aarch64-unknown-linux-musl` 纯静态二进制（注入完整 40 位 `DEVPULSE_BUILD_COMMIT`），在各自原生 Runner 上执行静态链接核验、实跑 `/api/health` 提交号校验与 `--healthcheck` / `SIGTERM` 冒烟，打包为 `devpulse-hub-linux-x86_64-musl.tar.gz`、`devpulse-hub-linux-aarch64-musl.tar.gz`，并统一生成 `devpulse-hub-manifest.json` 与 `devpulse-hub-SHA256SUMS.txt` 随 Release 发布。
 - **签名私钥配置（Secrets 占位，绝不入库也不经手 Agent）**：
   由仓库管理员在 GitHub 仓库 **Settings → Secrets and variables → Actions** 手动新增：
