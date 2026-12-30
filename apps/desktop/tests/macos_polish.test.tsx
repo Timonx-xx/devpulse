@@ -142,13 +142,14 @@ describe.each(["mac", "windows"] as const)("任务详情布局（%s）", (os) =>
     slot.remove();
   });
 
-  test("会话汇总默认一行，点开看用量，可再收起", async () => {
-    const detail = { task, usage: [], items: [], turns: [], sessions: [{ base_commit: "x", branch: "fix/pay" }] } as unknown as TaskDetail;
-    await mount(os, <SessionSummary detail={detail} tick={0} />);
-    expect(q(".summary-pill")!.textContent).toBe("fix/pay1 个文件+5−2");
-    await click(q(".summary-pill"));
+  test("用量与提交明细默认收起，点开看，可再收起", async () => {
+    const detail = { task, usage: [], items: [], turns: [{ status: "completed" }], sessions: [{ base_commit: "x", branch: "fix/pay", workspace_mode: "worktree" }] } as unknown as TaskDetail;
+    await mount(os, <SessionSummary detail={detail} glance={null} />);
+    expect(q(".report-metrics")).toBeNull();
+    await click(q('[aria-label="展开用量与提交明细"]'));
     expect(q(".report-metrics")).not.toBeNull();
-    await click(q('[aria-label="收起会话汇总"]'));
-    expect(q(".summary-pill")).not.toBeNull();
+    expect(el.textContent).toContain("fix/pay");
+    await click(q('[aria-label="收起用量与提交明细"]'));
+    expect(q(".report-metrics")).toBeNull();
   });
 });

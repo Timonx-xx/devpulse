@@ -8,7 +8,7 @@ import { paneVar, Splitter, usePaneWidth } from "../components/Splitter";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { openPath } from "@tauri-apps/plugin-opener";
 import { agentDisplayName } from "../agent";
-import { api, type CommitSplitAdvice, type FileStat, type HookFinding, type KnowledgeManifest, type TaskDetail, type TaskFork, type TaskHighlight, type TaskKbPrefs, type TaskProfile, type Turn, type TurnItem, type TurnUsage, errText } from "../api";
+import { api, type CommitSplitAdvice, type FileStat, type KnowledgeManifest, type TaskDetail, type TaskFork, type TaskGlance, type TaskHighlight, type TaskKbPrefs, type TaskProfile, type Turn, type TurnItem, type TurnUsage, errText } from "../api";
 import { actions, activeTeamOf, getState, liveOf, toast, toastError, useStore } from "../store";
 import { getCapsuleAutoSync, subscribeCapsuleAutoSync, syncCompletedTurnToCapsule } from "../capsuleAutoSync";
 import { resolveTaskExecutionView } from "../taskState";
@@ -23,6 +23,7 @@ import { humanizePilotError } from "../pilot";
 import { DiffView } from "../components/DiffView";
 import { CommitDialog, PushConfirmDialog } from "../components/CommitDialog";
 import { promptDialog } from "../components/Modals";
+import { useMergeGate } from "../components/MergeGate";
 import { startCapsuleFromTask } from "./CapsulesPage";
 import { layout } from "../layout";
 import { AttachStrip, useAttachments } from "../components/Attach";
@@ -81,7 +82,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
   const [kbPrefs, setKbPrefs] = useState<TaskKbPrefs>({ pinned: [], excluded: [] });
   const [kbPreviewOverride, setKbPreviewOverride] = useState<KnowledgeManifest | null>(null);
   const [splitAdvice, setSplitAdvice] = useState<CommitSplitAdvice | null>(null);
-  const [splitCommitOpen, setSplitCommitOpen] = useState(false);
+  const [commitMode, setCommitMode] = useState<"single" | "batch" | null>(null);
   const [splitCheckNonce, setSplitCheckNonce] = useState(0);
   const [switchReq, setSwitchReq] = useState<{ agentId: string; prompt?: string; seq: number } | null>(null);
   const [capsuleSync, setCapsuleSync] = useState(() => getCapsuleAutoSync(taskId));
@@ -156,7 +157,14 @@ export function TaskPage({ taskId }: { taskId: string }) {
   const foreignNow = deviceId !== null && !!session && session.exec_device !== deviceId;
   const canGitWorkspace = !!session && (session.workspace_mode === "worktree" || session.workspace_mode === "in_place");
 
-  const changed = useChangedFiles(taskId, canGitWorkspace && !foreignNow, `${live.diffTick}-${session?.status}`);
+  const [gitNonce, setGitNonce] = useState(0);
+  const glance = useTaskGlance(taskId, canGitWorkspace && !foreignNow, `${live.diffTick}-${session?.status}-${gitNonce}`);
+  const changed = glance?.files ?? 0;
+  /** 提交、推送、合并之后重读工作区状态。 */
+  const workspaceChanged = () => { setSplitCheckNonce((n) => n + 1); setGitNonce((n) => n + 1); actions.refreshGitMarks?.(); };
+  // 记住在本页看着跑完的回合，改动条只为它淡入一次
+  const watchedTurn = useRef<string | null>(null);
+  if (running && lastTurnForState) watchedTurn.current = lastTurnForState.id;
 
   // 任务完成时检查工作区未提交改动是否跨多模块或文件数超阈值（只提示不阻断）
   useEffect(() => {
@@ -617,7 +625,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
             </span>
             <button
               className="btn small"
-              onClick={() => setSplitCommitOpen(true)}
+              onClick={() => setCommitMode("batch")}
             >
               按模块拆分提交…
             </button>
@@ -682,7 +690,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
                 kbPreviewOverride={idx === detail.turns.length - 1 ? kbPreviewOverride : null}
                 onChangeKbPrefs={task.project_id ? handleUpdateKbPrefs : undefined}
                 onCompact={handleCompact}
-                onOpenSplitCommit={canGitWorkspace && !foreign ? () => setSplitCommitOpen(true) : undefined}
+                onOpenSplitCommit={canGitWorkspace && !foreign ? () => setCommitMode("batch") : undefined}
                 compacting={compacting}
                 onSwitchAgent={(nextAgentId, retryPrompt) => {
                   setSwitchReq((prev) => ({ agentId: nextAgentId, prompt: retryPrompt, seq: (prev?.seq ?? 0) + 1 }));
@@ -693,7 +701,8 @@ export function TaskPage({ taskId }: { taskId: string }) {
               />
             ))}
             {deviceId === session.exec_device && !running && lastTurn && ["completed", "failed", "interrupted"].includes(lastTurn.status) &&
-              <SessionSummary key={task.id + lastTurn.id} detail={detail} tick={live.diffTick} />}
+              <SessionSummary key={task.id + lastTurn.id} detail={detail} glance={glance} fresh={watchedTurn.current === lastTurn.id}
+                onShowChanges={() => setPanel("changes")} onCommit={() => setCommitMode("single")} onMerged={workspaceChanged} />}
             {!foreign && detail.turns.length === 0 && activeOrPreparing && (
               <LiveStatusCard
                 taskId={task.id}
@@ -780,33 +789,37 @@ export function TaskPage({ taskId }: { taskId: string }) {
           detail={detail}
           tick={live.diffTick}
           onClose={() => setPanel(null)}
-          onWorkspaceChanged={() => setSplitCheckNonce((n) => n + 1)}
+          onWorkspaceChanged={workspaceChanged}
         />
       )}
-      {splitCommitOpen && !foreign && (
+      {commitMode && !foreign && (
         <CommitDialog
           target={`task:${task.id}`}
           taskTitle={task.title}
-          initialMode="batch"
-          onClose={() => setSplitCommitOpen(false)}
-          onCommitted={() => setSplitCheckNonce((n) => n + 1)}
-          onPushed={() => setSplitCheckNonce((n) => n + 1)}
+          initialMode={commitMode}
+          onClose={() => setCommitMode(null)}
+          onCommitted={workspaceChanged}
+          onPushed={workspaceChanged}
         />
       )}
     </div>
   );
 }
 
-/** 顶栏改动徽标：读工作区概况，失败时不显示。 */
-function useChangedFiles(id: string, on: boolean, stamp: string) {
-  const [got, setGot] = useState<{ id: string; n: number }>();
+/** 工作区概况，顶栏角标、改动条与右侧栏共用一次查询。undefined 读取中，null 不可用。 */
+function useTaskGlance(id: string, on: boolean, stamp: string): TaskGlance | null | undefined {
+  const [got, setGot] = useState<{ id: string; value: TaskGlance | null }>();
   useEffect(() => {
     if (!on || !api.taskGlance) return;
     let alive = true;
-    Promise.resolve(api.taskGlance(id)).then((g) => { if (alive) setGot({ id, n: g?.files ?? 0 }); }, () => { if (alive) setGot({ id, n: 0 }); });
+    Promise.resolve(api.taskGlance(id)).then((value) => {
+      if (!alive) return;
+      setGot({ id, value: value ?? null });
+      if (value) actions.cacheDiffTotal?.(id, { additions: value.additions, deletions: value.deletions });
+    }, () => { if (alive) setGot({ id, value: null }); });
     return () => { alive = false; };
   }, [id, on, stamp]);
-  return on && got?.id === id ? got.n : 0;
+  return !on ? null : got?.id === id ? got.value : undefined;
 }
 
 /** 用户消息：过长时折叠并渐隐，点「展开」看全文。 */
@@ -2083,10 +2096,6 @@ function ChangesPanel({
   const [commitOpen, setCommitOpen] = useState(false);
   const [pushOpen, setPushOpen] = useState(false);
   const [preCommitOpen, setPreCommitOpen] = useState(false);
-  const [preMergeState, setPreMergeState] = useState<{
-    targetBranch: string;
-    findings: HookFinding[];
-  } | null>(null);
   const task = detail.task;
   const session = detail.sessions[detail.sessions.length - 1];
   const target = `task:${task.id}`;
@@ -2110,20 +2119,7 @@ function ChangesPanel({
     setPreCommitOpen(true);
   };
 
-  const openMergeGate = async () => {
-    if (!task.project_id || !session.branch) return;
-    const projectTarget = `project:${task.project_id}`;
-    try {
-      const ov = await api.gitOverview(projectTarget, null, 1);
-      const findings: HookFinding[] = await api.gitPreMergeCheck(projectTarget, session.branch);
-      setPreMergeState({
-        targetBranch: ov.status.branch ?? "当前分支",
-        findings,
-      });
-    } catch (e) {
-      toastError(e, "合并前检查失败");
-    }
-  };
+  const merge = useMergeGate(detail, onWorkspaceChanged);
 
   const canGitCommit = session.workspace_mode === "worktree" || session.workspace_mode === "in_place";
   const total = files?.reduce((a, f) => [a[0] + f.additions, a[1] + f.deletions], [0, 0]) ?? [0, 0];
@@ -2141,7 +2137,7 @@ function ChangesPanel({
           <button className="btn small primary" onClick={() => setCommitOpen(true)}><Icon name="check" size={14} />一键提交…</button>
           <button className="btn small" disabled={!files?.length} onClick={openCommitGate} title="提交前执行需求偏离确定性检查与 AI 只读 Diff 审计"><Icon name="shield" size={14} />偏离检后提交…</button>
           <button className="btn small" onClick={() => setPushOpen(true)} title="独立推送到远端（推送前确认远端与分支，禁止 force push）"><Icon name="arrowUp" size={14} />推送…</button>
-          {session.workspace_mode === "worktree" && <button className="btn small" onClick={openMergeGate}><Icon name="merge" size={14} />合并到主检出…</button>}
+          {session.workspace_mode === "worktree" && <button className="btn small" onClick={merge.open}><Icon name="merge" size={14} />合并到主检出…</button>}
         </div>
       )}
       {error && <div className="muted pad">{error}</div>}
@@ -2194,27 +2190,12 @@ function ChangesPanel({
             const r = await api.gitOp(`task:${task.id}`, { op: "commit", message: msg ?? "" });
             toast("已提交", r.message, "success");
             load();
+            onWorkspaceChanged?.();
           }}
           onClose={() => setPreCommitOpen(false)}
         />
       )}
-      {preMergeState && task.project_id && session.branch && (
-        <DriftPreActionDialog
-          mode="pre_merge"
-          taskId={task.id}
-          projectId={task.project_id}
-          branch={session.branch}
-          targetBranch={preMergeState.targetBranch}
-          hookFindings={preMergeState.findings}
-          onProceed={async () => {
-            const projectTarget = `project:${task.project_id}`;
-            const r = await api.gitOp(projectTarget, { op: "merge", branch: session.branch });
-            if (r.ok) toast("合并完成", r.message, "success");
-            else toast("合并冲突", `${r.message}：${r.conflicts.join(", ")}（可在“代码与分支”中中止或撤销）`, "warn");
-          }}
-          onClose={() => setPreMergeState(null)}
-        />
-      )}
+      {merge.dialog}
     </div>
   );
 }

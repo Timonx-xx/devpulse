@@ -86,15 +86,19 @@ html[data-os] .approval .btn.danger { background: transparent; box-shadow: none;
 html[data-os] .approval .btn.danger:hover:not(:disabled) { background: var(--danger-subtle); }
 html[data-os] .banner.split-commit-banner { background: var(--bg-surface); border-color: var(--border-subtle); }
 html[data-os] .banner.split-commit-banner > .icon { color: var(--text-secondary); }
-/* 会话汇总：收成一枚分支与改动量 */
-html[data-os] .summary-pill { display: inline-flex; align-items: center; gap: 8px; max-width: 100%; height: 32px; margin: 20px 0 8px; padding: 0 12px; border: 0; border-radius: var(--r-pill); background: var(--bg-surface); box-shadow: 0 0 0 var(--hair) var(--border-default); color: var(--text-secondary); font-size: var(--fs-body); font-variant-numeric: tabular-nums; white-space: nowrap; transition: background var(--t-fast) var(--ease); }
-html[data-os] .summary-pill:hover { background: var(--bg-card-hover); color: var(--text-primary); }
-html[data-os] .summary-pill:focus-visible { outline: 2px solid var(--focus-ring-color); outline-offset: 2px; }
-html[data-os] .summary-pill code { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-html[data-os] .summary-pill i { flex: none; width: 1px; height: 12px; background: var(--border-default); }
-html[data-os] .summary-pill b { font-weight: var(--fw-medium); }
-html[data-os] .session-summary header button + button { margin-left: 0; }
-html[data-os] .session-summary .flip { transform: rotate(180deg); }
+/* 回合末尾的改动条：一行写清改动量与下一步，明细点开再看 */
+html[data-os] .turn-bar { margin: 20px 0 8px; padding: 0; border: var(--hair) solid var(--border-default); border-radius: var(--r-lg); background: var(--bg-surface); line-height: 20px; }
+html[data-os] .tb-main { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; min-height: 44px; padding: 7px 8px 7px 14px; }
+html[data-os] .tb-n { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
+html[data-os] .tb-n > .icon { color: var(--text-secondary); }
+html[data-os] .tb-n .thc-n { margin-left: 0; }
+html[data-os] .tb-test { font-size: var(--fs-caption); }
+html[data-os] .tb-acts { display: inline-flex; align-items: center; gap: 8px; margin-left: auto; }
+html[data-os] .tb-done { display: inline-flex; align-items: center; gap: 6px; color: var(--git-merged); }
+html[data-os] .tb-acts .flip { transform: rotate(180deg); }
+html[data-os] .tb-more { padding: 4px 14px 12px; border-top: var(--hair) solid var(--border-subtle); }
+html[data-os] .turn-bar.enter { animation: tb-in var(--t-slow) var(--ease) 1; }
+@keyframes tb-in { from { opacity: 0; } }
 /* 正文表格只留横线 */
 html[data-os] .thread .md table { border: 0; border-radius: 0; }
 html[data-os] .thread .md :is(th, td) { padding: 7px 28px 7px 0; }

@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
-import { api, type TaskDetail, type TaskReport, type TurnItem } from "../api";
+import { api, type TaskDetail, type TaskGlance, type TaskReport, type TurnItem } from "../api";
+import { DiffCount } from "./DeliveryCard";
 import { Icon } from "./Icon";
+import { useMergeGate } from "./MergeGate";
 
 // 只统计独立测试命令的退出状态，不用 Agent 文案或复合命令末尾的退出码判断通过。
 export function testRuns(items: TurnItem[]) {
@@ -31,43 +33,80 @@ export function ReportFiles({ report }: { report: TaskReport }) {
   </>;
 }
 
-export function SessionSummary({ detail, tick }: { detail: TaskDetail; tick: number }) {
+/** 回合末尾主按钮：每种状态只给一个去向，没有可做的就不显示。 */
+export type NextStep = "commit" | "merge" | "merged" | null;
+export function nextStep(g: TaskGlance | null | undefined, canMerge: boolean): NextStep {
+  if (!g) return null;
+  if ((g.dirty_files ?? 0) > 0) return "commit";
+  if (g.git_state === "merged") return "merged";
+  return g.commits > 0 && canMerge ? "merge" : null;
+}
+
+const METRICS = [["输入", "input"], ["其中缓存", "cached"], ["输出", "output"], ["调用次数", "calls"]] as const;
+
+/** 回合结束后的操作条：累计改动量、看改动、提交或合并；点开是用量与提交明细。 */
+export function SessionSummary({ detail, glance, fresh = false, onShowChanges, onCommit, onMerged }: {
+  detail: TaskDetail;
+  /** undefined 读取中，null 工作区不可用。 */
+  glance?: TaskGlance | null;
+  /** 本回合刚在眼前结束，淡入一次；重新打开任务时不播。 */
+  fresh?: boolean;
+  onShowChanges?: () => void; onCommit?: () => void; onMerged?: () => void;
+}) {
   const { task, usage, items, sessions, turns } = detail;
   const session = sessions.at(-1)!;
+  const git = !!session.base_commit && (session.workspace_mode === "worktree" || session.workspace_mode === "in_place");
   const [report, setReport] = useState<TaskReport | null>();
-  const [refresh, setRefresh] = useState(0);
-  useEffect(() => {
-    if (!session.base_commit) return;
-    let active = true;
-    api.taskReport(task.id).then(r => { if (active) setReport(r); }, () => { if (active) setReport(null); });
-    return () => { active = false; };
-  }, [task.id, session.base_commit, tick, refresh]);
-  // 默认一行（分支 + 改动量），点开再看用量与提交明细
   const [open, setOpen] = useState(false);
+  const [enter] = useState(fresh);
+  const [mergedTo, setMergedTo] = useState<string | null>(null);
+  const merge = useMergeGate(detail, (target) => { setMergedTo(target); onMerged?.(); });
+  // 合并落在项目目录当前检出的分支上，不一定是默认分支，按钮照实写
+  const canMerge = git && session.workspace_mode === "worktree" && !!task.project_id && !!session.branch;
+  const step = mergedTo ? "merged" : git ? nextStep(glance, canMerge) : null;
+  const [checkout, setCheckout] = useState<string | null>(null);
+  useEffect(() => {
+    if (step !== "merge") return;
+    let active = true;
+    api.gitCurrentBranch(`project:${task.project_id}`).then((b) => { if (active) setCheckout(b); }, () => {});
+    return () => { active = false; };
+  }, [step, task.project_id]);
+  useEffect(() => {
+    if (!open || !git) return;
+    let active = true;
+    api.taskReport(task.id).then((r) => { if (active) setReport(r); }, () => { if (active) setReport(null); });
+    return () => { active = false; };
+  }, [open, git, task.id, glance]);
+
   const tests = testRuns(items);
-  if (!open) {
-    const sum = (k: "additions" | "deletions") => (report?.files ?? []).reduce((n, f) => n + f[k], 0);
-    return <button type="button" className="summary-pill" data-testid="session-summary-pill" aria-expanded={false} title="展开会话汇总" onClick={() => setOpen(true)}>
-      {session.base_commit
-        ? <><Icon name="branch" size={14} /><code>{report?.branch ?? session.branch ?? "工作区"}</code></>
-        : <><Icon name="list" size={14} /><span>会话汇总</span></>}
-      {report && report.files.length > 0 && <><i /><span>{report.files.length} 个文件</span><b className="add">+{sum("additions").toLocaleString()}</b><b className="del">−{sum("deletions").toLocaleString()}</b></>}
-      {tests.includes("失败") && <><i /><span className="bad">测试{tests}</span></>}
-      <Icon name="chevronDown" size={12} />
-    </button>;
-  }
-  const metrics = [["输入","input"],["其中缓存","cached"],["输出","output"],["调用次数","calls"]] as const;
-  return <section className="session-summary" aria-label="会话汇总">
-    <header><strong>会话汇总</strong><span className="muted">累计 {turns.length} 回合</span>
-      {session.base_commit && <button className="btn ghost icon" aria-label="刷新工作区汇总" onClick={() => setRefresh(x => x + 1)}><Icon name="refresh" size={14} /></button>}
-      <button className="btn ghost icon" aria-label="收起会话汇总" title="收起" onClick={() => setOpen(false)}><Icon name="chevronDown" size={14} className="flip" /></button>
-    </header>
-    {session.base_commit && <div className="report-git">
-      <code><Icon name="branch" size={14} /> {report?.branch ?? session.branch ?? "工作区"}</code>
-      {report ? <ReportFiles report={report} /> : <span className="muted">{report === null ? "当前工作区不可用" : "读取改动…"}</span>}
+  // 本回合没跑通时不突出合并
+  const shaky = tests.includes("失败") || turns.at(-1)?.status !== "completed";
+  const changed = !!glance && glance.files > 0;
+  return <section className={"session-summary turn-bar" + (enter ? " enter" : "")} aria-label="改动与用量" data-testid="turn-bar">
+    <div className="tb-main">
+      {!git ? <span className="muted">会话汇总</span>
+        : glance === undefined ? <span className="muted">读取改动…</span>
+        : glance === null ? <span className="muted">当前工作区不可用</span>
+        : changed ? <span className="tb-n" title="相对任务起点的累计改动"><Icon name="gitDirty" size={14} />累计 {glance.files} 个文件 <DiffCount add={glance.additions} del={glance.deletions} /></span>
+        : <span className="muted">没有代码改动</span>}
+      {tests.includes("失败") && <span className="bad tb-test">测试{tests}</span>}
+      <span className="tb-acts">
+        {changed && onShowChanges && <button type="button" className="btn small" onClick={onShowChanges}>看改动</button>}
+        {step === "commit" && onCommit && <button type="button" className="btn small primary" onClick={onCommit}>提交…</button>}
+        {step === "merge" && <button type="button" className={"btn small" + (shaky ? "" : " primary")} onClick={merge.open}>合并到 {checkout ?? "项目目录"}…</button>}
+        {step === "merged" && <span className="tb-done"><Icon name="merge" size={14} />已合并到 {mergedTo ?? glance?.target_ref ?? "目标分支"}</span>}
+        <button type="button" className="btn icon ghost" aria-expanded={open} aria-label={open ? "收起用量与提交明细" : "展开用量与提交明细"} title={open ? "收起明细" : "用量与提交明细"} onClick={() => setOpen(!open)}><Icon name="chevronDown" size={14} className={open ? "flip" : ""} /></button>
+      </span>
+    </div>
+    {open && <div className="tb-more">
+      {git && <div className="report-git">
+        <code><Icon name="branch" size={14} /> {report?.branch ?? session.branch ?? "工作区"}</code>
+        {report ? <ReportFiles report={report} /> : <span className="muted">{report === null ? "当前工作区不可用" : "读取改动…"}</span>}
+      </div>}
+      <div className="report-metrics" aria-label="Token 用量">{METRICS.map(([label, k]) =>
+        <div key={k}>{label}<b>{usage.some((u) => u[k] != null) ? usage.reduce((n, u) => n + (u[k] ?? 0), 0).toLocaleString() : "—"}</b></div>)}</div>
+      <footer>累计 {turns.length} 回合 · 测试命令 {tests}{usage.length < turns.length && <span className="muted"> · Token 已上报 {usage.length}/{turns.length} 回合</span>}</footer>
     </div>}
-    <div className="report-metrics" aria-label="Token 用量">{metrics.map(([label,k]) =>
-      <div key={k}>{label}<b>{usage.some(u => u[k] != null) ? usage.reduce((n,u) => n + (u[k] ?? 0), 0).toLocaleString() : "—"}</b></div>)}</div>
-    <footer>测试命令 · {tests}{usage.length < turns.length && <span className="muted"> · Token 已上报 {usage.length}/{turns.length} 回合</span>}</footer>
+    {merge.dialog}
   </section>;
 }
