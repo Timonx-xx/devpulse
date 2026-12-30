@@ -3,9 +3,10 @@
  * 双主题界面巡检：固定数据、固定时间渲染主要界面，输出截图与字号、控件高度清单。
  * 只在测试时由 Vite 插件注入桩代码，src/ 与正式产物不受影响。
  *
- *   pnpm test:visual [--out <目录>] [--only new,task] [--size 1240x800] [--dpr 1] [--os windows|mac] [--engine chrome|webkit] [--set manual]
+ *   pnpm test:visual [--out <目录>] [--only new,task] [--size 1240x800] [--dpr 1] [--os windows|mac] [--engine chrome|webkit] [--motion on|off] [--set manual]
  *
  * --engine webkit 在真实 WKWebView 中渲染（仅 macOS，需 Xcode 命令行工具），默认 --os mac。
+ * --motion on 打开动效（默认按系统「减弱动态效果」截图）；motion-* 场景会核对两种设置下的实际过渡。
  * --set manual 改拍新手手册与 README 配图（虚构的完整演示数据，仅浅色）。
  *
  * 任一界面崩溃、字号非整数或同屏字号超过上限时以非零状态退出。需要本机 Google Chrome（或设 CHROME_BIN）。
@@ -251,7 +252,7 @@ async function capture(theme, [name, view, action, scene = {}]) {
       await tab.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: dpr, mobile: false });
       await tab.send("Emulation.setEmulatedMedia", {
         features: [
-          { name: "prefers-reduced-motion", value: "reduce" },
+          { name: "prefers-reduced-motion", value: arg("motion", "off") === "on" ? "no-preference" : "reduce" },
           { name: "prefers-color-scheme", value: theme },
         ],
       });

@@ -340,7 +340,9 @@ button.chip:disabled { opacity: var(--opacity-disabled); cursor: not-allowed; }
 .seg button { display: inline-flex; align-items: center; justify-content: center; gap: 4px; border: 0; background: none; height: 24px; padding: 0 12px; border-radius: var(--r-sm); font-size: var(--fs-body); color: var(--text-secondary); white-space: nowrap; transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease), box-shadow var(--t-fast) var(--ease); }
 .seg button:hover:not(.on):not(:disabled) { background: var(--fill-hover); color: var(--text-primary); }
 .seg button:active:not(.on):not(:disabled) { background: var(--fill-pressed); transition-duration: var(--t-press); }
-.seg button.on { background: var(--bg-seg-thumb); color: var(--text-primary); font-weight: var(--fw-medium); box-shadow: 0 0 0 1px var(--border-selected), var(--shadow-xs); }
+.seg button.on { position: relative; z-index: 0; color: var(--text-primary); font-weight: var(--fw-medium); }
+/* 选中底独立成层，切换时由 segMotion.ts 从旧位置滑过来 */
+.seg button.on::before { content: ""; position: absolute; z-index: -1; top: 0; left: 0; width: 100%; height: 100%; border-radius: inherit; background: var(--bg-seg-thumb); box-shadow: 0 0 0 1px var(--border-selected), var(--shadow-xs); }
 .seg button:disabled { opacity: var(--opacity-disabled); cursor: not-allowed; }
 .row-flex { display: flex; align-items: center; gap: 8px; margin: 12px 0; } .field > .row-flex { margin: 0; }
 .pill { flex: none; display: inline-block; font-size: var(--fs-caption); line-height: 1.65; padding: 0 8px; border-radius: var(--r-pill); background: var(--fill-subtle); color: var(--text-secondary); white-space: nowrap; }
@@ -439,11 +441,13 @@ h3 { font-size: var(--fs-body); margin: 24px 0 8px; padding: 0 2px; display: fle
 .att-i > button:not(.preview-trigger) { position: absolute; top: -5px; right: -5px; display: grid; place-items: center; width: 18px; height: 18px; padding: 0; border: 0; border-radius: 50%; background: var(--bg-tile); color: var(--text-primary); box-shadow: inset 0 0 0 1px var(--border-default); opacity: 0; } .att-i:hover > button:not(.preview-trigger), .att-i > button:not(.preview-trigger):focus-visible { opacity: 1; } .att-msg .att { justify-content: flex-end; padding: 0; margin: -4px 0 8px; } .att-warn { display: flex; align-items: center; gap: 6px; margin: 0; padding: 4px 20px; font-size: var(--fs-caption); color: var(--warning-text); }
 .menu hr { border: 0; border-top: 1px solid var(--border-subtle); margin: 4px 8px; }
 :root[data-theme="dark"] .menu hr { border-top-color: var(--border-default); }
-.scrim { position: fixed; inset: 0; background: var(--bg-scrim); -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px); display: flex; align-items: center; justify-content: center; z-index: 100; animation: fade var(--t-mid) var(--ease); }
-html[data-os="windows"] .scrim { -webkit-backdrop-filter: none; backdrop-filter: none; }
+.scrim { position: fixed; inset: 0; background: var(--bg-scrim); display: flex; align-items: center; justify-content: center; z-index: 100; animation: fade var(--t-mid) var(--ease); }
 @keyframes fade { from { opacity: 0; } }
 .dialog { background: var(--bg-dialog); border-radius: var(--r-xl); width: min(500px, 92vw); max-height: 86vh; display: flex; flex-direction: column; overflow: hidden; box-shadow: var(--shadow-dialog); animation: sheet var(--t-slow) var(--ease); }
-@keyframes sheet { from { opacity: 0; transform: translateY(-10px) scale(.985); } }
+@keyframes sheet { from { opacity: 0; transform: translateY(-10px); } }
+/* 退场：弹窗卸载后留一份不可操作的副本淡出（Dialog.tsx），减弱动效时不创建 */
+.scrim.leaving { pointer-events: none; opacity: 0; animation: none; transition: opacity var(--t-fast) var(--ease); } .scrim.leaving.from { opacity: 1; }
+.scrim.leaving > .dialog { animation: none; transform: translateY(-6px); transition: transform var(--t-fast) var(--ease); } .scrim.leaving.from > .dialog { transform: none; }
 .dialog.wide { width: min(980px, 94vw); }
 .dialog-h { display: flex; align-items: flex-start; gap: 12px; padding: 16px 12px 8px 20px; font-weight: var(--fw-strong); font-size: var(--fs-heading); line-height: 24px; } .dialog-h span { flex: 1; min-width: 0; padding-top: 2px; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
 .dialog-b { padding: 4px 20px 16px; overflow-y: auto; }

@@ -52,7 +52,27 @@ export function gateScenes(now) {
   const body = "- **新手引导改为全屏**：首次打开先走完引导再进入主界面，中途不会被其他页面打断。\n- **更新弹窗**：发现新版时直接展示版本号与更新内容，可安装或稍后再说。\n- **已是最新也有反馈**：手动检查后弹窗写明当前版本。\n- **Hub 同步说明**：**无需升级 Hub**。";
   const found = { ...base, has_update: true, latest: { tag_name: "v0.2.136", version: "0.2.136", name: "DevPulse v0.2.136", body, html_url: base.manual_download_url, published_at: null, prerelease: false, asset: { name: "DevPulse_0.2.136_x64-setup.exe", size: 12_400_000, download_url: "", target: "windows", signed: true } } };
   const update = (name, update_check, steps = [click("检查更新")]) => [name, about, steps, { cmd: { update_check } }];
+  // 动效核对：开启时中途有过渡、关闭弹窗有退场副本；系统要求减弱动效时必须立即到位、没有副本
+  const wait = (ms) => `await new Promise((r) => setTimeout(r, ${ms}));`;
+  const segCheck = `(async () => {
+    const still = matchMedia("(prefers-reduced-motion: reduce)").matches, seg = document.querySelector('.seg[aria-label="概览视图"]');
+    const on = () => seg.querySelector("button.on"), left = () => on().offsetLeft + parseFloat(getComputedStyle(on(), "::before").left);
+    const from = left(); [...seg.children].at(-1).click(); ${wait(50)}
+    // 后台标签页的动画时间轴会冻结，直接推进动画对象取中途与终点
+    const run = document.getAnimations().find((a) => a.effect.target === on() && a.effect.pseudoElement === "::before");
+    if (still !== !run) throw new Error("分段滑块不符合动效设置 " + [still, !!run]);
+    if (run) { run.pause(); run.currentTime = 60; const mid = left(); run.finish(); if (!(mid > from && mid < left())) throw new Error("分段滑块中途位置不对 " + [from, mid, left()]); }
+    if (!(left() > from)) throw new Error("分段滑块没有移动 " + [from, left()]);
+  })()`;
+  const dialogCheck = `(async () => {
+    const still = matchMedia("(prefers-reduced-motion: reduce)").matches;
+    [...document.querySelectorAll(".dialog-f button")].find((b) => b.textContent === "取消").click(); ${wait(40)}
+    const n = document.querySelectorAll(".scrim.leaving").length; ${wait(400)}
+    if (n !== (still ? 0 : 1) || document.querySelector(".scrim")) throw new Error("弹窗退场不符合动效设置 " + [still, n]);
+  })()`;
   return [
+    ["motion-seg", { kind: "overview" }, segCheck],
+    ["motion-dialog", { kind: "new" }, [click("扫描本机仓库"), dialogCheck], { space: "sp-local", cmd: { list_projects: [], list_tasks: [], task_briefs: [] } }],
     gate("gate-welcome"),
     gate("gate-agent", [click("开始设置"), click("Codex")]),
     gate("gate-project", [click("开始设置"), click("Codex"), click("下一步：选项目")]),
