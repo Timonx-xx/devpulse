@@ -7,6 +7,7 @@ import { actions, activeSpaceOf, activeTeamOf, localSpaceOf, scopedProjectsOf, s
 import { layout, sideHidden, SIDE, useLayout } from "../layout";
 import { groupTasksByProject, groupByActivity, recency, needsConfirmation, taskSignal, sidebarGitMark, collapsedGroupMark, NO_PROJECT, taskGroupPrefs, useTaskGroupPrefs } from "../taskGroups";
 import { clock, useNow } from "../time";
+import { AgentMark } from "./AgentMark";
 import { Icon, type IconName } from "./Icon";
 import { Menu, MenuItem } from "./Menu";
 import { confirmDialog, promptDialog } from "./Modals";
@@ -23,10 +24,11 @@ import { mentionLabel, mentionSourcesOf } from "../mentions";
 import { detectIsMac, formatShortcutKeys } from "../shortcuts";
 import { setSideSlot } from "../sideSlot";
 
-type Bucket = "pinned" | "attention" | "active" | "stopped" | "done" | "archived";
-const BUCKET_LABEL: Record<Bucket, string> = { pinned: "置顶", attention: "待处理", active: "进行中", stopped: "已停止", done: "已完成", archived: "已归档" };
-const ORDER: Bucket[] = ["pinned", "attention", "active", "stopped", "done", "archived"];
+type Bucket = "pinned" | "active" | "done" | "archived";
+const BUCKET_LABEL: Record<Bucket, string> = { pinned: "置顶", active: "进行中", done: "已结束", archived: "已归档" };
+const ORDER: Bucket[] = ["pinned", "active", "done", "archived"];
 const DONE_LIMIT = 8;
+const MARK_DOT = { waiting: "dot-w", failed: "dot-r", unread: "dot-u" } as const;
 const WORKSPACE_FOLD = "nav:workspace";
 
 /** 快捷键提示：macOS 连写 ⌘1，其余平台写 Ctrl+1。 */
@@ -43,10 +45,13 @@ export function TaskLight({ signal }: { signal: string }) {
   return <span className="task-light" role="img" aria-label={signal} title={tip}>{signal === "运行中" && <><i /><i /><i /></>}</span>;
 }
 
+/** 需要人处理或异常的状态写出文字；运行中看用时，完成看时间，不再重复写字。 */
+const STATE_TEXT: Record<string, string> = { 等待审批: "待审批", 待处理: "待处理", 执行失败: "失败", 终止中: "终止中" };
+
 function bucketOf(t: Task): Bucket {
   if (t.archived_at) return "archived";
   if (t.pinned) return "pinned";
-  return t.status;
+  return t.status === "attention" || t.status === "active" ? "active" : "done";
 }
 
 /** 已完成条目默认只显示前几条，其余状态始终可见。 */
@@ -94,6 +99,13 @@ export function Sidebar() {
     actions.go({ kind: "feishu", projectId, mentions: true, at: Date.now() });
   };
   const now = useNow(tasks.some((t) => t.status === "active" && !t.archived_at && liveMap[t.id]?.progress?.stage !== "stopping"));
+  const diffTotals = useStore((s) => s.diffTotals);
+  // 只为未读的已完成任务取增删行数，看过就不再占位
+  const freshIds = tasks.filter((t) => t.status === "done" && !t.archived_at && unread[t.id] && briefs[t.id]?.exec_device === deviceId)
+    .map((t) => `${t.id}@${t.last_activity_at}`).join(",");
+  useEffect(() => {
+    if (freshIds) void actions.fetchDiffTotals(freshIds.split(",").map((x) => x.slice(0, x.lastIndexOf("@"))));
+  }, [freshIds]);
   const hidden = useLayout(sideHidden);
   const peek = useLayout((l) => l.peek);
   const hover = useHoverCard();
@@ -111,10 +123,12 @@ export function Sidebar() {
   const query = filter.trim().toLowerCase();
   const matched = useMemo(() => (query ? tasks.filter((t) => t.title.toLowerCase().includes(query)) : tasks), [tasks, query]);
   const groups = useMemo(() => {
-    const g: Record<Bucket, Task[]> = { pinned: [], attention: [], active: [], stopped: [], done: [], archived: [] };
+    const g: Record<Bucket, Task[]> = { pinned: [], active: [], done: [], archived: [] };
     for (const t of matched) g[bucketOf(t)].push(t);
-    // 进行中按创建时间（防心跳抖动），其余按最近活跃
-    for (const list of Object.values(g)) list.sort((a, b) => (newest ? -1 : 1) * (recency(a) - recency(b)));
+    // 进行中按创建时间（防心跳抖动），其余按最近活跃；等人处理的始终排在进行中最前
+    const waits = (t: Task) => Number(t.status === "attention");
+    for (const [b, list] of Object.entries(g)) list.sort((a, c) =>
+      (b === "active" ? waits(c) - waits(a) : 0) || (newest ? -1 : 1) * (recency(a) - recency(c)));
     return g;
   }, [matched, newest]);
   const spaceId = activeSpace?.id;
@@ -212,6 +226,7 @@ export function Sidebar() {
     const isRemote = !!brief?.exec_device && !!deviceId && brief.exec_device !== deviceId;
     const origin = sourceOf(t, brief?.source);
     const frozenAt = signal === "终止中" ? (taskLive?.progress?.frozenAt ?? now) : now;
+    const diff = signal === "未读" && t.status === "done" ? diffTotals[t.id] : undefined;
     const elapsedStart = brief?.started_at ?? (signal === "终止中" ? (taskLive?.progress?.startedAt ?? t.created_at) : null);
     return (
       <div
@@ -233,13 +248,14 @@ export function Sidebar() {
         }}
       >
         <div className="row-top">
+          {brief?.engine && <span className="row-agent" title={agentOf(brief, agents)?.name}><AgentMark engine={brief.engine} /></span>}
           <div className="row-t">
             {pin && <Icon name="pin" size={12} className="row-pin" role="img" aria-hidden={undefined} aria-label="已置顶" />}
             {origin?.kind === "feishu" && <SourceMark source={origin} />}
             <span className="row-tx">{t.title}</span>
           </div>
           <div className="row-ind">
-            {signal ? <TaskLight signal={signal} />
+            {signal ? <>{STATE_TEXT[signal] && <span className={"row-st" + (signal === "执行失败" ? " bad" : signal === "终止中" ? " idle" : "")} aria-hidden="true">{STATE_TEXT[signal]}</span>}<TaskLight signal={signal} /></>
               : gitBadge === "merged" ? (
                 <span className="gmark merged" role="img" aria-label="已合并" title={gitMark?.target_ref ? `已合并至 ${gitMark.target_ref}` : "已合并"}>
                   <Icon name="merge" size={14} />
@@ -250,20 +266,21 @@ export function Sidebar() {
                   <Icon name="gitPushed" size={14} />
                 </span>
               )
-              : !t.archived_at && t.status === "stopped" ? <span className="task-ring" role="img" aria-label="已停止" title="已停止" />
+              : !t.archived_at && t.status === "stopped" ? <><span className="row-st idle" aria-hidden="true">已停止</span><span className="task-ring" role="img" aria-label="已停止" title="已停止" /></>
               : t.archived_at ? <Icon name="archive" size={13} className="row-done" role="img" aria-hidden={undefined} aria-label="已归档" /> : null}
           </div>
         </div>
-        {metadata && <div className="row-bot">
+        {metadata && <div className={"row-bot" + (brief?.engine ? " in" : "")}>
           <div className="row-s">{origin && origin.kind !== "desktop" && origin.kind !== "feishu" && <SourceMark source={origin} />}<span>{whereOf(t, place)}</span></div>
           {isRemote && (
             <span className="row-remote" role="img" aria-label="在其他设备执行" title="在其他设备执行">
               <Icon name="cloud" size={13} />
             </span>
           )}
+          {diff && diff.additions + diff.deletions > 0 && <span className="row-diff" title="未查看的改动"><b className="add">+{diff.additions.toLocaleString()}</b> <b className="del">−{diff.deletions.toLocaleString()}</b></span>}
           <time>
             {signal === "终止中"
-              ? (elapsedStart ? `终止中 · ${clock(Math.max(0, frozenAt - elapsedStart))}` : "终止中")
+              ? (elapsedStart ? clock(Math.max(0, frozenAt - elapsedStart)) : timeAgo(t.last_activity_at))
               : signal === "运行中" && brief?.started_at
                 ? clock(Math.max(0, now - brief.started_at))
                 : timeAgo(t.last_activity_at)}
@@ -358,7 +375,7 @@ export function Sidebar() {
                 <span className="sec-stat">
                   {groupMark && (
                     <span
-                      className={"dot " + (groupMark.kind === "waiting" ? "dot-w" : groupMark.kind === "failed" ? "dot-r" : "dot-u")}
+                      className={"dot " + MARK_DOT[groupMark.kind]}
                       role="img"
                       aria-label={groupMark.label}
                       title={groupMark.label}
@@ -379,13 +396,17 @@ export function Sidebar() {
           if (list.length === 0) return null;
           const key = "status:" + b;
           const open = !!query || !collapsed.has(key);
+          const mark = open ? null : collapsedGroupMark(list, briefs, unread, liveMap);
           const shown = b === "done" ? capDone(list, doneExpanded.has(b)) : list;
           return (
             <div key={b} className="sec">
               <button className="sec-h clickable" aria-expanded={open} disabled={!!query} aria-label={BUCKET_LABEL[b]}
                 onClick={() => { hover.hide(); taskGroupPrefs.toggle(key); }}>
                 <Icon name="chevron" size={12} className="sec-chev" />{BUCKET_LABEL[b]}
-                <span className="sec-n">{list.length || ""}</span>
+                <span className="sec-stat">
+                  {mark && <span className={"dot " + MARK_DOT[mark.kind]} role="img" aria-label={mark.label} title={mark.label} />}
+                  <span className="sec-n">{list.length}</span>
+                </span>
               </button>
               {open && shown.map((t) => row(t, {}))}
               {open && b === "done" && moreDone(b, list)}

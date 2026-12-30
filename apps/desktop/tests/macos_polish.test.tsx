@@ -77,7 +77,7 @@ describe.each(["mac", "windows"] as const)("侧栏布局（%s）", (os) => {
     data.tasks = [task];
     await act(async () => { await actions.refresh(); });
     expect(q(".side-empty")).toBeNull();
-    expect([...el.querySelectorAll(".side-scroll .sec-h")].map((n) => n.getAttribute("aria-label"))).toEqual(["已完成"]);
+    expect([...el.querySelectorAll(".side-scroll .sec-h")].map((n) => n.getAttribute("aria-label"))).toEqual(["已结束"]);
     expect(q(".side-by")).not.toBeNull();
     data.tasks = [{ ...task, archived_at: 1 }];
     await act(async () => { await actions.refresh(); });

@@ -13,6 +13,11 @@ html[data-os] .side .nav:not(.sel, :hover) .icon { color: var(--text-secondary);
 html[data-os] .side .row { height: 47px; padding: 5px 10px; }
 html[data-os] .side .row.slim { height: 30px; }
 html[data-os] .side .row-bot { margin-top: 3px; }
+html[data-os] .row-agent { flex: none; display: inline-flex; } html[data-os] .row-agent .agent-mark { margin: 0; }
+html[data-os] .side .row-bot.in { padding-left: 24px; }
+html[data-os] .row-ind { gap: 6px; }
+html[data-os] .row-st { font-size: var(--fs-caption); line-height: 18px; color: var(--warning-text); } html[data-os] .row-st.bad { color: var(--danger-text); } html[data-os] .row-st.idle { color: var(--text-secondary); }
+html[data-os] .row-diff { flex: none; font-size: var(--fs-caption); line-height: 15px; font-variant-numeric: tabular-nums; } html[data-os] .row-diff b { font-weight: var(--fw-regular); }
 html[data-os] .side .space-sw { padding: 0 10px 0 7px; }
 html[data-os] .side-group { margin-top: 12px; }
 html[data-os] .side-tasks { margin-top: 12px; padding-right: 2px; }

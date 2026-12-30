@@ -12,6 +12,7 @@ const { data } = vi.hoisted(() => ({
     briefs: [] as unknown[],
     gitMarks: {} as Record<string, unknown>,
     glances: {} as Record<string, unknown>,
+    diff: {} as Record<string, unknown>,
     tasks: [] as unknown[],
     projects: [] as unknown[],
     spaces: [] as unknown[],
@@ -23,6 +24,7 @@ vi.mock("../src/api", async (orig) => {
       if (id in data.glances) return data.glances[id];
       throw new Error("unavailable");
     },
+    taskDiffTotals: () => data.diff,
     taskGitMarks: () => data.gitMarks,
     listTasks: () => data.tasks, listProjects: () => data.projects, listSpaces: () => data.spaces,
     pendingApprovals: () => [], hubSpaces: () => [], taskBriefs: () => data.briefs, taskDetail: () => ({ turns: [{ id: "t" }], items: [{ turn_id: "t", kind: "agent_message", payload: { text: "正在验证构建" } }] }), agentsList: () => [], feishuMentionCount: () => 0,
@@ -90,6 +92,7 @@ beforeEach(() => {
   data.briefs = [];
   data.gitMarks = {};
   data.glances = {};
+  data.diff = {};
   localStorage.clear();
   container = document.createElement("div");
   document.body.append(container);
@@ -224,9 +227,11 @@ test("运行、审批、失败、未读各有唯一指示灯，悬浮摘要隔�
   for (const mark of [".source-mark[data-source=feishu]", ".agent-mark", ".project-dot"]) {
     expect(document.querySelector(".thc " + mark)).toBeTruthy();
   }
-  // 任务行只留来源标记与「项目 · 设备」，Agent 与项目色点收进悬浮卡
+  // 任务行：Agent 图标 + 来源标记 +「项目 · 设备」；只有要人处理或异常的状态写字
+  expect(tasks.map((t) => row(t.id).querySelector(".row-st")?.textContent)).toEqual([undefined, "待审批", "失败", undefined]);
   expect(row("运行").querySelector(".source-mark[data-source=feishu]")).toBeTruthy();
-  expect(row("运行").querySelector(".agent-mark, .project-dot")).toBeNull();
+  expect(row("运行").querySelector(".row-agent .agent-mark")?.getAttribute("data-engine")).toBe("codex");
+  expect(row("运行").querySelector(".project-dot")).toBeNull();
   await hover("完成");
   expect(card()).toContain("仅在执行设备上可见");
   expect(card()).not.toContain("正在验证构建");
@@ -239,16 +244,30 @@ test("状态组独立折叠，重开保持，筛选临时展开", async () => {
   const archived = () => [...container.querySelectorAll(".side-more")].find(el => el.textContent?.includes("显示已归档"));
   let ui = await open(tasks);
   await ui.click(archived());
-  for (const name of ["已停止","已完成","已归档"]) await ui.click(group(name));
+  for (const name of ["已结束","已归档"]) await ui.click(group(name));
   await ui.close();
   ui = await open(tasks);
   await ui.click(archived());
   expect(group("进行中").getAttribute("aria-expanded")).toBe("true");
-  for (const name of ["已停止","已完成","已归档"]) expect(group(name).getAttribute("aria-expanded")).toBe("false");
+  for (const name of ["已结束","已归档"]) expect(group(name).getAttribute("aria-expanded")).toBe("false");
   await ui.filter("停");
-  expect(group("已停止").getAttribute("aria-expanded")).toBe("true");
+  expect(group("已结束").getAttribute("aria-expanded")).toBe("true");
   await ui.filter("");
-  expect(group("已停止").getAttribute("aria-expanded")).toBe("false");
+  expect(group("已结束").getAttribute("aria-expanded")).toBe("false");
+});
+
+test("按状态只分进行中与已结束：等人处理的排最前，收起后标题仍提示；增删行数只给未读的已完成任务", async () => {
+  const tasks = [task("跑", "solo", 9, { status: "active" }), task("批", "solo", 1, { status: "attention" }), task("停", "solo", 8, { status: "stopped" }), task("新", "solo", 7), task("旧", "solo", 6)];
+  data.briefs = tasks.map((t) => ({ task_id: t.id, engine: "codex", exec_device: "d", turn_status: { active: "running", attention: "waiting_input", stopped: "interrupted", done: "completed" }[t.status] }));
+  data.diff = { 新: { additions: 86, deletions: 0 }, 旧: { additions: 5, deletions: 5 } };
+  const ui = await open(tasks);
+  const secs = () => [...container.querySelectorAll(".sec")].map((s) => [s.querySelector(".sec-h")!.getAttribute("aria-label"), [...s.querySelectorAll(".row-t")].map((r) => r.textContent)]);
+  expect(secs()).toEqual([["进行中", ["批", "跑"]], ["已结束", ["停", "新", "旧"]]]);
+  await ui.run(() => ui.store.actions.handle({ type: "item_appended", task_id: "新", item: { id: "i", session_id: "s", turn_id: "t", seq: 1, kind: "agent_message", payload: {}, created_at: 1 } }));
+  await ui.run(() => new Promise<void>((ok) => setTimeout(ok, 20)));
+  expect([...container.querySelectorAll(".row-diff")].map((n) => n.textContent)).toEqual(["+86 −0"]);
+  await ui.click(container.querySelector('.sec-h[aria-label="进行中"]'));
+  expect(container.querySelector('.sec-h[aria-label="进行中"] .dot-w')?.getAttribute("aria-label")).toBe("1 个待处理");
 });
 
 test("待处理只接受实际确认信号，终态优先于旧审批", async () => {
