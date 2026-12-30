@@ -15,10 +15,10 @@ html[data-os="mac"] {
   --bg-popover: #fcfcfd;
   --bg-card-hover: #f1f1f3;
   --bg-card-active: #e9e9ec;
-  --text-primary: #1c1c1f;
-  --text-secondary: #54565e;
-  --text-tertiary: #6b6d76;
-  --border-subtle: rgba(0, 0, 0, 0.075);
+  --text-primary: #1a1a1d;
+  --text-secondary: #4b4b50;
+  --text-tertiary: #66666d;
+  --border-subtle: rgba(0, 0, 0, 0.085);
   --border-default: rgba(0, 0, 0, 0.115);
   --border-strong: rgba(0, 0, 0, 0.19);
   --switch-off: rgba(0, 0, 0, 0.17);
@@ -47,9 +47,9 @@ html[data-os="mac"][data-theme="dark"] {
   --bg-seg-thumb: #35353a;
   --bg-card-hover: #28282c;
   --bg-card-active: #242427;
-  --text-primary: #ececef;
-  --text-secondary: #aeafb7;
-  --text-tertiary: #92939c;
+  --text-primary: #f1f1f3;
+  --text-secondary: #b9b9bf;
+  --text-tertiary: #9c9ca3;
   --border-subtle: rgba(255, 255, 255, 0.07);
   --border-default: rgba(255, 255, 255, 0.105);
   --border-strong: rgba(255, 255, 255, 0.19);
@@ -67,9 +67,21 @@ html[data-os="mac"][data-theme="dark"] {
   --shadow-dialog: 0 0 0 0.5px rgba(255, 255, 255, 0.16), inset 0 0.5px 0 var(--edge-top), 0 28px 80px rgba(0, 0, 0, 0.58);
 }
 
+/* ---------- 文字清晰度 ---------- */
+/*
+ * 实测（2x 屏、真实 WKWebView 窗口）：合成层、毛玻璃、遮罩都不影响字形边缘，「发虚」来自笔画偏细与灰字偏淡。
+ * antialiased 会关掉系统的笔画补偿，浅色下笔画覆盖率比系统默认低约 16%，因此浅色交还系统默认；
+ * 深色下系统补偿会让白字发胖，仍用 antialiased，改由字重补足。最小字号 12px。
+ */
+html[data-os="mac"] { --fs-micro: 12px; }
+html[data-os="mac"] body { -webkit-font-smoothing: auto; }
+html[data-os="mac"][data-theme="dark"] { --fw-regular: 450; --fw-medium: 550; --fw-title: 550; --fw-strong: 650; }
+html[data-os="mac"][data-theme="dark"] body { font-weight: var(--fw-regular); -webkit-font-smoothing: antialiased; }
+
 /* ---------- 侧栏材质 ---------- */
 html[data-material="sidebar"] {
-  --bg-rail: transparent;
+  /* 系统材质偏灰，提亮一层，文字与底色拉开 */
+  --bg-rail: rgba(250, 250, 251, 0.55);
   --bg-rail-hover: rgba(0, 0, 0, 0.045);
   --bg-rail-selected: rgba(0, 0, 0, 0.09);
   --bg-rail-selected-hover: rgba(0, 0, 0, 0.115);
@@ -78,8 +90,8 @@ html[data-material="sidebar"] {
   --bg-material-pop: rgba(252, 252, 253, 0.94);
 }
 /* 侧栏底是系统材质，比画布暗（深色时更亮），次要文字单独取值 */
-html[data-material="sidebar"] .side { --text-tertiary: #62646d; }
-html[data-material="sidebar"][data-theme="dark"] .side { --text-tertiary: #989aa3; }
+html[data-material="sidebar"] .side { --text-tertiary: #5f5f66; }
+html[data-material="sidebar"][data-theme="dark"] .side { --text-tertiary: #9e9ea6; }
 html[data-material="sidebar"][data-theme="dark"] {
   /* 壁纸较亮时系统材质会变浅，压一层深色保证三级文字对比度不低于 4.5:1 */
   --bg-rail: rgba(20, 20, 22, 0.6);
@@ -221,6 +233,9 @@ html[data-os="mac"] .btn.send.stop:hover:not(:disabled) { background: var(--text
 html[data-os="mac"] .btn.send.stop:disabled { opacity: 0.45; }
 
 /* ---------- 新任务 ---------- */
+/* 大面积渐变在 Retina 上会出现一圈圈色带，也让说明文字底色不匀 */
+html[data-os="mac"] .newtask::before { display: none; }
+html[data-os="mac"] .newtask .ctool { border-bottom-color: transparent; }
 html[data-os="mac"][data-theme="dark"] .nt-agents > span:not(.nt-more) { background: var(--bg-tile); box-shadow: 0 0 0 0.5px var(--edge), inset 0 0.5px 0 var(--edge-top), 0 2px 8px rgba(0, 0, 0, 0.3); }
 html[data-os="mac"][data-theme="dark"] .nt-agents .agent-mark { color: var(--text-primary); }
 html[data-os="mac"] .nt-more { right: -10px; background: var(--bg-canvas); color: var(--text-tertiary); box-shadow: 0 0 0 0.5px var(--border-default); }
