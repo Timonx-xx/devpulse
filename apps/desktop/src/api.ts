@@ -2799,6 +2799,9 @@ export interface DesktopCapabilities {
   scale_factor: number;
 }
 
+/** 任务在本机可打开的目录；不存在或在其他设备上时为 null */
+export interface TaskPlaces { project: string | null; worktree: string | null; session: string | null }
+
 export const api = {
   appInfo: () => invoke<AppInfo>("app_info"),
   pilotEnvCheck: () => invoke<PilotEnvCheck>("pilot_env_check"),
@@ -2995,6 +2998,9 @@ export const api = {
     history?: { question: string; answer: string }[];
     thread_id?: string | null;
   }) => invoke<KbQaStartResult>("kb_qa_ask", { req }),
+  taskPlaces: (taskId: string) => invoke<TaskPlaces>("task_places", { taskId }),
+  taskOpenFolder: (taskId: string, place: "project" | "worktree") => invoke<void>("task_open_folder", { taskId, place }),
+  taskOpenTerminal: (taskId: string) => invoke<void>("task_open_terminal", { taskId }),
   kbQaStop: (qaId: string) => invoke<void>("kb_qa_stop", { qaId }),
   projectHistoryEnds: (id: string) => invoke<HistoryEndsConfig>("project_history_ends", { id }),
   projectHistorySaveEnds: (id: string, ends: HistoryEnd[] | null) =>

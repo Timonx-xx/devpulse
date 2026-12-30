@@ -11,5 +11,7 @@ export function workbenchScenes() {
     ["split-picker", t("t1"), `window.__actions.splitOpen({ kind: "picker" }, "right")`],
     ["split-new", t("t1"), `window.__actions.splitOpen({ kind: "new" }, "right")`],
     ["split-back", t("t1"), [open("t2", "right"), `window.__go({ kind: "overview" })`]],
+    ["open-location", t("t1"), label("打开目录")],
+    ["open-location-narrow", t("t1"), [open("t2", "right"), label("更多操作")]],
   ];
 }

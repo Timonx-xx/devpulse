@@ -123,6 +123,11 @@ export default function App() {
         actions.focusPane(Number(e.code.slice(5)));
         return;
       }
+      if (mod && e.altKey && st.split && onCanvas && (e.code === "BracketLeft" || e.code === "BracketRight")) {
+        e.preventDefault();
+        actions.focusPane(e.code === "BracketLeft" ? "prev" : "next");
+        return;
+      }
       if (mod && !e.altKey) {
         if (e.code === "Backslash") {
           e.preventDefault();

@@ -16,6 +16,7 @@ mod instance_lock;
 mod kb_cache;
 mod migration;
 mod notify;
+mod open_location;
 mod requirements;
 mod store_mcp_import;
 mod store_pkg;
@@ -4204,6 +4205,9 @@ pub fn run() {
             kb_verify,
             kb_qa_agents,
             kb_qa_preview,
+            open_location::task_places,
+            open_location::task_open_folder,
+            open_location::task_open_terminal,
             kb_qa_ask,
             kb_qa_stop,
             project_history_ends,

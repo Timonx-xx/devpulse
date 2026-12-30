@@ -9,7 +9,7 @@ import { paneVar, Splitter, usePaneWidth } from "../components/Splitter";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { openPath } from "@tauri-apps/plugin-opener";
 import { agentDisplayName } from "../agent";
-import { api, type CommitSplitAdvice, type FileStat, type KnowledgeManifest, type TaskDetail, type TaskFork, type TaskGlance, type TaskHighlight, type TaskKbPrefs, type TaskProfile, type Turn, type TurnItem, type TurnUsage, errText } from "../api";
+import { api, type CommitSplitAdvice, type FileStat, type KnowledgeManifest, type TaskDetail, type TaskFork, type TaskGlance, type TaskHighlight, type TaskKbPrefs, type TaskPlaces, type TaskProfile, type Turn, type TurnItem, type TurnUsage, errText } from "../api";
 import { actions, activeTeamOf, getState, liveOf, toast, toastError, useStore } from "../store";
 import { getCapsuleAutoSync, subscribeCapsuleAutoSync, syncCompletedTurnToCapsule } from "../capsuleAutoSync";
 import { resolveTaskExecutionView } from "../taskState";
@@ -29,6 +29,7 @@ import { startCapsuleFromTask } from "./CapsulesPage";
 import { layout } from "../layout";
 import { usePane } from "../pane";
 import { slotsOf } from "../splitLayout";
+import { OpenLocationButtons, OpenLocationItems, OpenTerminalItem, useTaskPlaces } from "../components/OpenLocation";
 import { SplitButton } from "../components/SplitCanvas";
 import { AttachStrip, useAttachments } from "../components/Attach";
 import { DriftPreActionDialog, TaskRequirementBar, VERDICT_META } from "../components/DriftWidgets";
@@ -171,6 +172,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
   }, [detail]);
 
   const foreignNow = deviceId !== null && !!session && session.exec_device !== deviceId;
+  const places = useTaskPlaces(taskId, foreignNow, `${session?.id}|${session?.workspace_mode}|${session?.cwd}|${detail?.task.archived_at}|${workspaceReleased}`);
   const canGitWorkspace = !!session && (session.workspace_mode === "worktree" || session.workspace_mode === "in_place");
 
   const [gitNonce, setGitNonce] = useState(0);
@@ -476,6 +478,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
             <Icon name="folder" />
           </button>
         )}
+        <OpenLocationButtons taskId={task.id} places={places} />
         <button className={"btn icon ghost tb-fold" + (panel === "info" ? " on" : "")} aria-pressed={panel === "info"} onClick={() => setPanel(panel === "info" ? null : "info")} title="会话信息" aria-label="会话信息">
           <Icon name="info" />
         </button>
@@ -506,6 +509,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
           stopping={stopping}
           onForceStop={handleForceStop}
           onCompact={handleCompact}
+          places={places}
           onPanel={split ? setPanel : undefined}
         />
         {!foreign && session.workspace_mode !== "empty_dir" && (
@@ -1028,6 +1032,7 @@ function MoreMenu({
   stopping,
   onForceStop,
   onCompact,
+  places,
   onPanel,
 }: {
   detail: TaskDetail;
@@ -1037,6 +1042,7 @@ function MoreMenu({
   stopping: boolean;
   onForceStop: () => void;
   onCompact: () => void;
+  places: TaskPlaces;
   /** 分屏时窄格顶栏放不下次要按钮，从菜单打开对应面板 */
   onPanel?: (panel: "info" | "jobs" | "highlights") => void;
 }) {
@@ -1075,10 +1081,12 @@ function MoreMenu({
                 <MenuItem icon="info" onClick={() => { setOpen(false); onPanel("info"); }}>会话信息</MenuItem>
                 <MenuItem icon="layers" onClick={() => { setOpen(false); onPanel("jobs"); }}>后台任务</MenuItem>
                 {!foreign && <MenuItem icon="bookmark" onClick={() => { setOpen(false); onPanel("highlights"); }}>会话标记</MenuItem>}
+                <OpenLocationItems taskId={task.id} places={places} onDone={() => setOpen(false)} />
+                <OpenTerminalItem taskId={task.id} places={places} onDone={() => setOpen(false)} />
                 <hr />
               </>
             )}
-            {session.cwd && <MenuItem icon="folder" onClick={act(() => openPath(session.cwd!))}>打开工作目录</MenuItem>}
+            {session.cwd && !(onPanel && (places.project || places.worktree)) && <MenuItem icon="folder" onClick={act(() => openPath(session.cwd!))}>打开工作目录</MenuItem>}
             {session.cwd && <MenuItem icon="copy" onClick={act(() => navigator.clipboard.writeText(session.cwd!))}>复制工作目录路径</MenuItem>}
             {session.branch && <MenuItem icon="branch" onClick={act(() => navigator.clipboard.writeText(session.branch!))}>复制分支名</MenuItem>}
             <MenuItem icon="spark"
