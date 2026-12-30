@@ -131,9 +131,8 @@ export function TaskPage({ taskId }: { taskId: string }) {
 
   // 改动面板打开时左栏按需让位
   useEffect(() => {
-    layout.setPanel(!!panel);
-    return () => layout.setPanel(false);
-  }, [panel]);
+    if (panel) return layout.acquirePanel();
+  }, [!!panel]);
 
   const session = detail?.sessions[detail.sessions.length - 1];
   const lastTurnForState = detail?.turns[detail.turns.length - 1];

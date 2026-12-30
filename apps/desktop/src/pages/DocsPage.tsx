@@ -220,8 +220,7 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
   }, [pid, siblingHubProjects]);
 
   useEffect(() => {
-    layout.setPanel(qaOpen);
-    return () => layout.setPanel(false);
+    if (qaOpen) return layout.acquirePanel();
   }, [qaOpen]);
 
   useEffect(() => {

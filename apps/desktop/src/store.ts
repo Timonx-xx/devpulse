@@ -856,6 +856,8 @@ export const actions = {
     patchLive(taskId, (l) => (l.progress?.stage === "stopping" ? { ...l, progress: null } : l));
   },
   handle(e: EngineEvent) {
+    if (e.type === "delta") return queueDelta(e);
+    flushPendingDeltas();   // 其余事件可能清空或替换实时输出，先落下已收到的增量以保持顺序
     if (e.type === "quota_changed") return quotaSubs.forEach((f) => f());
     if (e.type === "item_appended" && e.item.kind === "approval_request") pulse({ kind: "ask" });
     else if (e.type === "turn_updated" && e.turn.ended_at) pulse({ kind: "done" });
@@ -1002,25 +1004,6 @@ export const actions = {
           return { ...l, running: { ...l.running, [e.item.id]: e.item }, progress };
         });
         break;
-      case "delta":
-        patchLive(e.task_id, (l) => {
-          const cur = l.deltas[e.item_id];
-          const nextDeltas = { ...l.deltas, [e.item_id]: { kind: e.kind, turnId: e.turn_id, text: (cur?.text ?? "") + e.delta } };
-          if (l.progress?.stage === "stopping") {
-            return { ...l, deltas: nextDeltas };
-          }
-          const now = Date.now();
-          const label = e.kind === "reasoning" ? "正在思考推理…" : "正在输出回复…";
-          const progress = l.progress
-            ? { ...l.progress, stage: "streaming", label, lastActivityAt: now }
-            : { stage: "streaming", label, startedAt: now, lastActivityAt: now, steps: [{ stage: "streaming", label, at: now }] };
-          return {
-            ...l,
-            deltas: nextDeltas,
-            progress,
-          };
-        });
-        break;
       case "plan_updated":
         patchLive(e.task_id, (l) => ({
           ...l,
@@ -1132,6 +1115,47 @@ function patchDetail(id: string, f: (d: TaskDetail) => TaskDetail) {
 
 function patchLive(id: string, f: (l: Live) => Live) {
   set((s) => ({ live: { ...s.live, [id]: f(s.live[id] ?? emptyLive()) } }));
+}
+
+type DeltaEvent = Extract<EngineEvent, { type: "delta" }>;
+/** 页面不可见时 rAF 会暂停，用定时器兜底，避免后台长输出一直堆积。 */
+const DELTA_FALLBACK_MS = 120;
+let pendingDeltas: DeltaEvent[] = [];
+let deltaFrame = 0;
+let deltaTimer: ReturnType<typeof setTimeout> | undefined;
+
+/** 流式增量按帧合并：多个会话同时输出时，每帧只通知一次订阅者。 */
+function queueDelta(e: DeltaEvent) {
+  pendingDeltas.push(e);
+  if (pendingDeltas.length > 1) return;
+  deltaFrame = requestAnimationFrame(flushPendingDeltas);
+  deltaTimer = setTimeout(flushPendingDeltas, DELTA_FALLBACK_MS);
+}
+
+/** 立即应用已收到但尚未渲染的流式增量。 */
+export function flushPendingDeltas() {
+  if (!pendingDeltas.length) return;
+  const batch = pendingDeltas;
+  pendingDeltas = [];
+  cancelAnimationFrame(deltaFrame);
+  clearTimeout(deltaTimer);
+  set((s) => {
+    const live = { ...s.live };
+    for (const e of batch) live[e.task_id] = applyDelta(live[e.task_id] ?? emptyLive(), e);
+    return { live };
+  });
+}
+
+function applyDelta(l: Live, e: DeltaEvent): Live {
+  const cur = l.deltas[e.item_id];
+  const deltas = { ...l.deltas, [e.item_id]: { kind: e.kind, turnId: e.turn_id, text: (cur?.text ?? "") + e.delta } };
+  if (l.progress?.stage === "stopping") return { ...l, deltas };
+  const now = Date.now();
+  const label = e.kind === "reasoning" ? "正在思考推理…" : "正在输出回复…";
+  const progress = l.progress
+    ? { ...l.progress, stage: "streaming", label, lastActivityAt: now }
+    : { stage: "streaming", label, startedAt: now, lastActivityAt: now, steps: [{ stage: "streaming", label, at: now }] };
+  return { ...l, deltas, progress };
 }
 
 function markUnread(taskId: string) {

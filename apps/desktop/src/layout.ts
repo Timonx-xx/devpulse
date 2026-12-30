@@ -30,6 +30,12 @@ function set(p: Partial<Layout>) {
   subs.forEach((f) => f());
 }
 
+const panels = new Set<object>();
+function syncPanel() {
+  const panel = panels.size > 0;
+  if (st.panel !== panel) set({ panel, peek: false });
+}
+
 const cramped = (l: Layout) => l.win < (l.panel ? NARROW_WITH_PANEL : NARROW);
 export const sideHidden = (l: Layout) => l.collapsed || cramped(l);
 
@@ -59,7 +65,13 @@ export const layout = {
   endPeek() {
     if (st.peek) set({ peek: false });
   },
-  setPanel(panel: boolean) {
-    if (st.panel !== panel) set({ panel, peek: false });
+  /** 登记一个打开着的右侧面板，返回释放函数；多个窗格各自登记，全部释放后左栏才恢复。 */
+  acquirePanel(): () => void {
+    const token = {};
+    panels.add(token);
+    syncPanel();
+    return () => {
+      if (panels.delete(token)) syncPanel();
+    };
   },
 };
