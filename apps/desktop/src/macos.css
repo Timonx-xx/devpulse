@@ -349,8 +349,8 @@ html[data-os="mac"] .fr::before { border-top-width: 0.5px; }
 html[data-os="mac"] .tcheck.is-collapsed .tcheck-count:not(.st-running, .st-completed, .st-failed) { display: none; }
 
 /* ---------- 首次欢迎 ---------- */
-/* 直接落在画布上：不套卡片，不重复品牌名 */
-html[data-os="mac"] .onboarding-wizard.ob-welcome { border: 0; background: none; box-shadow: none; }
+/* 不套卡片，不重复品牌名 */
+html[data-os="mac"] .onboarding-wizard { border: 0; background: none; box-shadow: none; }
 html[data-os="mac"] :is(.ob-welcome-brand, .ob-welcome-halo) { display: none; }
 html[data-os="mac"] .ob-welcome-mark { border-width: 0.5px; background: var(--bg-raised); }
-html[data-os="mac"] .ob-welcome-cta { height: 34px; border-radius: var(--r-md); }
+html[data-os="mac"] .ob-welcome-cta { height: 32px; border-radius: var(--r-md); }

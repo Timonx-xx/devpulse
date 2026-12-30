@@ -1,11 +1,10 @@
 import { AgentSetup } from "../components/AgentSetup";
-import { AgentProbePanel, useStagedAgentProbe } from "../components/AgentProbeView";
+import { AgentProbePanel } from "../components/AgentProbeView";
 import { AgentReadyGuardBanner, checkLocalAgentReadiness } from "../components/AgentReadyGuard";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { agentDisplayName } from "../agent";
-import { api, errText, timeAgo, type AgentOverrideScope, type AgentProbe, type AgentReadinessReport, type CodexProbe, type IgnoredConflictEntry, type KnowledgeManifest, type PilotEnvCheck, type RuleResolutionEntry, type TaskGlance, type TaskProfile } from "../api";
+import { api, errText, timeAgo, type AgentOverrideScope, type AgentProbe, type AgentReadinessReport, type IgnoredConflictEntry, type KnowledgeManifest, type RuleResolutionEntry, type TaskGlance, type TaskProfile } from "../api";
 import { actions, activeSpaceOf, activeTeamOf, getState, scopedProjectsOf, scopedTasksOf, toast, toastError, useStore } from "../store";
 import { ReadyLine } from "../components/ReadyLine";
 import { Icon } from "../components/Icon";
@@ -13,43 +12,29 @@ import { isMacUi } from "../macos";
 import { RawReason } from "../components/RawReason";
 import { openFeedbackDialog } from "../components/FeedbackDialog";
 import { HumanErrorCard } from "../components/PilotChecklist";
-import { OnboardingWizard } from "../components/OnboardingWizard";
 import { TaskRequirementModal, type DraftRequirementValue } from "../components/DriftWidgets";
 import { KbContextBill } from "../components/KbContextBill";
 import { confirmDialog } from "../components/Modals";
 import { Select } from "../components/Select";
 import { AttachStrip, useAttachments } from "../components/Attach";
 import { AgentMark } from "../components/AgentMark";
-import { AgentPicker, invalidateModelsCache, ModelPicker, useAgentModel } from "../components/ModelPicker";
+import { AgentPicker, ModelPicker, useAgentModel } from "../components/ModelPicker";
 import { Toolbar } from "../components/Toolbar";
-import { buildPilotFunnel, humanizePilotError, probeHint, type PilotActionKind, type PilotStage } from "../pilot";
+import { buildPilotFunnel, humanizePilotError, type PilotActionKind } from "../pilot";
 import { projectOptions, validProjectId } from "../projects";
-import { RECHECK_MS, agentState, codexState, probeWithRetry } from "../agentProbe";
+import { agentState, codexState } from "../agentProbe";
 import {
-  completeOnboarding,
   dismissSampleTasks,
-  enableNewUserSampleTasks,
   getSampleTasksState,
-  needsOnboarding,
   sampleTasksForMode,
   shouldShowSampleTasks,
-  takePilotReopen,
+  takeSampleRun,
   type SampleTasksState,
   type SampleTaskTemplate,
 } from "../onboarding";
+import { useAgentReadiness, useSelectedAgent } from "../agentReadiness";
 import { computeNewTaskCanvasLayout, selectContinuableTasks, type NewTaskCanvasLayout } from "../newTaskLayout";
 import { branchProtectionNotice, notifyProjectBindResult, preflightRawLines } from "../workspaceMode";
-
-// 探测结果只缓存「已就绪」；未就绪的结论随时可能过期，每次进入都重新探测
-let probeCache: CodexProbe | null = null;
-let envCheckCache: PilotEnvCheck | null = null;
-const agentProbeCache: Record<string, AgentProbe> = {};
-
-export function resetPilotPageCaches() {
-  probeCache = null;
-  envCheckCache = null;
-  for (const k of Object.keys(agentProbeCache)) delete agentProbeCache[k];
-}
 
 export async function addProjectFlow(
   onError?: (raw: string) => void,
@@ -95,6 +80,7 @@ export function NewTaskPage({
   initialProject,
   initialScratch,
   initialPrompt,
+  initialReadOnly,
   initialBaseRef,
   fromCapsule,
   fromFeishu,
@@ -102,6 +88,7 @@ export function NewTaskPage({
   initialProject?: string;
   initialScratch?: boolean;
   initialPrompt?: string;
+  initialReadOnly?: boolean;
   initialBaseRef?: string;
   fromCapsule?: { source?: import("../api").TaskSource; id?: string; spaceId?: string; no: number; title: string; note?: string };
   fromFeishu?: { author?: string | null; itemId: string; externalId?: string | null; tableId?: string | null; sourceKind?: string | null; title: string; sourceUrl: string; bindingTitle: string; tableName?: string | null; itemType: string };
@@ -115,7 +102,6 @@ export function NewTaskPage({
     () => (inTeam ? spaceProjects : spaceProjects.filter((p) => !!p.local_path)),
     [spaceProjects, inTeam],
   );
-  const agents = useStore((s) => s.agents);
   const discovered = useStore((s) => s.discoveredAgents);
   const settings = useStore((s) => s.settings);
   const allTasks = useStore((s) => s.tasks);
@@ -180,18 +166,7 @@ export function NewTaskPage({
     [spaceTasks, briefs, unread, pendingApprovals, glances],
   );
 
-  const enabledAgents = useMemo(() => agents.filter((a) => a.enabled), [agents]);
-  const defaultAgentId = useMemo(() => {
-    // 去掉默认 codex：仅在用户上次明确选用过且该 Agent 当前仍已启用（若已扫描则已安装）时沿用，否则留空由用户明确选择
-    const saved = localStorage.getItem("dp.lastAgent")?.trim();
-    if (saved && enabledAgents.some((a) => a.id === saved)) {
-      const disc = discovered.find((d) => d.id === saved);
-      if (!disc || disc.found) return saved;
-    }
-    return "";
-  }, [enabledAgents, discovered]);
-
-  const [agentId, setAgentId] = useState<string>(defaultAgentId);
+  const { agentId, selectAgent } = useSelectedAgent();
   const { choice: modelChoice, setChoice: onChangeModel, prepare: prepareModel, models } = useAgentModel(agentId);
   const [readinessGuard, setReadinessGuard] = useState<AgentReadinessReport | null>(null);
   const [checkingReadiness, setCheckingReadiness] = useState(false);
@@ -199,7 +174,7 @@ export function NewTaskPage({
   const [projectId, setProjectId] = useState<string>(initialProject ?? localStorage.getItem("dp.lastProject") ?? "");
   const [scratch, setScratch] = useState(!!initialScratch);
   const [inPlace, setInPlace] = useState(false);
-  const [readOnly, setReadOnly] = useState(!!fromFeishu);
+  const [readOnly, setReadOnly] = useState(!!fromFeishu || !!initialReadOnly);
   const [baseRef, setBaseRef] = useState<string | null>(initialBaseRef ?? null);
   const [prompt, setPrompt] = useState(initialPrompt ?? "");
   const [kbPlan, setKbPlan] = useState<KnowledgeManifest | null>(null);
@@ -213,19 +188,14 @@ export function NewTaskPage({
   const [reqModalOpen, setReqModalOpen] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [probe, setProbe] = useState<CodexProbe | null>(probeCache);
-  const [otherProbe, setOtherProbe] = useState<AgentProbe | null>(() => agentProbeCache[defaultAgentId] ?? null);
-  const [agentProbing, setAgentProbing] = useState(false);
-  const manualProbe = useStagedAgentProbe(agentId);
-  const [manualRechecking, setManualRechecking] = useState(false);
-  const [agentsScanning, setAgentsScanning] = useState(false);
-  const [envCheck, setEnvCheck] = useState<PilotEnvCheck | null>(envCheckCache);
-  const [envChecking, setEnvChecking] = useState(false);
-  const [envError, setEnvError] = useState<string | null>(null);
-  const [lastFailure, setLastFailure] = useState<{ stage: PilotStage; raw: string } | null>(null);
-  /** null 表示首装标记还没读到，此时不弹引导 */
-  const [onboarding, setOnboarding] = useState<boolean | null>(null);
-  const [pilotForcedOpen, setPilotForcedOpen] = useState(takePilotReopen);
+  const {
+    probe, otherProbe, agentProbing, probeState, agentHint, agentReady,
+    manualProbe, manualRechecking, agentsScanning,
+    envCheck, envChecking, envError,
+    lastFailure, setLastFailure,
+    activeDisc, activeCfg, activeName, agentFound,
+    applyProbeOutcome, recheck: recheckPilot, runAction,
+  } = useAgentReadiness(agentId);
   const att = useAttachments();
   const autoScaffolded = useRef(new Set<string>());
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -249,110 +219,6 @@ export function NewTaskPage({
       window.removeEventListener("resize", measure);
     };
   }, []);
-
-  useEffect(() => {
-    const onReopen = () => { takePilotReopen(); setPilotForcedOpen(true); };
-    void needsOnboarding().then((v) => setOnboarding((cur) => cur ?? v));
-    window.addEventListener("dp-pilot-reopen", onReopen);
-    return () => window.removeEventListener("dp-pilot-reopen", onReopen);
-  }, []);
-
-  const runEnvCheck = async (force = false) => {
-    if (!force && envCheckCache) {
-      setEnvCheck(envCheckCache);
-      return;
-    }
-    if (!api.pilotEnvCheck) return;
-    setEnvChecking(true);
-    setEnvError(null);
-    try {
-      const res = await api.pilotEnvCheck();
-      envCheckCache = res;
-      setEnvCheck(res);
-    } catch (e) {
-      setEnvError(errText(e));
-    } finally {
-      setEnvChecking(false);
-    }
-  };
-
-  useEffect(() => {
-    void runEnvCheck(false);
-  }, []);
-
-  useEffect(() => {
-    if (discovered.length === 0) {
-      setAgentsScanning(true);
-      actions.scanAgents().catch(() => {}).finally(() => setAgentsScanning(false));
-    }
-  }, [discovered.length]);
-
-  useEffect(() => {
-    if (agentId && enabledAgents.length > 0 && !enabledAgents.some((a) => a.id === agentId)) {
-      setAgentId(defaultAgentId);
-    } else if (!agentId && defaultAgentId) {
-      setAgentId(defaultAgentId);
-    }
-  }, [enabledAgents, agentId, defaultAgentId]);
-
-  const agentFound = Boolean(agentId) && Boolean(discovered.find((d) => d.id === agentId)?.found);
-  const probeRun = useRef(0);
-  /** quiet：后台复检，期间保留当前结论不闪动 */
-  const runProbe = async (quiet = false) => {
-    if (!agentId) {
-      setAgentProbing(false);
-      return;
-    }
-    const run = ++probeRun.current;
-    const alive = () => probeRun.current === run;
-    if (!quiet) setAgentProbing(true);
-    if (agentId === "codex") {
-      const p = quiet ? await api.codexProbe().catch(() => null) : await probeWithRetry(() => api.codexProbe(), codexState, alive);
-      if (!alive()) return;
-      probeCache = p && codexState(p) === "ready" ? p : null;
-      if (p) {
-        setProbe(p);
-        actions.setAgentProbe?.("codex", {
-          id: "codex",
-          name: "Codex",
-          driver: "codex_app_server",
-          found: p.found,
-          ok: codexState(p) === "ready",
-          state: codexState(p),
-          binary_path: p.binary_path,
-          version: p.version,
-          account_summary: p.account_type,
-          protocol_info: p.app_server_ok ? "codex app-server JSON-RPC" : null,
-          capabilities: [],
-          error: p.error,
-          elapsed_ms: p.elapsed_ms,
-        });
-      }
-    } else {
-      const p = quiet ? await api.agentProbe(agentId).catch(() => null) : await probeWithRetry(() => api.agentProbe(agentId), agentState, alive);
-      if (!alive()) return;
-      if (p && agentState(p) === "ready") agentProbeCache[agentId] = p; else delete agentProbeCache[agentId];
-      if (p) {
-        setOtherProbe(p);
-        actions.setAgentProbe?.(agentId, p);
-      }
-    }
-    setAgentProbing(false);
-  };
-
-  useEffect(() => {
-    if (!agentId) {
-      setProbe(null);
-      setOtherProbe(null);
-      setAgentProbing(false);
-      return;
-    }
-    const cached = agentId === "codex" ? probeCache : agentProbeCache[agentId];
-    if (agentId === "codex") setProbe(probeCache); else setOtherProbe(cached as AgentProbe ?? null);
-    if (!cached && agentFound) void runProbe();
-    else setAgentProbing(false);
-    return () => { probeRun.current++; };
-  }, [agentId, agentFound]);
 
   // 来自飞书/胶囊跳转入新建任务页时，若尚未选定或本机无就绪 Agent，主动前置提示引导绑定/选择，不静默报错
   useEffect(() => {
@@ -611,14 +477,9 @@ export function NewTaskPage({
   const chosen = models?.find((m) => (modelChoice.model ? m.id === modelChoice.model : m.is_default));
   const noImage = !!chosen && !chosen.images && att.list.some((a) => a.kind === "image");
 
-  const activeDisc = agentId ? discovered.find((d) => d.id === agentId) : undefined;
-  const activeCfg = agentId ? agents.find((a) => a.id === agentId) : undefined;
-  const activeName = activeCfg?.name ?? agentDisplayName(agentId, agents);
-
   const onSelectAgent = (nextId: string) => {
-    setAgentId(nextId);
+    selectAgent(nextId);
     setReadinessGuard(null);
-    if (nextId) localStorage.setItem("dp.lastAgent", nextId);
   };
 
   const recheckReadinessGuard = async () => {
@@ -812,21 +673,6 @@ export function NewTaskPage({
     }
   };
 
-  const probeState = !agentId || agentProbing ? null : agentId === "codex" ? probe && codexState(probe) : otherProbe?.id === agentId ? agentState(otherProbe) : null;
-  const agentHint = agentId && probeState && probeState !== "ready"
-    ? probeHint(probeState, (agentId === "codex" ? probe?.error : otherProbe?.error) ?? null, {
-        os: envCheck?.os, agentName: activeName,
-        installHint: activeDisc?.install_hint ?? "", loginHint: activeDisc?.login_hint ?? "",
-      })
-    : null;
-  // 未就绪时自动复检：登录或安装完成后回到窗口即恢复，不必手动点
-  useEffect(() => {
-    if (!agentId || !probeState || probeState === "ready") return;
-    const again = () => { void runProbe(true); };
-    window.addEventListener("focus", again);
-    const timer = setInterval(again, RECHECK_MS);
-    return () => { window.removeEventListener("focus", again); clearInterval(timer); };
-  }, [probeState, agentId]);
   const otherMissing = Boolean(agentId) && Boolean(activeDisc) && !activeDisc!.found;
 
   const funnel = useMemo(
@@ -852,12 +698,6 @@ export function NewTaskPage({
     [envCheck, envChecking, envError, discovered, agentsScanning, agentId, probe, otherProbe, agentProbing, projects, projectId, inTeam, scratch, allTasks, briefs, lastFailure],
   );
 
-  // 只在真首装或用户手动要求时显示；之后的检测异常用下方提示条说明，不再弹首装引导
-  const showPilotChecklist = pilotForcedOpen || (onboarding === true && !funnel.firstTaskSucceeded);
-  useEffect(() => {
-    if (onboarding && funnel.firstTaskSucceeded) completeOnboarding().then(() => setOnboarding(false), () => {});
-  }, [onboarding, funnel.firstTaskSucceeded]);
-
   const lastFailureHint = useMemo(
     () =>
       lastFailure
@@ -871,86 +711,11 @@ export function NewTaskPage({
     [lastFailure, envCheck?.os, activeName, activeDisc?.install_hint, activeDisc?.login_hint],
   );
 
-  const applyProbeOutcome = (res: AgentProbe) => {
-    if (res.id === "codex") {
-      const mapped: CodexProbe = {
-        state: res.state ?? (res.ok ? "ready" : res.found ? "unavailable" : "not_found"),
-        found: res.found,
-        binary_path: res.binary_path,
-        native: true,
-        version: res.version,
-        app_server_ok: res.ok,
-        account_type: res.account_summary,
-        plan_type: null,
-        logged_in: res.ok,
-        error: res.error,
-        elapsed_ms: res.elapsed_ms,
-      };
-      probeCache = mapped.state === "ready" ? mapped : null;
-      setProbe(mapped);
-    } else {
-      if (agentState(res) === "ready") agentProbeCache[res.id] = res;
-      else delete agentProbeCache[res.id];
-      setOtherProbe(res);
-    }
-  };
-
-  const recheckPilot = async (relaxTimeout = false) => {
-    if (manualRechecking || manualProbe.state.running) return;
-    envCheckCache = null;
-    probeCache = null;
-    delete agentProbeCache[agentId];
-    invalidateModelsCache(agentId);
-    setManualRechecking(true);
-    setAgentsScanning(true);
-    try {
-      const [, , res] = await Promise.all([
-        runEnvCheck(true),
-        actions.scanAgents(true).catch(() => []),
-        manualProbe.runProbe({ relaxTimeout, notifyToast: true }),
-      ]);
-      if (res) {
-        applyProbeOutcome(res);
-        if (res.ok) setLastFailure(null);
-      }
-    } finally {
-      setAgentsScanning(false);
-      setManualRechecking(false);
-    }
-  };
-
   const handlePilotAction = async (kind: PilotActionKind) => {
+    if (await runAction(kind)) return;
     switch (kind) {
-      case "recheck":
-      case "repair_codex_config":
-        await recheckPilot();
-        break;
-      case "enable_git_longpaths":
-        try {
-          const git = await api.gitEnableLongpaths();
-          envCheckCache = envCheck ? { ...envCheck, git } : null;
-          await runEnvCheck(true);
-          if (git.longpaths_enabled) {
-            setLastFailure(null);
-            toast("已开启 Windows Git 长路径支持", "git config --global core.longpaths true 已生效", "success");
-          } else {
-            toast("长路径配置尚未生效", "请检查全局 .gitconfig 权限后在终端执行 git config --global core.longpaths true", "warn");
-          }
-        } catch (e) {
-          toastError(e, "开启 Git 长路径失败");
-        }
-        break;
       case "open_agents":
         actions.go({ kind: "settings", pane: "engine" });
-        break;
-      case "enable_agents":
-        try {
-          await api.agentsEnableDetected();
-          await actions.scanAgents();
-          toast("已启用本机发现的 Agent", "现在可以直接派活了", "success");
-        } catch (e) {
-          toastError(e, "启用 Agent 失败");
-        }
         break;
       case "add_project": {
         const id = await addProjectFlow((raw) => setLastFailure({ stage: "project", raw }));
@@ -987,15 +752,10 @@ export function NewTaskPage({
     }
   };
 
-  const dismissPilot = (allowNewUserSamples = false) => {
-    const isFreshNewUser = onboarding === true && !pilotForcedOpen && allTasks.length === 0;
-    if (allowNewUserSamples && isFreshNewUser) {
-      setSampleTasksState(enableNewUserSampleTasks());
-    }
-    setPilotForcedOpen(false);
-    setOnboarding(false);
-    completeOnboarding().catch(() => {});
-  };
+  // 全屏引导里点了「立即运行示例」：进入主界面后直接派活，失败时在本页给出排查办法
+  useEffect(() => {
+    if (takeSampleRun()) void start();
+  }, []);
 
   const handleDismissSampleTasks = () => {
     setSampleTasksState(dismissSampleTasks());
@@ -1008,9 +768,6 @@ export function NewTaskPage({
     setPrompt(sample.prompt);
     if (runNow) {
       setSampleTasksState(dismissSampleTasks());
-    }
-    if (showPilotChecklist) {
-      dismissPilot(!runNow);
     }
     if (runNow) {
       void start({
@@ -1026,8 +783,6 @@ export function NewTaskPage({
 
   const showSampleTasks = shouldShowSampleTasks({
     tasksLoaded,
-    onboarding,
-    showPilotChecklist,
     totalTaskCount: allTasks.length,
     sampleState: sampleTasksState,
   });
@@ -1045,17 +800,6 @@ export function NewTaskPage({
     scratch || readOnly || (!scratch && hasLocalRepo && inPlace) || (!scratch && !!reqDraft) ||
     pinnedKb.length > 0 || excludedKb.length > 0 || !!taskProfileOverride;
 
-  const agentReady = !agentId
-    ? false
-    : probeState === "ready"
-      ? true
-      : agentProbing || probeState === "unavailable"
-        ? null
-        : probeState
-          ? false
-          : activeDisc && !activeDisc.found
-            ? false
-            : null;
   const gitBad = !!envCheck && !envCheck.git.ok;
 
   return (
@@ -1063,58 +807,9 @@ export function NewTaskPage({
       <Toolbar title="新任务" />
       <div className="nt-scroll" ref={scrollRef}>
       <div
-        className={"nt-stage" + (canvasLayout.narrow ? " narrow-stage" : "") + (showPilotChecklist ? " onboarding-mode" : "")}
+        className={"nt-stage" + (canvasLayout.narrow ? " narrow-stage" : "")}
         style={{ width: `${canvasLayout.stageWidth}px` }}
       >
-      {showPilotChecklist ? (
-        <div className="nt-onboarding-stage">
-          <OnboardingWizard
-            agents={agents}
-            discovered={discovered}
-            selectedAgentId={agentId}
-            onSelectAgent={onSelectAgent}
-            agentReady={agentReady}
-            agentProbing={agentProbing}
-            agentHint={agentHint}
-            funnel={funnel}
-            projects={projects}
-            selectedProjectId={projectId}
-            scratch={scratch}
-            inTeam={inTeam}
-            busy={busy || envChecking || agentsScanning || agentProbing || manualRechecking || manualProbe.state.running}
-            onSelectProject={(id) => {
-              setScratch(false);
-              setProjectId(id);
-              setLastFailure(null);
-            }}
-            onSelectScratch={() => {
-              setScratch(true);
-              setLastFailure(null);
-            }}
-            onAddProject={() => addProjectFlow((raw) => setLastFailure({ stage: "project", raw }), { skipScaffoldPrompt: true })}
-            onAction={handlePilotAction}
-            onOpenEnvCheck={() => actions.go({ kind: "settings", pane: "env_check" })}
-            onOpenTeamConnect={() => actions.enterNewTeamConnect()}
-            onApplySample={applySampleTask}
-            onSkip={() => dismissPilot(true)}
-          />
-          {lastFailure && lastFailureHint && (
-            <HumanErrorCard
-              agentId={agentId}
-              agentName={activeName}
-              hint={lastFailureHint}
-              stage={lastFailure.stage}
-              onAction={handlePilotAction}
-              onProbeResult={(res) => {
-                applyProbeOutcome(res);
-                if (res.ok) setLastFailure(null);
-              }}
-              onDismiss={() => setLastFailure(null)}
-            />
-          )}
-        </div>
-      ) : (
-      <>
       <div className="nt-hero" data-tauri-drag-region>
         <AgentCluster current={agentId} />
         <h1 className="hero">
@@ -1194,7 +889,7 @@ export function NewTaskPage({
             onOpenSettings={() => actions.go({ kind: "settings", pane: "engine", agentId })}
           />
         )}
-        {!showPilotChecklist && gitBad && (
+        {gitBad && (
           <div className="banner warn">
             <Icon name="alert" />
             <span className="banner-t">{humanizePilotError(envCheck.git.error ?? "未检测到 Git", "git", { os: envCheck.os }).title}</span>
@@ -1203,7 +898,7 @@ export function NewTaskPage({
             </button>
           </div>
         )}
-        {!showPilotChecklist && agentHint && !otherMissing && !manualProbe.state.running && !manualProbe.state.result && (
+        {agentHint && !otherMissing && !manualProbe.state.running && !manualProbe.state.result && (
           agentHint.category === "codex_config_corrupt" ? (
             <HumanErrorCard
               agentId={agentId}
@@ -1225,7 +920,7 @@ export function NewTaskPage({
             </div>
           )
         )}
-        {!showPilotChecklist && otherMissing && (
+        {otherMissing && (
           <div className="banner warn">
             <Icon name="alert" />
             <span className="banner-t">未找到 {activeName}，也可在设置中指定路径或切换 Agent。</span>
@@ -1530,8 +1225,6 @@ export function NewTaskPage({
             </div>
           )}
         </div>
-      )}
-      </>
       )}
       </div>
       </div>

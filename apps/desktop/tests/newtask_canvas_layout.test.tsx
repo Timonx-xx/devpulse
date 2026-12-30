@@ -13,10 +13,10 @@ import { computeNewTaskCanvasLayout, NEW_TASK_CANVAS, resetViewedTasks } from ".
 import {
   enableNewUserSampleTasks,
   getSampleTasksState,
-  reopenOnboardingWizard,
   shouldShowSampleTasks,
 } from "../src/onboarding";
-import { NewTaskPage, resetPilotPageCaches } from "../src/pages/NewTaskPage";
+import { resetPilotPageCaches } from "../src/agentReadiness";
+import { NewTaskPage } from "../src/pages/NewTaskPage";
 import { api, type KnowledgeManifest, type ProjectView, type Space, type Task, type TaskBrief, type TaskGlance } from "../src/api";
 import { setExpertMode } from "../src/expertMode";
 import { actions } from "../src/store";
@@ -132,8 +132,6 @@ describe("NewTaskPage progressive disclosure & continuable tasks", () => {
     vi.spyOn(api, "agentModels").mockResolvedValue([]);
     vi.spyOn(api, "gitOverview").mockResolvedValue({ status: { branch: "main" } } as never);
     vi.spyOn(api, "taskGlance").mockResolvedValue(null);
-    vi.spyOn(api, "onboardingDone").mockResolvedValue(true);
-    vi.spyOn(api, "onboardingComplete").mockResolvedValue(undefined);
   });
 
   afterEach(() => {
@@ -150,7 +148,6 @@ describe("NewTaskPage progressive disclosure & continuable tasks", () => {
       space?: Space;
       spaces?: Space[];
       kbPlan?: KnowledgeManifest | null;
-      onboardingDone?: boolean;
     },
   ) {
     const space = opts?.space ?? makeSpace();
@@ -166,9 +163,6 @@ describe("NewTaskPage progressive disclosure & continuable tasks", () => {
     vi.spyOn(api, "agentsList").mockResolvedValue([]);
     vi.spyOn(api, "feishuListBindings").mockResolvedValue([]);
     vi.spyOn(api, "feishuListItems").mockResolvedValue([]);
-    if (typeof opts?.onboardingDone === "boolean") {
-      vi.spyOn(api, "onboardingDone").mockResolvedValue(opts.onboardingDone);
-    }
     if (opts?.glances) {
       vi.spyOn(api, "taskGlance").mockImplementation(async (id) => opts.glances![id] ?? null);
     }
@@ -188,7 +182,7 @@ describe("NewTaskPage progressive disclosure & continuable tasks", () => {
   }
 
   it("hides sample tasks for existing users even when current space has no active tasks", async () => {
-    const root = await mountWithTasks([], { onboardingDone: true });
+    const root = await mountWithTasks([]);
     expect(host.querySelector(".nt-quick-row")).toBeNull();
     expect(host.querySelector('[data-testid="nt-sample-tasks"]')).toBeNull();
     expect(host.querySelector('[data-testid="nt-recent-tasks"]')).toBeNull();
@@ -235,21 +229,9 @@ describe("NewTaskPage progressive disclosure & continuable tasks", () => {
   });
 
   it("shows uniform sample task cards only for fresh new users skipping onboarding and remembers permanent dismiss", async () => {
-    // 1. 真新用户（无历史任务 + onboardingDone=false）首次进入展示欢迎向导
-    const root1 = await mountWithTasks([], { onboardingDone: false });
-    expect(host.querySelector('[data-testid="onboarding-welcome"]')).not.toBeNull();
-    expect(host.querySelector('[data-testid="nt-sample-tasks"]')).toBeNull();
-
-    // 2. 点击「开始设置」→「跳过引导」落到新任务页，此时展示 3 张统一三段式示例任务卡
-    const startBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes("开始设置"))!;
-    await act(async () => {
-      startBtn.click();
-    });
-    const skipBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes("跳过引导"))!;
-    await act(async () => {
-      skipBtn.click();
-    });
-
+    // 1. 新用户在全屏引导里跳过后进入新任务页，展示 3 张统一三段式示例任务卡
+    enableNewUserSampleTasks();
+    const root1 = await mountWithTasks([]);
     const samples = host.querySelector('[data-testid="nt-sample-tasks"]');
     expect(samples).not.toBeNull();
     const cards = samples!.querySelectorAll(".nt-sample-card");
@@ -260,7 +242,7 @@ describe("NewTaskPage progressive disclosure & continuable tasks", () => {
       expect(card.querySelector(".nt-sample-foot .nt-sample-badge")?.textContent?.trim().length).toBeGreaterThan(0);
     }
 
-    // 3. 点击「不再显示」立即隐藏并持久化记住
+    // 2. 点击「不再显示」立即隐藏并持久化记住
     const dismissBtn = host.querySelector<HTMLButtonElement>('[data-testid="nt-samples-dismiss"]')!;
     await act(async () => {
       dismissBtn.click();
@@ -271,98 +253,21 @@ describe("NewTaskPage progressive disclosure & continuable tasks", () => {
       root1.unmount();
     });
 
-    // 4. 重新挂载（模拟重启应用）后依然不显示
-    const root2 = await mountWithTasks([], { onboardingDone: true });
+    // 3. 重新挂载（模拟重启应用）后依然不显示
+    const root2 = await mountWithTasks([]);
     expect(host.querySelector('[data-testid="nt-sample-tasks"]')).toBeNull();
     await act(async () => {
       root2.unmount();
     });
   });
 
-  it("does not re-enable sample tasks when an existing user manually reopens and skips onboarding wizard", async () => {
-    reopenOnboardingWizard();
-    const root = await mountWithTasks([], { onboardingDone: true });
-    expect(host.querySelector('[data-testid="onboarding-welcome"]')).not.toBeNull();
-
-    const startBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes("开始设置"))!;
-    await act(async () => {
-      startBtn.click();
-    });
-    const skipBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes("跳过引导"))!;
-    await act(async () => {
-      skipBtn.click();
-    });
-
-    expect(host.querySelector('[data-testid="nt-sample-tasks"]')).toBeNull();
-    await act(async () => {
-      root.unmount();
-    });
-  });
-
   it("shouldShowSampleTasks guards against cold-start flicker, historical tasks, and dismissed state", () => {
-    expect(
-      shouldShowSampleTasks({
-        tasksLoaded: false,
-        onboarding: false,
-        showPilotChecklist: false,
-        totalTaskCount: 0,
-        sampleState: "eligible",
-      }),
-    ).toBe(false);
-    expect(
-      shouldShowSampleTasks({
-        tasksLoaded: true,
-        onboarding: null,
-        showPilotChecklist: false,
-        totalTaskCount: 0,
-        sampleState: "eligible",
-      }),
-    ).toBe(false);
-    expect(
-      shouldShowSampleTasks({
-        tasksLoaded: true,
-        onboarding: false,
-        showPilotChecklist: true,
-        totalTaskCount: 0,
-        sampleState: "eligible",
-      }),
-    ).toBe(false);
-    expect(
-      shouldShowSampleTasks({
-        tasksLoaded: true,
-        onboarding: false,
-        showPilotChecklist: false,
-        totalTaskCount: 1,
-        sampleState: "eligible",
-      }),
-    ).toBe(false);
-    expect(
-      shouldShowSampleTasks({
-        tasksLoaded: true,
-        onboarding: false,
-        showPilotChecklist: false,
-        totalTaskCount: 0,
-        sampleState: null,
-      }),
-    ).toBe(false);
-    expect(
-      shouldShowSampleTasks({
-        tasksLoaded: true,
-        onboarding: false,
-        showPilotChecklist: false,
-        totalTaskCount: 0,
-        sampleState: "dismissed",
-      }),
-    ).toBe(false);
-    expect(
-      shouldShowSampleTasks({
-        tasksLoaded: true,
-        onboarding: false,
-        showPilotChecklist: false,
-        totalTaskCount: 0,
-        sampleState: "eligible",
-      }),
-    ).toBe(true);
+    const base = { tasksLoaded: true, totalTaskCount: 0, sampleState: "eligible" as const };
+    expect(shouldShowSampleTasks(base)).toBe(true);
+    expect(shouldShowSampleTasks({ ...base, tasksLoaded: false })).toBe(false);
+    expect(shouldShowSampleTasks({ ...base, totalTaskCount: 1 })).toBe(false);
+    expect(shouldShowSampleTasks({ ...base, sampleState: null })).toBe(false);
+    expect(shouldShowSampleTasks({ ...base, sampleState: "dismissed" })).toBe(false);
   });
 
   it("hides entire continuable-task block when existing tasks have nothing actionable", async () => {

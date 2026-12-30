@@ -17,7 +17,7 @@ import { humanizeFeishuText } from "../feishuText";
 import { Icon } from "../components/Icon";
 import { isMacUi } from "../macos";
 import { reopenOnboardingWizard } from "../onboarding";
-import { actions, activeTeamOf, toast, toastError, useStore } from "../store";
+import { actions, activeTeamOf, toast, toastError, useStore, type View } from "../store";
 
 type CheckLevel = "ok" | "warn" | "error" | "idle";
 
@@ -43,7 +43,12 @@ const secTitle = (t: string) => (isMacUi() ? t.replace(/^\d+\. /, "") : t);
  * 一页看清 Agent 登录 / 模型配置（含 5 秒 AI 连通实测回执）/ Hub 团队中心 / 飞书配置 / 目录与权限五大维度，
  * 每项异常均提供精准中文原因与一键修复指引。
  */
-export function EnvCheckPage({ onNavigatePane }: { onNavigatePane?: (pane: string) => void }) {
+export function EnvCheckPage({ onNavigatePane, onGo = actions.go, inOnboarding }: {
+  onNavigatePane?: (pane: string) => void;
+  onGo?: (view: View) => void;
+  /** 在全屏引导里打开：不再提供「重新打开首次向导」 */
+  inOnboarding?: boolean;
+}) {
   const agents = useStore((s) => s.agents);
   const discovered = useStore((s) => s.discoveredAgents);
   const activeTeam = useStore(activeTeamOf);
@@ -217,7 +222,7 @@ export function EnvCheckPage({ onNavigatePane }: { onNavigatePane?: (pane: strin
 
   const goPane = (pane: string) => {
     if (onNavigatePane) onNavigatePane(pane);
-    else actions.go({ kind: "settings", pane });
+    else onGo({ kind: "settings", pane });
   };
 
   const defaultAgentId = report?.default_agent || "";
@@ -481,16 +486,11 @@ export function EnvCheckPage({ onNavigatePane }: { onNavigatePane?: (pane: strin
           <button type="button" className={"btn small" + (isMacUi() ? "" : " primary")} disabled={loading} onClick={runAll}>
             {loading ? <><span className="spin" />检测中…</> : <><Icon name="refresh" size={13} />重新全面检测</>}
           </button>
-          <button
-            type="button"
-            className="btn small"
-            onClick={() => {
-              reopenOnboardingWizard();
-              actions.go({ kind: "new" });
-            }}
-          >
-            <Icon name="spark" size={13} />重新打开首次向导
-          </button>
+          {!inOnboarding && (
+            <button type="button" className="btn small" onClick={reopenOnboardingWizard}>
+              <Icon name="spark" size={13} />重新打开首次向导
+            </button>
+          )}
         </div>
       </div>
 
@@ -628,7 +628,7 @@ export function EnvCheckPage({ onNavigatePane }: { onNavigatePane?: (pane: strin
             {hubCheck.level !== "ok" && <span className={LEVEL_META[hubCheck.level].pill}>{LEVEL_META[hubCheck.level].label}</span>}
             <div className="spacer" />
             {report && report.hub_spaces.length > 0 ? (
-              <button type="button" className="btn small" onClick={() => actions.go({ kind: "team" })}>
+              <button type="button" className="btn small" onClick={() => onGo({ kind: "team" })}>
                 前往团队管理
               </button>
             ) : (
@@ -652,7 +652,7 @@ export function EnvCheckPage({ onNavigatePane }: { onNavigatePane?: (pane: strin
                       className="btn small"
                       onClick={() => {
                         actions.selectSpace(h.space_id);
-                        actions.go({ kind: "team" });
+                        onGo({ kind: "team" });
                       }}
                     >
                       去重连/更换地址

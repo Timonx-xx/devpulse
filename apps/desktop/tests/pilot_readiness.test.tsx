@@ -14,7 +14,8 @@ import {
 import { PilotChecklist } from "../src/components/PilotChecklist";
 import { FeedbackDialog } from "../src/components/FeedbackDialog";
 import { About } from "../src/pages/SettingsPage";
-import { NewTaskPage, resetPilotPageCaches } from "../src/pages/NewTaskPage";
+import { resetPilotPageCaches } from "../src/agentReadiness";
+import { NewTaskPage } from "../src/pages/NewTaskPage";
 
 const { mockApi, mockState, mockGo, mockToast } = vi.hoisted(() => {
   const go = vi.fn();
@@ -532,12 +533,14 @@ test("关于页提供一键复制诊断信息、打开预填 GitHub Issue 与重
   });
   expect(openUrl).toHaveBeenCalledTimes(1);
 
-  localStorage.setItem("dp.dismissPilotChecklist", "1");
+  const onReopen = vi.fn();
+  window.addEventListener("dp-onboarding-reopen", onReopen, { once: true });
   await act(async () => {
     reopenBtn!.click();
   });
-  expect(localStorage.getItem("dp.dismissPilotChecklist")).toBeNull();
-  expect(mockGo).toHaveBeenCalledWith({ kind: "new" });
+  // 由 App 打开全屏引导，不再跳到新任务页
+  expect(onReopen).toHaveBeenCalledTimes(1);
+  expect(mockGo).not.toHaveBeenCalled();
 });
 
 test("NewTaskPage 首次派活因空 Git 仓库失败时展示持久人话提示并支持一键切换直接改项目目录", async () => {
@@ -558,16 +561,6 @@ test("NewTaskPage 首次派活因空 Git 仓库失败时展示持久人话提示
 
   await act(async () => {
     root.render(<NewTaskPage initialProject="p1" initialPrompt="帮我初始化项目说明" />);
-  });
-
-  expect(container.textContent).toContain("欢迎使用 DevPulse");
-  expect(container.textContent).toContain("开始设置");
-  const skipBtn = [...container.querySelectorAll("button")].find((b) =>
-    b.textContent?.includes("跳过引导"),
-  );
-  expect(skipBtn).toBeTruthy();
-  await act(async () => {
-    skipBtn!.click();
   });
 
   const sendBtn = container.querySelector<HTMLButtonElement>("button.send");

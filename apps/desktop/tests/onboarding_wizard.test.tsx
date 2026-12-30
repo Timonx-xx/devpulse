@@ -21,7 +21,6 @@ vi.mock("@tauri-apps/plugin-dialog", () => ({
 }));
 
 import { OnboardingWizard } from "../src/components/OnboardingWizard";
-import { reopenOnboardingWizard, takePilotReopen } from "../src/onboarding";
 import type { PilotFunnelState } from "../src/pilot";
 
 const baseFunnel: PilotFunnelState = {
@@ -60,6 +59,7 @@ test("首次欢迎页展示品牌视觉、一句话价值与「开始设置」�
   const onSelectScratch = vi.fn();
   const onApplySample = vi.fn();
   const onSkip = vi.fn();
+  const onFinish = vi.fn();
   const onOpenEnvCheck = vi.fn();
   const onOpenTeamConnect = vi.fn();
 
@@ -93,6 +93,7 @@ test("首次欢迎页展示品牌视觉、一句话价值与「开始设置」�
         onOpenEnvCheck={onOpenEnvCheck}
         onOpenTeamConnect={onOpenTeamConnect}
         onApplySample={onApplySample}
+        onFinish={onFinish}
         onSkip={onSkip}
       />,
     );
@@ -163,8 +164,7 @@ test("首次欢迎页展示品牌视觉、一句话价值与「开始设置」�
   await act(async () => skipBtn.click());
   expect(onSkip).toHaveBeenCalled();
 
-  // 重进标记测试
-  reopenOnboardingWizard();
-  expect(takePilotReopen()).toBe(true);
-  expect(takePilotReopen()).toBe(false);
+  const finishBtn = [...container.querySelectorAll("button")].find((b) => b.textContent?.trim() === "进入主界面")!;
+  await act(async () => finishBtn.click());
+  expect(onFinish).toHaveBeenCalledTimes(1);
 });

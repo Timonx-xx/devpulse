@@ -62,15 +62,13 @@ vi.mock("../src/store", () => ({
   toastError: vi.fn(),
 }));
 vi.mock("../src/onboarding", () => ({
-  completeOnboarding: vi.fn().mockResolvedValue(undefined),
-  needsOnboarding: vi.fn().mockResolvedValue(false),
   getSampleTasksState: vi.fn().mockReturnValue({ dismissed: true }),
   loadSampleTasksState: vi.fn().mockResolvedValue({ dismissed: true }),
   markSampleTasksSeen: vi.fn().mockResolvedValue(undefined),
   shouldShowSampleTasks: () => false,
   dismissSampleTasks: vi.fn().mockResolvedValue(undefined),
   sampleTasksForMode: () => [],
-  takePilotReopen: () => false,
+  takeSampleRun: () => false,
 }));
 vi.mock("../src/components/DriftWidgets", () => ({
   DriftPreActionDialog: () => null,

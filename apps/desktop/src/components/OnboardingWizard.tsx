@@ -35,7 +35,11 @@ export interface OnboardingWizardProps {
   onOpenEnvCheck: () => void;
   onOpenTeamConnect: () => void;
   onApplySample: (sample: SampleTaskTemplate, runNow: boolean) => void;
+  /** 走完最后一步但不跑示例，直接进入主界面 */
+  onFinish: () => void;
   onSkip: () => void;
+  /** 重新打开时改为「关闭引导」 */
+  skipLabel?: string;
 }
 
 const STEP_META: { step: OnboardingStep; title: string; subtitle: string }[] = [
@@ -46,8 +50,8 @@ const STEP_META: { step: OnboardingStep; title: string; subtitle: string }[] = [
 
 /**
  * 首次使用欢迎页 + 三步设置向导（欢迎页 → 选 Agent → 选项目 → 示例任务）：
- * - 首次进入先呈现克制精致的品牌欢迎页（品牌视觉 + 一句话价值 + 开始设置）；
- * - 点击「开始设置」进入三步引导，可随时跳过（记录完成态不再打扰），也可在设置页/侧栏重进；
+ * - 由 `OnboardingGate` 在主界面打开前全屏承载，本组件只负责内容；
+ * - 首次进入先呈现品牌欢迎页，点击「开始设置」进入三步引导，可随时跳过；
  * - 保留 `.pilot-card` 语义类以兼容既有首装就绪流与测试契约。
  */
 export function OnboardingWizard({
@@ -72,7 +76,9 @@ export function OnboardingWizard({
   onOpenEnvCheck,
   onOpenTeamConnect,
   onApplySample,
+  onFinish,
   onSkip,
+  skipLabel = "跳过引导",
 }: OnboardingWizardProps) {
   const [stage, setStage] = useState<OnboardingStage>(initialStage);
   const [step, setStep] = useState<OnboardingStep>(1);
@@ -125,15 +131,17 @@ export function OnboardingWizard({
     }
   };
 
-  const agentStatusBadge = agentProbing
-    ? { cls: "pill", text: "检测中…" }
-    : agentReady === true
-      ? { cls: "pill team-st-ok", text: "已就绪" }
-      : selectedDisc && !selectedDisc.found
-        ? { cls: "pill team-st-warn", text: "未安装" }
-        : agentReady === false
-          ? { cls: "pill team-st-warn", text: "需登录或检查" }
-          : { cls: "pill", text: "状态未确认" };
+  const agentStatusBadge = !selectedAgentId
+    ? { cls: "pill", text: "请选择" }
+    : agentProbing
+      ? { cls: "pill", text: "检测中…" }
+      : agentReady === true
+        ? { cls: "pill team-st-ok", text: "已就绪" }
+        : selectedDisc && !selectedDisc.found
+          ? { cls: "pill team-st-warn", text: "未安装" }
+          : agentReady === false
+            ? { cls: "pill team-st-warn", text: "需登录或检查" }
+            : { cls: "pill", text: "状态未确认" };
 
   if (stage === "welcome") {
     return (
@@ -176,7 +184,7 @@ export function OnboardingWizard({
           </div>
           <div className="ob-welcome-links">
             <button type="button" className="link small" onClick={onSkip}>
-              跳过引导
+              {skipLabel}
             </button>
             <span className="ob-welcome-sep" aria-hidden="true">·</span>
             <button type="button" className="link small" onClick={onOpenTeamConnect}>
@@ -218,7 +226,7 @@ export function OnboardingWizard({
             <Icon name="shield" size={12} />环境自检中心
           </button>
           <button type="button" className="link small" onClick={onSkip}>
-            跳过引导
+            {skipLabel}
           </button>
         </div>
       </div>
@@ -338,9 +346,6 @@ export function OnboardingWizard({
               有团队中心地址和邀请码？先加入团队 →
             </button>
             <div className="spacer" />
-            <button type="button" className="btn small" onClick={onSkip}>
-              跳过引导
-            </button>
             <button
               type="button"
               className="btn small primary"
@@ -428,9 +433,6 @@ export function OnboardingWizard({
               上一步
             </button>
             <div className="spacer" />
-            <button type="button" className="btn small" onClick={onSkip}>
-              跳过引导
-            </button>
             <button
               type="button"
               className="btn small primary"
@@ -493,6 +495,9 @@ export function OnboardingWizard({
               先去跑 5 秒 AI 连通测试 →
             </button>
             <div className="spacer" />
+            <button type="button" className="btn small" onClick={onFinish}>
+              进入主界面
+            </button>
             <button
               type="button"
               className="btn small"

@@ -4,7 +4,7 @@ import { api } from "./api";
 const LEGACY_KEY = "dp.dismissPilotChecklist";
 /** 新任务页底部示例任务状态：仅首次使用的新用户跳过向导后为 eligible，一旦关闭或产生历史任务即永久 dismissed。 */
 const SAMPLE_TASKS_STATE_KEY = "dp.sampleTasksState";
-let reopen = false;
+let sampleRun = false;
 
 export type SampleTasksState = "eligible" | "dismissed" | null;
 
@@ -39,24 +39,17 @@ export function dismissSampleTasks(): "dismissed" {
 }
 
 /**
- * 判断新任务页底部是否应展示示例任务卡片：
- * 1. 必须已完成初始任务加载（避免冷启动首帧闪烁）且首装状态已确认；
- * 2. 首次使用向导展开时不重复展示；
- * 3. 只要全库存在任意历史任务（跨所有空间、包含已归档任务）即视为老用户，一律不显示；
- * 4. 仅明确处于新用户待试跑态（eligible）才显示，老用户（null）及已永久关闭（dismissed）一律不显示。
+ * 判断新任务页底部是否应展示示例任务卡片（主界面只在引导结束后才出现，无需再判断引导状态）：
+ * 1. 必须已完成初始任务加载，避免冷启动首帧闪烁；
+ * 2. 只要全库存在任意历史任务（跨所有空间、包含已归档任务）即视为老用户，一律不显示；
+ * 3. 仅跳过引导的新用户（eligible）才显示，老用户（null）及已永久关闭（dismissed）一律不显示。
  */
 export function shouldShowSampleTasks(params: {
   tasksLoaded: boolean;
-  onboarding: boolean | null;
-  showPilotChecklist: boolean;
   totalTaskCount: number;
   sampleState: SampleTasksState;
 }): boolean {
-  if (!params.tasksLoaded) return false;
-  if (params.onboarding !== false) return false;
-  if (params.showPilotChecklist) return false;
-  if (params.totalTaskCount > 0) return false;
-  return params.sampleState === "eligible";
+  return params.tasksLoaded && params.totalTaskCount === 0 && params.sampleState === "eligible";
 }
 
 export interface SampleTaskTemplate {
@@ -132,21 +125,21 @@ export function sampleTasksForMode(hasLocalRepo: boolean, inTeam: boolean): Samp
   return FREE_SAMPLES;
 }
 
-/** 设置页或侧栏「重新打开首次向导 / 重新检查首装环境」：新任务页未挂载时先记下请求。 */
-export function reopenPilot() {
-  reopen = true;
-  try { localStorage.removeItem(LEGACY_KEY); } catch { /* 存储受限 */ }
-  window.dispatchEvent(new CustomEvent("dp-pilot-reopen"));
-}
+export const ONBOARDING_REOPEN = "dp-onboarding-reopen";
 
-/** 重新打开三步首次使用向导（与 reopenPilot 共用入口状态）。 */
+/** 设置页、环境自检或侧栏菜单重新打开全屏引导；结束后回到原来的页面。 */
 export function reopenOnboardingWizard() {
-  reopenPilot();
+  window.dispatchEvent(new CustomEvent(ONBOARDING_REOPEN));
 }
 
-export function takePilotReopen(): boolean {
-  const v = reopen;
-  reopen = false;
+/** 引导最后一步选择「立即运行示例」：由随后打开的新任务页取走并派活，只生效一次。 */
+export function queueSampleRun() {
+  sampleRun = true;
+}
+
+export function takeSampleRun(): boolean {
+  const v = sampleRun;
+  sampleRun = false;
   return v;
 }
 

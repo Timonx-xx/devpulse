@@ -14,8 +14,8 @@ vi.mock("../src/api", async (orig) => ({
 
 import type { CodexProbe } from "../src/api";
 import { RETRY_MS, codexState, probeWithRetry } from "../src/agentProbe";
-import { reopenPilot } from "../src/onboarding";
-import { NewTaskPage, resetPilotPageCaches } from "../src/pages/NewTaskPage";
+import { resetPilotPageCaches } from "../src/agentReadiness";
+import { NewTaskPage } from "../src/pages/NewTaskPage";
 import { probeHint } from "../src/pilot";
 import { actions } from "../src/store";
 
@@ -108,37 +108,12 @@ test("重试用尽后如实说明没能确认，不说未登录", async () => {
   expect(el.textContent).not.toContain("codex login");
 });
 
-test("老用户更新后即使检测异常也不弹首装引导；真首装才弹，收起后写入标记", async () => {
+test("检测异常时新任务页只用提示条说明，不出现首装引导", async () => {
   known.codexProbe = () => out;
   known.pilotEnvCheck = () => ({ os: "macos", git: { ok: false, version: null, error: "未检测到 Git" } });
+  known.onboardingDone = () => false;
   await mount();
   await wait(RETRY_MS[0]);
   expect(checklist()).toBeNull();
   expect(el.querySelectorAll(".banner.warn").length).toBeGreaterThanOrEqual(2);
-
-  await act(async () => root.unmount());
-  root = createRoot(el);
-  known.onboardingDone = () => false;
-  await mount();
-  expect(checklist()).not.toBeNull();
-});
-
-test("旧版已收起过引导的补记完成；标记读不到时不弹；手动重新检查才显示", async () => {
-  known.onboardingDone = () => false;
-  localStorage.setItem("dp.dismissPilotChecklist", "1");
-  await mount();
-  expect(checklist()).toBeNull();
-  expect(calls).toContain("onboardingComplete");
-
-  await act(async () => root.unmount());
-  root = createRoot(el);
-  known.onboardingDone = () => { throw new Error("db"); };
-  await mount();
-  expect(checklist()).toBeNull();
-
-  await act(async () => root.unmount());
-  reopenPilot();   // 设置页触发时新任务页还没挂载
-  root = createRoot(el);
-  await mount();
-  expect(checklist()).not.toBeNull();
 });

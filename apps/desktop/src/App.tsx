@@ -1,4 +1,4 @@
-import { useEffect, useState, type CSSProperties } from "react";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, formatBytes, onEngineEvent, onHubEvent, type AutoArchiveReport, type RollbackNotice, type StorageInfo, type UpdateConfig, type UpdateProgress, type WorktreeQuotaCleanReport } from "./api";
@@ -28,10 +28,19 @@ import { AgentSetupRequiredModal } from "./components/AgentReadyGuard";
 import { OPEN_SEARCH, type SearchSource } from "./search";
 import { UpdateBanner } from "./components/UpdateBanner";
 import { UpdateDialog } from "./components/UpdateDialog";
+import { OnboardingGate, type OnboardingMode } from "./components/OnboardingGate";
+import { needsOnboarding, ONBOARDING_REOPEN } from "./onboarding";
 import { detectIsMac, isEditableTarget } from "./shortcuts";
 import { isMacUi } from "./macos";
 
+/** 首装标记迟迟读不到时放行主界面，不让启动卡在空白页。 */
+const ONBOARDING_WAIT_MS = 3000;
+
 export default function App() {
+  /** checking 首装标记未读到，先不渲染主界面；null 引导已结束 */
+  const [gate, setGate] = useState<"checking" | OnboardingMode | null>("checking");
+  const gateRef = useRef(gate);
+  gateRef.current = gate;
   const view = useStore((s) => s.view);
   const toasts = useStore((s) => s.toasts);
   const agentSetupPrompt = useStore((s) => s.agentSetupPrompt);
@@ -54,6 +63,22 @@ export default function App() {
   }, []);
 
   useEffect(() => layout.endPeek(), [view]);
+
+  useEffect(() => {
+    const settle = (first: boolean) => setGate((cur) => (cur === "checking" ? (first ? "first" : null) : cur));
+    const timer = setTimeout(() => settle(false), ONBOARDING_WAIT_MS);
+    void needsOnboarding().then(settle);
+    const reopen = () => {
+      setSearch(null);
+      setShortcutsOpen(false);
+      setGate("reopen");
+    };
+    window.addEventListener(ONBOARDING_REOPEN, reopen);
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener(ONBOARDING_REOPEN, reopen);
+    };
+  }, []);
 
   useEffect(() => {
     api.appInfo?.().then((info) => {
@@ -84,7 +109,7 @@ export default function App() {
     const onOpenShortcuts = () => setShortcutsOpen(true);
     window.addEventListener("dp-open-shortcuts", onOpenShortcuts);
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.isComposing) return;
+      if (e.isComposing || gateRef.current) return;   // 引导期间不切换页面
       const isMac = detectIsMac(appOs);
       const mod = isMac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
       const key = e.key.toLowerCase();
@@ -152,6 +177,7 @@ export default function App() {
       setClosePromptOpen(true);
     });
     const unTrayAction = listen<string>("dp-tray-action", (ev) => {
+      if (gateRef.current && !["feedback", "manual", "check_update"].includes(ev.payload)) return;
       switch (ev.payload) {
         case "new_task":
           actions.go({ kind: "new" });
@@ -286,7 +312,7 @@ export default function App() {
       page = <TaskPage key={view.id} taskId={view.id} />;
       break;
     case "new":
-      page = <NewTaskPage key={`${view.projectId}-${view.scratch}-${view.baseRef}-${view.fromCapsule?.no}-${view.fromFeishu?.itemId}-${view.prompt?.slice(0, 32)}`} initialPrompt={view.prompt} initialProject={view.projectId} initialScratch={view.scratch} initialBaseRef={view.baseRef} fromCapsule={view.fromCapsule} fromFeishu={view.fromFeishu} />;
+      page = <NewTaskPage key={`${view.projectId}-${view.scratch}-${view.baseRef}-${view.fromCapsule?.no}-${view.fromFeishu?.itemId}-${view.prompt?.slice(0, 32)}`} initialPrompt={view.prompt} initialReadOnly={view.readOnly} initialProject={view.projectId} initialScratch={view.scratch} initialBaseRef={view.baseRef} fromCapsule={view.fromCapsule} fromFeishu={view.fromFeishu} />;
       break;
     case "overview":
       page = <OverviewPage />;
@@ -321,7 +347,19 @@ export default function App() {
   }
 
   return (
-    <div className={"mainwrap" + (hidden ? " no-side" : "")} style={{ "--side-w": `${sideW}px` } as CSSProperties}>
+    <div className={"mainwrap" + (hidden || gate ? " no-side" : "")} style={{ "--side-w": `${sideW}px` } as CSSProperties}>
+      {gate === "checking" ? (
+        <div className="ob-gate" data-tauri-drag-region />
+      ) : gate ? (
+        <OnboardingGate
+          mode={gate}
+          onExit={(next) => {
+            setGate(null);
+            if (next) actions.go(next);
+          }}
+        />
+      ) : (
+      <>
       <Sidebar />
       <section className="content">
         {engineMessage && <div className="banner warn"><Icon name="alert" />{engineMessage}</div>}
@@ -340,7 +378,9 @@ export default function App() {
       </section>
       <SideResizer />
       {hidden && peek && <div className="peek-scrim" onMouseDown={layout.endPeek} />}
-      <UpdateDialog />
+      </>
+      )}
+      <UpdateDialog deferAuto={gate !== null} />
       <ModalHost />
       <FeedbackHost />
       {search && <SearchPanel source={search.source} onClose={() => setSearch(null)} />}
@@ -420,7 +460,10 @@ export default function App() {
               title={t.taskId ? "打开任务" : "点击关闭"}
               onClick={() => {
                 dismissToast(t.id);
-                if (t.taskId) actions.go({ kind: "task", id: t.taskId });
+                if (t.taskId && gate !== "first") {
+                  setGate(null);
+                  actions.go({ kind: "task", id: t.taskId });
+                }
               }}
             >
               {isRichTask ? (

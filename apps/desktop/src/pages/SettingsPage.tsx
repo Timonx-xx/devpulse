@@ -1,4 +1,4 @@
-import { reopenPilot } from "../onboarding";
+import { reopenOnboardingWizard } from "../onboarding";
 import {
   countExpertOn,
   EXPERT_FLAG_META,
@@ -313,15 +313,12 @@ function Look({
           ))}
         </div>}
       </Group>
-      <Group title="首次向导与环境自检" note="随时重新走一遍 3 步快速上手向导，或进入环境自检中心核对配置。">
+      <Group title="首次向导与环境自检" note="随时重新全屏走一遍 3 步快速上手向导，结束后回到这里；或进入环境自检中心核对配置。">
         <Row label="首次使用向导" desc="选 Agent → 选项目 → 安全只读示例任务">
           <button
             type="button"
             className="btn small"
-            onClick={() => {
-              reopenPilot();
-              actions.go({ kind: "new" });
-            }}
+            onClick={reopenOnboardingWizard}
           >
             <Icon name="spark" size={13} />重新打开首次向导
           </button>
@@ -1914,11 +1911,6 @@ export function About({ onOpenStorage }: { onOpenStorage: () => void }) {
     }
   };
 
-  const reopenOnboarding = () => {
-    reopenPilot();
-    actions.go({ kind: "new" });
-  };
-
   return (
     <>
       <Group title="版本与更新" note="更新前会验证签名，安装后自动重启并保留数据和设置。">
@@ -2060,8 +2052,8 @@ export function About({ onOpenStorage }: { onOpenStorage: () => void }) {
             </button>
           </div>
         </Row>
-        <Row label="首装就绪检查" desc="重新展开首装到首次派活的 4 步漏斗检查">
-          <button type="button" className="btn small" onClick={reopenOnboarding}>
+        <Row label="首装就绪检查" desc="重新打开全屏引导，逐步检查 Agent、项目与示例任务">
+          <button type="button" className="btn small" onClick={reopenOnboardingWizard}>
             重新检查首装环境
           </button>
         </Row>

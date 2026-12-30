@@ -510,7 +510,6 @@ export function Sidebar() {
             onClick={() => {
               setSpaceMenuOpen(false);
               reopenOnboardingWizard();
-              actions.go({ kind: "new" });
             }}
           >
             首次使用向导…
