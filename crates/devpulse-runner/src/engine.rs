@@ -709,7 +709,7 @@ struct AcpSessionHandle {
 }
 
 /// 按 ACP 服务端实际宣称的可用 mode 列表与当前阶段/权限档位挑选最匹配的模式值。
-fn pick_acp_mode(available: &[String], read_only: bool, mode: RuntimeMode) -> Option<String> {
+pub(crate) fn pick_acp_mode(available: &[String], read_only: bool, mode: RuntimeMode) -> Option<String> {
     if available.is_empty() {
         return None;
     }
@@ -839,6 +839,7 @@ pub struct Engine {
     probe_cache: Mutex<HashMap<String, (agents::AgentProbe, std::time::Instant)>>,
     profile_cache: Arc<agents::discovery_cache::AgentProfileCache>,
     jobs: jobs::JobTracker,
+    pub(crate) side_runs: crate::sidechat::SideRuns,
 }
 
 /// 回合因 ACP 故障结束后，把 Agent 错误输出的最后一段记入本机日志。
@@ -869,6 +870,7 @@ impl Engine {
         let kb_mcp = Arc::new(kb_mcp::KbMcpService::with_gateway(mcp_gateway.clone()));
         let engine = Arc::new(Self {
             jobs: jobs::JobTracker::new(store.clone(), sink.clone()),
+            side_runs: Default::default(),
             workspace_gate: Default::default(),
             store,
             data_dir: RwLock::new(data_dir),
@@ -976,6 +978,7 @@ impl Engine {
             || !rt.approvals.is_empty()
             || !rt.active_tasks.is_empty()
             || !rt.dispatching_tasks.is_empty()
+            || !self.side_runs.is_empty()
     }
 
     pub async fn lock_workspace_exclusive(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
@@ -1606,6 +1609,7 @@ impl Engine {
     }
 
     pub async fn shutdown(&self) {
+        self.stop_all_side_chats().await;
         if let Some(s) = self.server.lock().await.take() {
             s.shutdown().await;
         }
@@ -6771,6 +6775,7 @@ impl Engine {
     pub async fn delete_task(self: &Arc<Self>, task_id: &str) -> Result<Option<String>> {
         let _guard = self.workspace_gate.write().await;
         lock(&self.store).ensure_local_exec(task_id)?;
+        self.stop_side_chats_of_task(task_id).await;
         let _ = self.interrupt(task_id).await;
         let (task, sessions) = {
             let st = lock(&self.store);
@@ -8047,6 +8052,22 @@ impl Engine {
         effort: Option<String>,
         emit: QaEmit,
     ) -> Result<String> {
+        self.start_readonly_qa(qa_id, cwd, system_prompt, user_prompt, model, effort, None, emit).await
+    }
+
+    /// 在共享 app-server 上开一条临时只读线程。`config` 为该线程的 Codex 配置覆盖（如停用外部 MCP）。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn start_readonly_qa(
+        self: &Arc<Self>,
+        qa_id: String,
+        cwd: &Path,
+        system_prompt: &str,
+        user_prompt: &str,
+        model: Option<String>,
+        effort: Option<String>,
+        config: Option<Value>,
+        emit: QaEmit,
+    ) -> Result<String> {
         let server = self.server().await?;
         let mut start_params = json!({
             "cwd": cwd.to_string_lossy(),
@@ -8058,6 +8079,9 @@ impl Engine {
         });
         if let Some(ref m) = model {
             start_params["model"] = json!(m);
+        }
+        if let Some(c) = config {
+            start_params["config"] = c;
         }
         let resp = server.request("thread/start", start_params).await?;
         let tid = resp

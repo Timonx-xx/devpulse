@@ -488,7 +488,7 @@ impl Engine {
                     None => (None, None),
                 };
                 let db_busy = store.is_task_busy(&task.id).unwrap_or(true);
-                let rt_busy = self.is_task_runtime_busy(&task.id);
+                let rt_busy = self.is_task_runtime_busy(&task.id) || self.side_runs.has_task(&task.id);
                 list.push(TaskSnapshot {
                     task,
                     project_name,
@@ -593,6 +593,7 @@ impl Engine {
             if store.foreign_exec_device(task_id)?.is_some()
                 || store.is_task_busy(task_id)?
                 || self.is_task_runtime_busy(task_id)
+                || self.side_runs.has_task(task_id)
             {
                 return Ok(None);
             }
@@ -658,6 +659,7 @@ impl Engine {
             }
             let root_for_rm = root.clone();
             let cwd_for_rm = cwd.clone();
+            self.stop_side_chats_in(&cwd).await;
             let removed = tokio::task::spawn_blocking(move || git::remove_worktree(&root_for_rm, &cwd_for_rm, false))
                 .await
                 .map_err(|e| EngineError::Invalid(format!("释放 worktree 失败：{e}")))??;
@@ -678,6 +680,7 @@ impl Engine {
     /// 手动归档任务：若为本机空闲且干净的隔离 worktree，一并释放目录并保留分支；若有未提交改动或运行中，则保留工作区仅标记归档。
     pub async fn archive_task(self: &std::sync::Arc<Self>, task_id: &str) -> Result<ArchiveTaskResult> {
         let _gate = self.lock_workspace_exclusive().await;
+        self.stop_side_chats_of_task(task_id).await;
         let (task, sessions, is_foreign, is_busy, project_root) = {
             let store = self.store().lock().unwrap_or_else(|e| e.into_inner());
             let task = store.get_task(task_id)?;
@@ -737,6 +740,7 @@ impl Engine {
                                 session: updated,
                             });
                         }
+                        self.stop_side_chats_in(&cwd).await;
                         match tokio::task::spawn_blocking(move || git::remove_worktree(&root, &cwd, false)).await {
                             Ok(Ok(true)) => {
                                 worktree_released = true;
@@ -915,7 +919,7 @@ impl Engine {
                     None => (None, None),
                 };
                 let db_busy = store.is_task_busy(&task.id).unwrap_or(true);
-                let rt_busy = self.is_task_runtime_busy(&task.id);
+                let rt_busy = self.is_task_runtime_busy(&task.id) || self.side_runs.has_task(&task.id);
                 list.push(TaskSnapshot {
                     task,
                     project_name,
@@ -1188,6 +1192,7 @@ impl Engine {
             if store.foreign_exec_device(task_id)?.is_some()
                 || store.is_task_busy(task_id)?
                 || self.is_task_runtime_busy(task_id)
+                || self.side_runs.has_task(task_id)
             {
                 return Ok(false);
             }
@@ -1253,6 +1258,7 @@ impl Engine {
             }
             let root_for_rm = root.clone();
             let cwd_for_rm = cwd.clone();
+            self.stop_side_chats_in(&cwd).await;
             let removed = tokio::task::spawn_blocking(move || git::remove_worktree(&root_for_rm, &cwd_for_rm, false))
                 .await
                 .map_err(|e| EngineError::Invalid(format!("释放 worktree 失败：{e}")))??;

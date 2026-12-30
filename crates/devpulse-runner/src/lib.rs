@@ -35,6 +35,7 @@ pub mod project;
 pub mod quota;
 pub mod repo_scan;
 pub mod requirements;
+pub mod sidechat;
 pub mod storage;
 pub mod sync;
 pub mod win_longpath;

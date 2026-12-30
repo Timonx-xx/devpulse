@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use devpulse_core::Store;
 use devpulse_core::capsule::CapsuleContext;
 use devpulse_core::model::*;
-use devpulse_runner::{DispatchInput, Engine, EngineEvent, EngineSettings, agents, attach, capsule, catalog, coauthor, codex, codex_config, commit_flow, git, history, hooks, kb_health as kb_health_stats, kb_qa, knowledge, project, quota, storage};
+use devpulse_runner::{DispatchInput, Engine, EngineEvent, EngineSettings, agents, attach, capsule, catalog, coauthor, codex, codex_config, commit_flow, git, history, hooks, kb_health as kb_health_stats, kb_qa, knowledge, project, quota, sidechat, storage};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
@@ -1669,6 +1669,37 @@ async fn kb_qa_ask(
 #[tauri::command]
 async fn kb_qa_stop(qa_svc: State<'_, Arc<kb_qa::KbQaService>>, qa_id: String) -> CmdResult<()> {
     qa_svc.stop(&qa_id).await
+}
+
+// ---------------------------------------------------------------- 只读边聊
+
+#[tauri::command]
+fn sidechat_list(st: State<'_, AppState>, task_id: String) -> CmdResult<Vec<devpulse_core::store::sidechat::SideChat>> {
+    store(&st).list_side_chats(&task_id).map_err(err)
+}
+
+#[tauri::command]
+fn sidechat_detail(st: State<'_, AppState>, chat_id: String) -> CmdResult<sidechat::SideChatDetail> {
+    st.engine.side_chat_detail(&chat_id).map_err(err)
+}
+
+#[tauri::command]
+async fn sidechat_ask(app: tauri::AppHandle, st: State<'_, AppState>, req: sidechat::SideChatAsk) -> CmdResult<sidechat::SideChatDetail> {
+    let emit: sidechat::SideEmit = Arc::new(move |ev| {
+        let _ = app.emit("dp-sidechat", ev);
+    });
+    st.engine.side_chat_ask(req, emit).await.map_err(err)
+}
+
+#[tauri::command]
+async fn sidechat_stop(st: State<'_, AppState>, chat_id: String) -> CmdResult<()> {
+    st.engine.side_chat_stop(&chat_id).await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn sidechat_delete(st: State<'_, AppState>, chat_id: String) -> CmdResult<bool> {
+    st.engine.side_chat_delete(&chat_id).await.map_err(err)
 }
 
 // ---------------------------------------------------------------- 项目历史（按端时间线与演进总结）
@@ -4208,6 +4239,11 @@ pub fn run() {
             open_location::task_places,
             open_location::task_open_folder,
             open_location::task_open_terminal,
+            sidechat_list,
+            sidechat_detail,
+            sidechat_ask,
+            sidechat_stop,
+            sidechat_delete,
             kb_qa_ask,
             kb_qa_stop,
             project_history_ends,
