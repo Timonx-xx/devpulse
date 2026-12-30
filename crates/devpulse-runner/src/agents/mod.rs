@@ -1304,11 +1304,14 @@ pub(crate) fn is_binary_compatible_with_agent(agent_id: &str, bin: &Path, versio
 }
 
 /// 是否为 Claude 桌面应用的主程序（`Claude.app/Contents/MacOS/Claude`），它不是 Claude Code CLI。
-/// 桌面应用自带的 CLI 同样打包成 `claude.app`，但位于 `claude-code/<版本>/` 下，需要放行。
+/// CLI 同样可能打包成 `claude.app`，需要放行：桌面应用自带的位于 `claude-code/<版本>/` 下，
+/// 官方安装脚本从 2.1.355 起放在 `~/.local/share/claude/versions/bundles/<版本>/` 下。
 fn is_claude_desktop_binary(bin: &Path) -> bool {
     let is_desktop = |p: &Path| {
         let low = p.to_string_lossy().to_ascii_lowercase();
-        low.ends_with("/claude.app/contents/macos/claude") && !low.split('/').any(|seg| seg == "claude-code")
+        low.ends_with("/claude.app/contents/macos/claude")
+            && !low.split('/').any(|seg| seg == "claude-code")
+            && !low.contains("/claude/versions/")
     };
     // 同时看真实路径，避免软链绕过
     is_desktop(bin) || std::fs::canonicalize(bin).is_ok_and(|p| is_desktop(&p))
@@ -2548,6 +2551,7 @@ mod tests {
             "/Users/dev/.local/bin/claude",
             "/opt/homebrew/bin/claude",
             "/Users/dev/Library/Application Support/Claude/claude-code/2.1.358/ab12/claude.app/Contents/MacOS/claude",
+            "/Users/dev/.local/share/claude/versions/bundles/2.1.358@ab12.cd34/claude.app/Contents/MacOS/claude",
         ] {
             assert!(is_binary_compatible_with_agent("claude", Path::new(p), None), "{p}");
         }
