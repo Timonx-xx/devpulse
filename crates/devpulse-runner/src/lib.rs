@@ -33,6 +33,7 @@ pub mod oplog;
 pub mod pds;
 pub mod project;
 pub mod quota;
+pub mod race;
 pub mod repo_scan;
 pub mod requirements;
 pub mod sidechat;

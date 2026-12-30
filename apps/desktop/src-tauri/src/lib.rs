@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use devpulse_core::Store;
 use devpulse_core::capsule::CapsuleContext;
 use devpulse_core::model::*;
-use devpulse_runner::{DispatchInput, Engine, EngineEvent, EngineSettings, agents, attach, capsule, catalog, coauthor, codex, codex_config, commit_flow, git, history, hooks, kb_health as kb_health_stats, kb_qa, knowledge, project, quota, sidechat, storage};
+use devpulse_runner::{DispatchInput, Engine, EngineEvent, EngineSettings, agents, attach, capsule, catalog, coauthor, codex, codex_config, commit_flow, git, history, hooks, kb_health as kb_health_stats, kb_qa, knowledge, project, quota, race, sidechat, storage};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
@@ -1672,6 +1672,64 @@ async fn kb_qa_stop(qa_svc: State<'_, Arc<kb_qa::KbQaService>>, qa_id: String) -
 }
 
 // ---------------------------------------------------------------- 只读边聊
+
+#[tauri::command]
+async fn race_create(st: State<'_, AppState>, req: race::CreateRaceRequest) -> CmdResult<race::RaceGroupDetail> {
+    st.engine.race_create(req).await.map_err(err)
+}
+
+#[tauri::command]
+async fn race_detail(st: State<'_, AppState>, race_id: String) -> CmdResult<race::RaceGroupDetail> {
+    st.engine.race_detail(&race_id).await.map_err(err)
+}
+
+#[tauri::command]
+fn race_memberships(st: State<'_, AppState>) -> CmdResult<std::collections::HashMap<String, devpulse_core::store::race::RaceMembership>> {
+    st.engine.store().lock().unwrap_or_else(|e| e.into_inner()).race_memberships().map_err(err)
+}
+
+#[tauri::command]
+async fn race_compare_files(st: State<'_, AppState>, race_id: String) -> CmdResult<Vec<race::RaceFileRow>> {
+    let engine = st.engine.clone();
+    tokio::task::spawn_blocking(move || engine.race_compare_files(&race_id)).await.map_err(err)?.map_err(err)
+}
+
+#[tauri::command]
+async fn race_file_diff(st: State<'_, AppState>, race_id: String, task_id: String, path: String) -> CmdResult<String> {
+    let engine = st.engine.clone();
+    tokio::task::spawn_blocking(move || engine.race_file_diff(&race_id, &task_id, &path)).await.map_err(err)?.map_err(err)
+}
+
+#[tauri::command]
+async fn race_take_file(st: State<'_, AppState>, race_id: String, from_task: String, to_task: String, path: String) -> CmdResult<()> {
+    st.engine.race_take_file(&race_id, &from_task, &to_task, &path).await.map_err(err)
+}
+
+#[tauri::command]
+async fn race_pick_winner(
+    st: State<'_, AppState>,
+    race_id: String,
+    task_id: String,
+    target_branch: Option<String>,
+    undo_ref: Option<String>,
+) -> CmdResult<race::RaceGroupDetail> {
+    st.engine.race_pick_winner(&race_id, &task_id, target_branch, undo_ref).await.map_err(err)
+}
+
+#[tauri::command]
+async fn race_cleanup_losers(st: State<'_, AppState>, race_id: String) -> CmdResult<race::RaceCleanupReport> {
+    st.engine.race_cleanup_losers(&race_id).await.map_err(err)
+}
+
+#[tauri::command]
+async fn race_undo_merge(st: State<'_, AppState>, race_id: String) -> CmdResult<race::RaceUndoResult> {
+    st.engine.race_undo_merge(&race_id).await.map_err(err)
+}
+
+#[tauri::command]
+fn race_abandon(st: State<'_, AppState>, race_id: String) -> CmdResult<devpulse_core::store::race::RaceGroup> {
+    st.engine.race_abandon(&race_id).map_err(err)
+}
 
 #[tauri::command]
 fn sidechat_list(st: State<'_, AppState>, task_id: String) -> CmdResult<Vec<devpulse_core::store::sidechat::SideChat>> {
@@ -4239,6 +4297,16 @@ pub fn run() {
             open_location::task_places,
             open_location::task_open_folder,
             open_location::task_open_terminal,
+            race_create,
+            race_detail,
+            race_memberships,
+            race_compare_files,
+            race_file_diff,
+            race_take_file,
+            race_pick_winner,
+            race_cleanup_losers,
+            race_undo_merge,
+            race_abandon,
             sidechat_list,
             sidechat_detail,
             sidechat_ask,

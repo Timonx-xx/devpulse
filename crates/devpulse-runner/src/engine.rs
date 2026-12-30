@@ -49,6 +49,8 @@ pub enum EngineEvent {
     SessionUpdated { task_id: String, session: Session },
     TurnUpdated { task_id: String, turn: Turn },
     UsageUpdated { task_id: String, usage: TurnUsage },
+    /// 赛马进度或结果有变化；详情按需查询。
+    RaceUpdated { race_id: String, status: String },
     /// 额度有变化；不带内容，界面需要时再查询。
     QuotaChanged,
     ItemAppended { task_id: String, item: TurnItem },
@@ -840,6 +842,8 @@ pub struct Engine {
     profile_cache: Arc<agents::discovery_cache::AgentProfileCache>,
     jobs: jobs::JobTracker,
     pub(crate) side_runs: crate::sidechat::SideRuns,
+    /// 同一时刻只准备一场赛马，避免多场同时改动同一仓库的工作区登记。
+    pub(crate) race_gate: tokio::sync::Mutex<()>,
 }
 
 /// 回合因 ACP 故障结束后，把 Agent 错误输出的最后一段记入本机日志。
@@ -871,6 +875,7 @@ impl Engine {
         let engine = Arc::new(Self {
             jobs: jobs::JobTracker::new(store.clone(), sink.clone()),
             side_runs: Default::default(),
+            race_gate: Default::default(),
             workspace_gate: Default::default(),
             store,
             data_dir: RwLock::new(data_dir),
@@ -2136,40 +2141,46 @@ impl Engine {
             return Err(e);
         }
         self.emit_task(&task_id);
+        self.dispatch_first(&task_id, &session.id, first).await?;
+        Ok(lock(&self.store).task_detail(&task_id)?)
+    }
+
+    /// 派发首轮；启动阶段就失败时落一条失败回合，任务不会停在「准备中」。
+    pub(crate) async fn dispatch_first(self: &Arc<Self>, task_id: &str, session_id: &str, first: DispatchInput) -> Result<()> {
         if let Err(e) = self
-            .dispatch(&task_id, DispatchInput { intent: Some("start".into()), ..first })
+            .dispatch(task_id, DispatchInput { intent: Some("start".into()), ..first })
             .await
         {
             // 若在启动/建线程阶段失败（尚未创建任何回合），落盘失败回合并将任务收敛为待处理，
             // 彻底避免 0 回合任务永久停留在 active + agent_boot 无限计时。
             let should_settle = lock(&self.store)
-                .task_detail(&task_id)
+                .task_detail(task_id)
                 .ok()
                 .is_some_and(|d| d.turns.is_empty() && d.task.status == TaskStatus::Active);
             if should_settle {
                 let err_text = e.to_string();
                 let fail_prompt = {
                     let s = lock(&self.store);
-                    let t = text_for_fail_turn(&s, &task_id);
+                    let t = text_for_fail_turn(&s, task_id);
                     if t.is_empty() { "启动任务".to_string() } else { t }
                 };
-                let started = lock(&self.store).start_turn(&session.id, TurnIntent::Start, &fail_prompt);
+                let started = lock(&self.store).start_turn(session_id, TurnIntent::Start, &fail_prompt);
                 if let Ok(turn) = started {
                     let _ = self.finish_turn(
-                        &task_id,
-                        &session.id,
+                        task_id,
+                        session_id,
                         &turn.id,
                         TurnStatus::Failed,
                         Some(("boot_failed", &err_text)),
                     );
                 } else {
-                    let _ = lock(&self.store).set_task_status(&task_id, TaskStatus::Attention);
-                    self.emit_task(&task_id);
+                    let _ = lock(&self.store).set_task_status(task_id, TaskStatus::Attention);
+                    self.emit_task(task_id);
                 }
             }
             return Err(e);
         }
-        Ok(lock(&self.store).task_detail(&task_id)?)
+        Ok(())
     }
 
     /// 工作区准备失败时落一条带原因的失败回合：提示消失后仍能看到原因，并可在原任务内重试。
@@ -2214,7 +2225,7 @@ impl Engine {
         lock(&self.rt).prep_cancels.remove(task_id);
     }
 
-    fn arm_prep_watchdog(self: &Arc<Self>, task_id: &str, session_id: &str) {
+    pub(crate) fn arm_prep_watchdog(self: &Arc<Self>, task_id: &str, session_id: &str) {
         let secs = std::env::var("DEVPULSE_PREP_TIMEOUT_SECS")
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok())
@@ -2351,6 +2362,7 @@ impl Engine {
                 self.emit_task(task_id);
             }
         }
+        self.race_lane_settled(task_id);
     }
 
     fn emit_progress(
@@ -3233,6 +3245,12 @@ impl Engine {
 
     /// 派发消息：首轮 / 追问 / 纠偏 / 新上下文；支持任意已配置 Agent（Codex / Claude / Grok / ACP）与自由切换。
     pub async fn dispatch(self: &Arc<Self>, task_id: &str, input: DispatchInput) -> Result<Turn> {
+        let res = self.dispatch_turn(task_id, input).await;
+        self.race_lane_dispatched(task_id);
+        res
+    }
+
+    async fn dispatch_turn(self: &Arc<Self>, task_id: &str, input: DispatchInput) -> Result<Turn> {
         let _guard = self.workspace_gate.read().await;
         let text = input.text.trim().to_string();
         if text.is_empty() {
@@ -6650,7 +6668,7 @@ impl Engine {
                 };
                 let stopped = task.status == TaskStatus::Stopped;
                 self.emit(EngineEvent::TaskUpdated { task });
-                if !stopped {
+                if self.race_lane_settled(task_id) || !stopped {
                     return;
                 }
                 self.emit(EngineEvent::notify(task_id.to_string(), "任务已停止", body, "info"));
@@ -6846,7 +6864,11 @@ impl Engine {
                 WorkspaceMode::InPlace => {}
             }
         }
+        let race = lock(&self.store).race_entry_of_task(task_id).ok().flatten();
         lock(&self.store).delete_task(task_id)?;
+        if let Some(e) = race {
+            self.race_lane_removed(&e.race_id);
+        }
         let _ = lock(&self.store).meta_set(&format!("task_kb_prefs:{task_id}"), None);
         self.kb_mcp.remove_task(task_id).await;
         self.pds.remove_task(task_id).await;
@@ -6946,7 +6968,7 @@ impl Engine {
 
     // ------------------------------------------------------------ 通知处理
 
-    fn emit_task(&self, task_id: &str) {
+    pub(crate) fn emit_task(&self, task_id: &str) {
         if let Ok(task) = lock(&self.store).get_task(task_id) {
             self.emit(EngineEvent::TaskUpdated { task });
         }
@@ -7976,7 +7998,7 @@ impl Engine {
             None => task.title.clone(),
         };
         self.emit(EngineEvent::TaskUpdated { task });
-        if guardrail_pause.is_none() {
+        if !self.race_lane_settled(task_id) && guardrail_pause.is_none() {
             self.emit(EngineEvent::Notify {
                 task_id: task_id.into(),
                 title: title.into(),

@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{Result, Store, StoreError};
 use crate::ids::{new_id, now_ms};
+use crate::model::TurnStatus;
 
 pub const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS race_groups (
@@ -290,6 +291,31 @@ impl Store {
             })?
             .collect::<rusqlite::Result<HashMap<_, _>>>()?;
         Ok(rows)
+    }
+
+    /// 任务全部回合的（状态，开始时间，结束时间），按先后排列。
+    pub fn race_lane_turns(&self, task_id: &str) -> Result<Vec<(TurnStatus, Option<i64>, Option<i64>)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT t.status,t.started_at,t.ended_at FROM turns t JOIN sessions s ON s.id=t.session_id
+             WHERE s.task_id=?1 AND s.deleted_at IS NULL ORDER BY t.created_at,t.id",
+        )?;
+        let rows = stmt
+            .query_map([task_id], |r| {
+                let status = TurnStatus::parse(&r.get::<_, String>(0)?).unwrap_or(TurnStatus::Failed);
+                Ok((status, r.get(1)?, r.get(2)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// 任务累计 Token。
+    pub fn race_lane_tokens(&self, task_id: &str) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT COALESCE(SUM(u.total),0) FROM turn_usage u JOIN turns t ON t.id=u.turn_id
+             JOIN sessions s ON s.id=t.session_id WHERE s.task_id=?1",
+            [task_id],
+            |r| r.get(0),
+        )?)
     }
 
     /// 在 `running` 与 `ready_to_pick` 之间切换；返回是否真的发生变化（用于只发一次聚合通知）。

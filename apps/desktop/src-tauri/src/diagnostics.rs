@@ -1109,6 +1109,7 @@ impl DiagnosticsRecorder {
             | EngineEvent::ItemAppended { .. }
             | EngineEvent::UsageUpdated { .. }
             | EngineEvent::QuotaChanged
+            | EngineEvent::RaceUpdated { .. }
             | EngineEvent::JobUpdated { .. }
             | EngineEvent::PlanUpdated { .. }
             | EngineEvent::DiffUpdated { .. }

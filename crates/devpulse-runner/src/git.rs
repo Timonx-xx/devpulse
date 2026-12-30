@@ -1420,7 +1420,7 @@ pub fn resolve_commit_or_tree(cwd: &Path, rev: &str) -> Result<String> {
         .map_err(|_| GitError::Invalid(format!("无法解析基线引用：{r}")))
 }
 
-fn validate_rel_diff_path(path: &str) -> Result<()> {
+pub(crate) fn validate_rel_diff_path(path: &str) -> Result<()> {
     if path.is_empty()
         || path.starts_with('/')
         || path.starts_with('\\')
