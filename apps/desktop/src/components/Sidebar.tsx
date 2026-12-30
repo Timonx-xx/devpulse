@@ -361,7 +361,7 @@ export function Sidebar() {
         </div>
       </div>
       <div className="side-scroll" inert={inSettings} onScroll={hover.hide}>
-        {noTasks && <div className="side-empty"><b>还没有任务</b><span>按 {hint("N")} 新建，进行中和已完成的任务都会列在这里。</span></div>}
+        {noTasks && <div className="side-empty"><b>还没有任务</b><span>按 {hint("N")} 新建，进度和结果都会列在这里。</span></div>}
         {by !== "status" && sections.length === 0 && !noTasks && <div className="sec-empty">{query ? "没有匹配的任务" : "暂无任务"}</div>}
         {sections.map((g) => {
           // 筛选时展开全部命中的组，不改动记住的折叠状态
