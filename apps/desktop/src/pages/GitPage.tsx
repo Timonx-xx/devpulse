@@ -7,6 +7,7 @@ import { Loading, Avatar } from "../components/Status";
 import { DiffView } from "../components/DiffView";
 import { CommitDialog, PushConfirmDialog } from "../components/CommitDialog";
 import { DriftPreActionDialog } from "../components/DriftWidgets";
+import { confirmMerge, needsDriftGate } from "../components/MergeConfirm";
 import { addProjectFlow } from "./NewTaskPage";
 import { Icon, type IconName } from "../components/Icon";
 import { GitRunBar } from "../components/GitRunBar";
@@ -217,30 +218,20 @@ export function GitPage({ initialProject }: { initialProject?: string }) {
   const merge = async (b: BranchInfo) => {
     const into = ov?.status.branch ?? "当前分支";
     let findings: HookFinding[] = [];
+    let linkedTaskId: string | null = null;
     try {
       findings = await api.gitPreMergeCheck(target, b.name);
+      linkedTaskId = pid ? await api.driftFindTaskForBranch(pid, b.name).catch(() => null) : null;
+      if (linkedTaskId && !(await needsDriftGate(linkedTaskId))) linkedTaskId = null;
     } catch (e) {
       toastError(e, "合并前检查失败");
       return;
     }
-    const linkedTaskId = pid ? await api.driftFindTaskForBranch(pid, b.name).catch(() => null) : null;
     if (linkedTaskId) {
       setMergeGate({ taskId: linkedTaskId, branch: b, targetBranch: into, findings });
       return;
     }
-    const blocked = findings.some((f) => f.level === "block");
-    const ok = await confirmDialog(
-      `合并 ${b.name} → ${into}`,
-      <div>
-        <p>执行 <code>git merge --no-ff {b.name}</code>。合并前自动创建撤销点，完成后可一键撤销。</p>
-        {findings.length > 0 ? (
-          <ul className="findings">{findings.map((f, i) => <li key={i} className={f.level}><Icon name={f.level === "block" ? "x" : "alert"} size={14} />{f.message}</li>)}</ul>
-        ) : (
-          <p className="ok iconline"><Icon name="checkCircle" />合并前钩子检查通过</p>
-        )}
-      </div>,
-      { okText: blocked ? "仍然合并" : "合并", danger: blocked },
-    );
+    const ok = await confirmMerge(b.name, into, findings);
     if (ok) run(`合并 ${b.name}`, { op: "merge", branch: b.name });
   };
 

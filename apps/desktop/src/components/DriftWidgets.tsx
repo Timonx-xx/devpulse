@@ -1233,7 +1233,7 @@ export function DriftPreActionDialog({
               />
               <span>
                 {isDrifted
-                  ? "我已阅读上述偏离证据，确认暂不走需求变更更新基线并继续操作（本次确认将写入任务与知识库演进记录，绝不静默放行）"
+                  ? "我已阅读上述偏离证据，确认暂不走需求变更更新基线并继续操作（本次确认会留痕，绝不静默放行）"
                   : "我已复核上述「无法判断 / 需关注」项，确认继续操作"}
               </span>
             </label>
@@ -1241,7 +1241,7 @@ export function DriftPreActionDialog({
               className="input"
               value={ackNote}
               onChange={(e) => setAckNote(e.target.value)}
-              placeholder="可选：填写确认继续的原因或后续基线同步计划（将一并写入知识库演进记录）"
+              placeholder="可选：填写确认继续的原因或后续基线同步计划（会随本次确认留痕）"
             />
           </div>
         )}

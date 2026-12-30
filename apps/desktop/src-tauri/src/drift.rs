@@ -10,7 +10,7 @@ use devpulse_core::drift::{
     TaskRequirementSpec, UpsertTaskRequirement,
 };
 use devpulse_core::ids::{new_id, now_ms};
-use devpulse_core::model::{ItemKind, WorkspaceMode};
+use devpulse_core::model::{ItemKind, SpaceKind, WorkspaceMode};
 use devpulse_runner::{EngineEvent, EngineSettings, drift, git, kb_qa, project};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -21,6 +21,12 @@ use crate::{AppState, CmdResult, err, project_root, store};
 
 pub fn hub_drift_policy_meta_key(project_id: &str) -> String {
     format!("hub_project_drift_policy:{project_id}")
+}
+
+/// 检测与确认时是否自动写入仓库里的演进记录：只对团队空间的任务生效。
+/// 个人空间的结果只留在任务里，用户点「同步演进记录」或发起需求变更时才写仓库。
+fn auto_sync_kb(s: &Store, space_id: &str) -> bool {
+    s.get_space(space_id).is_ok_and(|sp| sp.kind == SpaceKind::Team)
 }
 
 /// 解析项目当前生效的偏离策略：团队管理员设为 `block` 时锁定强制阻断，不可在本地降级。
@@ -613,8 +619,9 @@ pub async fn drift_run_check(
         updated_at: now,
     };
 
-    // 5. 自动同步写入知识库演进记录（本地已检出项目）
-    if req.sync_kb
+    // 5. 团队任务自动同步写入知识库演进记录（本地已检出项目）
+    let write_repo = req.sync_kb && auto_sync_kb(&store(&st), &task.space_id);
+    if write_repo
         && let Some(root) = repo_root.clone()
     {
         let pname = project_name.clone();
@@ -899,7 +906,7 @@ async fn run_readonly_ai_audit(
     }
 }
 
-/// 记录用户对偏离报告的处理决定（如确认偏离继续并留痕、或标记发起需求变更），同步更新知识库演进记录。
+/// 记录用户对偏离报告的处理决定（如确认偏离继续并留痕、或标记发起需求变更），团队任务同步更新知识库演进记录。
 #[tauri::command]
 pub async fn drift_record_decision(
     st: State<'_, AppState>,
@@ -925,7 +932,7 @@ pub async fn drift_record_decision(
             .as_ref()
             .and_then(|p| p.local_path.clone())
             .map(PathBuf::from)
-            .filter(|d| d.is_dir());
+            .filter(|d| d.is_dir() && auto_sync_kb(&s, &task.space_id));
         let spec = s.get_task_requirement(&report.task_id).ok().flatten();
         (report, task.title, project_name, repo_root, spec)
     };
@@ -1229,4 +1236,24 @@ pub fn enforce_mandatory_gate(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_team_tasks_auto_write_evolution_doc() {
+        let dir = std::env::temp_dir().join(format!("dp-drift-kb-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Store::open(dir.join("test.db")).unwrap();
+        let local = s.local_space_id().to_string();
+        let team = s.upsert_team_space("http://hub.example.com", Some("t1"), "示例团队").unwrap();
+        assert!(!auto_sync_kb(&s, &local));
+        assert!(auto_sync_kb(&s, &team.id));
+        // 空间查不到时不写用户仓库
+        assert!(!auto_sync_kb(&s, "missing"));
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
