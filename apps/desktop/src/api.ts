@@ -2799,6 +2799,23 @@ export interface DesktopCapabilities {
   scale_factor: number;
 }
 
+/** 边聊提问时附带的引用：选中的文字，或单个文件的改动 */
+export interface SideContext { turn_id?: string; item_id?: string; turn_ordinal?: number; source_label?: string; quote?: string; file_path?: string }
+export interface SideChat {
+  id: string; task_id: string; title: string; agent: string; model: string | null; effort: string | null;
+  context: SideContext | null; created_at: number; updated_at: number; question_count: number; streaming: boolean;
+}
+export interface SideMessage {
+  id: string; chat_id: string; ordinal: number; role: "user" | "assistant"; content: string; reasoning: string | null;
+  status: "streaming" | "completed" | "interrupted" | "failed"; error: string | null; citations: string[]; usage: QaUsage | null;
+  created_at: number; updated_at: number;
+}
+export interface SideChatDetail { chat: SideChat; messages: SideMessage[] }
+export type SideChatEvent =
+  | { type: "status"; chat_id: string; message_id: string; text: string }
+  | { type: "delta"; chat_id: string; message_id: string; kind: "agent" | "reasoning"; offset: number; delta: string }
+  | { type: "done"; chat_id: string; task_id: string; message: SideMessage };
+
 /** 任务在本机可打开的目录；不存在或在其他设备上时为 null */
 export interface TaskPlaces { project: string | null; worktree: string | null; session: string | null }
 
@@ -3001,6 +3018,12 @@ export const api = {
   taskPlaces: (taskId: string) => invoke<TaskPlaces>("task_places", { taskId }),
   taskOpenFolder: (taskId: string, place: "project" | "worktree") => invoke<void>("task_open_folder", { taskId, place }),
   taskOpenTerminal: (taskId: string) => invoke<void>("task_open_terminal", { taskId }),
+  sidechatList: (taskId: string) => invoke<SideChat[]>("sidechat_list", { taskId }),
+  sidechatDetail: (chatId: string) => invoke<SideChatDetail>("sidechat_detail", { chatId }),
+  sidechatAsk: (req: { task_id: string; chat_id: string | null; agent: string; model: string | null; effort: string | null; question: string; context: SideContext | null }) =>
+    invoke<SideChatDetail>("sidechat_ask", { req }),
+  sidechatStop: (chatId: string) => invoke<void>("sidechat_stop", { chatId }),
+  sidechatDelete: (chatId: string) => invoke<boolean>("sidechat_delete", { chatId }),
   kbQaStop: (qaId: string) => invoke<void>("kb_qa_stop", { qaId }),
   projectHistoryEnds: (id: string) => invoke<HistoryEndsConfig>("project_history_ends", { id }),
   projectHistorySaveEnds: (id: string, ends: HistoryEnd[] | null) =>
@@ -3577,6 +3600,10 @@ export function onEngineEvent(cb: (e: EngineEvent) => void): Promise<UnlistenFn>
 
 export function onKbQaEvent(cb: (e: KbQaEvent) => void): Promise<UnlistenFn> {
   return listen<KbQaEvent>("dp-kb-qa", (ev) => cb(ev.payload));
+}
+
+export function onSideChatEvent(cb: (e: SideChatEvent) => void): Promise<UnlistenFn> {
+  return listen<SideChatEvent>("dp-sidechat", (ev) => cb(ev.payload));
 }
 
 export function onHistorySummaryEvent(cb: (e: KbQaEvent) => void): Promise<UnlistenFn> {

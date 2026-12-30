@@ -11,11 +11,13 @@ export function SelectionToolbar({
   selection,
   onReply,
   onHighlight,
+  onSideChat,
   onClose,
 }: {
   selection: SelectionCapture;
   onReply: (sel: SelectionCapture) => void;
   onHighlight: (sel: SelectionCapture) => void;
+  onSideChat?: (sel: SelectionCapture) => void;
   onClose: () => void;
 }) {
   const ref = useRef<HTMLDivElement>(null);
@@ -88,6 +90,15 @@ export function SelectionToolbar({
         <Icon name="bookmark" size={14} />
         <span>标记</span>
       </button>
+      {onSideChat && (
+        <>
+          <span className="sel-tb-sep" aria-hidden="true" />
+          <button type="button" className="sel-tb-btn" data-testid="sel-sidechat-btn" title="就这段文字在边聊提问，不打断主任务" onClick={() => onSideChat(selection)}>
+            <Icon name="chat" size={14} />
+            <span>边聊</span>
+          </button>
+        </>
+      )}
     </div>,
     document.body,
   );
@@ -111,7 +122,7 @@ export function ComposerQuoteStrip({
           <button
             type="button"
             className="cmp-quote-body"
-            title="点击定位原文"
+            title={q.sourceRole === "sidechat" ? "点击打开这条边聊" : "点击定位原文"}
             onClick={() => onJump?.(q)}
           >
             <span className="cmp-quote-src">

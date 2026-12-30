@@ -63,8 +63,9 @@ pub struct SideChatDetail {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SideChatEvent {
     Status { chat_id: String, message_id: String, text: String },
-    /// `kind` 为 `agent`（正文）或 `reasoning`（思考摘要）
-    Delta { chat_id: String, message_id: String, kind: String, delta: String },
+    /// `kind` 为 `agent`（正文）或 `reasoning`（思考摘要）；`offset` 是这段之前已有的长度（UTF-16），
+    /// 界面据此与重新打开时取到的已有内容对齐，不重不漏
+    Delta { chat_id: String, message_id: String, kind: String, offset: usize, delta: String },
     Done { chat_id: String, task_id: String, message: SideMessage },
 }
 
@@ -74,6 +75,8 @@ pub type SideEmit = Arc<dyn Fn(SideChatEvent) + Send + Sync>;
 struct Partial {
     content: String,
     reasoning: String,
+    /// 正文与思考摘要的 UTF-16 长度
+    len: [usize; 2],
     usage: QaUsage,
     tools: u32,
     /// ACP 写入类工具调用的 ID；之后若报告完成，说明只读没有生效
@@ -135,14 +138,19 @@ impl Sink {
         if delta.is_empty() {
             return;
         }
-        {
+        let offset = {
             let mut p = lock(&self.partial);
-            if kind == "reasoning" { p.reasoning.push_str(delta) } else { p.content.push_str(delta) }
-        }
+            let slot = usize::from(kind == "reasoning");
+            if slot == 1 { p.reasoning.push_str(delta) } else { p.content.push_str(delta) }
+            let before = p.len[slot];
+            p.len[slot] += delta.encode_utf16().count();
+            before
+        };
         (self.emit)(SideChatEvent::Delta {
             chat_id: self.chat_id.clone(),
             message_id: self.message_id.clone(),
             kind: kind.into(),
+            offset,
             delta: delta.into(),
         });
     }

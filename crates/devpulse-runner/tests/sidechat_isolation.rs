@@ -174,6 +174,14 @@ async fn answers_in_readonly_mode_with_context_history_and_citations() {
     let (chat, status, text, err) = e.ask(req).await;
     assert_eq!((status.as_str(), err.as_str()), ("completed", ""));
     assert!(text.starts_with("plan 锁顺序？ ctx first") && text.ends_with("locks=0"), "{text}");
+    let streamed = e.events.lock().unwrap().iter().fold(String::new(), |mut acc, ev| {
+        if let SideChatEvent::Delta { offset, delta, .. } = ev {
+            assert_eq!(*offset, acc.encode_utf16().count(), "增量偏移必须连续");
+            acc.push_str(delta);
+        }
+        acc
+    });
+    assert_eq!(streamed, text);
     let d = e.engine.side_chat_detail(&chat).unwrap();
     assert_eq!(d.messages[1].citations, vec!["a.txt".to_string()]);
     assert_eq!(d.chat.title, "锁顺序？");

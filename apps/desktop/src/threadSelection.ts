@@ -34,12 +34,13 @@ export interface QuoteReply {
   turnId: string;
   itemId: string;
   turnOrdinal: number;
-  sourceRole: "user" | "agent";
+  sourceRole: "user" | "agent" | "sidechat";
   agentId: string;
   agentName: string;
 }
 
-export function formatQuoteSource(sourceRole: "user" | "agent", agentName: string, turnOrdinal: number): string {
+export function formatQuoteSource(sourceRole: "user" | "agent" | "sidechat", agentName: string, turnOrdinal: number): string {
+  if (sourceRole === "sidechat") return `边聊 · ${agentName || "Agent"}`;
   const who = sourceRole === "user" ? "我" : agentName || "Agent";
   return `${who} · 第 ${Math.max(1, turnOrdinal)} 轮`;
 }
@@ -57,6 +58,12 @@ export function formatQuotedDispatch(quotes: QuoteReply[], body: string): string
     return [header, ...lines].join("\n");
   });
   return cleanBody ? `${blocks.join("\n\n")}\n\n${cleanBody}` : blocks.join("\n\n");
+}
+
+/** 主输入框的 `/btw 问题`、`/side 问题`：转去边聊提问，不发给正在运行的主任务。不是这类输入时返回 null。 */
+export function parseSideCommand(text: string): string | null {
+  const m = /^\/(?:btw|side)(?=\s|$)([\s\S]*)$/i.exec(text.trim());
+  return m ? m[1].trim() : null;
 }
 
 function collectTextNodes(root: HTMLElement): { nodes: Text[]; totalText: string; starts: number[] } {

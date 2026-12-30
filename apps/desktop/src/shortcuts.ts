@@ -33,6 +33,7 @@ export const SHORTCUT_GROUPS: ShortcutGroup[] = [
     items: [
       { id: "start_task", label: "创建并开始任务", desc: "新任务页与知识库问答发送", keys: ["Mod", "Enter"] },
       { id: "send_followup", label: "发送追问 / 运行中纠偏", desc: "任务对话输入框直接发送", keys: ["Enter"] },
+      { id: "side_chat", label: "打开 / 收起边聊", desc: "不打断主任务的只读提问；主输入框用 /btw 开头也会转到边聊", keys: ["Mod", "Shift", ";"] },
       { id: "newline", label: "输入框换行", desc: "任务对话输入框插入换行", keys: ["Shift", "Enter"] },
       { id: "close_dialog", label: "关闭弹窗 / 清空筛选", desc: "关闭当前对话框、菜单或退出搜索", keys: ["Esc"] },
     ],

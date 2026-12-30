@@ -6,7 +6,7 @@ import { exportTaskFlow } from "../components/ExportDialog";
 import { SessionInfo } from "../components/SessionInfo";
 import { JobsPanel, shortCmd } from "../components/JobsPanel";
 import { paneVar, Splitter, usePaneWidth } from "../components/Splitter";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { openPath } from "@tauri-apps/plugin-opener";
 import { agentDisplayName } from "../agent";
 import { api, type CommitSplitAdvice, type FileStat, type KnowledgeManifest, type TaskDetail, type TaskFork, type TaskGlance, type TaskHighlight, type TaskKbPrefs, type TaskPlaces, type TaskProfile, type Turn, type TurnItem, type TurnUsage, errText } from "../api";
@@ -17,7 +17,7 @@ import { Markdown } from "../components/Markdown";
 import { TaskChecklist } from "../components/TaskChecklist";
 import { normalizePlanPayload, resolveDockedChecklist, summarizeChecklist, type DockedChecklistState } from "../taskChecklist";
 import { ComposerQuoteStrip, HighlightsPanel, SelectionToolbar } from "../components/ThreadAnnotations";
-import { applyHighlightsToElement, extractSelectionInThread, formatQuotedDispatch, type QuoteReply, type SelectionCapture } from "../threadSelection";
+import { applyHighlightsToElement, extractSelectionInThread, formatQuoteSource, formatQuotedDispatch, parseSideCommand, type QuoteReply, type SelectionCapture } from "../threadSelection";
 import { HumanErrorCard } from "../components/PilotChecklist";
 import { openFeedbackDialog } from "../components/FeedbackDialog";
 import { humanizePilotError } from "../pilot";
@@ -28,8 +28,10 @@ import { useMergeGate } from "../components/MergeGate";
 import { startCapsuleFromTask } from "./CapsulesPage";
 import { layout } from "../layout";
 import { usePane } from "../pane";
-import { slotsOf } from "../splitLayout";
+import { MAX_PANES, slotsOf } from "../splitLayout";
+import { detectIsMac } from "../shortcuts";
 import { OpenLocationButtons, OpenLocationItems, OpenTerminalItem, useTaskPlaces } from "../components/OpenLocation";
+import { SideChatPanel, type SideSeed } from "../components/SideChatPanel";
 import { SplitButton } from "../components/SplitCanvas";
 import { AttachStrip, useAttachments } from "../components/Attach";
 import { DriftPreActionDialog, TaskRequirementBar, VERDICT_META } from "../components/DriftWidgets";
@@ -48,6 +50,7 @@ const TOOLISH = new Set(["command", "tool_call", "file_change", "reasoning"]);
 const CONV = { min: 560, max: 1280, def: 728 };
 const INFO = { min: 240, max: 560, def: 292 };
 const CHANGES = { min: 340, max: 1100, def: 580 };
+const SIDECHAT = { min: 320, max: 720, def: 420 };
 /** 与 styles.css 中会话列边距、--info / --chg 的百分比上限一致，保证会话始终可见。 */
 const convLimit = (el: HTMLElement) => el.clientWidth - 96;
 const infoLimit = (el: HTMLElement) => el.clientWidth * 0.45;
@@ -69,7 +72,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
   const devices = useStore((s) => s.devices);
   const pane = usePane();
   const split = pane.count > 1;
-  const [panel, setPanel] = useState<"info" | "jobs" | "highlights" | "changes" | null>(() => window.innerWidth >= 1180 && pane.count === 1 ? "info" : null);
+  const [panel, setPanel] = useState<"info" | "jobs" | "highlights" | "changes" | "sidechat" | null>(() => window.innerWidth >= 1180 && pane.count === 1 ? "info" : null);
   const scroller = useRef<HTMLDivElement>(null);
   const threadRef = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
@@ -104,6 +107,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
     setKbPreviewOverride(null);
     setSelection(null);
     setQuotes([]);
+    setSideSeed({ seq: 0 });
     setActiveHighlightId(null);
     setExpandedBubbles({});
     let alive = true;
@@ -134,6 +138,14 @@ export function TaskPage({ taskId }: { taskId: string }) {
   const [convW, setConvW] = usePaneWidth("dp.convWidth", CONV);
   const [infoW, setInfoW] = usePaneWidth("dp.infoWidth", INFO);
   const [chgW, setChgW] = usePaneWidth("dp.changesWidth", CHANGES);
+  const [sideW, setSideW] = usePaneWidth("dp.sidechatWidth", SIDECHAT);
+
+  const [sideSeed, setSideSeed] = useState<SideSeed>({ seq: 0 });
+  const openSideChat = (seed?: Omit<SideSeed, "seq">) => {
+    // 没有带入内容时不带旧的，避免重复提问
+    setSideSeed((p) => (seed ? { ...seed, seq: p.seq + 1 } : { seq: 0 }));
+    setPanel("sidechat");
+  };
 
   // 改动面板打开时左栏按需让位
   useEffect(() => {
@@ -173,6 +185,20 @@ export function TaskPage({ taskId }: { taskId: string }) {
 
   const foreignNow = deviceId !== null && !!session && session.exec_device !== deviceId;
   const places = useTaskPlaces(taskId, foreignNow, `${session?.id}|${session?.workspace_mode}|${session?.cwd}|${detail?.task.archived_at}|${workspaceReleased}`);
+  // 其他设备上的任务，本机有项目目录时也能查代码
+  const canSideChat = !!detail && (!foreignNow || !!project?.local_path);
+  useEffect(() => {
+    if (!canSideChat || !pane.focused) return;
+    const onKey = (e: KeyboardEvent) => {
+      const mod = detectIsMac() ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
+      if (!mod || !e.shiftKey || e.altKey || e.code !== "Semicolon" || e.isComposing) return;
+      e.preventDefault();
+      if (panel === "sidechat") setPanel(null);
+      else openSideChat();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [canSideChat, pane.focused, panel]);
   const canGitWorkspace = !!session && (session.workspace_mode === "worktree" || session.workspace_mode === "in_place");
 
   const [gitNonce, setGitNonce] = useState(0);
@@ -280,6 +306,13 @@ export function TaskPage({ taskId }: { taskId: string }) {
       agentId: sel.anchor.agentId,
       agentName: sel.anchor.agentName,
     });
+    setSelection(null);
+    clearBrowserSelection();
+  };
+
+  const handleSideChatFromSelection = (sel: SelectionCapture) => {
+    const a = sel.anchor;
+    openSideChat({ context: { turn_id: a.turnId, item_id: a.itemId, turn_ordinal: a.turnOrdinal, source_label: formatQuoteSource(a.sourceRole, a.agentName, a.turnOrdinal), quote: sel.quote } });
     setSelection(null);
     clearBrowserSelection();
   };
@@ -446,7 +479,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
     }
   };
   return (
-    <div ref={root} onKeyDown={(e) => { if (split && panel && e.key === "Escape" && !e.defaultPrevented) setPanel(null); }} className={"taskpage" + (panel === "info" || panel === "jobs" || panel === "highlights" ? " with-info" : panel ? " with-panel" : "")} style={{ ...paneVar("--info-w", infoW, INFO), ...paneVar("--chg-w", chgW, CHANGES) }}>
+    <div ref={root} onKeyDown={(e) => { if (split && panel && e.key === "Escape" && !e.defaultPrevented) setPanel(null); }} className={"taskpage" + (panel === "info" || panel === "jobs" || panel === "highlights" ? " with-info" : panel ? " with-panel" : "")} style={{ ...paneVar("--info-w", infoW, INFO), ...(panel === "sidechat" ? { "--chg-w": `${sideW}px` } as CSSProperties : paneVar("--chg-w", chgW, CHANGES)) }}>
       <Toolbar>
         <AgentMark engine={session.engine} />
         <div className="ctool-title" onDoubleClick={rename} title="双击重命名">
@@ -498,6 +531,12 @@ export function TaskPage({ taskId }: { taskId: string }) {
           >
             <Icon name="bookmark" />
             {highlights.length > 0 && <em className="badge">{highlights.length > 99 ? "99+" : highlights.length}</em>}
+          </button>
+        )}
+        {canSideChat && (
+          <button className={"btn icon ghost" + (panel === "sidechat" ? " on" : "")} aria-pressed={panel === "sidechat"} onClick={() => (panel === "sidechat" ? setPanel(null) : openSideChat())}
+            title="边聊：不打断主任务，只读提问" aria-label="边聊">
+            <Icon name="chat" />
           </button>
         )}
         <SplitButton />
@@ -764,7 +803,8 @@ export function TaskPage({ taskId }: { taskId: string }) {
             focusSeq={focusComposerSeq}
             onRemoveQuote={(id) => setQuotes((prev) => prev.filter((x) => x.id !== id))}
             onClearQuotes={() => setQuotes([])}
-            onJumpQuote={(q) => jumpToMessage(q.turnId, q.itemId)}
+            onJumpQuote={(q) => (q.sourceRole === "sidechat" ? openSideChat({ chatId: q.turnId }) : jumpToMessage(q.turnId, q.itemId))}
+            onSideChat={openSideChat}
             dockedChecklist={dockedChecklist}
             waitingApproval={detail.items.some((i) => i.kind === "approval_request" && pending.has(i.payload?.approvalId))}
           />
@@ -774,6 +814,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
             selection={selection}
             onReply={handleReplyFromSelection}
             onHighlight={handleAddHighlight}
+            onSideChat={handleSideChatFromSelection}
             onClose={() => setSelection(null)}
           />
         )}
@@ -785,6 +826,25 @@ export function TaskPage({ taskId }: { taskId: string }) {
       {split && panel && <div className="pane-scrim" onMouseDown={() => setPanel(null)} />}
       {(panel === "info" || panel === "jobs" || panel === "highlights") && <Splitter className="info-split" label="调整右侧面板宽度" cssVar="--info-w" edge="right" size={INFO} width={infoW} onCommit={setInfoW} limit={infoLimit} current={sidePanelWidth} />}
       {panel === "changes" && !foreign && <Splitter className="chg-split" label="调整改动面板宽度" cssVar="--chg-w" edge="right" size={CHANGES} width={chgW} onCommit={setChgW} limit={chgLimit} current={sidePanelWidth} />}
+      {panel === "sidechat" && canSideChat && <Splitter className="chg-split" label="调整边聊宽度" cssVar="--chg-w" edge="right" size={SIDECHAT} width={sideW} onCommit={setSideW} limit={chgLimit} current={sidePanelWidth} />}
+      {panel === "sidechat" && canSideChat && (
+        <SideChatPanel
+          key={task.id}
+          taskId={task.id}
+          engine={session.engine}
+          branch={foreign || session.workspace_mode !== "worktree" ? null : session.branch}
+          seed={sideSeed}
+          canBringBack={!foreign}
+          onBringBack={(q) => pushQuote({ quote: q.quote, turnId: q.chatId, itemId: q.messageId, turnOrdinal: 0, sourceRole: "sidechat", agentId: q.agentId, agentName: q.agentName })}
+          onSpinOff={({ prompt, base }) => {
+            const view = { kind: "new" as const, projectId: task.project_id ?? undefined, scratch: task.scratch || undefined, prompt, baseRef: base ?? undefined };
+            // 分屏还有空位时开在旁边，否则直接打开新任务页
+            if (split && pane.count < MAX_PANES) actions.splitOpen(view, "right");
+            else actions.go(view);
+          }}
+          onClose={() => setPanel(null)}
+        />
+      )}
       {panel === "info" && <SessionInfo detail={detail} glance={glance} remoteUrl={project?.remote_url} project={task.scratch ? "临时会话" : project?.name ?? "独立任务"} close={() => setPanel(null)} />}
       {panel === "jobs" && <JobsPanel taskId={task.id} jobs={jobs} foreign={foreign} onClose={() => setPanel(null)} />}
       {panel === "highlights" && !foreign && (
@@ -811,6 +871,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
         <ChangesPanel
           detail={detail}
           tick={live.diffTick}
+          onSideChat={(file, diff) => openSideChat({ context: { file_path: file, source_label: "改动", quote: diff.slice(0, 4000) } })}
           onClose={() => setPanel(null)}
           onWorkspaceChanged={workspaceChanged}
         />
@@ -1911,6 +1972,7 @@ function Composer({
   onRemoveQuote,
   onClearQuotes,
   onJumpQuote,
+  onSideChat,
   dockedChecklist,
   waitingApproval = false,
 }: {
@@ -1928,6 +1990,7 @@ function Composer({
   onRemoveQuote?: (id: string) => void;
   onClearQuotes?: () => void;
   onJumpQuote?: (q: QuoteReply) => void;
+  onSideChat?: (seed: Omit<SideSeed, "seq">) => void;
   dockedChecklist?: DockedChecklistState | null;
   waitingApproval?: boolean;
 }) {
@@ -1989,6 +2052,18 @@ function Composer({
   const send = async (intent?: string) => {
     const t = text.trim();
     if (!t || busy) return;
+    const side = onSideChat ? parseSideCommand(t) : null;
+    if (side !== null) {
+      // 转去边聊：不派发、不插入正在运行的回合
+      const q = quotes[0];
+      onSideChat!({
+        question: side || undefined,
+        context: q && { turn_id: q.turnId, item_id: q.itemId, turn_ordinal: q.turnOrdinal, source_label: formatQuoteSource(q.sourceRole, q.agentName, q.turnOrdinal), quote: quotes.map((x) => x.quote).join("\n\n") },
+      });
+      setText("");
+      onClearQuotes?.();
+      return;
+    }
     const st = getState();
     const shouldCheckReadiness =
       !running &&
@@ -2057,7 +2132,7 @@ function Composer({
           ref={inputRef}
           onPaste={att.onPaste}
           value={text}
-          placeholder={running ? "继续说，会直接插入当前回合" : switched ? `将切换为 ${agentDisplayName(agentId, agents)} 在同一工作区继续，Enter 发送` : "继续追问或补充需求"}
+          placeholder={running ? "继续说，会直接插入当前回合；/btw 开头则在边聊提问" : switched ? `将切换为 ${agentDisplayName(agentId, agents)} 在同一工作区继续，Enter 发送` : "继续追问或补充需求"}
           onChange={(e) => setText(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
@@ -2143,11 +2218,13 @@ async function confirmSharedDirectory(taskId: string): Promise<boolean> {
 function ChangesPanel({
   detail,
   tick,
+  onSideChat,
   onClose,
   onWorkspaceChanged,
 }: {
   detail: TaskDetail;
   tick: number;
+  onSideChat?: (file: string, diff: string) => void;
   onClose: () => void;
   onWorkspaceChanged?: () => void;
 }) {
@@ -2216,7 +2293,10 @@ function ChangesPanel({
       </div>
       {sel && (
         <div className="sp-diff">
-          <div className="sp-diff-h"><code>{sel}</code></div>
+          <div className="sp-diff-h">
+            <code>{sel}</code>
+            {onSideChat && <button className="btn small ghost" title="带上这个文件的改动，在边聊提问" onClick={() => onSideChat(sel, diff)}><Icon name="chat" size={14} />边聊问此文件</button>}
+          </div>
           <DiffView diff={diff} />
         </div>
       )}
