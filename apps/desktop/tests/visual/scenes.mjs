@@ -57,6 +57,7 @@ export function gateScenes(now) {
     gate("gate-agent", [click("开始设置"), click("Codex")]),
     gate("gate-project", [click("开始设置"), click("Codex"), click("下一步：选项目")]),
     gate("gate-sample", [click("开始设置"), click("Codex"), click("下一步：选项目"), click("支付网关"), click("下一步：示例任务")]),
+    ["repo-scan", { kind: "new" }, [click("扫描本机仓库"), click("开始扫描")], { space: "sp-local", cmd: { list_projects: [], list_tasks: [], task_briefs: [], scan_local_repos: { scanned_dirs: 210, denied: 1, truncated: false, cancelled: false, repos: [["支付网关", "fix/pay-idempotent", 0.2, true], ["risk-core", "main", 3], ["ops-admin", "feat/export", 26], ["docs-site", "main", 400]].map(([name, branch, h, added]) => ({ path: `/Users/demo/dev/${name}`, name, branch, last_used_at: now - h * 36e5, added: !!added })) } } }],
     gate("gate-env", [click("环境自检")]),
     update("update-available", found),
     update("update-latest", base),

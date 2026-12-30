@@ -37,6 +37,7 @@ import { Toolbar } from "../components/Toolbar";
 import { AgentsSection } from "./AgentsSection";
 import { ConnectorsSection } from "./ConnectorsSection";
 import { EnvCheckPage } from "./EnvCheckPage";
+import { scanReposFlow } from "../components/RepoScanDialog";
 import { addProjectFlow } from "./NewTaskPage";
 import { notifyProjectBindResult } from "../workspaceMode";
 import { FeishuSection } from "./FeishuSection";
@@ -1195,7 +1196,7 @@ function Projects() {
             }}>移除</button>
           </Row>
         ))}
-        <Row label={localProjects.length ? "添加本地项目" : "还没有本地项目"} desc="选择本机的 Git 仓库"><button className="btn small" onClick={() => void addProjectFlow()}>选择目录…</button></Row>
+        <Row label={localProjects.length ? "添加本地项目" : "还没有本地项目"} desc="选择本机的 Git 仓库"><button className="btn small" onClick={() => void scanReposFlow()}>扫描本机仓库…</button><button className="btn small" onClick={() => void addProjectFlow()}>选择目录…</button></Row>
       </Group>
     </>
   );

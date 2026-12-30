@@ -4,6 +4,7 @@ import { AgentReadyGuardBanner, checkLocalAgentReadiness } from "../components/A
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
+import { scanReposFlow } from "../components/RepoScanDialog";
 import { api, errText, timeAgo, type AgentOverrideScope, type AgentProbe, type AgentReadinessReport, type IgnoredConflictEntry, type KnowledgeManifest, type RuleResolutionEntry, type TaskGlance, type TaskProfile } from "../api";
 import { actions, activeSpaceOf, activeTeamOf, getState, scopedProjectsOf, scopedTasksOf, toast, toastError, useStore } from "../store";
 import { ReadyLine } from "../components/ReadyLine";
@@ -817,10 +818,10 @@ export function NewTaskPage({
             要在<Select
               label="项目"
               value={projectId}
-              onChange={async (v) => { const id = v === "+" ? await addProjectFlow((raw) => setLastFailure({ stage: "project", raw })) : v; if (id) { setLastFailure(null); setProjectId(id); } }}
+              onChange={async (v) => { const id = v === "+" ? await addProjectFlow((raw) => setLastFailure({ stage: "project", raw })) : v === "scan" ? await scanReposFlow() : v; if (id) { setLastFailure(null); setProjectId(id); } }}
               options={[
                 ...projectOptions(projects),
-                ...(!inTeam ? [{ value: "+", label: "添加项目…" }] : []),
+                ...(!inTeam ? [{ value: "+", label: "添加项目…" }, { value: "scan", label: "扫描本机仓库…" }] : []),
               ]}
             />里做什么？
           </>}
@@ -832,7 +833,10 @@ export function NewTaskPage({
               <button className="btn" onClick={() => setScratch(true)}>开始临时会话</button>
             </div>
           ) : (
-            <button className="btn primary" onClick={async () => { const id = await addProjectFlow((raw) => setLastFailure({ stage: "project", raw })); if (id) { setLastFailure(null); setProjectId(id); } }}><Icon name="folder" size={14} />添加项目…</button>
+            <div className="row-flex">
+              <button className="btn primary" onClick={async () => { const id = await addProjectFlow((raw) => setLastFailure({ stage: "project", raw })); if (id) { setLastFailure(null); setProjectId(id); } }}><Icon name="folder" size={14} />添加项目…</button>
+              <button className="btn" onClick={async () => { const id = await scanReposFlow(); if (id) { setLastFailure(null); setProjectId(id); } }}><Icon name="search" size={14} />扫描本机仓库…</button>
+            </div>
           )
         )}
         {!scratch && projects.length === 0 && inTeam && (

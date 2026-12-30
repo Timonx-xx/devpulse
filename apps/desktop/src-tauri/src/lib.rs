@@ -953,6 +953,48 @@ async fn add_project(st: State<'_, AppState>, path: String, space_id: Option<Str
     .map_err(err)?
 }
 
+/// 每次扫描取一个新序号；取消或再次扫描都会让旧的那次停下。
+static REPO_SCAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 查找本机 Git 仓库，只在用户点「开始扫描」后调用；结果只返回界面，不落库、不同步。
+#[tauri::command]
+async fn scan_local_repos(st: State<'_, AppState>, root: Option<String>) -> CmdResult<devpulse_runner::repo_scan::ScanReport> {
+    use devpulse_runner::repo_scan;
+    use std::sync::atomic::Ordering;
+    let run = REPO_SCAN.fetch_add(1, Ordering::SeqCst) + 1;
+    let engine = st.engine.clone();
+    // 大小写或符号链接写法不同时仍认得是同一目录
+    let real = |p: PathBuf| std::fs::canonicalize(&p).unwrap_or(p);
+    tauri::async_runtime::spawn_blocking(move || {
+        let known: std::collections::HashSet<PathBuf> = {
+            let s = engine.store().lock().unwrap_or_else(|e| e.into_inner());
+            s.list_projects().map_err(err)?.into_iter().filter_map(|p| p.local_path).map(|p| real(PathBuf::from(p))).collect()
+        };
+        let home = devpulse_runner::env::home_dir();
+        let roots = match root {
+            Some(r) => vec![PathBuf::from(r)],
+            None => {
+                let mut roots = home.as_deref().map(repo_scan::default_roots).unwrap_or_default();
+                // 已添加项目的同级目录通常还有别的仓库
+                roots.extend(known.iter().filter_map(|p| p.parent()).filter(|p| p.parent().is_some() && p.is_dir()).map(PathBuf::from));
+                roots
+            }
+        };
+        let mut report = repo_scan::scan(&roots, home.as_deref(), &Default::default(), &|| REPO_SCAN.load(Ordering::SeqCst) != run);
+        for r in &mut report.repos {
+            r.added = known.contains(&real(PathBuf::from(&r.path)));
+        }
+        Ok(report)
+    })
+    .await
+    .map_err(err)?
+}
+
+#[tauri::command]
+fn cancel_repo_scan() {
+    REPO_SCAN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
 #[tauri::command]
 async fn bind_project_path(st: State<'_, AppState>, project_id: String, path: String) -> CmdResult<ProjectView> {
     let engine = st.engine.clone();
@@ -4136,6 +4178,8 @@ pub fn run() {
             list_spaces,
             list_projects,
             add_project,
+            scan_local_repos,
+            cancel_repo_scan,
             bind_project_path,
             recheck_project_worktree,
             unbind_project_path,

@@ -1,9 +1,10 @@
-import { useState, useSyncExternalStore, type ReactNode } from "react";
+import { Fragment, useState, useSyncExternalStore, type ReactNode } from "react";
 import { Dialog } from "./Dialog";
 
 type Req =
   | { id: number; kind: "confirm"; title: string; body?: ReactNode; okText?: string; danger?: boolean; resolve: (v: boolean) => void }
-  | { id: number; kind: "prompt"; title: string; body?: ReactNode; value: string; okText?: string; multiline?: boolean; resolve: (v: string | null) => void };
+  | { id: number; kind: "prompt"; title: string; body?: ReactNode; value: string; okText?: string; multiline?: boolean; resolve: (v: string | null) => void }
+  | { id: number; kind: "custom"; render: (done: (v: unknown) => void) => ReactNode; resolve: (v: unknown) => void };
 
 let queue: Req[] = [];
 let seq = 1;
@@ -24,6 +25,14 @@ export function promptDialog(title: string, value = "", opts?: { okText?: string
   });
 }
 
+/** 自带内容的弹窗，与确认框排同一条队列。 */
+export function customDialog<T>(render: (done: (v: T) => void) => ReactNode): Promise<T> {
+  return new Promise((resolve) => {
+    queue = [...queue, { id: seq++, kind: "custom", render: render as (done: (v: unknown) => void) => ReactNode, resolve: resolve as (v: unknown) => void }];
+    emit();
+  });
+}
+
 function close(id: number) {
   queue = queue.filter((q) => q.id !== id);
   emit();
@@ -33,6 +42,7 @@ export function ModalHost() {
   const q = useSyncExternalStore((cb) => (subs.add(cb), () => subs.delete(cb)), () => queue);
   const top = q[0];
   if (!top) return null;
+  if (top.kind === "custom") return <Fragment key={top.id}>{top.render((v) => { top.resolve(v); close(top.id); })}</Fragment>;
   return top.kind === "confirm" ? <ConfirmView key={top.id} req={top} /> : <PromptView key={top.id} req={top} />;
 }
 

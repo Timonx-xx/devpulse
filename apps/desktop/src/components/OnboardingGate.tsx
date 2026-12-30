@@ -3,6 +3,7 @@ import { useAgentReadiness, useSelectedAgent } from "../agentReadiness";
 import { completeOnboarding, enableNewUserSampleTasks, queueSampleRun, dismissSampleTasks, type SampleTaskTemplate } from "../onboarding";
 import { EnvCheckPage } from "../pages/EnvCheckPage";
 import { addProjectFlow } from "../pages/NewTaskPage";
+import { scanReposFlow } from "./RepoScanDialog";
 import { buildPilotFunnel, humanizePilotError, type PilotActionKind } from "../pilot";
 import { validProjectId } from "../projects";
 import { activeSpaceOf, scopedProjectsOf, useStore, type View } from "../store";
@@ -165,6 +166,7 @@ export function OnboardingGate({ mode, onExit }: { mode: OnboardingMode; onExit:
             onSelectProject={chooseProject}
             onSelectScratch={chooseScratch}
             onAddProject={addProject}
+            onScanProjects={scanReposFlow}
             onAction={onAction}
             onOpenEnvCheck={() => setEnvOpen(true)}
             onOpenTeamConnect={() => exit({ kind: "team", connect: true })}

@@ -338,6 +338,8 @@ export interface TaskGitMark {
   commits_ahead?: number;
 }
 export interface TaskReport { branch: string | null; files: FileStat[]; commits: CommitInfo[]; truncated: boolean }
+export interface FoundRepo { path: string; name: string; branch: string | null; last_used_at: number; added: boolean }
+export interface RepoScanReport { repos: FoundRepo[]; scanned_dirs: number; denied: number; truncated: boolean; cancelled: boolean }
 export interface TaskGlance {
   branch: string | null;
   files: number;
@@ -2904,6 +2906,9 @@ export const api = {
   listSpaces: () => invoke<Space[]>("list_spaces"),
   listProjects: () => invoke<ProjectView[]>("list_projects"),
   addProject: (path: string, spaceId?: string | null) => invoke<ProjectView>("add_project", { path, spaceId: spaceId ?? null }),
+  /** 查找本机 Git 仓库；不传目录时用默认范围。只在用户点扫描后调用。 */
+  scanLocalRepos: (root?: string | null) => invoke<RepoScanReport>("scan_local_repos", { root: root ?? null }),
+  cancelRepoScan: () => invoke<void>("cancel_repo_scan"),
   bindProjectPath: (projectId: string, path: string) => invoke<ProjectView>("bind_project_path", { projectId, path }),
   recheckProjectWorktree: (projectId: string) => invoke<ProjectView>("recheck_project_worktree", { projectId }),
   unbindProjectPath: (projectId: string) => invoke<ProjectView>("unbind_project_path", { projectId }),

@@ -31,6 +31,8 @@ export interface OnboardingWizardProps {
   onSelectProject: (id: string) => void;
   onSelectScratch: () => void;
   onAddProject: () => Promise<string | null>;
+  /** 扫描本机仓库后选择添加 */
+  onScanProjects: () => Promise<string | null>;
   onAction: (kind: PilotActionKind) => void;
   onOpenEnvCheck: () => void;
   onOpenTeamConnect: () => void;
@@ -72,6 +74,7 @@ export function OnboardingWizard({
   onSelectProject,
   onSelectScratch,
   onAddProject,
+  onScanProjects,
   onAction,
   onOpenEnvCheck,
   onOpenTeamConnect,
@@ -118,11 +121,11 @@ export function OnboardingWizard({
   const [selectedSampleId, setSelectedSampleId] = useState<string>(samples[0]?.id ?? "");
   const activeSample = samples.find((s) => s.id === selectedSampleId) ?? samples[0];
 
-  const handleAddProject = async () => {
+  const handleAddProject = async (from: () => Promise<string | null>) => {
     if (addingProject) return;
     setAddingProject(true);
     try {
-      const id = await onAddProject();
+      const id = await from();
       if (id) {
         onSelectProject(id);
       }
@@ -366,15 +369,15 @@ export function OnboardingWizard({
               <p className="muted small">选择本地 Git 仓库后，默认在隔离工作区修改，不会弄乱当前目录。</p>
             </div>
             {!inTeam && (
-              <button
-                type="button"
-                className="btn small primary"
-                disabled={addingProject}
-                onClick={handleAddProject}
-              >
-                <Icon name="folder" size={12} />
-                {addingProject ? "选择中…" : "添加本地项目…"}
-              </button>
+              <div className="ob-subhead-acts">
+                <button type="button" className="btn small" disabled={addingProject} onClick={() => void handleAddProject(onScanProjects)}>
+                  <Icon name="search" size={12} />扫描本机仓库…
+                </button>
+                <button type="button" className="btn small primary" disabled={addingProject} onClick={() => void handleAddProject(onAddProject)}>
+                  <Icon name="folder" size={12} />
+                  {addingProject ? "选择中…" : "添加本地项目…"}
+                </button>
+              </div>
             )}
           </div>
 
