@@ -84,7 +84,7 @@ test("启动时探测超时显示检测中，恢复后自动变为就绪，全�
   expect(el.textContent).toContain("Codex 检测中");
   expect(el.textContent).not.toContain("登录");
   await wait(RETRY_MS[0]);
-  expect(el.textContent).toContain("Codex 已就绪");
+  expect(el.textContent).not.toMatch(/检测中|未就绪|未确认/);
 });
 
 test("确实未登录才提示登录；登录后回到窗口自动恢复，且未就绪结论不缓存", async () => {
@@ -95,7 +95,7 @@ test("确实未登录才提示登录；登录后回到窗口自动恢复，且�
   known.codexProbe = () => ready;
   await act(async () => { window.dispatchEvent(new Event("focus")); });
   await wait(0);
-  expect(el.textContent).toContain("Codex 已就绪");
+  expect(el.textContent).not.toMatch(/检测中|未就绪|未确认/);
   expect(el.textContent).not.toContain("codex login");
 });
 

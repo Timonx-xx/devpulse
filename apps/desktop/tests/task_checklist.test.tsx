@@ -156,7 +156,7 @@ describe("taskChecklist 数据归一化与摘要", () => {
 });
 
 describe("TaskChecklist 复刻 Hermesh 任务进度清单 UI", () => {
-  test("底部停靠态实时展开、支持折叠为单行活跃预览，并在全完成时自动折叠", async () => {
+  test("底部停靠态默认单行活跃预览、支持展开，并在全完成时自动折叠", async () => {
     const runningPlan = {
       explanation: "先落地前端组件再补回归测试",
       plan: [
@@ -178,6 +178,8 @@ describe("TaskChecklist 复刻 Hermesh 任务进度清单 UI", () => {
     expect(dock.getAttribute("data-state")).toBe("running");
 
     const headBtn = dock.querySelector("button.tcheck-head") as HTMLButtonElement;
+    expect(headBtn.getAttribute("aria-expanded")).toBe("false");
+    await act(() => headBtn.click());
     expect(headBtn.getAttribute("aria-expanded")).toBe("true");
     expect(dock.textContent).toContain("任务进度");
     expect(dock.textContent).toContain("1/4");
@@ -208,7 +210,7 @@ describe("TaskChecklist 复刻 Hermesh 任务进度清单 UI", () => {
         <TaskChecklist data={nextRunning} variant="dock" isLive scopeKey="task-1:turn-2" />,
       ),
     );
-    expect(container.querySelector("button.tcheck-head")?.getAttribute("aria-expanded")).toBe("true");
+    expect(container.querySelector("button.tcheck-head")?.getAttribute("aria-expanded")).toBe("false");
 
     const allDone = {
       plan: [

@@ -4,6 +4,7 @@ import { ErrorBoundary, installGlobalErrorFallback, renderFatalFallback } from "
 import { initAppearance } from "./theme";
 import { initMacos } from "./macos";
 import "./styles.css";
+import "./compact.css";
 import "./macos.css";
 
 installGlobalErrorFallback();

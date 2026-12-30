@@ -100,6 +100,7 @@ test("设置页外观与常规提供总开关与 5 个独立子开关，多设�
     root.render(<SettingsPage initial="sync" />);
   });
 
+  await act(async () => { [...el.querySelectorAll("button")].find((b) => b.textContent === "查看 5 项")!.click(); });
   const master = el.querySelector<HTMLInputElement>('input[aria-label="专家模式总开关"]')!;
   const subToken = el.querySelector<HTMLInputElement>('input[aria-label="Token 用量账单"]')!;
   const subInjection = el.querySelector<HTMLInputElement>('input[aria-label="知识注入细目与任务类型"]')!;

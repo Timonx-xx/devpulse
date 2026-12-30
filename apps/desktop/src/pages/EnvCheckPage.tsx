@@ -15,7 +15,6 @@ import { CodexConfigFixer } from "../components/CodexConfigFixer";
 import { Group } from "../components/Form";
 import { humanizeFeishuText } from "../feishuText";
 import { Icon } from "../components/Icon";
-import { isMacUi } from "../macos";
 import { reopenOnboardingWizard } from "../onboarding";
 import { actions, activeTeamOf, toast, toastError, useStore, type View } from "../store";
 
@@ -36,7 +35,7 @@ function formatClock(ms?: number | null): string {
 }
 
 /** macOS 与其他设置页一致，分组名不带序号。 */
-const secTitle = (t: string) => (isMacUi() ? t.replace(/^\d+\. /, "") : t);
+const secTitle = (t: string) => t.replace(/^\d+\. /, "");
 
 /**
  * 环境自检中心：
@@ -483,7 +482,7 @@ export function EnvCheckPage({ onNavigatePane, onGo = actions.go, inOnboarding }
           </p>
         </div>
         <div className="ec-hero-acts">
-          <button type="button" className={"btn small" + (isMacUi() ? "" : " primary")} disabled={loading} onClick={runAll}>
+          <button type="button" className={"btn small"} disabled={loading} onClick={runAll}>
             {loading ? <><span className="spin" />检测中…</> : <><Icon name="refresh" size={13} />重新全面检测</>}
           </button>
           {!inOnboarding && (

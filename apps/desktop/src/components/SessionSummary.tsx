@@ -1,6 +1,5 @@
 import { useEffect, useState } from "react";
 import { api, type TaskDetail, type TaskReport, type TurnItem } from "../api";
-import { isMacUi } from "../macos";
 import { Icon } from "./Icon";
 
 // 只统计独立测试命令的退出状态，不用 Agent 文案或复合命令末尾的退出码判断通过。
@@ -43,8 +42,8 @@ export function SessionSummary({ detail, tick }: { detail: TaskDetail; tick: num
     api.taskReport(task.id).then(r => { if (active) setReport(r); }, () => { if (active) setReport(null); });
     return () => { active = false; };
   }, [task.id, session.base_commit, tick, refresh]);
-  // macOS：默认一行（分支 + 改动量），点开再看用量与提交明细
-  const [open, setOpen] = useState(!isMacUi());
+  // 默认一行（分支 + 改动量），点开再看用量与提交明细
+  const [open, setOpen] = useState(false);
   const tests = testRuns(items);
   if (!open) {
     const sum = (k: "additions" | "deletions") => (report?.files ?? []).reduce((n, f) => n + f[k], 0);
@@ -61,7 +60,7 @@ export function SessionSummary({ detail, tick }: { detail: TaskDetail; tick: num
   return <section className="session-summary" aria-label="会话汇总">
     <header><strong>会话汇总</strong><span className="muted">累计 {turns.length} 回合</span>
       {session.base_commit && <button className="btn ghost icon" aria-label="刷新工作区汇总" onClick={() => setRefresh(x => x + 1)}><Icon name="refresh" size={14} /></button>}
-      {isMacUi() && <button className="btn ghost icon" aria-label="收起会话汇总" title="收起" onClick={() => setOpen(false)}><Icon name="chevronDown" size={14} className="flip" /></button>}
+      <button className="btn ghost icon" aria-label="收起会话汇总" title="收起" onClick={() => setOpen(false)}><Icon name="chevronDown" size={14} className="flip" /></button>
     </header>
     {session.base_commit && <div className="report-git">
       <code><Icon name="branch" size={14} /> {report?.branch ?? session.branch ?? "工作区"}</code>

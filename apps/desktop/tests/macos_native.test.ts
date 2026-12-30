@@ -6,6 +6,7 @@ import { initMacos, isImeCommitKey, keepsNativeMenu, trayName } from "../src/mac
 
 const styles = readFileSync("src/styles.css", "utf8");
 const macos = readFileSync("src/macos.css", "utf8");
+const compact = readFileSync("src/compact.css", "utf8");
 
 const root = document.documentElement;
 beforeEach(() => { document.body.innerHTML = ""; });
@@ -77,6 +78,13 @@ describe("macOS（WKWebView）校准", () => {
   });
 });
 
+test("compact.css 对所有平台生效：不写平台限定、毛玻璃与亚像素线", () => {
+  const css = compact.replace(/\/\*[\s\S]*?\*\//g, "");
+  expect(css).not.toMatch(/data-os="|backdrop-filter|(?<![\d])0?\.\d+px|#[0-9a-f]{6}|rgba?\(/i);
+  expect(css).toContain("--hair: 1px");
+  expect(macos).toContain("--hair: 0.5px");
+});
+
 describe("macos.css 色阶", () => {
   const css = macos;
   const vars = (sel: string) => Object.fromEntries([...css.slice(css.indexOf(sel + " {")).split("}")[0].matchAll(/--([\w-]+):\s*(#[0-9a-f]{6})/g)].map((m) => [m[1], m[2]]));
@@ -104,7 +112,7 @@ describe("macos.css 色阶", () => {
     const rail = material * (1 - tint) + 20 * tint;
     const meta = css.match(/\[data-theme="dark"\] \.side \{ --text-tertiary: (#[0-9a-f]{6})/)![1];
     expect(ratio(meta, hex(rail))).toBeGreaterThanOrEqual(4.5);
-    expect(css).toContain(".side .row.sel { --text-tertiary: var(--text-secondary); }");
+    expect(compact).toContain(".side .row.sel { --text-tertiary: var(--text-secondary); }");
     expect(ratio(vars('html[data-os="mac"][data-theme="dark"]')["text-secondary"], hex(rail + (255 - rail) * lift))).toBeGreaterThanOrEqual(4.5);
   });
 

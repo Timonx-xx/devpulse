@@ -304,7 +304,7 @@ test("② 设置页 pre-commit 钩子列表同目录项目统一去重合并为�
   });
   expect(container.querySelectorAll(".hook-row")).toHaveLength(1);
   expect(container.textContent).toContain("示例项目");
-  expect([...container.querySelectorAll(".hook-title-row .opt-badge")].map((x) => x.textContent)).toEqual(["本地", "团队"]);
+  expect(container.querySelector(".hook-row small")!.textContent).toContain("本地、团队 · ");
   expect(container.textContent).toContain("团队强制");
 });
 

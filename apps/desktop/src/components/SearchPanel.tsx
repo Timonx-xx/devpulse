@@ -258,13 +258,13 @@ export function SearchPanel({ source, onClose }: { source?: SearchSource; onClos
           <Icon name="search" size={17} />
           <input ref={input} value={query} onChange={(e) => { setQuery(e.target.value); setPicked(null); }} placeholder="搜索任务、项目、分支、Agent、胶囊或文档" aria-label="全局搜索"
             role="combobox" aria-expanded="true" aria-controls="sp-list" aria-activedescendant={current ? "sp-" + current.key : undefined} spellCheck={false} />
-          {mac && <button className={"btn icon ghost sp-more-f" + (showFilters ? " on" : "")} title="筛选" aria-label="筛选" aria-expanded={showFilters} onClick={() => setFiltersOpen(!showFilters)}><Icon name="sliders" />{dirty && <i className="dot nl-unread" />}</button>}
+          <button className={"btn icon ghost sp-more-f" + (showFilters ? " on" : "")} title="筛选" aria-label="筛选" aria-expanded={showFilters} onClick={() => setFiltersOpen(!showFilters)}><Icon name="sliders" />{dirty && <i className="dot nl-unread" />}</button>
           {query && <button className="btn icon ghost" aria-label="清空" onClick={() => { setQuery(""); input.current?.focus(); }}><Icon name="x" size={14} /></button>}
         </div>
         <div className="sp-tabs" role="group" aria-label="来源">
           {[{ key: "" as const, label: "全部" }, ...SOURCES].map((s) => <button key={s.key} className={f.source === s.key ? "on" : ""} aria-pressed={f.source === s.key} onClick={() => { setPicked(null); patch({ source: s.key }); }}>{s.label}</button>)}
         </div>
-        {(!mac || showFilters) && <div className="sp-f">
+        {showFilters && <div className="sp-f">
           <Select label="项目" icon="folder" value={f.project} onChange={(project) => patch({ project })} options={[{ value: "", label: "全部项目" }, ...projectOptions(projects)]} />
           <Select label="Agent" value={f.agent} onChange={(agent) => patch({ agent })} options={[{ value: "", label: "全部 Agent" }, ...engines.map((e) => ({ value: e, label: agentDisplayName(e, agents) }))]} />
           <Select label="环境" icon="device" value={f.device} onChange={(device) => patch({ device })} options={[{ value: "", label: "全部环境" }, ...machines.map((d) => ({ value: d, label: deviceName(d) }))]} />

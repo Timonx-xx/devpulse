@@ -8,7 +8,6 @@ import {
   type ChecklistSummary,
   type TaskChecklistData,
 } from "../taskChecklist";
-import { isMacUi } from "../macos";
 import { Icon } from "./Icon";
 
 const RING_RADIUS = 5.6;
@@ -121,7 +120,6 @@ export function TaskChecklist({
   defaultExpanded,
   waiting = false,
 }: TaskChecklistProps) {
-  const mac = isMacUi();
   const normalized = useMemo<TaskChecklistData | null>(() => {
     if (
       data &&
@@ -142,9 +140,7 @@ export function TaskChecklist({
   const initialOpen =
     defaultExpanded !== undefined
       ? defaultExpanded
-      : variant === "dock"
-        ? !mac && summary?.state !== "completed"   // macOS 停靠态默认一行，把高度留给正文
-        : false;
+      : false;   // 默认一行，把高度留给正文
 
   const [open, setOpen] = useState<boolean>(initialOpen);
   const manualOverrideRef = useRef<boolean>(false);
@@ -160,12 +156,10 @@ export function TaskChecklist({
       const nextDefault =
         defaultExpanded !== undefined
           ? defaultExpanded
-          : variant === "dock"
-            ? !mac && summary?.state !== "completed"
-            : false;
+          : false;
       setOpen(nextDefault);
     }
-  }, [scopeKey, defaultExpanded, variant, mac, summary?.state]);
+  }, [scopeKey, defaultExpanded, variant]);
 
   // 底部停靠态：当任务从进行中转为全部完成时自动折叠为精简一行（尊重之后用户的手动展开）
   useEffect(() => {
@@ -174,12 +168,8 @@ export function TaskChecklist({
     prevStateRef.current = summary.state;
     if (variant !== "dock") return;
 
-    if (prev !== "completed" && summary.state === "completed" && !manualOverrideRef.current) {
-      setOpen(false);
-    } else if (prev === "completed" && summary.state === "running" && !manualOverrideRef.current) {
-      setOpen(!mac);
-    }
-  }, [summary?.state, variant, mac]);
+    if (prev !== "completed" && summary.state === "completed" && !manualOverrideRef.current) setOpen(false);
+  }, [summary?.state, variant]);
 
   const activeStepId = summary?.activeStep?.id ?? null;
   useEffect(() => {
@@ -192,7 +182,7 @@ export function TaskChecklist({
 
   if (!normalized || !summary) return null;
 
-  const paused = mac && waiting && summary.state === "running";
+  const paused = waiting && summary.state === "running";
   const headline = checklistHeadline(summary, isLive) + (paused ? " · 等待审批" : "");
   const doneCount = summary.completed;
   const counterText = `${doneCount}/${summary.total}`;

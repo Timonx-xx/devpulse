@@ -21,7 +21,6 @@ import { linkCounts } from "../overview/linkModel";
 import { reopenOnboardingWizard } from "../onboarding";
 import { mentionLabel, mentionSourcesOf } from "../mentions";
 import { detectIsMac, formatShortcutKeys } from "../shortcuts";
-import { isMacUi } from "../macos";
 import { setSideSlot } from "../sideSlot";
 
 type Bucket = "pinned" | "attention" | "active" | "stopped" | "done" | "archived";
@@ -137,7 +136,6 @@ export function Sidebar() {
     </button>
   );
   const inTeam = activeSpace?.kind === "team";
-  const mac = isMacUi();
   const mentionTodo = mentionCount > 0 && (
     <button className="nav-todo" title={`${mentionLabel(mentions)}\n点击在搜索面板中逐条处理`} aria-label={mentionLabel(mentions)} onClick={() => openSearch("feishu")}>
       <span className="dot nl-attention" aria-hidden="true" />{mentionCount > 99 ? "99+" : mentionCount}
@@ -154,16 +152,16 @@ export function Sidebar() {
       {mentionTodo}
     </div>
   );
-  /** macOS「工作区」分组：收起后仍保留当前页面与有待处理的入口 */
+  /** 「工作区」分组：收起后仍保留当前页面与有待处理的入口 */
   const wsOpen = !collapsed.has(WORKSPACE_FOLD);
   const wsShown = (v: View) => wsOpen || isSel(v);
-  // macOS：设置分类接管侧栏，工作台内容只隐藏不卸载，返回时滚动位置还在
-  const inSettings = mac && view.kind === "settings";
+  // 设置分类接管侧栏，工作台内容只隐藏不卸载，返回时滚动位置还在
+  const inSettings = view.kind === "settings";
   const lastView = useRef<View>({ kind: "new" });
   useEffect(() => { if (view.kind !== "settings") lastView.current = view; }, [view]);
   const live = tasks.filter((t) => !t.archived_at);
-  /** macOS：一个未归档任务都没有时，分组标题、筛选与排序都不显示，只留一句引导 */
-  const noTasks = mac && live.length === 0 && !query;
+  /** 一个未归档任务都没有时，分组标题、筛选与排序都不显示，只留一句引导 */
+  const noTasks = live.length === 0 && !query;
   const confirming = live.filter((t) => needsConfirmation(t, briefs[t.id])).length;
   const unreadCount = live.filter((t) => unread[t.id]).length;
   const runningCount = live.filter((t) => t.status === "active").length;
@@ -193,9 +191,7 @@ export function Sidebar() {
   /** 项目 · 执行设备。已按项目分组时不重复项目名；Agent 在悬浮卡里展示 */
   const whereOf = (t: Task, withPlace: boolean) => {
     const d = briefs[t.id]?.exec_device;
-    // macOS：本机执行是常态，不逐行重复本机名；其他设备执行时才写设备
-    const here = mac && d === deviceId;
-    return [withPlace ? placeOf(t) : null, d && !(here && withPlace) && (here ? "本机" : devices[d] ?? (d === deviceId ? "本机" : "其他设备"))].filter(Boolean).join(" · ") || "暂无会话";
+    return [withPlace ? placeOf(t) : null, d && (d === deviceId ? "本机" : devices[d] ?? "其他设备")].filter(Boolean).join(" · ") || "暂无会话";
   };
   const archive = async (t: Task) => {
     hover.hide();
@@ -321,30 +317,16 @@ export function Sidebar() {
             <span className="nav-k" aria-hidden="true">{hint("N")}</span>
           </button>
           {nav({ kind: "overview" }, "概览", "overview", "1", overviewLight)}
-          {mac ? (
-            <div className="side-group" role="group" aria-label="工作区">
-              <button type="button" className="sec-h clickable" aria-expanded={wsOpen} onClick={() => taskGroupPrefs.toggle(WORKSPACE_FOLD)}>
-                <Icon name="chevron" size={12} className="sec-chev" />工作区
-              </button>
-              {wsShown({ kind: "git" }) && nav({ kind: "git" }, "代码与分支", "branch", "2")}
-              {wsShown({ kind: "docs" }) && nav({ kind: "docs" }, "项目知识库", "book", "3")}
-              {(wsShown({ kind: "feishu" }) || mentionCount > 0) && feishuRow}
-              {wsShown({ kind: "capsules" }) && nav({ kind: "capsules" }, inTeam ? "协作胶囊" : "本机快照", "relay", "5")}
-              {inTeam && wsShown({ kind: "team" }) && nav({ kind: "team" }, "团队管理", "team")}
-            </div>
-          ) : <>
-          {nav({ kind: "git" }, "代码与分支", "branch", "2")}
-          {nav({ kind: "docs" }, "项目知识库", "book", "3")}
-          {feishuRow}
-          {!inTeam && nav({ kind: "capsules" }, "本机快照", "relay", "5")}
-          {inTeam && (
-            <>
-              <div className="side-label side-label-team">团队协同</div>
-              {nav({ kind: "capsules" }, "协作胶囊", "relay", "5")}
-              {nav({ kind: "team" }, "团队管理", "team")}
-            </>
-          )}
-          </>}
+          <div className="side-group" role="group" aria-label="工作区">
+            <button type="button" className="sec-h clickable" aria-expanded={wsOpen} onClick={() => taskGroupPrefs.toggle(WORKSPACE_FOLD)}>
+              <Icon name="chevron" size={12} className="sec-chev" />工作区
+            </button>
+            {wsShown({ kind: "git" }) && nav({ kind: "git" }, "代码与分支", "branch", "2")}
+            {wsShown({ kind: "docs" }) && nav({ kind: "docs" }, "项目知识库", "book", "3")}
+            {(wsShown({ kind: "feishu" }) || mentionCount > 0) && feishuRow}
+            {wsShown({ kind: "capsules" }) && nav({ kind: "capsules" }, inTeam ? "协作胶囊" : "本机快照", "relay", "5")}
+            {inTeam && wsShown({ kind: "team" }) && nav({ kind: "team" }, "团队管理", "team")}
+          </div>
         </div>
         <div className="side-tasks">
           {!searching ? <div className="side-label">任务</div> : <label className="side-filter">
@@ -394,7 +376,7 @@ export function Sidebar() {
         {by === "status" && ORDER.map((b) => {
           const list = groups[b];
           if (b === "archived" && !showArchived) return null;
-          if (list.length === 0 && (b !== "active" || mac)) return null;
+          if (list.length === 0) return null;
           const key = "status:" + b;
           const open = !!query || !collapsed.has(key);
           const shown = b === "done" ? capDone(list, doneExpanded.has(b)) : list;
@@ -405,13 +387,12 @@ export function Sidebar() {
                 <Icon name="chevron" size={12} className="sec-chev" />{BUCKET_LABEL[b]}
                 <span className="sec-n">{list.length || ""}</span>
               </button>
-              {open && list.length === 0 && <div className="sec-empty">暂无运行中的任务</div>}
               {open && shown.map((t) => row(t, {}))}
               {open && b === "done" && moreDone(b, list)}
             </div>
           );
         })}
-        {(!mac || showArchived || groups.archived.length > 0) && <button className="side-more" onClick={() => setShowArchived(!showArchived)}>
+        {(showArchived || groups.archived.length > 0) && <button className="side-more" onClick={() => setShowArchived(!showArchived)}>
           {showArchived ? "隐藏已归档" : `显示已归档${groups.archived.length ? `（${groups.archived.length}）` : ""}`}
         </button>}
       </div>

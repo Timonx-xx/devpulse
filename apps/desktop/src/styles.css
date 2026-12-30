@@ -2204,15 +2204,6 @@ button.kbh-row:hover:not(:disabled), button.kbh-stale:hover:where(:not(:disabled
 }
 
 /* ---------------- 需求流程②：任务需求关联与偏离检测 ---------------- */
-/* 窄栏只留状态、单号与标题，条数和基线在「编辑需求」里看 */
-@container drift (max-width: 820px) { .drift-bar-info > .muted { display: none; } }
-.drift-bar { container: drift / inline-size; display: flex; align-items: center; gap: 8px; min-height: 40px; padding: 6px 12px 6px 20px; border-bottom: 1px solid var(--border-subtle); font-size: var(--fs-caption); }
-.drift-bar > .icon, .drift-bar > .btn { flex: none; }
-.drift-bar-info { display: flex; align-items: center; gap: 6px; flex: 1 1 auto; min-width: 0; overflow: hidden; white-space: nowrap; } .drift-bar-info > * { flex: none; } .drift-bar-info > .clickable, .drift-bar-info > .drift-bad { order: -1; } .drift-bar-info > .muted, .drift-bar-info > .drift-req-title { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; } .drift-bar-info + .spacer { display: none; }
-.drift-bar-empty { flex: 1 1 180px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .drift-bar-empty + .spacer { display: none; }
-.drift-req-id { padding: 1px 6px; border-radius: var(--r-xs); background: var(--accent-subtle); color: var(--accent-text); font-weight: var(--fw-strong); font-size: var(--fs-caption); }
-.drift-req-title { max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.drift-auditing { display: inline-flex; align-items: center; gap: 6px; }
 .pill.drift-ok { background: var(--diff-add-bg); color: var(--success-text); }
 .pill.drift-bad { background: var(--diff-del-bg); color: var(--danger-text); }
 .pill.drift-warn { background: var(--warning-subtle); color: var(--warning-text); }

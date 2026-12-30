@@ -103,7 +103,7 @@ test("空白等待超阈值显示卡在哪一步并提供重试与取消按钮",
   );
 
   const txt = container.textContent ?? "";
-  expect(txt).toContain("当前步骤长时间无响应");
+  expect(txt).toContain("已 35 秒无新输出");
   expect(txt).toContain("正在启动或连接 Codex 线程…");
 
   const retryBtn = Array.from(container.querySelectorAll("button")).find((b) => b.textContent?.includes("重试"))!;
@@ -148,6 +148,6 @@ test("等待人工审批（waitingInput）超阈值不误弹长时间无响应�
   );
 
   const txt = container.textContent ?? "";
-  expect(txt).toContain("等待你的审批确认…");
-  expect(txt).not.toContain("当前步骤长时间无响应");
+  expect(txt).toBe("");   // 审批卡已经写明在等什么
+  expect(txt).not.toContain("无新输出");
 });

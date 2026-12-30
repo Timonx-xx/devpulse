@@ -14,7 +14,6 @@ import {
   type UpsertTaskRequirement,
 } from "../api";
 import { actions, toast, toastError } from "../store";
-import { isMacUi } from "../macos";
 import { Menu, MenuItem } from "./Menu";
 import { Select } from "./Select";
 import { Dialog } from "./Dialog";
@@ -785,7 +784,7 @@ export function TaskRequirementBar({
 
   const latestMeta = latest ? (VERDICT_META[latest.overall_status] ?? VERDICT_META.inconclusive) : null;
 
-  // macOS：需求与偏离状态收成顶栏一枚入口，明细和操作在菜单里；只有明确偏离才用警示色
+  // 需求与偏离状态收成顶栏一枚入口，明细和操作在菜单里；只有明确偏离才用警示色
   const label = spec ? spec.requirement_title || spec.requirement_id || "已关联需求" : "";
   const tone = !checking && latestMeta?.cls === "drift-bad" ? " bad" : "";
   const chip = slot && (
@@ -824,80 +823,7 @@ export function TaskRequirementBar({
 
   return (
     <>
-      {isMacUi() ? slot && createPortal(chip, slot) : <div className="drift-bar">
-        <Icon name="shield" size={14} />
-        {spec ? (
-          <div className="drift-bar-info">
-            <span className="pill">{SOURCE_LABEL[spec.source] ?? spec.source}</span>
-            {spec.requirement_id && <code className="drift-req-id">{spec.requirement_id}</code>}
-            <b className="drift-req-title" title={spec.requirement_title}>{spec.requirement_title || "已关联需求"}</b>
-            <span className="muted small">验收 {spec.acceptance_criteria.length} 条</span>
-            {spec.allowed_paths.length > 0 && (
-              <span className="muted small">路径规则 {spec.allowed_paths.length} 条</span>
-            )}
-            {spec.baseline_hash && (
-              <span className="muted small" title={`锁定基线 SHA-256：${spec.baseline_hash}`}>
-                基线 <code>{spec.baseline_hash.slice(0, 8)}</code>
-              </span>
-            )}
-            {latest && latestMeta && (
-              <button
-                type="button"
-                className={`pill clickable ${latestMeta.cls}`}
-                onClick={() => setReportOpen(true)}
-                title="点击查看完整偏离报告"
-              >
-                偏离检测：{latestMeta.label}
-              </button>
-            )}
-            {policy?.mode === "block" && (
-              <span className="pill drift-bad" title={policy.reason}>
-                {policy.locked_by_admin ? "管理员强制" : "强制阻断"}
-              </span>
-            )}
-          </div>
-        ) : (
-          <span className="drift-bar-empty muted small" title="关联后可在提交或合并前自动检查单号、路径越界、基线哈希，并做 AI 只读 Diff 审计">
-            尚未关联需求与验收标准，关联后可在提交前自动检查改动是否偏离
-          </span>
-        )}
-        <div className="spacer" />
-        {checking && (
-          <span className="muted small drift-auditing">
-            <span className="spin" /> {auditStatus || "审计中…"}
-            {activeAuditId && (
-              <button
-                type="button"
-                className="link small"
-                onClick={() => api.driftCheckStop(activeAuditId).catch(() => {})}
-              >
-                停止
-              </button>
-            )}
-          </span>
-        )}
-        {!disabled && (
-          <>
-            <button type="button" className="btn small ghost" onClick={() => setEditOpen(true)}>
-              <Icon name="link" size={12} />{spec ? "编辑需求" : "关联需求"}
-            </button>
-            <button
-              type="button"
-              className="btn small"
-              disabled={checking}
-              onClick={() => runAudit(true)}
-              title="运行确定性检查 + AI 只读 Diff 审计并写入知识库演进记录"
-            >
-              <Icon name="checkCircle" size={12} />偏离检测
-            </button>
-            {reports.length > 0 && (
-              <button type="button" className="btn small" onClick={() => setReportOpen(true)}>
-                报告 ({reports.length})
-              </button>
-            )}
-          </>
-        )}
-      </div>}
+      {slot && createPortal(chip, slot)}
 
       {editOpen && (
         <TaskRequirementModal

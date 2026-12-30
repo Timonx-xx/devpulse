@@ -76,6 +76,7 @@ test("任务按 与我相关 > 运行中 > 最近活跃 排序，默认不含已
   expect(row("登录修复").querySelector(".sp-dot.run")).not.toBeNull();
   expect(row("导出报表").querySelector("[aria-label=分支已合并]")).not.toBeNull();
   expect(row("登录修复").querySelector("[aria-label=分支已合并]")).toBeNull();
+  await act(async () => { panel().querySelector<HTMLElement>(".sp-more-f")!.click(); });
   await click("包含已归档");
   expect(titles()).toContain("旧任务");
 });
@@ -91,6 +92,7 @@ test("一次搜索覆盖全部来源：分支与 Agent 可搜，胶囊先列与�
   await type("claude");
   expect(titles()[0]).toBe("登录修复");
   await type("登录");
+  await act(async () => { panel().querySelector<HTMLElement>(".sp-more-f")!.click(); });
   await click("只看与我相关");
   expect(titles()).toEqual(["接力：登录改造", "登录白屏", "登录约定"]);
 });

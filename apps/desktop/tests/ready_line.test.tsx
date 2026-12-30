@@ -21,13 +21,13 @@ afterEach(async () => {
 });
 const base = { projectId: "p1", localPath: null as string | null, scratch: false, agentName: "Codex", ready: true as boolean | null, onBind: () => {} };
 
-test("显示本地目录、当前分支与 Agent 状态，悬停看全路径，回到窗口时刷新分支", async () => {
+test("显示本地目录与当前分支，Agent 就绪时不重复说明；悬停看全路径，回到窗口时刷新分支", async () => {
   const spy = vi.spyOn(api, "gitCurrentBranch").mockResolvedValueOnce("main").mockResolvedValue("feat/login");
   await act(async () => root.render(<ReadyLine {...base} localPath={"D:\\work\\shop-web"} />));
   expect(spy).toHaveBeenCalledWith("project:p1");
   expect(el.querySelector(".nt-path")!.getAttribute("title")).toBe("D:\\work\\shop-web");
   expect(el.querySelector(".nt-path-t")!.textContent).toBe("\\shop-web");
-  expect(el.textContent).toBe("D:\\work\\shop-webmainCodex 已就绪");
+  expect(el.textContent).toBe("D:\\work\\shop-webmain");
   await act(async () => { window.dispatchEvent(new Event("focus")); });
   expect(el.textContent).toContain("feat/login");
 });

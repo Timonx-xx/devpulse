@@ -189,8 +189,8 @@ function Look({
   const allExpertOn = isAllExpertOn(expertFlags);
   const anyExpertOn = isAnyExpertOn(expertFlags);
   const expertOnCount = countExpertOn(expertFlags);
-  // macOS：全部关闭时先收起子项，需要时再展开
-  const [showExpert, setShowExpert] = useState(() => !isMacUi() || anyExpertOn);
+  // 全部关闭时先收起子项，需要时再展开
+  const [showExpert, setShowExpert] = useState(anyExpertOn);
   const [closeBehavior, setCloseBehavior] = useState<CloseBehavior>("ask");
   const [savingClose, setSavingClose] = useState(false);
 
@@ -261,11 +261,9 @@ function Look({
             </small>
           </div>
           <div className="expert-master-acts">
-            {isMacUi() && (
-              <button type="button" className="btn small ghost" aria-expanded={showExpert} onClick={() => setShowExpert(!showExpert)}>
-                {showExpert ? "收起" : `查看 ${EXPERT_FLAG_META.length} 项`}
-              </button>
-            )}
+            <button type="button" className="btn small ghost" aria-expanded={showExpert} onClick={() => setShowExpert(!showExpert)}>
+              {showExpert ? "收起" : `查看 ${EXPERT_FLAG_META.length} 项`}
+            </button>
             {anyExpertOn && !allExpertOn && (
               <button
                 type="button"
@@ -1026,22 +1024,14 @@ export function CommitHooksSection() {
               <div className="fr-t">
                 <div className="hook-title-row">
                   <span>{item.project_name}</span>
-                  {!isMacUi() && badges.map((b) => (
-                    <span key={b} className="opt-badge">{b}</span>
-                  ))}
-                  {!isMacUi() && st.enforced_by_team && (
-                    <span className="kb-badge guard">团队强制</span>
-                  )}
-                  {st.installed && st.enabled ? !isMacUi() && (
-                    <span className="kb-badge manual">已启用</span>
-                  ) : st.enforced_by_team ? (
+                  {st.installed && st.enabled ? null : st.enforced_by_team ? (
                     <span className="kb-badge warn">待安装</span>
                   ) : (
                     <span className="kb-badge l1">未安装</span>
                   )}
                 </div>
                 <small title={item.local_path}>
-                  {isMacUi() && `${badges.join("、")} · `}
+                  {`${badges.join("、")} · `}
                   {item.local_path} · {st.message}
                   {st.hooks_path ? ` · core.hooksPath=${st.hooks_path}` : ""}
                 </small>
@@ -1055,7 +1045,7 @@ export function CommitHooksSection() {
                   >
                     {busy ? "安装中…" : "安装钩子"}
                   </button>
-                ) : isMacUi() && st.enabled && !st.can_disable ? (
+                ) : st.enabled && !st.can_disable ? (
                   <span className="hook-locked" title="团队管理员已强制开启，成员不可关闭"><Icon name="shield" size={13} />团队强制</span>
                 ) : (
                   <input

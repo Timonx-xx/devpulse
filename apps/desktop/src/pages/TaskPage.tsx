@@ -32,7 +32,6 @@ import { AgentPicker, ModelPicker, useAgentModel } from "../components/ModelPick
 import { AgentReadyGuardBanner, checkLocalAgentReadiness } from "../components/AgentReadyGuard";
 import { clock, fmtTok, useNow } from "../time";
 import { Icon } from "../components/Icon";
-import { isMacUi } from "../macos";
 import { RawReason } from "../components/RawReason";
 import { Menu, MenuItem } from "../components/Menu";
 import { Toolbar } from "../components/Toolbar";
@@ -60,7 +59,6 @@ export function TaskPage({ taskId }: { taskId: string }) {
   const runningJobs = jobs?.filter((j) => j.status === "running").length ?? 0;
   const pending = useStore((s) => s.pendingApprovals);
   const projects = useStore((s) => s.projects);
-  const activeTeam = useStore(activeTeamOf);
   const agents = useStore((s) => s.agents);
   const devices = useStore((s) => s.devices);
   const [panel, setPanel] = useState<"info" | "jobs" | "highlights" | "changes" | null>(() => window.innerWidth >= 1180 ? "info" : null);
@@ -186,7 +184,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
     if (!el || typeof ResizeObserver === "undefined" || !el.firstElementChild) return;
     const observer = new ResizeObserver(() => { if (stick.current) el.scrollTop = el.scrollHeight; });
     observer.observe(el.firstElementChild);
-    if (isMacUi()) observer.observe(el);   // 横幅晚于正文出现时滚动区变矮，也要重新贴底
+    observer.observe(el);   // 横幅晚于正文出现时滚动区变矮，也要重新贴底
     return () => observer.disconnect();
   }, [detail?.items.length, live, detail?.turns.length]);
 
@@ -326,7 +324,6 @@ export function TaskPage({ taskId }: { taskId: string }) {
     !!lastTurnForState &&
     (lastTurnForState.status === "running" || lastTurnForState.status === "waiting_input" || lastTurnForState.status === "queued");
   const [driftSlot, setDriftSlot] = useState<HTMLElement | null>(null);
-  const mac = isMacUi();
   const dockedChecklist = useMemo(
     () => (foreignNow ? null : resolveDockedChecklist(detail, live, isLastTurnLive)),
     [foreignNow, detail, live, isLastTurnLive],
@@ -431,48 +428,25 @@ export function TaskPage({ taskId }: { taskId: string }) {
           {task.title}
         </div>
         <div className="crumb" title={[agentDisplayName(session.engine, agents), session.branch].filter(Boolean).join(" · ")}>
-          {(!mac || foreign) && <Icon name="device" size={14} />}
-          <span>{(!mac || foreign) && `${devices[session.exec_device] ?? (foreign ? "其他设备" : "本机")} · `}{task.scratch ? "临时会话" : project?.name ?? "独立任务"}</span>
+          {foreign && <Icon name="device" size={14} />}
+          <span>{foreign && `${devices[session.exec_device] ?? "其他设备"} · `}{task.scratch ? "临时会话" : project?.name ?? "独立任务"}</span>
         </div>
-        {/* macOS：隔离工作区是默认方式，只在会话信息里写；直接改原目录才在顶栏提醒 */}
-        {!foreign && !task.scratch && ((!mac && session.workspace_mode === "worktree") || session.workspace_mode === "in_place") && (
+        {/* 隔离工作区是默认方式，只在会话信息里写；直接改原目录才在顶栏提醒 */}
+        {!foreign && !task.scratch && session.workspace_mode === "in_place" && (
           <span
-            className={
-              "pill ws-mode-pill" +
-              (session.workspace_mode === "in_place" && detail.workspace_fallback ? " warn" : "")
-            }
+            className={"pill ws-mode-pill" + (detail.workspace_fallback ? " warn" : "")}
             data-testid="task-workspace-mode-pill"
             title={
               detail.workspace_fallback
                 ? `${detail.workspace_fallback.reason} — ${detail.workspace_fallback.branch_protection_notice}`
-                : session.workspace_mode === "worktree"
-                  ? `独立隔离工作区${session.branch ? `（${session.branch}）` : ""}`
-                  : `直接改原项目目录${session.branch ? `（${session.branch}）` : ""}`
+                : `直接改原项目目录${session.branch ? `（${session.branch}）` : ""}`
             }
           >
-            {session.workspace_mode === "worktree"
-              ? "隔离工作区"
-              : detail.workspace_fallback
-                ? "直接改原目录 · 已降级"
-                : "直接改原目录"}
+            {detail.workspace_fallback ? "直接改原目录 · 已降级" : "直接改原目录"}
           </span>
         )}
         <div className="spacer" data-tauri-drag-region />
-        {mac && <span className="drift-slot" ref={setDriftSlot} />}
-        {!mac && !task.scratch && !foreign && (
-          <button
-            className="btn icon ghost"
-            title={
-              activeTeam?.connected
-                ? "发起接力胶囊：打包当前任务的分支、提交、改动 Diff 与上下文"
-                : "创建本机快照：打包当前任务的分支、提交、改动 Diff 与上下文"
-            }
-            aria-label={activeTeam?.connected ? "胶囊" : "快照"}
-            onClick={() => startCapsuleFromTask(detail, project?.remote_url ?? null)}
-          >
-            <Icon name="relay" />
-          </button>
-        )}
+        <span className="drift-slot" ref={setDriftSlot} />
         {!foreign && session.workspace_mode === "empty_dir" && session.cwd && (
           <button className="btn icon ghost" title="打开本机空工作区目录（查看附件与草稿）" aria-label="空工作区" onClick={() => openPath(session.cwd!).catch(toastError)}>
             <Icon name="folder" />
@@ -485,7 +459,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
           title={panel === "jobs" ? "切换到环境信息" : runningJobs ? `有 ${runningJobs} 条后台任务正在执行` : "后台任务"} aria-label={runningJobs ? `后台任务，${runningJobs} 条正在执行` : "后台任务"}>
           <Icon name="layers" />{runningJobs > 0 && <em className="badge">{runningJobs > 99 ? "99+" : runningJobs}</em>}
         </button>
-        {!foreign && (!mac || highlights.length > 0 || panel === "highlights") && (
+        {!foreign && (highlights.length > 0 || panel === "highlights") && (
           <button
             type="button"
             className={"btn icon ghost badged" + (panel === "highlights" ? " on" : "")}
@@ -642,7 +616,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
               <b>建议拆分提交</b>：{splitAdvice.reason}
             </span>
             <button
-              className={"btn small" + (mac ? "" : " primary")}
+              className="btn small"
               onClick={() => setSplitCommitOpen(true)}
             >
               按模块拆分提交…
@@ -761,7 +735,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
             onClearQuotes={() => setQuotes([])}
             onJumpQuote={(q) => jumpToMessage(q.turnId, q.itemId)}
             dockedChecklist={dockedChecklist}
-            waitingApproval={mac && detail.items.some((i) => i.kind === "approval_request" && pending.has(i.payload?.approvalId))}
+            waitingApproval={detail.items.some((i) => i.kind === "approval_request" && pending.has(i.payload?.approvalId))}
           />
         )}
         {!foreign && selection && (
@@ -946,9 +920,8 @@ export function LiveStatusCard({
     }
   };
 
-  const mac = isMacUi();
-  // 审批卡就在上方，macOS 不再重复一行「等待你的审批确认」
-  if (mac && waitingInput && !isStopping) return null;
+  // 审批卡就在上方，不再重复一行「等待你的审批确认」
+  if (waitingInput && !isStopping) return null;
 
   return (
     <div className={"live-status-card" + (stalled ? " stalled" : "")} data-task-id={taskId} role="status">
@@ -979,23 +952,21 @@ export function LiveStatusCard({
         <div className="banner warn small" role="alert" style={{ marginTop: 8 }}>
           <Icon name="clock" size={14} />
           <span className="banner-t">
-            {mac
-              ? <><b>已 {fmtIdle(idleMs)}无新输出</b><span className="muted"> · 停留在「{activeLabel}」</span></>
-              : <><b>当前步骤长时间无响应</b>：停留在「{activeLabel}」（已等待 {Math.floor(idleMs / 1000)} 秒未收到新输出）。</>}
+            <b>已 {fmtIdle(idleMs)}无新输出</b><span className="muted"> · 停留在「{activeLabel}」</span>
           </span>
           {onRetry && retryPrompt && (
-            <button type="button" className={"btn small" + (mac ? "" : " primary")} disabled={acting !== null} onClick={handleRetry}>
+            <button type="button" className="btn small" disabled={acting !== null} onClick={handleRetry}>
               {acting === "retry" ? "重试中…" : "重试"}
             </button>
           )}
           {onCancel && (
-            <button type="button" className={"btn small" + (mac ? " ghost" : " danger")} disabled={acting !== null} onClick={handleCancel}>
+            <button type="button" className="btn small ghost" disabled={acting !== null} onClick={handleCancel}>
               {acting === "cancel" ? "终止中…" : "取消"}
             </button>
           )}
           <button
             type="button"
-            className={"btn small" + (mac ? " ghost" : "")}
+            className="btn small ghost"
             onClick={() =>
               openFeedbackDialog({
                 taskId,
@@ -2007,7 +1978,6 @@ function Composer({
       setBusy(false);
     }
   };
-  const mac = isMacUi();
   return (
     <div className="cmp-dock" ref={dock}>
       {composerGuard && (
@@ -2071,11 +2041,11 @@ function Composer({
           </div>
           <div className="bar-end">
             {text.length >= 200 && <span className="cnt">{text.length.toLocaleString()} 字</span>}
-            {/* macOS：停止与发送共用一个圆钮位，输入追问时才换成发送；菜单里始终可以终止 */}
-            {(running || preparing) && (!mac || !text.trim() || preparing || stopping) && (
+            {/* 停止与发送共用一个圆钮位，输入追问时才换成发送；菜单里始终可以终止 */}
+            {(running || preparing) && (!text.trim() || preparing || stopping) && (
               <button
                 type="button"
-                className={mac ? "btn send stop" : "btn small danger"}
+                className="btn send stop"
                 data-testid="task-stop-btn-composer"
                 disabled={stopping}
                 title="终止当前会话并回收子进程（保留改动与日志）"
@@ -2083,10 +2053,9 @@ function Composer({
                 onClick={() => (onStop ? onStop() : api.interrupt(taskId).catch(toastError))}
               >
                 <Icon name="stop" size={12} />
-                {mac ? null : stopping ? "终止中…" : "终止"}
               </button>
             )}
-            {(!mac || !(running || preparing) || (!!text.trim() && !preparing && !stopping)) && <button className="btn primary send" title={running ? "纠偏" : "发送"} aria-label={running ? "纠偏" : "发送"} disabled={!text.trim() || busy || preparing} onClick={() => send()}>
+            {(!(running || preparing) || (!!text.trim() && !preparing && !stopping)) && <button className="btn primary send" title={running ? "纠偏" : "发送"} aria-label={running ? "纠偏" : "发送"} disabled={!text.trim() || busy || preparing} onClick={() => send()}>
               <Icon name="arrowUp" />
             </button>}
           </div>
