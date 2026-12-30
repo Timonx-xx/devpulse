@@ -61,7 +61,7 @@ A local-first desktop workbench for dispatching coding agents, picking up ticket
   <tr>
     <td width="50%">
       <img src="docs/assets/macos-task-light.png" alt="macOS light theme: task awaiting approval" />
-      <br /><sub><strong>macOS, light</strong>: a task awaiting approval shows the command and reason inline, with progress docked above the composer.</sub>
+      <br /><sub><strong>macOS, light</strong>: a task awaiting approval shows the command and reason inline; collapse the sidebar's Workspace group to give tasks more room.</sub>
     </td>
     <td width="50%">
       <img src="docs/assets/macos-task-dark.png" alt="macOS dark theme: running task" />

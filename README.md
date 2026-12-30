@@ -61,7 +61,7 @@
   <tr>
     <td width="50%">
       <img src="docs/assets/macos-task-light.png" alt="macOS 浅色：任务等待审批" />
-      <br /><sub><strong>macOS 浅色</strong>：等待审批的任务，命令与原因直接显示，任务进度收在输入框上方。</sub>
+      <br /><sub><strong>macOS 浅色</strong>：等待审批的任务，命令与原因直接显示；侧栏「工作区」可收起，给任务列表腾出空间。</sub>
     </td>
     <td width="50%">
       <img src="docs/assets/macos-task-dark.png" alt="macOS 深色：任务运行中" />
