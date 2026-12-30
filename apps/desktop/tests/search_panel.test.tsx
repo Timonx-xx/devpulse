@@ -186,3 +186,19 @@ test("搜「飞书绑定」给出直达设置的命令，回车即可打开；�
   expect(close).toHaveBeenCalled();
   expect(getState().view).toMatchObject({ kind: "settings", pane: "feishu" });
 });
+
+test("在任务页搜「导出」给出导出当前会话的命令，执行后读取该任务；其他页面不出现", async () => {
+  await act(async () => { actions.go({ kind: "overview" }); });
+  await mount();
+  await type("导出");
+  expect(panel().textContent).not.toContain("导出当前会话");
+  await act(async () => root.unmount());
+  root = createRoot(el);
+  await act(async () => { actions.go({ kind: "task", id: "导出报表" }); });
+  await mount();
+  await type("导出");
+  known.taskDetail = () => { throw new Error("示例失败"); };
+  await act(async () => { panel().querySelector<HTMLElement>(".sp-cmd")!.click(); });
+  expect(close).toHaveBeenCalled();
+  expect(args.taskDetail?.at(-1)).toEqual(["导出报表"]);
+});
