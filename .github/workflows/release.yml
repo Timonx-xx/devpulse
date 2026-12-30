@@ -452,9 +452,10 @@ jobs:
     name: Build macOS Desktop (Apple Silicon)
     needs: prepare
     if: needs.prepare.outputs.build_macos == 'true'
-    # 固定镜像：窗口圆角与红绿灯尺寸由链接的 SDK 版本决定，需与 ci.yml 保持一致
-    runs-on: macos-26
-    timeout-minutes: 45
+    # 固定 macOS 26 SDK 镜像（与 ci.yml 一致，决定窗口圆角与红绿灯尺寸）；
+    # 改用 macos-26-intel 交叉编译 aarch64-apple-darwin，避开 GitHub macOS arm64 池容量拥堵
+    runs-on: macos-26-intel
+    timeout-minutes: 60
     env:
       TAG: ${{ needs.prepare.outputs.tag }}
       VERSION: ${{ needs.prepare.outputs.version }}
@@ -495,7 +496,7 @@ jobs:
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: devpulse-mac-release
+          shared-key: devpulse-mac-release-26-intel
 
       - name: Install frontend dependencies
         working-directory: apps/desktop
@@ -505,6 +506,7 @@ jobs:
         working-directory: apps/desktop
         env:
           DEVPULSE_RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          MACOSX_DEPLOYMENT_TARGET: "13.0"
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           NOTES: ${{ inputs.notes }}
@@ -518,17 +520,39 @@ jobs:
           OUT="apps/desktop/dist-release/${TAG}"
           ls -lh "$OUT"
           jq -e '.platforms["darwin-aarch64"] | .signature and .url' "$OUT/latest.json"
+          SIG_IN_FILE="$(tr -d '\r\n' < "$OUT/DevPulse_${VERSION}_aarch64.app.tar.gz.sig")"
+          jq -e --arg sig "$SIG_IN_FILE" '.platforms["darwin-aarch64"].signature == $sig' "$OUT/latest.json"
 
           MNT="$(mktemp -d)"
           hdiutil attach "$OUT/DevPulse_${VERSION}_aarch64.dmg" -nobrowse -readonly -mountpoint "$MNT"
           test -L "$MNT/Applications"
           ditto "$MNT/DevPulse.app" "$RUNNER_TEMP/dmg/DevPulse.app"
           hdiutil detach "$MNT" -force
-          ./scripts/verify-macos-app.sh "$RUNNER_TEMP/dmg/DevPulse.app" arm64 "$VERSION"
+
+          if [ "$(uname -m)" = "arm64" ]; then
+            ./scripts/verify-macos-app.sh "$RUNNER_TEMP/dmg/DevPulse.app" arm64 "$VERSION"
+          elif grep -q -- '--no-launch' scripts/verify-macos-app.sh; then
+            ./scripts/verify-macos-app.sh --no-launch "$RUNNER_TEMP/dmg/DevPulse.app" arm64 "$VERSION"
+          else
+            # 兼容对历史 tag（如 v0.2.133）执行 workflow_dispatch targets=macos 补发
+            APP="$RUNNER_TEMP/dmg/DevPulse.app"
+            PLIST="$APP/Contents/Info.plist"
+            BIN="$APP/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$PLIST")"
+            codesign --verify --deep --strict --verbose=2 "$APP"
+            lipo -archs "$BIN" | tr ' ' '\n' | grep -qx "arm64"
+            if otool -L "$BIN" | grep -E '^[[:space:]]+/(opt/homebrew|usr/local)/'; then
+              echo "::error::二进制意外依赖非系统动态库"
+              exit 1
+            fi
+            ACTUAL="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST")"
+            [ "$ACTUAL" = "$VERSION" ] || { echo "::error::版本不符：期望 $VERSION，实际 $ACTUAL"; exit 1; }
+          fi
 
           mkdir -p "$RUNNER_TEMP/updater"
           tar -xzf "$OUT/DevPulse_${VERSION}_aarch64.app.tar.gz" -C "$RUNNER_TEMP/updater"
           codesign --verify --deep --strict "$RUNNER_TEMP/updater/DevPulse.app"
+          UPD_BIN="$RUNNER_TEMP/updater/DevPulse.app/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$RUNNER_TEMP/updater/DevPulse.app/Contents/Info.plist")"
+          lipo -archs "$UPD_BIN" | tr ' ' '\n' | grep -qx "arm64"
 
       - name: Upload macOS release artifacts
         uses: actions/upload-artifact@v4

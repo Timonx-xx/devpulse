@@ -179,10 +179,13 @@ jobs:
         run: cargo test --locked -p devpulse-desktop
 
   desktop-macos:
-    name: Desktop macOS arm64 (test + app bundle)
-    # 固定镜像：窗口圆角与红绿灯尺寸由链接的 SDK 版本决定，需与 release.yml 保持一致
-    runs-on: macos-26
+    name: Desktop macOS (test + app bundle + arm64 check)
+    # 固定 macOS 26 SDK 镜像（与 release.yml 一致，决定窗口圆角与红绿灯尺寸）；
+    # 改用 macos-26-intel 避开 GitHub macOS arm64 池容量拥堵导致排队 15 分钟自动取消的问题
+    runs-on: macos-26-intel
     timeout-minutes: 45
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -201,11 +204,13 @@ jobs:
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
 
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: devpulse-desktop-macos
+          shared-key: devpulse-desktop-macos-26-intel
 
       - name: Install frontend dependencies and build bundle
         working-directory: apps/desktop
@@ -216,10 +221,13 @@ jobs:
       - name: Run Tauri crate unit tests
         run: cargo test --locked -p devpulse-desktop
 
-      # 不需要更新签名私钥：CI 只验证能否打包、签名封装与启动
+      - name: Cross-check Apple Silicon (aarch64-apple-darwin) compilation
+        run: cargo check --locked --target aarch64-apple-darwin -p devpulse-desktop
+
+      # 不需要更新签名私钥：CI 在本机架构打 debug .app 并完成签名封装、动态库与真实启动冒烟
       - name: Build app bundle (debug, ad-hoc signed)
         working-directory: apps/desktop
         run: pnpm tauri build --debug --bundles app --config '{"bundle":{"createUpdaterArtifacts":false}}'
 
       - name: Verify signature seal, architecture and launch
-        run: ./scripts/verify-macos-app.sh target/debug/bundle/macos/DevPulse.app arm64
+        run: ./scripts/verify-macos-app.sh target/debug/bundle/macos/DevPulse.app x86_64
