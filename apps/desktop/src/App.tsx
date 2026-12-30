@@ -3,7 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, formatBytes, onEngineEvent, onHubEvent, type AutoArchiveReport, type RollbackNotice, type StorageInfo, type UpdateConfig, type UpdateProgress, type WorktreeQuotaCleanReport } from "./api";
 import { startAutoUpdateScheduler } from "./autoUpdate";
-import { actions, dismissToast, getState, toast, useStore, pulse } from "./store";
+import { actions, dismissToast, feishuEntryVisible, getState, toast, useStore, pulse } from "./store";
 import { layout, sideHidden, useLayout } from "./layout";
 import { Icon } from "./components/Icon";
 import { AgentMark } from "./components/AgentMark";
@@ -136,7 +136,7 @@ export default function App() {
             "1": { kind: "overview" as const },
             "2": { kind: "git" as const },
             "3": { kind: "docs" as const },
-            "4": { kind: "feishu" as const },
+            "4": feishuEntryVisible(getState()) ? { kind: "feishu" as const } : { kind: "settings" as const, pane: "feishu" },
             "5": { kind: "capsules" as const },
           };
           actions.go(map[e.key as keyof typeof map]);
@@ -210,7 +210,9 @@ export default function App() {
     });
     const unSync = listen("dp-sync", () => { pulse({ kind: "sync" }); return actions.onSynced().catch(() => {}); });
     const refreshMentions = () => { void actions.refreshFeishuMentions(); };
-    const unFeishu = listen("dp-feishu-updated", refreshMentions);
+    const refreshLinked = () => { void actions.refreshFeishuLinked(); };
+    const unFeishu = listen("dp-feishu-updated", () => { refreshMentions(); refreshLinked(); });
+    const unFeishuBot = listen("dp-feishu-bot-status", refreshLinked);
     window.addEventListener("focus", refreshMentions);
     const unFeishuNotify = listen<{ title: string; body?: string }>("dp-feishu-notify", (ev) => {
       actions.recordNotification({
@@ -294,6 +296,7 @@ export default function App() {
       unTrayAction.then((f) => f());
       unSync.then((f) => f());
       unFeishu.then((f) => f());
+      unFeishuBot.then((f) => f());
       window.removeEventListener("focus", refreshMentions);
       unFeishuNotify.then((f) => f());
       unUpdateProgress.then((f) => f());

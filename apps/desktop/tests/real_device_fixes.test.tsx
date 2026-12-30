@@ -100,6 +100,7 @@ vi.mock("../src/store", () => ({
   getState: () => mockState,
   onPulse: () => () => {},
   activeSpaceOf: (s: any) => s.spaces.find((x: any) => x.id === s.activeSpaceId) ?? s.spaces[0],
+  feishuEntryVisible: () => false,
   activeTeamOf: (s: any) => {
     const sp = s.spaces.find((x: any) => x.id === s.activeSpaceId);
     return sp?.kind === "team" ? s.hubSpaces.find((h: any) => h.space_id === sp.id) ?? null : null;
@@ -337,11 +338,13 @@ test("③ 设置页重开回到首项「外观与常规」，显式指定子页�
   expect(container.querySelector(".set-form h2")?.textContent).toBe("项目");
 });
 
-test("追加① 个人空间左栏显示本机快照入口并可直达快照页", async () => {
+test("追加① 个人空间左栏「更多」里有本机快照并可直达快照页", async () => {
   await act(async () => {
     root.render(<Sidebar />);
   });
-  const btn = [...container.querySelectorAll(".nav-list button")].find((b) => b.textContent?.includes("本机快照")) as HTMLButtonElement;
+  const more = [...container.querySelectorAll(".nav-list button")].find((b) => b.textContent?.includes("更多")) as HTMLButtonElement;
+  await act(async () => more.click());
+  const btn = [...document.querySelectorAll(".menu button")].find((b) => b.textContent?.includes("本机快照")) as HTMLButtonElement;
   expect(btn).toBeTruthy();
   await act(async () => btn.click());
   expect(mockGo).toHaveBeenCalledWith({ kind: "capsules" });

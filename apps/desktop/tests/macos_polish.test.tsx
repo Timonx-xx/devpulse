@@ -5,14 +5,14 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import type { Task } from "../src/api";
 
 vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-const { data } = vi.hoisted(() => ({ data: { tasks: [] as unknown[], briefs: [] as unknown[] } }));
+const { data } = vi.hoisted(() => ({ data: { tasks: [] as unknown[], briefs: [] as unknown[], feishu: "none" } }));
 vi.mock("@tauri-apps/plugin-opener", () => ({ openPath: vi.fn(), openUrl: vi.fn() }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}), emit: vi.fn() }));
 vi.mock("../src/api", async (orig) => {
   const known: Record<string, () => unknown> = {
     listTasks: () => data.tasks, taskBriefs: () => data.briefs, listProjects: () => [{ id: "p1", name: "甲项目", space_id: "me" }],
     listSpaces: () => [{ id: "me", kind: "local", name: "个人空间" }], pendingApprovals: () => [], hubSpaces: () => [], agentsList: () => [],
-    feishuMentionSources: () => [], appInfo: () => ({ device_id: "d", os: "macos" }), syncStatus: () => ({ conflicts: [], devices: {} }),
+    feishuAppLink: () => ({ state: data.feishu }), feishuMentionSources: () => [], appInfo: () => ({ device_id: "d", os: "macos" }), syncStatus: () => ({ conflicts: [], devices: {} }),
     driftTaskSpecGet: () => ({ task_id: "t", source: "manual", requirement_id: "R-1", requirement_title: "支付幂等", acceptance_criteria: [], allowed_paths: [], baseline_hash: null }),
     driftReportsList: () => [{ id: "r1", overall_status: "drifted" }], driftPolicyGet: () => null,
     taskReport: () => ({ branch: "fix/pay", files: [{ path: "a", additions: 5, deletions: 2 }], commits: [], truncated: false }),
@@ -37,7 +37,7 @@ afterEach(async () => {
   el.remove();
   delete document.documentElement.dataset.os;
   localStorage.clear();
-  Object.assign(data, { tasks: [], briefs: [] });
+  Object.assign(data, { tasks: [], briefs: [], feishu: "none" });
 });
 const mount = async (os: "mac" | "windows", node: React.ReactNode) => {
   document.documentElement.dataset.os = os;
@@ -52,9 +52,10 @@ const plan = { plan: [{ step: "一", status: "completed" }, { step: "二", statu
 
 describe.each(["mac", "windows"] as const)("侧栏布局（%s）", (os) => {
   const names = () => [...el.querySelectorAll(".nav-l")].map((n) => n.textContent);
-  const all = ["新任务", "概览", "代码与分支", "项目知识库", "飞书文档", "本机快照"];
+  const all = ["新任务", "概览", "代码与分支", "项目知识库", "飞书文档", "更多"];
 
   test("每个入口都有图标和文字，归在可收起的「工作区」下；收起后仍保留当前页", async () => {
+    data.feishu = "bot_only";
     actions.go({ kind: "new" });
     await mount(os, <Sidebar />);
     expect(names()).toEqual(all);
@@ -68,6 +69,20 @@ describe.each(["mac", "windows"] as const)("侧栏布局（%s）", (os) => {
     expect(names()).toEqual(["新任务", "概览", "项目知识库"]);
     await click(head);
     expect(names()).toEqual(all);
+  });
+
+  test("个人空间没绑定飞书时不显示飞书文档，绑定后出现；本机快照在「更多」里", async () => {
+    actions.go({ kind: "new" });
+    await mount(os, <Sidebar />);
+    expect(names()).toEqual(all.filter((n) => n !== "飞书文档"));
+    data.feishu = "bot_only";
+    await act(async () => { await actions.refreshFeishuLinked(); });
+    expect(names()).toEqual(all);
+    await click([...el.querySelectorAll(".nav")].find((b) => b.textContent === "更多"));
+    const item = [...document.querySelectorAll(".menu button")].find((b) => b.textContent?.includes("本机快照"));
+    await click(item);
+    expect(getState().view.kind).toBe("capsules");
+    expect([...el.querySelectorAll(".nav")].find((b) => b.textContent === "更多")!.className).toContain("sel");
   });
 
   test("没有任务时只留一句引导，有任务时不显示空的「进行中」", async () => {

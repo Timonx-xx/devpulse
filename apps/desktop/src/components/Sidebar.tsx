@@ -3,7 +3,7 @@ import { SourceMark } from "./SessionInfo";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { agentOf } from "../agent";
 import { api, timeAgo, type Task } from "../api";
-import { actions, activeSpaceOf, activeTeamOf, localSpaceOf, onPulse, scopedProjectsOf, scopedTasksOf, toast, toastError, useStore, type View } from "../store";
+import { actions, activeSpaceOf, activeTeamOf, feishuEntryVisible, localSpaceOf, onPulse, scopedProjectsOf, scopedTasksOf, toast, toastError, useStore, type View } from "../store";
 import { layout, sideHidden, SIDE, useLayout } from "../layout";
 import { groupTasksByProject, groupByActivity, recency, needsConfirmation, taskSignal, sidebarGitMark, collapsedGroupMark, NO_PROJECT, taskGroupPrefs, useTaskGroupPrefs } from "../taskGroups";
 import { clock, useNow } from "../time";
@@ -72,6 +72,8 @@ export function Sidebar() {
   const hubSpaces = useStore((s) => s.hubSpaces);
   const [spaceMenuOpen, setSpaceMenuOpen] = useState(false);
   const spaceBtnRef = useRef<HTMLButtonElement>(null);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const moreBtnRef = useRef<HTMLButtonElement>(null);
   const [showArchived, setShowArchived] = useState(false);
   /** 已展开全部「已完成」的分组：状态视图为 "done"，项目视图为项目键 */
   const [doneExpanded, setDoneExpanded] = useState<ReadonlySet<string>>(new Set());
@@ -166,7 +168,8 @@ export function Sidebar() {
       <span className="dot nl-attention" aria-hidden="true" />{mentionCount > 99 ? "99+" : mentionCount}
     </button>
   );
-  const feishuRow = (
+  const showFeishu = useStore(feishuEntryVisible) || mentionCount > 0 || view.kind === "feishu";
+  const feishuRow = showFeishu && (
     <div className="nav-row">
       <button className={"nav" + (view.kind === "feishu" ? " sel" : "")} aria-current={view.kind === "feishu" ? "page" : undefined}
         title={mentionCount ? `${mentionLabel(mentions)}\n点击查看待处理列表` : undefined} onClick={openFeishu}>
@@ -176,6 +179,13 @@ export function Sidebar() {
       </button>
       {mentionTodo}
     </div>
+  );
+  /** 个人空间：低频入口收进「更多」 */
+  const moreRow = (
+    <button ref={moreBtnRef} type="button" className={"nav" + (view.kind === "capsules" ? " sel" : "")} aria-haspopup="menu" aria-expanded={moreOpen} onClick={() => setMoreOpen(true)}>
+      <Icon name="more" />
+      <span className="nav-l">更多</span>
+    </button>
   );
   /** 「工作区」分组：收起后仍保留当前页面与有待处理的入口 */
   const wsOpen = !collapsed.has(WORKSPACE_FOLD);
@@ -352,7 +362,7 @@ export function Sidebar() {
             {wsShown({ kind: "git" }) && nav({ kind: "git" }, "代码与分支", "branch", "2")}
             {wsShown({ kind: "docs" }) && nav({ kind: "docs" }, "项目知识库", "book", "3")}
             {(wsShown({ kind: "feishu" }) || mentionCount > 0) && feishuRow}
-            {wsShown({ kind: "capsules" }) && nav({ kind: "capsules" }, inTeam ? "协作胶囊" : "本机快照", "relay", "5")}
+            {wsShown({ kind: "capsules" }) && (inTeam ? nav({ kind: "capsules" }, "协作胶囊", "relay", "5") : moreRow)}
             {inTeam && wsShown({ kind: "team" }) && nav({ kind: "team" }, "团队管理", "team")}
           </div>
         </div>
@@ -467,6 +477,11 @@ export function Sidebar() {
           <button role="menuitemcheckbox" aria-checked={metadata} onClick={() => taskGroupPrefs.setMetadata(!metadata)}>
             <Icon name="list" />显示元数据<span className="meta-toggle" />
           </button>
+        </Menu>
+      )}
+      {moreOpen && moreBtnRef.current && (
+        <Menu anchor={{ el: moreBtnRef.current, minWidth: moreBtnRef.current.offsetWidth }} onClose={() => setMoreOpen(false)}>
+          <MenuItem icon="relay" kbd={hint("5")} onClick={() => { setMoreOpen(false); actions.go({ kind: "capsules" }); }}>本机快照</MenuItem>
         </Menu>
       )}
       {spaceMenuOpen && spaceBtnRef.current && (

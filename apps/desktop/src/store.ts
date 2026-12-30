@@ -110,6 +110,8 @@ interface State {
   engineMessage: string | null;
   /** 待处理的飞书 @我 / 指派给我，按文档汇总（全部空间） */
   feishuMentions: FeishuMentionSource[];
+  /** 本机是否绑定过个人飞书（机器人或文档应用） */
+  feishuLinked: boolean;
   updateConfig: UpdateConfig | null;
   updateCheck: UpdateCheckResult | null;
   updateChecking: boolean;
@@ -173,6 +175,7 @@ let state: State = {
   agentSetupPrompt: null,
   engineMessage: null,
   feishuMentions: [],
+  feishuLinked: false,
   updateConfig: null,
   updateCheck: null,
   updateChecking: false,
@@ -215,6 +218,11 @@ export function activeSpaceOf(s: State): Space | undefined {
     if (hit) return hit;
   }
   return localSpaceOf(s) ?? s.spaces[0];
+}
+
+/** 飞书入口是否常驻：团队空间始终显示，个人空间绑定过飞书才显示。 */
+export function feishuEntryVisible(s: State): boolean {
+  return activeSpaceOf(s)?.kind !== "local" || s.feishuLinked;
 }
 
 export function activeTeamOf(s: State): HubSpaceState | null {
@@ -349,6 +357,7 @@ export const actions = {
       api.getSettings().then((settings) => set({ settings })).catch(() => {}),
       api.agentsList().then((agents) => set({ agents })).catch(() => {}),
       actions.refreshFeishuMentions(),
+      actions.refreshFeishuLinked(),
     ]);
   },
   refreshGitMarks() {
@@ -540,6 +549,10 @@ export const actions = {
   },
   async refreshFeishuMentions() {
     try { const list = await api.feishuMentionSources(); set({ feishuMentions: Array.isArray(list) ? list : [] }); } catch { /* 静默 */ }
+  },
+  async refreshFeishuLinked() {
+    // 读取失败时按已绑定处理，宁可多一个入口也不藏掉用户在用的功能
+    set({ feishuLinked: await api.feishuAppLink().then((l) => l?.state !== "none", () => true) });
   },
   setUpdateProgress(updateProgress: UpdateProgress | null) {
     set({ updateProgress });
