@@ -51,19 +51,51 @@ const task = { id: "t", status: "done", project_id: "p1", space_id: "me", title:
 const plan = { plan: [{ step: "一", status: "completed" }, { step: "二", status: "inProgress" }] };
 
 describe("macOS 侧栏", () => {
-  test("模块收成一行图标，逐个可达且带名称；Windows 仍为整行导航", async () => {
+  const names = () => [...el.querySelectorAll(".nav-l")].map((n) => n.textContent);
+  const all = ["新任务", "概览", "代码与分支", "项目知识库", "飞书文档", "本机快照"];
+
+  test("每个入口都有图标和文字，归在可收起的「工作区」下；收起后仍保留当前页，Windows 没有分组", async () => {
+    actions.go({ kind: "new" });
     await mount("mac", <Sidebar />);
-    const tools = [...el.querySelectorAll(".side-tool")];
-    expect(tools.map((b) => b.getAttribute("aria-label"))).toEqual(["代码与分支", "项目知识库", "飞书文档", "本机快照"]);
-    expect(tools[0].getAttribute("title")).toContain("⌘2");
-    await click(tools[1]);
+    expect(names()).toEqual(all);
+    expect([...el.querySelectorAll(".side-top .nav")].every((b) => b.querySelector(".icon"))).toBe(true);
+    const head = q(".side-group > .sec-h")!;
+    expect(head.textContent).toBe("工作区");
+    await click([...el.querySelectorAll(".side-group .nav")][1]);
     expect(getState().view.kind).toBe("docs");
-    expect(q(".side-tool.sel")?.textContent).toBe("项目知识库");
+    await click(head);
+    expect(head.getAttribute("aria-expanded")).toBe("false");
+    expect(names()).toEqual(["新任务", "概览", "项目知识库"]);
+    await click(head);
+    expect(names()).toEqual(all);
     await act(async () => root.unmount());
     root = createRoot(el);
     await mount("windows", <Sidebar />);
-    expect(q(".side-tool")).toBeNull();
-    expect([...el.querySelectorAll(".nav-l")].map((n) => n.textContent)).toEqual(["新任务", "概览", "代码与分支", "项目知识库", "飞书文档", "本机快照"]);
+    expect(q(".side-group")).toBeNull();
+    expect(names()).toEqual(all);
+  });
+
+  test("没有任务时只留一句引导，有任务时不显示空的「进行中」；Windows 不变", async () => {
+    await mount("mac", <Sidebar />);
+    expect(q(".side-empty")!.textContent).toContain("⌘N");
+    for (const s of [".side-scroll .sec", ".side-more", ".side-filter-btn", ".side-by"]) expect(q(s), s).toBeNull();
+    data.tasks = [task];
+    await act(async () => { await actions.refresh(); });
+    expect(q(".side-empty")).toBeNull();
+    expect([...el.querySelectorAll(".side-scroll .sec-h")].map((n) => n.getAttribute("aria-label"))).toEqual(["已完成"]);
+    expect(q(".side-by")).not.toBeNull();
+    data.tasks = [{ ...task, archived_at: 1 }];
+    await act(async () => { await actions.refresh(); });
+    expect(q(".side-empty")).not.toBeNull();
+    await click(q(".side-more"));
+    expect(q(".row.arch")).not.toBeNull();
+    await act(async () => root.unmount());
+    root = createRoot(el);
+    data.tasks = [];
+    await mount("windows", <Sidebar />);
+    expect(q(".side-empty")).toBeNull();
+    expect(q(".sec-empty")!.textContent).toBe("暂无运行中的任务");
+    expect(q(".side-more")).not.toBeNull();
   });
 
   test("本机执行的任务不重复设备名，其他设备执行时才写", async () => {

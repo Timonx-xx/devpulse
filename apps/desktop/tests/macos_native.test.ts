@@ -108,6 +108,15 @@ describe("macos.css 色阶", () => {
     expect(ratio(vars('html[data-os="mac"][data-theme="dark"]')["text-secondary"], hex(rail + (255 - rail) * lift))).toBeGreaterThanOrEqual(4.5);
   });
 
+  test("文字清晰度：浅色用系统默认平滑，深色补字重，最小字号 12px", () => {
+    expect(css).toContain('html[data-os="mac"] { --fs-micro: 12px; }');
+    expect(css).toContain('html[data-os="mac"] body { -webkit-font-smoothing: auto; }');
+    expect(css).toMatch(/\[data-theme="dark"\] body \{ font-weight: var\(--fw-regular\); -webkit-font-smoothing: antialiased; \}/);
+    expect(css).toMatch(/\[data-theme="dark"\] \{ --fw-regular: 450;/);
+    // 缩放整页或整块内容会让文字落在非整数像素上
+    expect(css).not.toMatch(/(^|[;{\s])zoom:|scale\(/);
+  });
+
   test("菜单与搜索面板用实底，不依赖 backdrop-filter", () => {
     expect(css).toMatch(/\.glass:not\(\.dialog, \.side, \.nt-card, \.cmp\) \{ background: var\(--bg-popover\)/);
   });
