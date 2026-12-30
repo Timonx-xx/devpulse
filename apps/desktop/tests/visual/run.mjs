@@ -20,7 +20,7 @@ import react from "@vitejs/plugin-react";
 import { createServer } from "vite";
 import { buildFixtures } from "./fixtures.mjs";
 import { buildManual } from "./manual.mjs";
-import { overviewScenes } from "./scenes.mjs";
+import { gateScenes, overviewScenes } from "./scenes.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, "../..");
@@ -48,6 +48,7 @@ const VIEWS = (manual?.views ?? [
   ["new", { kind: "new" }],
   ["overview", { kind: "overview" }],
   ...overviewScenes(FIXED_NOW),
+  ...gateScenes(FIXED_NOW),
   ["overview-usage", { kind: "overview" }, text("用量")],
   ["task-approval", { kind: "task", id: "t1" }],
   ["task-running", { kind: "task", id: "t2" }],
@@ -62,46 +63,6 @@ const VIEWS = (manual?.views ?? [
   ["team", { kind: "team" }],
   ["team-contacts", { kind: "team" }, text("通讯录")],
   ["settings-general", pane("general")],
-  ["settings-about-toast", pane("about"), text("检查更新"), {
-    cmd: {
-      update_check: {
-        current_version: "0.2.134",
-        current_tag: "v0.2.134",
-        has_update: false,
-        dismissed: false,
-        checked_at: FIXED_NOW,
-        latest: null,
-        manual_download_url: "https://github.com/Timonx-xx/devpulse/releases",
-      },
-    },
-  }],
-  ["settings-about-update-toast", pane("about"), text("检查更新"), {
-    cmd: {
-      update_check: {
-        current_version: "0.2.134",
-        current_tag: "v0.2.134",
-        has_update: true,
-        dismissed: false,
-        checked_at: FIXED_NOW,
-        latest: {
-          tag_name: "v0.2.135",
-          version: "0.2.135",
-          name: "DevPulse v0.2.135",
-          body: "全局通知统一到右上角顶栏下方，不再压住右下角内容。",
-          prerelease: false,
-          published_at: "2026-12-30T02:30:00Z",
-          html_url: "https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.135",
-          asset: {
-            name: "DevPulse_0.2.135_aarch64.app.tar.gz",
-            download_url: "https://github.com/Timonx-xx/devpulse/releases/download/v0.2.135/DevPulse_0.2.135_aarch64.app.tar.gz",
-            size: 18_400_000,
-            signed: true,
-          },
-        },
-        manual_download_url: "https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.135",
-      },
-    },
-  }],
   ["task-toast", { kind: "task", id: "t1" }, `window.__toast?.("已完成", "补齐支付回调幂等键与超时退避单测", "success", "t3", { engine: "codex", additions: 128, deletions: 34 })`],
   ["settings-engine", pane("engine")],
   ["settings-env", pane("env_check")],
@@ -113,7 +74,7 @@ const VIEWS = (manual?.views ?? [
 
 /** 统计当前界面实际渲染出的字号、标准控件高度。 */
 const MEASURE = `(() => {
-  const root = document.querySelector(".dialog, .sp, .menu") || document.querySelector(".content");
+  const root = document.querySelector(".dialog, .sp, .menu") || document.querySelector(".content, .ob-gate");
   const fonts = {}, heights = {}, stdHeights = {};
   for (const el of root.querySelectorAll("*")) {
     const r = el.getBoundingClientRect();
@@ -151,7 +112,7 @@ const MEASURE = `(() => {
   return {
     fonts: brief(fonts), heights: brief(heights), stdHeights: brief(stdHeights),
     theme: document.documentElement.dataset.theme || "",
-    bgRgb: getComputedStyle(document.querySelector(".content") || document.body).backgroundColor,
+    bgRgb: getComputedStyle(document.querySelector(".content, .ob-gate") || document.body).backgroundColor,
     browseSelCount: browseSel.length,
     browseSelStrokes,
     firstTaskY: Math.round(rows[0]?.getBoundingClientRect().top ?? 0),
@@ -298,7 +259,7 @@ async function capture(theme, [name, view, action, scene = {}]) {
       await tab.send("Page.addScriptToEvaluateOnNewDocument", { source: boot });
       await tab.send("Page.navigate", { url: base });
     }
-    for (let i = 0; i < 100 && !(await tab.eval("!!window.__go && !!document.querySelector('.side')").catch(() => false)); i++) await sleep(100);
+    for (let i = 0; i < 100 && !(await tab.eval("!!window.__go && !!document.querySelector('.side, main.ob-gate')").catch(() => false)); i++) await sleep(100);
     await sleep(400);
     await tab.eval(`window.__go(${JSON.stringify(view)})`);
     await sleep(900);

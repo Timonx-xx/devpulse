@@ -39,3 +39,28 @@ export function overviewScenes(now) {
     v("overview-empty", { ...one, list_projects: [], list_tasks: [], task_briefs: [] }, { space: "sp-local" }),
   ];
 }
+
+/** 全屏引导与更新弹窗：首次安装三步、引导内环境自检，以及检查更新的每种结果。 */
+export function gateScenes(now) {
+  const click = (label) => `[...document.querySelectorAll("button")].filter(b => b.textContent.trim().includes(${JSON.stringify(label)})).at(-1)?.click()`;
+  const project = (id, name) => ({ id, space_id: "sp-local", name, remote_url: null, local_path: `D:\\work\\${id}`, group_id: null, merged_ids: [], created_at: now, updated_at: now, rev: 1 });
+  const first = { space: "sp-local", cmd: { onboarding_done: false, list_tasks: [], task_briefs: [], pending_approvals: [], list_projects: [project("pay-gateway", "支付网关"), project("ops-admin", "运营后台")] } };
+  const gate = (name, steps = []) => [name, { kind: "new" }, steps, first];
+  const about = { kind: "settings", pane: "about" };
+  const base = { current_version: "0.2.135", current_tag: "v0.2.135", current_commit: "demo135", repo: "Timonx-xx/devpulse", include_prerelease: false, has_update: false, dismissed: false, checked_at: now, manual_download_url: "https://github.com/Timonx-xx/devpulse/releases", latest: null };
+  const body = "- **新手引导改为全屏**：首次打开先走完引导再进入主界面，中途不会被其他页面打断。\n- **更新弹窗**：发现新版时直接展示版本号与更新内容，可安装或稍后再说。\n- **已是最新也有反馈**：手动检查后弹窗写明当前版本。\n- **Hub 同步说明**：**无需升级 Hub**。";
+  const found = { ...base, has_update: true, latest: { tag_name: "v0.2.136", version: "0.2.136", name: "DevPulse v0.2.136", body, html_url: base.manual_download_url, published_at: null, prerelease: false, asset: { name: "DevPulse_0.2.136_x64-setup.exe", size: 12_400_000, download_url: "", target: "windows", signed: true } } };
+  const update = (name, update_check, steps = [click("检查更新")]) => [name, about, steps, { cmd: { update_check } }];
+  return [
+    gate("gate-welcome"),
+    gate("gate-agent", [click("开始设置"), click("Codex")]),
+    gate("gate-project", [click("开始设置"), click("Codex"), click("下一步：选项目")]),
+    gate("gate-sample", [click("开始设置"), click("Codex"), click("下一步：选项目"), click("支付网关"), click("下一步：示例任务")]),
+    gate("gate-env", [click("环境自检")]),
+    update("update-available", found),
+    update("update-latest", base),
+    update("update-error", { __error: "无法连接到 GitHub 更新服务器，请检查网络或代理设置后重试，也可直接点击「手动下载」。" }),
+    ["update-auto", { kind: "overview" }, ["new Promise(r => setTimeout(r, 1500))"], { cmd: { update_check: found, update_config: { repo: base.repo, default_repo: base.repo, include_prerelease: false, auto_check: true, check_interval_hours: 6, dismissed_tag: null, manual_download_url: "" } } }],
+    ["update-installing", about, ["window.__hang = ['update_download_install']", click("检查更新"), click("安装并重启")], { cmd: { update_check: found, update_running_tasks: [] } }],
+  ];
+}
