@@ -148,15 +148,29 @@ html[data-os="mac"] input[type="search"]::-webkit-search-decoration { appearance
 html[data-os="mac"] input[type="number"]:not(:hover, :focus)::-webkit-inner-spin-button { opacity: 0; }
 
 /* ---------- 侧栏 ---------- */
-html[data-os="mac"] .side-tools { display: flex; align-items: center; gap: 2px; margin-top: 4px; }
-html[data-os="mac"] .side-tool { flex: none; display: flex; align-items: center; justify-content: center; gap: 6px; min-width: 32px; height: 28px; padding: 0 8px; border: 0; border-radius: var(--r-md); background: none; color: var(--text-secondary); font-size: var(--fs-body); transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease); }
-html[data-os="mac"] .side-tool:hover { background: var(--bg-rail-hover); color: var(--text-primary); }
-html[data-os="mac"] .side-tool:active { background: var(--bg-rail-pressed); }
-html[data-os="mac"] .side-tool.sel { min-width: 0; background: var(--bg-rail-selected); color: var(--text-primary); font-weight: var(--fw-medium); }
-html[data-os="mac"] .side-tool > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-html[data-os="mac"] .side-tool:focus-visible { outline: 2px solid var(--focus-ring-color); outline-offset: -2px; }
-html[data-os="mac"] .side-tools .nav-todo { position: static; flex: none; transform: none; gap: 4px; margin-left: -4px; padding: 0 4px; }
-html[data-os="mac"] .side-tasks { margin-top: 10px; }
+/* 图标、分组标题与任务标题共用一条左边线（距侧栏 18px） */
+html[data-os="mac"] .side :is(.nav, .sec-h, .side-label, .sec-empty, .side-more) { padding-left: 10px; padding-right: 10px; }
+html[data-os="mac"] .side .nav { gap: 9px; }
+html[data-os="mac"] .side .nav:not(.sel, :hover) .icon { color: var(--text-secondary); }
+html[data-os="mac"] .side .row { height: 47px; padding: 5px 10px; }
+html[data-os="mac"] .side .row.slim { height: 30px; }
+html[data-os="mac"] .side .row-bot { margin-top: 3px; }
+html[data-os="mac"] .side .space-sw { padding: 0 10px 0 7px; }
+html[data-os="mac"] .side-group { margin-top: 12px; }
+html[data-os="mac"] .side-tasks { margin-top: 12px; padding-right: 2px; }
+html[data-os="mac"] .side-tasks .side-label { height: 24px; }
+html[data-os="mac"] :is(.side-tasks .side-label, .side-group > .sec-h) { font-size: var(--fs-caption); font-weight: var(--fw-medium); color: var(--text-secondary); }
+html[data-os="mac"] .side-group > .sec-h { margin-bottom: 2px; }
+html[data-os="mac"] .side-scroll { padding-top: 2px; }
+html[data-os="mac"] .side-tasks .btn.icon { width: 24px; height: 24px; color: var(--text-tertiary); }
+html[data-os="mac"] .side-tasks .btn.icon:hover { color: var(--text-primary); }
+html[data-os="mac"] .side-tasks .side-by { margin-left: 0; }
+html[data-os="mac"] .side-empty { padding: 4px 10px; font-size: var(--fs-caption); line-height: 18px; }
+html[data-os="mac"] .side-empty b { display: block; font-size: var(--fs-body); font-weight: var(--fw-medium); color: var(--text-secondary); }
+html[data-os="mac"] .side-empty span { display: block; margin-top: 2px; color: var(--text-tertiary); }
+/* 运行中的标题保持主文字色，只让高光扫过，不整行变灰 */
+html[data-os="mac"] .row.running .row-t { color: var(--text-primary); }
+html[data-os="mac"] .row.running .row-t > .row-tx { --text-secondary: var(--text-primary); --decorative-faint: var(--text-tertiary); }
 html[data-os="mac"] .side .sec + .sec { margin-top: 14px; }
 /* 选中底会抬亮侧栏，次要文字同步提一档 */
 html[data-os="mac"] .side .row.sel { --text-tertiary: var(--text-secondary); }
