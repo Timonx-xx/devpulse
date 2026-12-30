@@ -1,5 +1,17 @@
 # 变更记录
 
+## devpulse：全局 Toast 通知统一至顶栏下方右上角（v0.2.135）（Hub 同步：无需升级 Hub，Schema 仍为 v10）
+
+- **Hub 同步说明（无需升级 Hub · Schema 仍为 v10）**：本次仅修改桌面端全局 Toast 定位、测试与文档，Hub 与数据库 Schema 均无改动。从 v0.2.130 及更早版本升级的团队，仍需按 v0.2.131 的要求先升 Hub 再升桌面端。
+- **1. 全局 Toast 定位统一（macOS / Windows / Linux 全平台统一）**：
+  - 将 `.toasts` 由原先的右下角（`right: 20px; bottom: 20px` + `.cmp-dock/.nt-dock` 时 `bottom: 156px` 临时补丁）统一迁至**右上角顶栏下方**（`top: calc(var(--bar-h) + 12px); right: 16px`），对齐 macOS 原生通知与 Hermesh 桌面交互习惯，彻底解决「设置 → 关于 → 检查更新」等场景下 Toast 压住右下角内容和按钮的问题。
+  - 顶部存在 `.content > .banner`（如「发现新版本」更新横幅或警告横幅）时，自动下移至 `top: calc(var(--bar-h) + 60px)`（macOS 非全屏侧栏收起态同步让出红绿灯顶部间距 `top: calc(var(--bar-h) + 96px)`），确保既不遮挡顶部横幅，也不遮挡顶栏右侧按钮。
+  - 多条通知改用 `flex-direction: column-reverse` 与顶部下滑入场动效（`translateY(-8px)`），最新一条始终锚定在最上方；容器设 `pointer-events: none` 仅单条 `.toast` 响应点击（`pointer-events: auto; cursor: pointer`），支持窄窗口自适应宽度并补充 `aria-live="polite"` 无障碍属性。
+- **2. 全平台统一理由与 Windows 兼容性**：
+  - 右下角遮挡并非 macOS 独有，Windows 设置页、卡片列表页同样受旧定位影响；统一迁至顶栏下方右上角后可删除脆弱的底部输入舱偏移补丁，并保持跨系统一致的操作预期，不影响 Windows 原生系统横幅通知及任何既有功能。
+- **3. 测试与视觉验证**：
+  - 新增 `apps/desktop/tests/toast_position.test.ts` 回归锁定定位、横幅避让与无障碍属性；在 `tests/visual/run.mjs` 增补「设置 → 关于 检查更新（已是最新 / 发现新版本）」与「任务页完成通知」场景，通过 macOS 真实 WKWebView 与 Windows Chrome 深浅双主题截图验证。
+
 ## devpulse：macOS 界面第二轮打磨（v0.2.134）（Hub 同步：无需升级 Hub，Schema 仍为 v10）
 
 - **Hub 同步说明（无需升级 Hub · Schema 仍为 v10）**：本次只改桌面端界面与文档，Hub 没有改动。从 v0.2.130 及更早版本升级的团队，仍需按 v0.2.131 的要求先升 Hub 再升桌面端。

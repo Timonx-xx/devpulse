@@ -578,6 +578,7 @@ DevPulse 桌面端提供**浅色（Light）**与**深色（Dark）**两套一等
   - 任务悬浮卡（`.thc`）：宽 `336px`，悬停 `350ms` 出现，移出 `180ms` 收起，指针可移入卡片操作。「进展」与「代码交付」分为两块，互不覆盖；已结束且代码已提交时只留交付块。卡内按钮 `20×20px`，只作鼠标快捷方式，不进入 Tab 顺序。
   - 概览链路图（`.route`）：底板四边内边距 `20px`；节点高 `44px`、间隔 `8px`；标志 `56×56px`；画布高取 `104px` 与最高一列中的较大值。空闲连线为 `1px --border-strong` 虚线，运行中为 `2px --light-unread` 实线加移动圆点，待确认为 `1.5px --light-attention` 实线加静止圆点；减少动态效果时圆点全部静止。当前空间用 `--text-tertiary` 中性描边，不用蓝色。内容宽低于 `560px` 改为上下排列并隐藏连线。
   - 派活输入舱：会话列默认宽 `728px`，发送/停止圆钮 `30×30px`。
+  - 全局 Toast 通知（`.toasts` / `.toast`）：全平台统一锚定于顶栏下方右上角（`top: calc(var(--bar-h) + 12px); right: 16px`），宽 `min(320px, calc(100vw - 32px))`，不压顶栏按钮、底部输入舱或设置页卡片；顶部存在 `.content > .banner` 时自动下移（`calc(var(--bar-h) + 60px)`，macOS 非全屏侧栏收起态 `calc(var(--bar-h) + 96px)`）；多条通知 `column-reverse` 最新居上、顶部下滑 `8px` 入场，容器 `pointer-events: none` 透传空白区点击，`aria-live="polite"`。
   - 浮层菜单项高 `≥ 30px`；开关 `34×20px`（紧凑芯片内 `27×16px`）；复选框 `15×15px`；单选框 `16×16px`；分段项高 `24px`（外槽高 `28px`）。
 - **macOS 专属外观**（`src/macos.css` 与 `src/macos.ts`，只在 `html[data-os="mac"]` 下生效）：
   - 侧栏底色来自系统材质（`NSVisualEffectView` 的 sidebar，随窗口激活状态变化），`--bg-rail*` 改为半透明叠色；深色再压一层 `rgba(20, 20, 22, 0.6)`，保证壁纸较亮时三级文字仍 ≥ 4.5:1（选中行的次要文字提一档）。透明窗口只能写在 `tauri.macos.conf.json`，写进共享配置会让 Windows 窗口变透明。

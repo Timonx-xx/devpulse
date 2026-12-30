@@ -117,7 +117,7 @@ It does not provide models or resell quota. Solo use needs no server. Teams can 
 ### Global search, notifications & Shared Center
 
 - Press **Ctrl+K** (**⌘K** on macOS) to search tasks, capsules, pending Feishu items, knowledge docs, and Shared Center listings.
-- Notification center groups updates by time with agent icons and `+/-` line counts; the Overview page includes Real-time, Usage, local-only Commits, and Quota tabs.
+- Notification center groups updates by time with agent icons and `+/-` line counts, while transient in-app toasts (update checks, task completions, etc.) appear uniformly at the top-right below the toolbar across macOS and Windows without covering content or composers; the Overview page includes Real-time, Usage, local-only Commits, and Quota tabs.
 - Share rules, Skills, and MCP templates across [25 product layouts](crates/devpulse-core/src/agent_layouts.json) with dual-side security scanning; MCP secrets stay strictly in the local OS credential store. See [store-install.md](docs/store-install.md).
 
 ## Architecture
