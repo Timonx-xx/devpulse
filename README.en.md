@@ -82,13 +82,13 @@ It does not provide models or resell quota. Solo use needs no server. Teams can 
 
 - 21 built-in agent definitions plus custom ACP or CLI agents. Codex, Claude Code and Grok use native drivers; the others connect through ACP. No default agent (no silent Codex fallback): before creating or dispatching a task, DevPulse reuses local CLI discovery and login probes to verify readiness—if no agent is selected or the selected agent is not enabled/installed/signed in, it clearly prompts you to switch to a ready agent or jump to **Settings → Agent** instead of failing mid-start.
 - For WorkBuddy Code, select **CodeBuddy** (`codebuddy --acp`). Sign in locally and verify that your CLI supports this flag.
-- Run tasks in an isolated Git worktree by default, directly in the project folder, or in a scratch session. Binding a local repository immediately preflights worktree readiness (Git/worktree support, lock files, path permissions, free disk space) to pick the default mode, with a second safeguard check at task creation; if worktrees are unavailable, DevPulse automatically falls back to in-place editing without failing the turn, clearly displays the active mode, fallback reason, and branch-protection notice (including protected branches), and lets you re-check to restore worktree isolation once fixed.
+- Run tasks in an isolated Git worktree by default, directly in the project folder, or in a scratch session. Binding a local repository immediately preflights worktree readiness (Git/worktree support, lock files, path permissions, free disk space) to pick the default mode, with a second safeguard check at task creation; if worktrees are unavailable, DevPulse automatically falls back to in-place editing without failing the turn, clearly displays machine, branch, active mode, fallback reason, and branch-protection notice, and lets you re-check to restore worktree isolation once fixed.
 - Send follow-ups, steer a running turn, approve commands, or stop. Switching agents keeps the workspace and starts a fresh agent session.
-- Review diffs before committing. Suspected secret files are excluded by default. Pushing is a separate step and force push is disabled.
+- At the end of each turn, the session footer shows a diff summary with a single primary action (View Changes / Commit / Merge); suspected secret files are excluded by default, and pushing is a separate step with force push disabled. You can also scan local Git repositories for one-click import and export any session to redacted Markdown.
 
 ### Feishu binding, tickets and claiming
 
-- **One entry point**: everything lives under **Settings → Feishu**. Choose solo or team use first; team members can switch between the team bot and a personal bot at the top of the page. The guide shows one step at a time, turns green on its own when a step is really done, and can be postponed at any point.
+- **One entry point**: everything lives under **Settings → Feishu**. Choose solo or team use first; in a personal space, the sidebar **Feishu Docs** item stays hidden until Feishu is bound (or a pending `@me` mention arrives; `⌘4`/`Ctrl+4` opens Feishu settings directly), and **Local Snapshots** lives under **More**. Team members can switch between the team bot and a personal bot at the top of the page. The guide shows one step at a time, turns green on its own when a step is really done, and can be postponed at any point.
 - **Personal (2 steps)**: scan a QR code with Feishu on your phone, then tap the confirmation card in Feishu. The same bot handles chat tasks and reads your Feishu tables and docs.
 - **Team**: an admin enables one shared bot in 3 steps (scan, open it to colleagues, add it to a group). Members never create their own bot and bind in 2 steps: send the prepared phrase to the bot, then confirm their identity. Feishu nicknames are filled in automatically, falling back to the existing display name.
 - **Linking tables and docs**: add the bot to the document, then paste the link. DevPulse checks access immediately and offers a direct fix when something is missing.
@@ -100,7 +100,7 @@ It does not provide models or resell quota. Solo use needs no server. Teams can 
 ### Requirement splitting & drift detection
 
 - **Requirement splitting**: import local docs or Feishu documents, split them locally in read-only mode into structured items with acceptance criteria, review/merge drafts, then dispatch to Bitable and capsules only after explicit confirmation.
-- **Drift detection**: bind tasks to requirements and acceptance criteria; before commit or merge, run deterministic checks (ID, path scope, baseline SHA-256 hash) and read-only AI diff audits, with an optional change-request flow or admin-enforced blocking.
+- **Drift detection**: bind tasks to requirements and acceptance criteria; before commit or merge, run deterministic checks (ID, path scope, baseline SHA-256 hash) and read-only AI diff audits, with an optional change-request flow or admin-enforced blocking. Personal tasks without a linked requirement use a standard merge confirmation and never auto-write drift files into your repo.
 
 ### Project knowledge base
 
@@ -117,7 +117,7 @@ It does not provide models or resell quota. Solo use needs no server. Teams can 
 ### Global search, notifications & Shared Center
 
 - Press **Ctrl+K** (**⌘K** on macOS) to search tasks, capsules, pending Feishu items, knowledge docs, and Shared Center listings.
-- Notification center groups updates by time with agent icons and `+/-` line counts, while transient in-app toasts (task completions, action results, etc.) appear uniformly at the top-right below the toolbar across macOS and Windows without covering content or composers; the Overview page includes Real-time, Usage, local-only Commits, and Quota tabs.
+- Notification center groups updates by time with agent icons and `+/-` line counts, while transient in-app toasts appear uniformly at the top-right below the toolbar across macOS and Windows. Both platforms share the streamlined layout (Workspace sidebar group, In-Progress/Finished task sections, flattened right inspector); Overview adds an execution-device column to the collapsible route graph and running task cards, and personal multi-device sync is now always available in Settings without enabling Expert Mode.
 - Share rules, Skills, and MCP templates across [25 product layouts](crates/devpulse-core/src/agent_layouts.json) with dual-side security scanning; MCP secrets stay strictly in the local OS credential store. See [store-install.md](docs/store-install.md).
 
 ## Architecture
@@ -146,7 +146,7 @@ It does not provide models or resell quota. Solo use needs no server. Teams can 
 1. Install Git and at least one agent CLI, then sign in (e.g. `npm install -g @openai/codex && codex login`).
 2. Download `DevPulse_…_x64-setup.exe` from [Releases](https://github.com/Timonx-xx/devpulse/releases/latest).
 3. Because the installer is not yet code-signed, click **More info → Run anyway** if SmartScreen prompts.
-4. Follow the full-screen first-run guide (pick an agent and a project, then run a read-only sample task; you can skip it and reopen it later from Settings), or read the [online visual guide](https://timonx-xx.github.io/devpulse/) / [setup guide](docs/getting-started.md).
+4. Follow the full-screen first-run guide: pick any detected local agent on Step 1 (selecting an installed agent enables it automatically; macOS ignores the Claude Desktop app binary so only Claude Code CLI is detected), pick or scan local Git repos, then run a read-only sample task (skippable and reopenable from Settings). See the [online visual guide](https://timonx-xx.github.io/devpulse/) or [setup guide](docs/getting-started.md).
 
 ### Install on macOS
 
