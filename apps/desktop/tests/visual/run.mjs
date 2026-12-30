@@ -62,6 +62,47 @@ const VIEWS = (manual?.views ?? [
   ["team", { kind: "team" }],
   ["team-contacts", { kind: "team" }, text("通讯录")],
   ["settings-general", pane("general")],
+  ["settings-about-toast", pane("about"), text("检查更新"), {
+    cmd: {
+      update_check: {
+        current_version: "0.2.134",
+        current_tag: "v0.2.134",
+        has_update: false,
+        dismissed: false,
+        checked_at: FIXED_NOW,
+        latest: null,
+        manual_download_url: "https://github.com/Timonx-xx/devpulse/releases",
+      },
+    },
+  }],
+  ["settings-about-update-toast", pane("about"), text("检查更新"), {
+    cmd: {
+      update_check: {
+        current_version: "0.2.134",
+        current_tag: "v0.2.134",
+        has_update: true,
+        dismissed: false,
+        checked_at: FIXED_NOW,
+        latest: {
+          tag_name: "v0.2.135",
+          version: "0.2.135",
+          name: "DevPulse v0.2.135",
+          body: "全局通知统一到右上角顶栏下方，不再压住右下角内容。",
+          prerelease: false,
+          published_at: "2026-12-30T02:30:00Z",
+          html_url: "https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.135",
+          asset: {
+            name: "DevPulse_0.2.135_aarch64.app.tar.gz",
+            download_url: "https://github.com/Timonx-xx/devpulse/releases/download/v0.2.135/DevPulse_0.2.135_aarch64.app.tar.gz",
+            size: 18_400_000,
+            signed: true,
+          },
+        },
+        manual_download_url: "https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.135",
+      },
+    },
+  }],
+  ["task-toast", { kind: "task", id: "t1" }, `window.__toast?.("已完成", "补齐支付回调幂等键与超时退避单测", "success", "t3", { engine: "codex", additions: 128, deletions: 34 })`],
   ["settings-engine", pane("engine")],
   ["settings-env", pane("env_check")],
   ["settings-prompt", pane("prompt")],
@@ -208,7 +249,7 @@ const server = await createServer({
     },
     transformIndexHtml: (html) => html.replace("<head>", '<head><script src="/__visual/mock.js"></script>'),
     transform(code, id) {
-      if (id.endsWith("/src/store.ts")) return `${code}\n;window.__go = (view) => actions.go(view);`;
+      if (id.endsWith("/src/store.ts")) return `${code}\n;window.__go = (view) => actions.go(view); window.__toast = toast;`;
     },
   }],
 });
