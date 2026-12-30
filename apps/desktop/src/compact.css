@@ -118,7 +118,7 @@ html[data-os] .nt-more { right: -10px; background: var(--bg-canvas); color: var(
 html[data-os] .hero .select { box-shadow: none; border-radius: var(--r-md); }
 html[data-os] .hero .select .opt-badge { display: none; }
 html[data-os] .nt-mach { font-size: var(--fs-caption); color: var(--text-tertiary); }
-html[data-os] .nt-mach .icon { color: var(--text-tertiary); }
+html[data-os] .nt-mach .icon { color: var(--text-tertiary); } html[data-os] .nt-mach .nt-direct .icon { color: var(--warning-text); }
 html[data-os] .nt-shelf { margin-top: 10px; }
 html[data-os] .nt-recent-h { padding: 0 12px; }
 html[data-os] .nt-recent-h > span + span { display: none; }

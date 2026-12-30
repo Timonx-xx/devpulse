@@ -7,6 +7,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { scanReposFlow } from "../components/RepoScanDialog";
 import { api, errText, timeAgo, type AgentOverrideScope, type AgentProbe, type AgentReadinessReport, type IgnoredConflictEntry, type KnowledgeManifest, type RuleResolutionEntry, type TaskGlance, type TaskProfile } from "../api";
 import { actions, activeSpaceOf, activeTeamOf, getState, scopedProjectsOf, scopedTasksOf, toast, toastError, useStore } from "../store";
+import { formatDeviceName } from "../deviceName";
 import { ReadyLine } from "../components/ReadyLine";
 import { Icon } from "../components/Icon";
 import { isMacUi } from "../macos";
@@ -175,6 +176,7 @@ export function NewTaskPage({
   const [projectId, setProjectId] = useState<string>(initialProject ?? localStorage.getItem("dp.lastProject") ?? "");
   const [scratch, setScratch] = useState(!!initialScratch);
   const [inPlace, setInPlace] = useState(false);
+  const machine = useStore((s) => formatDeviceName(s.deviceId ? s.devices[s.deviceId] : null, { id: s.deviceId, isLocal: true }));
   const [readOnly, setReadOnly] = useState(!!fromFeishu || !!initialReadOnly);
   const [baseRef, setBaseRef] = useState<string | null>(initialBaseRef ?? null);
   const [prompt, setPrompt] = useState(initialPrompt ?? "");
@@ -845,6 +847,8 @@ export function NewTaskPage({
         <ReadyLine
           projectId={selectedProject?.id ?? null}
           localPath={selectedProject?.local_path ?? null}
+          machine={machine}
+          inPlace={inPlace}
           scratch={scratch}
           agentName={agentId ? activeName : "未选择 Agent"}
           ready={agentReady}
@@ -1106,7 +1110,7 @@ export function NewTaskPage({
                 <Select
                   label="工作方式" icon="branch" value={inPlace ? "in_place" : "worktree"} onChange={(v) => setInPlace(v === "in_place")}
                   options={[
-                    { value: "worktree", label: "独立副本（推荐）", hint: "在单独目录和分支修改，不影响当前代码" },
+                    { value: "worktree", label: "隔离工作区（推荐）", hint: "自动建分支，在单独目录修改，不影响当前目录" },
                     { value: "in_place", label: "直接改当前目录", hint: "改动直接写入当前文件夹" },
                   ]}
                 />

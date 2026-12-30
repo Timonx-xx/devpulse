@@ -562,7 +562,7 @@ html[data-os="windows"] .scrim { -webkit-backdrop-filter: none; backdrop-filter:
 .nt-seg { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; } .nt-seg > .icon { flex: none; color: var(--text-secondary); }
 .nt-unbound { gap: 6px; flex-wrap: wrap; justify-content: center; } .nt-unbound > .link { font-size: inherit; line-height: inherit; }
 .nt-sep { color: var(--text-tertiary); }
-.nt-path { max-width: min(420px, 100%); gap: 0; } .nt-path > .icon { margin-right: 6px; } .nt-path-h { flex: 0 1000 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .nt-path-t { flex: 0 1 auto; max-width: 70%; min-width: 3em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nt-direct, .nt-direct > .icon { color: var(--warning-text); font-weight: var(--fw-medium); }
 .nt-branch > span { max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .nt-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--light-running); } .nt-dot.off { background: var(--light-idle); }
 .nt-dock { flex: none; padding: 0; width: 100%; } .nt-dock > * { width: 100%; max-width: 100%; margin-left: auto; margin-right: auto; }

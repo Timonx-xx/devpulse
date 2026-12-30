@@ -19,17 +19,21 @@ afterEach(async () => {
   el.remove();
   vi.restoreAllMocks();
 });
-const base = { projectId: "p1", localPath: null as string | null, scratch: false, agentName: "Codex", ready: true as boolean | null, onBind: () => {} };
+const base = { projectId: "p1", localPath: null as string | null, machine: "开发机", scratch: false, agentName: "Codex", ready: true as boolean | null, onBind: () => {} };
 
-test("显示本地目录与当前分支，Agent 就绪时不重复说明；悬停看全路径，回到窗口时刷新分支", async () => {
+test("写明本机、分支与隔离工作区，路径只在悬停提示；回到窗口时刷新分支", async () => {
   const spy = vi.spyOn(api, "gitCurrentBranch").mockResolvedValueOnce("main").mockResolvedValue("feat/login");
   await act(async () => root.render(<ReadyLine {...base} localPath={"D:\\work\\shop-web"} />));
   expect(spy).toHaveBeenCalledWith("project:p1");
-  expect(el.querySelector(".nt-path")!.getAttribute("title")).toBe("D:\\work\\shop-web");
-  expect(el.querySelector(".nt-path-t")!.textContent).toBe("\\shop-web");
-  expect(el.textContent).toBe("D:\\work\\shop-webmain");
+  expect(el.textContent).toBe("开发机main隔离工作区（自动建分支）");
+  expect(el.querySelector(".nt-seg")!.getAttribute("title")).toBe("D:\\work\\shop-web");
+  expect(el.querySelector(".nt-direct")).toBeNull();
   await act(async () => { window.dispatchEvent(new Event("focus")); });
   expect(el.textContent).toContain("feat/login");
+  // 没有隔离时换成醒目文字
+  await act(async () => root.render(<ReadyLine {...base} localPath={"D:\\work\\shop-web"} inPlace />));
+  expect(el.querySelector(".nt-direct")!.textContent).toBe("直接改当前目录");
+  expect(el.textContent).not.toContain("隔离工作区");
 });
 
 test("未绑定时显示紧凑单行提示与绑定/知识库入口；非 Git 目录不显示分支；检测中不下结论", async () => {
@@ -47,6 +51,6 @@ test("未绑定时显示紧凑单行提示与绑定/知识库入口；非 Git �
   expect(onOpenDocs).toHaveBeenCalledTimes(1);
   expect(spy).not.toHaveBeenCalled();
   await act(async () => root.render(<ReadyLine {...base} localPath="/work/notes" ready={null} />));
-  expect(el.textContent).toBe("/work/notes");
+  expect(el.textContent).toBe("开发机");
   expect(el.querySelector(".nt-branch")).toBeNull();
 });
