@@ -8,6 +8,7 @@ mod autostart;
 mod connectors;
 mod drift;
 mod diagnostics;
+mod export;
 mod feishu;
 mod hub;
 mod hub_credentials;
@@ -4179,6 +4180,8 @@ pub fn run() {
             list_projects,
             add_project,
             scan_local_repos,
+            export::export_preview,
+            export::export_save,
             cancel_repo_scan,
             bind_project_path,
             recheck_project_worktree,

@@ -878,6 +878,8 @@ mark.dp-hl.dp-hl-flash { box-shadow: 0 0 0 2px var(--accent), 0 0 0 5px var(--ac
 .scan-row { display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 4px 8px; border-radius: var(--r-md); } .scan-row:hover { background: var(--fill-hover); } .scan-row.added { color: var(--text-secondary); } .scan-row input { flex: none; margin: 0; }
 .scan-tx { flex: 1; min-width: 0; } .scan-tx :is(b, small) { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .scan-tx b { font-weight: var(--fw-title); } .scan-tx small { font-size: var(--fs-caption); color: var(--text-secondary); }
 .scan-row code { flex: 0 1 auto; display: inline-flex; align-items: center; gap: 4px; max-width: 40%; overflow: hidden; white-space: nowrap; font-size: var(--fs-caption); color: var(--text-secondary); } .scan-row time { flex: none; min-width: 60px; text-align: right; font-size: var(--fs-caption); color: var(--text-tertiary); }
+.ex-parts { display: flex; flex-wrap: wrap; gap: 8px 16px; margin-bottom: 12px; } .ex-parts label { display: inline-flex; align-items: center; gap: 6px; } .ex-parts input { margin: 0; }
+.ex-preview { max-height: min(360px, 46vh); min-height: 160px; margin: 0; padding: 12px; overflow: auto; border: 1px solid var(--border-default); border-radius: var(--r-md); background: var(--bg-surface); font-family: var(--mono); font-size: var(--fs-caption); line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
 /* 链路拓扑 */
 /* 用量与额度（概览） */
 .us { display: flex; flex-direction: column; gap: 12px; }

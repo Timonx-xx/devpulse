@@ -2908,6 +2908,10 @@ export const api = {
   addProject: (path: string, spaceId?: string | null) => invoke<ProjectView>("add_project", { path, spaceId: spaceId ?? null }),
   /** 查找本机 Git 仓库；不传目录时用默认范围。只在用户点扫描后调用。 */
   scanLocalRepos: (root?: string | null) => invoke<RepoScanReport>("scan_local_repos", { root: root ?? null }),
+  /** 去掉本机路径与凭据，返回可直接预览、复制、保存的文本。 */
+  exportPreview: (text: string, workspace: string | null, project: string | null) => invoke<string>("export_preview", { text, workspace, project }),
+  /** 由系统对话框选位置；取消返回 null，成功返回文件名。 */
+  exportSave: (name: string, text: string) => invoke<string | null>("export_save", { name, text }),
   cancelRepoScan: () => invoke<void>("cancel_repo_scan"),
   bindProjectPath: (projectId: string, path: string) => invoke<ProjectView>("bind_project_path", { projectId, path }),
   recheckProjectWorktree: (projectId: string) => invoke<ProjectView>("recheck_project_worktree", { projectId }),

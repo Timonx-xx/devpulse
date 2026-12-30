@@ -18,6 +18,7 @@ import { Icon, type IconName } from "./Icon";
 import { Select } from "./Select";
 import { FeishuLogo, isFeishuSourceKind, resolveCapsuleSourceDisplay } from "./SourceBadge";
 import { STATUS_TEXT } from "./Status";
+import { exportTaskFlow } from "./ExportDialog";
 import { plainText } from "../progress";
 
 /** 「全部」视图里每组最多显示的条数，完整列表切到对应来源查看。 */
@@ -29,6 +30,7 @@ const DOC_LABEL: Partial<Record<KbCategory, string>> = { rule: "规范", sop: "S
 const ICON: Record<SearchSource, IconName> = { task: "list", capsule: "relay", feishu: "link", doc: "book", store: "layers" };
 /** 输入这些词时，结果顶部给出直达「设置 → 飞书」的命令。 */
 const FEISHU_CMD = /飞书|feishu|lark|绑定|诊断|体检/i;
+const EXPORT_CMD = /^\s*(导出|export|markdown|md$)/i;
 const KIND: Record<string, string> = { rule: "规则", skill: "技能", mcp: "MCP" };
 
 /** 读取一个来源；失败时保留空结果并给出说明，不影响其他来源。 */
@@ -129,6 +131,10 @@ export function SearchPanel({ source, onClose }: { source?: SearchSource; onClos
   const current = flat[at] as SearchHit | undefined;
   const loading = capsules.loading || feishu.loading || store.loading || docs.loading || query.trim() !== term;
   const feishuCmd = !f.source && FEISHU_CMD.test(query);
+  // 在任务页唤起时，可直接导出当前会话
+  const here = useStore((s) => (s.view.kind === "task" ? s.view.id : null));
+  const exportCmd = !!here && !f.source && EXPORT_CMD.test(query);
+  const runExport = () => { onClose(); void exportTaskFlow(here!); };
   const openFeishuSetup = () => { onClose(); actions.go({ kind: "settings", pane: "feishu", at: Date.now() }); };
   const failed = ([["协作胶囊", capsules.error], ["飞书待处理", feishu.error], ["知识库", docs.error], ["共享中心", store.error]] as const).filter(([, e]) => e);
 
@@ -179,6 +185,9 @@ export function SearchPanel({ source, onClose }: { source?: SearchSource; onClos
     } else if (e.key === "Enter" && feishuCmd && !picked && !(e.target instanceof HTMLButtonElement)) {
       e.preventDefault();
       openFeishuSetup();
+    } else if (e.key === "Enter" && exportCmd && !picked && !(e.target instanceof HTMLButtonElement)) {
+      e.preventDefault();
+      runExport();
     } else if (e.key === "Enter" && current && !(e.target instanceof HTMLButtonElement)) {
       e.preventDefault();
       open(current);
@@ -277,6 +286,13 @@ export function SearchPanel({ source, onClose }: { source?: SearchSource; onClos
         </div>}
         <div className="sp-b">
           <div ref={list} id="sp-list" className="sp-list" role="listbox" aria-label="搜索结果">
+            {exportCmd && (
+              <button type="button" className="sp-row sp-cmd" onClick={runExport}>
+                <span className="sp-ic"><Icon name="file" size={16} /></span>
+                <span className="sp-main"><span className="sp-t"><b>导出当前会话为 Markdown…</b></span><span className="sp-s">选择内容并预览后复制或保存</span></span>
+                {!picked && <kbd>Enter</kbd>}
+              </button>
+            )}
             {feishuCmd && (
               <button type="button" className="sp-row sp-cmd" onClick={openFeishuSetup}>
                 <span className="sp-ic"><FeishuLogo size={16} title="飞书" /></span>

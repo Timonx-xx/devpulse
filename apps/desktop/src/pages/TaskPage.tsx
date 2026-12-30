@@ -2,6 +2,7 @@ import { Loading } from "../components/Status";
 import { AgentMark } from "../components/AgentMark";
 import { CommandBody, outputPreview } from "../components/CodeBlock";
 import { SessionSummary } from "../components/SessionSummary";
+import { exportTaskFlow } from "../components/ExportDialog";
 import { SessionInfo } from "../components/SessionInfo";
 import { JobsPanel, shortCmd } from "../components/JobsPanel";
 import { paneVar, Splitter, usePaneWidth } from "../components/Splitter";
@@ -1078,6 +1079,7 @@ function MoreMenu({
                 分叉会话
               </MenuItem>
             )}
+            <MenuItem icon="file" onClick={act(() => exportTaskFlow(task.id))}>导出为 Markdown…</MenuItem>
             {!task.scratch && (
               <MenuItem icon="relay" onClick={act(() => startCapsuleFromTask(detail, projects.find((p) => p.id === task.project_id)?.remote_url ?? null))}>
                 {activeTeam?.connected ? "发起接力胶囊…" : "创建本机快照…"}
