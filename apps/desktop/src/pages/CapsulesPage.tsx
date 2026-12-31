@@ -38,6 +38,7 @@ import { HumanErrorCard } from "../components/PilotChecklist";
 import { Select } from "../components/Select";
 import { EmptyState } from "../components/Status";
 import { Tag } from "../components/Tag";
+import { Menu, MenuItem } from "../components/Menu";
 import { Overflow, Toolbar, ViewTabs } from "../components/Toolbar";
 import { humanizePilotError } from "../pilot";
 import { projectOptions } from "../projects";
@@ -498,6 +499,9 @@ export function CapsulesPage({ openHub, openLocal }: { openHub?: string; openLoc
   };
 
   const [localProj, setLocalProj] = useState("");
+  const newBtn = useRef<HTMLButtonElement>(null);
+  const [newMenu, setNewMenu] = useState(false);
+  const blankDraft = () => setDraft({ title: "", body: "", project_remote: null, task_title: null });
   const quickSources = useMemo(() => {
     const out: { target: string; label: string; sub: string; title: string; remote: string | null }[] = [];
     for (const t of tasks) {
@@ -657,6 +661,8 @@ export function CapsulesPage({ openHub, openLocal }: { openHub?: string; openLoc
   const shownLocal = localCapsules.filter((c) => (!categoryFilter || c.category === categoryFilter) && (!localProj || !localProjs.includes(localProj) || c.context?.project?.name === localProj));
   const activeLocal = useMemo(() => localCapsules.find((c) => c.id === openLocalId) ?? null, [localCapsules, openLocalId]);
 
+  const quickMenu = box === "local" && quickSources.length > 0;
+
   if (activeLocal) return (
         <LocalCapsuleView
           capsule={activeLocal}
@@ -703,9 +709,22 @@ export function CapsulesPage({ openHub, openLocal }: { openHub?: string; openLoc
           { key: "local" as const, label: "本机快照", count: localCapsules.length },
         ]} />}
         <div className="spacer" data-tauri-drag-region />
-        <button className="btn primary" onClick={() => setDraft({ title: "", body: "", project_remote: null, task_title: null })}>
+        <button ref={newBtn} className="btn primary" aria-haspopup={quickMenu ? "menu" : undefined} onClick={() => (quickMenu ? setNewMenu(true) : blankDraft())}>
           <Icon name="plus" size={14} />{connected ? "提单或发送胶囊" : "新建本机快照"}
         </button>
+        {newMenu && (
+          <Menu anchor={{ el: newBtn.current!, align: "right", minWidth: 260 }} onClose={() => setNewMenu(false)}>
+            <MenuItem icon="plus" onClick={() => { setNewMenu(false); blankDraft(); }}>{connected ? "空白胶囊…" : "空白快照…"}</MenuItem>
+            <hr />
+            <div className="menu-caption">从项目或任务创建</div>
+            {quickSources.map((q) => (
+              <MenuItem key={q.target} icon={q.target.startsWith("task:") ? "spark" : "folder"} onClick={() => {
+                setNewMenu(false);
+                setDraft({ title: q.title, body: "", project_remote: q.remote, task_title: q.target.startsWith("task:") ? q.label : null, source_target: q.target });
+              }}>{q.label}</MenuItem>
+            ))}
+          </Menu>
+        )}
         <Overflow caption={connected ? `${activeTeam?.name} · ${activeTeam?.user?.display_name}` : undefined} items={[
           connected ? { icon: "team", label: "团队管理", onClick: () => actions.go({ kind: "team" }) }
             : activeTeam ? { icon: "team", label: "重新连接团队…", onClick: () => actions.go({ kind: "team" }) }
@@ -944,29 +963,6 @@ export function CapsulesPage({ openHub, openLocal }: { openHub?: string; openLoc
               );
             })}
             </div>
-            {quickSources.length > 0 && (
-              <div className="cap-quick-bar">
-                <span className="muted small">从项目或任务创建快照</span>
-                {quickSources.map((q) => (
-                  <button
-                    key={q.target}
-                    className="btn small"
-                    onClick={() =>
-                      setDraft({
-                        title: q.title,
-                        body: "",
-                        project_remote: q.remote,
-                        task_title: q.target.startsWith("task:") ? q.label : null,
-                        source_target: q.target,
-                      })
-                    }
-                  >
-                    <Icon name={q.target.startsWith("task:") ? "spark" : "folder"} size={13} />
-                    {q.label}
-                  </button>
-                ))}
-              </div>
-            )}
           </>
         )}
       </div>

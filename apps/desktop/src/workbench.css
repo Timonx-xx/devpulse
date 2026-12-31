@@ -382,7 +382,7 @@ html[data-os] .cap-filter-row > .select { height: 28px; border-radius: 7px; back
 html[data-os] .cap-grid > .capsule-card { gap: 8px; margin: 0; padding: 12px 14px; border-color: var(--border-default); border-radius: var(--r-lg); background: var(--bg-card-info); }
 .cap-when { margin-left: auto; font-size: var(--fs-caption); color: var(--text-tertiary); white-space: nowrap; } html[data-os] .cap-grid .cap-t { font-size: var(--fs-reading); font-weight: var(--fw-strong); line-height: 20px; }
 html[data-os] .cap-grid .cap-preview { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal; line-height: 18px; }
-html[data-os] .cap-grid .cap-card-foot { flex-wrap: nowrap; margin-top: auto; } html[data-os] .cap-grid .cap-card-foot > :first-child { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } html[data-os] .cap-grid .cap-card-foot .row-flex { flex: none; }
+html[data-os] .cap-grid .cap-card-foot { margin-top: auto; } html[data-os] .cap-grid .cap-card-foot > :first-child { flex: 1 1 140px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } html[data-os] .cap-grid .cap-card-foot .row-flex { flex: none; }
 .cap-where { font-family: var(--mono); font-size: var(--fs-caption); color: var(--text-tertiary); }
 html[data-os] .cap-grid :is(.cap-cat, .cap-st) { padding: 0 7px; border: 1px solid var(--border-default); border-radius: 6px; font-size: var(--fs-micro); line-height: 18px; } html[data-os] .cap-grid .cap-cat { border-color: var(--accent-border); background: var(--accent-subtle); color: var(--accent-text); }
 
@@ -410,3 +410,4 @@ html[data-os] .team-mode p { font-size: var(--fs-caption); line-height: 18px; } 
 html[data-os] .team-wrap.join .team-panel { padding: 16px 18px; border: 1px solid var(--border-default); border-radius: var(--r-lg); background: var(--bg-card-info); } html[data-os] .team-wrap.join .team-panel-h h3 { font-size: var(--fs-body); } html[data-os] .team-wrap.join .team-panel-h p { margin-top: 2px; font-size: var(--fs-caption); color: var(--text-tertiary); }
 html[data-os] .team-wrap.join .field { margin: 0 0 10px; } html[data-os] .team-wrap.join .field > span:first-child { font-size: var(--fs-caption); font-weight: var(--fw-regular); color: var(--text-secondary); } html[data-os] .team-wrap.join .team-panel-acts { border: 0; padding-top: 0; margin-top: 2px; }
 html[data-os] .team-wrap.join .team-safe-note { height: 22px; padding: 0 8px; border: 1px solid var(--border-default); border-radius: 6px; font-size: var(--fs-micro); }
+html[data-os] .sidechat .sp-h > .tag { flex: none; white-space: nowrap; }

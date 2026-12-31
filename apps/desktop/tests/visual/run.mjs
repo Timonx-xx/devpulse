@@ -348,3 +348,4 @@ if (failures.length) {
   console.error(failures.map((f) => `✗ ${f}`).join("\n"));
   process.exit(1);
 }
+process.exit(0); // 开发服务器偶有句柄未释放，跑完即退出
