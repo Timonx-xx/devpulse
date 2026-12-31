@@ -593,6 +593,9 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: ${{ matrix.cache_key }}
+          # 标签作用域下保存的缓存其他版本标签读不到，且收尾保存曾挂起到任务超时、
+          # 连带取消已构建成功的安装包（v0.2.153 Intel），故 macOS 发版只读不存
+          save-if: false
 
       - name: Install frontend dependencies
         working-directory: apps/desktop
