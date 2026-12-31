@@ -13,6 +13,7 @@ import { actions, activeTeamOf, scopedProjectsOf, scopedTasksOf, toast, toastErr
 import { mentionSourcesOf } from "../mentions";
 import { sidebarGitMark, taskSignal } from "../taskGroups";
 import { STATUS_LABEL as CAPSULE_LABEL, loadLocalCapsules } from "../pages/CapsulesPage";
+import { LOCAL_SNAPSHOTS_ENABLED } from "../localSnapshots";
 import { AgentMark } from "./AgentMark";
 import { Icon, type IconName } from "./Icon";
 import { Select } from "./Select";
@@ -79,7 +80,7 @@ export function SearchPanel({ source, onClose }: { source?: SearchSource; onClos
     boxes.push(await api.hub("GET", "/api/capsules?box=collab", undefined, space).catch(() => null));
     return [...new Map(boxes.flatMap((r): CapsuleItem[] => r?.capsules ?? []).map((c) => [c.id, c])).values()];
   }, [space]);
-  const snapshots = useMemo(loadLocalCapsules, []);
+  const snapshots = useMemo(() => (LOCAL_SNAPSHOTS_ENABLED ? loadLocalCapsules() : []), []);
   const sources = useMemo(() => mentionSourcesOf(mentions, projects), [mentions, projects]);
   const feishu = useSource<FeishuItem>(async () => {
     const ids = [...new Set(sources.map((s) => s.project_id))];
@@ -169,7 +170,7 @@ export function SearchPanel({ source, onClose }: { source?: SearchSource; onClos
     const r = h.ref;
     onClose();
     if (r.source === "task") actions.go({ kind: "task", id: r.task.id });
-    else if (r.source === "capsule") actions.go({ kind: "capsules", hubId: r.hub?.id, localId: r.local?.id, at: Date.now() });
+    else if (r.source === "capsule") actions.go({ kind: "capsules", hubId: r.hub?.id, localId: LOCAL_SNAPSHOTS_ENABLED ? r.local?.id : undefined, at: Date.now() });
     else if (r.source === "feishu") actions.go({ kind: "feishu", projectId: r.item.project_id, mentions: true, itemId: r.item.id, at: Date.now() });
     else if (r.source === "doc") actions.go({ kind: "docs", projectId: r.projectId, path: r.hit.path });
     else actions.go({ kind: "team", storeItem: r.item.id, at: Date.now() });

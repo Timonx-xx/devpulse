@@ -1,5 +1,7 @@
 /** 全局与页面快捷键清单（单一事实源，自动按 Windows/Linux vs macOS 格式化修饰键）。 */
 
+import { LOCAL_SNAPSHOTS_ENABLED } from "./localSnapshots";
+
 export interface ShortcutItem {
   id: string;
   label: string;
@@ -24,7 +26,7 @@ export const SHORTCUT_GROUPS: ShortcutGroup[] = [
       { id: "toggle_sidebar", label: "折叠 / 展开侧栏", desc: "切换左侧任务栏显示", keys: ["Mod", "B"] },
       { id: "open_settings", label: "打开设置", desc: "跳转到「设置」页面", keys: ["Mod", ","] },
       { id: "shortcuts_help", label: "快捷键清单", desc: "打开或关闭本快捷键说明弹窗", keys: ["Mod", "/"] },
-      { id: "nav_views", label: "快速切换主视图", desc: "1 概览 · 2 代码与分支 · 3 知识库 · 4 飞书 · 5 胶囊/快照", keys: ["Mod", "1~5"] },
+      { id: "nav_views", label: "快速切换主视图", desc: LOCAL_SNAPSHOTS_ENABLED ? "1 概览 · 2 代码与分支 · 3 知识库 · 4 飞书 · 5 胶囊/快照" : "1 概览 · 2 代码与分支 · 3 知识库 · 4 飞书 · 5 协作胶囊（团队空间）", keys: ["Mod", "1~5"] },
     ],
   },
   {

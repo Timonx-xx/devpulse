@@ -140,7 +140,7 @@ export function PrivateBots(){
   </Group>;
 }
 
-export function BotFeedback({detail,handoff}:{detail:TaskDetail;handoff:()=>void}){
+export function BotFeedback({detail,handoff}:{detail:TaskDetail;handoff?:()=>void}){
   const last=detail.turns.at(-1);
   const items=detail.items.filter(i=>i.turn_id===last?.id);
   const q=last?.status==="waiting_input"?items.filter(i=>i.payload?.type==="bot_question").at(-1)?.payload:null;
@@ -170,7 +170,7 @@ export function BotFeedback({detail,handoff}:{detail:TaskDetail;handoff:()=>void
     <input value={extra} placeholder="补充回答" onChange={e=>setExtra(e.target.value)}/>
     <button className="btn primary small" disabled={!text||busy} onClick={()=>{setBusy(true);void api.dispatch(detail.task.id,text,"auto").then(()=>{setPicked([]);setExtra("")}).catch(toastError).finally(()=>setBusy(false))}}>回答</button>
   </div>;
-  if(last?.status!=="completed")return null;
-  return <div><button className="btn small" onClick={handoff}>审阅并生成交接胶囊</button>{pointer && <button className="btn small" onClick={()=>request<string>("diff",{...pointer,commit_sha:pointer.commit_sha??pointer.commit,id:detail.task.id}).then(setDiff).catch(toastError)}>拉取远端分支审阅 Diff</button>}
+  if(last?.status!=="completed"||(!handoff&&!pointer))return null;
+  return <div>{handoff && <button className="btn small" onClick={handoff}>审阅并生成交接胶囊</button>}{pointer && <button className="btn small" onClick={()=>request<string>("diff",{...pointer,commit_sha:pointer.commit_sha??pointer.commit,id:detail.task.id}).then(setDiff).catch(toastError)}>拉取远端分支审阅 Diff</button>}
     {diff&&<pre style={{maxHeight:260,overflow:"auto"}}>{diff}</pre>}</div>;
 }

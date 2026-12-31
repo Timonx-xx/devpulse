@@ -6,6 +6,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { agentOf } from "../agent";
 import { api, timeAgo, type Task } from "../api";
 import { actions, activeSpaceOf, activeTeamOf, feishuEntryVisible, localSpaceOf, onPulse, scopedProjectsOf, scopedTasksOf, toast, toastError, useStore, type View } from "../store";
+import { LOCAL_SNAPSHOTS_ENABLED } from "../localSnapshots";
 import { layout, sideHidden, SIDE, useLayout } from "../layout";
 import { groupTasksByProject, groupByActivity, recency, needsConfirmation, taskSignal, sidebarGitMark, collapsedGroupMark, NO_PROJECT, taskGroupPrefs, useTaskGroupPrefs } from "../taskGroups";
 import { clock, useNow } from "../time";
@@ -407,7 +408,7 @@ export function Sidebar() {
             {wsShown({ kind: "git" }) && nav({ kind: "git" }, "代码与分支", "branch", "2")}
             {wsShown({ kind: "docs" }) && nav({ kind: "docs" }, "项目知识库", "book", "3")}
             {(wsShown({ kind: "feishu" }) || mentionCount > 0) && feishuRow}
-            {wsShown({ kind: "capsules" }) && (inTeam ? nav({ kind: "capsules" }, "协作胶囊", "relay", "5") : moreRow)}
+            {wsShown({ kind: "capsules" }) && (inTeam ? nav({ kind: "capsules" }, "协作胶囊", "relay", "5") : (LOCAL_SNAPSHOTS_ENABLED ? moreRow : null))}
             {inTeam && wsShown({ kind: "team" }) && nav({ kind: "team" }, "团队管理", "team")}
           </div>
         </div>
@@ -522,7 +523,7 @@ export function Sidebar() {
           </button>
         </Menu>
       )}
-      {moreOpen && moreBtnRef.current && (
+      {LOCAL_SNAPSHOTS_ENABLED && moreOpen && moreBtnRef.current && (
         <Menu anchor={{ el: moreBtnRef.current, minWidth: moreBtnRef.current.offsetWidth }} onClose={() => setMoreOpen(false)}>
           <MenuItem icon="relay" kbd={hint("5")} onClick={() => { setMoreOpen(false); actions.go({ kind: "capsules" }); }}>本机快照</MenuItem>
         </Menu>

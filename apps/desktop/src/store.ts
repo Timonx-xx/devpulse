@@ -4,6 +4,7 @@ import type { LiveNotificationRecord } from "./notifications";
 import { cleanDeviceName, resolveLocalDeviceName } from "./deviceName";
 import { recordClientDiagnosticEvent } from "./diagnostics";
 import { markTaskViewed } from "./newTaskLayout";
+import { LOCAL_SNAPSHOTS_ENABLED } from "./localSnapshots";
 import { syncCompletedTurnToCapsule } from "./capsuleAutoSync";
 import {
   clampRatio, closeSlot, dropTasks, focusedSlot, focusSlot, isCanvasView, MAX_PANES, newSlotId, openInFocused, parseSplit, replaceSlot,
@@ -372,7 +373,7 @@ export const actions = {
     let nextView = state.view;
     if (
       activeSpace?.kind !== "team" &&
-      nextView.kind === "team" && !nextView.connect
+      ((nextView.kind === "team" && !nextView.connect) || (!LOCAL_SNAPSHOTS_ENABLED && nextView.kind === "capsules"))
     ) {
       nextView = { kind: "overview" };
     }
@@ -409,7 +410,7 @@ export const actions = {
     let nextView = state.view;
     if (
       activeSpace?.kind !== "team" &&
-      nextView.kind === "team" && !nextView.connect
+      ((nextView.kind === "team" && !nextView.connect) || (!LOCAL_SNAPSHOTS_ENABLED && nextView.kind === "capsules"))
     ) {
       nextView = { kind: "overview" };
     }
@@ -423,7 +424,7 @@ export const actions = {
     safeStorageSet("dp.activeSpaceId", spaceId);
     let view = nextViewOverride ?? state.view;
     if (target.kind === "local") {
-      if (view.kind === "team" && !view.connect) {
+      if ((view.kind === "team" && !view.connect) || (!LOCAL_SNAPSHOTS_ENABLED && view.kind === "capsules")) {
         view = { kind: "overview" };
       }
     } else if (view.kind === "team" && view.connect) {
@@ -837,6 +838,10 @@ export const actions = {
     });
   },
   go(view: View) {
+    if (!LOCAL_SNAPSHOTS_ENABLED && view.kind === "capsules") {
+      if (activeSpaceOf(state)?.kind !== "team") return;
+      if (view.localId) view = { ...view, localId: undefined };
+    }
     if (view.kind === "task") markTaskViewed(view.id);
     set((s) => {
       const unread = { ...s.unread };

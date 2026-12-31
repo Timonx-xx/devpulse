@@ -26,6 +26,7 @@ import { CommitDialog, PushConfirmDialog } from "../components/CommitDialog";
 import { confirmDialog, promptDialog } from "../components/Modals";
 import { useMergeGate } from "../components/MergeGate";
 import { startCapsuleFromTask } from "./CapsulesPage";
+import { LOCAL_SNAPSHOTS_ENABLED } from "../localSnapshots";
 import { layout } from "../layout";
 import { usePane } from "../pane";
 import { MAX_PANES, slotsOf } from "../splitLayout";
@@ -74,6 +75,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
   const projects = useStore((s) => s.projects);
   const agents = useStore((s) => s.agents);
   const devices = useStore((s) => s.devices);
+  const activeTeam = useStore(activeTeamOf);
   const pane = usePane();
   const split = pane.count > 1;
   /** 在自己那场赛马的分屏里：标题改用「#序号 Agent」，题目由上方赛马栏统一展示 */
@@ -794,7 +796,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
             )}
           </div>
         </div>
-        {!foreign && session.engine.startsWith("bot:") && <BotFeedback key={lastTurn?.id} detail={detail} handoff={()=>startCapsuleFromTask(detail, projects.find(p=>p.id===task.project_id)?.remote_url??null)} />}
+        {!foreign && session.engine.startsWith("bot:") && <BotFeedback key={lastTurn?.id} detail={detail} handoff={activeTeam?.connected || LOCAL_SNAPSHOTS_ENABLED ? () => startCapsuleFromTask(detail, projects.find(p => p.id === task.project_id)?.remote_url ?? null) : undefined} />}
         {!foreign && (
           <Composer
             taskId={task.id}
@@ -1229,7 +1231,7 @@ function MoreMenu({
               </MenuItem>
             )}
             <MenuItem icon="file" onClick={act(() => exportTaskFlow(task.id))}>导出为 Markdown…</MenuItem>
-            {!task.scratch && (
+            {!task.scratch && (activeTeam?.connected || LOCAL_SNAPSHOTS_ENABLED) && (
               <MenuItem icon="relay" onClick={act(() => startCapsuleFromTask(detail, projects.find((p) => p.id === task.project_id)?.remote_url ?? null))}>
                 {activeTeam?.connected ? "发起接力胶囊…" : "创建本机快照…"}
               </MenuItem>

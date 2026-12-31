@@ -3,7 +3,8 @@ import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, formatBytes, onEngineEvent, onHubEvent, type AutoArchiveReport, type RollbackNotice, type StorageInfo, type UpdateConfig, type UpdateProgress, type WorktreeQuotaCleanReport } from "./api";
 import { startAutoUpdateScheduler } from "./autoUpdate";
-import { actions, dismissToast, feishuEntryVisible, getState, subscribeStore, toast, useStore, pulse } from "./store";
+import { actions, activeSpaceOf, dismissToast, feishuEntryVisible, getState, subscribeStore, toast, useStore, pulse } from "./store";
+import { LOCAL_SNAPSHOTS_ENABLED } from "./localSnapshots";
 import { getThemePref, subscribeTheme } from "./theme";
 import { startWidgetBridge } from "./widget/widgetBridge";
 import { type CanvasView } from "./splitLayout";
@@ -47,6 +48,7 @@ export default function App() {
   const gateRef = useRef(gate);
   gateRef.current = gate;
   const view = useStore((s) => s.view);
+  const activeSpace = useStore(activeSpaceOf);
   const toasts = useStore((s) => s.toasts);
   const agentSetupPrompt = useStore((s) => s.agentSetupPrompt);
   const engineMessage = useStore((s) => s.engineMessage);
@@ -162,6 +164,9 @@ export default function App() {
           setShortcutsOpen((v) => !v);
         } else if (!e.shiftKey && ["1", "2", "3", "4", "5"].includes(e.key)) {
           e.preventDefault();
+          if (e.key === "5" && !LOCAL_SNAPSHOTS_ENABLED && activeSpaceOf(st)?.kind !== "team") {
+            return;
+          }
           const map = {
             "1": { kind: "overview" as const },
             "2": { kind: "git" as const },
@@ -383,7 +388,9 @@ export default function App() {
       page = <DocsPage key={`${view.projectId}-${view.path}`} initialProject={view.projectId} initialPath={view.path} />;
       break;
     case "capsules":
-      page = <CapsulesPage key={view.at} openHub={view.hubId} openLocal={view.localId} />;
+      page = !LOCAL_SNAPSHOTS_ENABLED && activeSpace?.kind !== "team"
+        ? <OverviewPage />
+        : <CapsulesPage key={view.at} openHub={view.hubId} openLocal={LOCAL_SNAPSHOTS_ENABLED ? view.localId : undefined} />;
       break;
     case "feishu":
       page = <FeishuPage key={`${view.projectId}-${view.at ?? ""}`} initialProject={view.projectId} mentions={view.mentions} itemId={view.itemId} />;
