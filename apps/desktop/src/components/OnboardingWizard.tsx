@@ -3,8 +3,10 @@ import { agentDisplayName } from "../agent";
 import type { AgentConfig, AgentDiscovery, ProjectView } from "../api";
 import { sampleTasksForMode, type SampleTaskTemplate } from "../onboarding";
 import { type HumanErrorHint, type PilotActionKind, type PilotFunnelState } from "../pilot";
+import { AgentDefaultsRows, saveAgentDefaults } from "./AgentDefaults";
 import { AgentMark } from "./AgentMark";
 import { AgentSetup } from "./AgentSetup";
+import { toastError } from "../store";
 import { Icon } from "./Icon";
 import { HumanErrorCard } from "./PilotChecklist";
 
@@ -121,6 +123,7 @@ export function OnboardingWizard({
   const foldedCount = Math.max(4, installedCount);
   const visibleAgents = showAllAgents ? sortedAgents : sortedAgents.slice(0, foldedCount);
   const selectedDisc = discMap.get(selectedAgentId);
+  const selectedCfg = agents.find((a) => a.id === selectedAgentId);
   const selectedName = selectedDisc?.name ?? agentDisplayName(selectedAgentId, agents);
   /** 本机有可用的 Agent 却没选时，停在第 1 步；一个都没装则允许先往下看 */
   const mustPickAgent = installedCount > 0 && !selectedDisc?.found;
@@ -340,6 +343,17 @@ export function OnboardingWizard({
             <button type="button" className="link small" onClick={() => setShowAllAgents((v) => !v)}>
               {showAllAgents ? "收起其他 Agent" : `展开全部 ${sortedAgents.length} 个 Agent`}
             </button>
+          )}
+
+          {selectedCfg?.enabled && selectedDisc?.found && (
+            <div className="fg-card ob-defaults">
+              <AgentDefaultsRows
+                agentId={selectedCfg.id}
+                custom={selectedCfg.custom_models}
+                value={{ model: selectedCfg.default_model ?? null, effort: selectedCfg.default_effort ?? null }}
+                onChange={(v) => void saveAgentDefaults(selectedCfg, v).catch((e) => toastError(e, "保存模型设置失败"))}
+              />
+            </div>
           )}
 
           {agentReady !== true && selectedDisc && !selectedDisc.found && (

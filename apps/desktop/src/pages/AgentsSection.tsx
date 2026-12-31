@@ -1,6 +1,7 @@
 import { PrivateBots } from "../components/PrivateBots";
 import { AgentSetup } from "../components/AgentSetup";
 import { AgentProbePanel, defaultPendingStages, formatProbeMs } from "../components/AgentProbeView";
+import { AgentDefaultsRows, askAgentDefaults, saveAgentDefaults, type AgentDefaultsValue } from "../components/AgentDefaults";
 import { AgentMark } from "../components/AgentMark";
 import { CodexConfigFixer } from "../components/CodexConfigFixer";
 import { humanizePilotError } from "../pilot";
@@ -36,9 +37,9 @@ import { Icon } from "../components/Icon";
 import { confirmDialog } from "../components/Modals";
 import { formatTokenBrief } from "../components/KbContextBill";
 import { setExpertFlag, useExpertFlag } from "../expertMode";
-import { effortLabel, invalidateModelsCache, useModels } from "../components/ModelPicker";
-import { choiceKey, fitEffort, saveChoice } from "../modelChoice";
-import { Select, type Option } from "../components/Select";
+import { invalidateModelsCache } from "../components/ModelPicker";
+import { choiceKey, saveChoice } from "../modelChoice";
+import { Select } from "../components/Select";
 
 function fmtVer(ver?: string | null): string | null {
   if (!ver) return null;
@@ -315,6 +316,7 @@ export function AgentsSection({
       // ARC-01：原地更新状态，绝不再触发 21 路子进程全量扫描
       actions.patchDiscoveredAgentEnabled(item.id, nextEnabled, nextAgents);
       toast(nextEnabled ? `已启用 ${item.name}` : `已停用 ${item.name}`, item.binary_path ?? undefined, "success");
+      if (nextEnabled && item.found && !item.default_model && !item.default_effort) void askAgentDefaults(buildAgentConfig(item, { enabled: true }));
     } catch (e) {
       toastError(e, "更新 Agent 状态失败");
     }
@@ -574,9 +576,10 @@ export function AgentsSection({
 
       {showAdd && (
         <AddCustomAgentForm
-          onSaved={async () => {
+          onSaved={async (cfg) => {
             setShowAdd(false);
             await actions.scanAgents();
+            void askAgentDefaults(cfg);
           }}
           onCancel={() => setShowAdd(false)}
         />
@@ -702,7 +705,6 @@ function AgentDetailPage({
   onResTab: (tab: ResourceTab) => void;
   onGlobalProfile: (p: AgentNativeProfile) => void;
 }) {
-  const { models, loading: modelsLoading, reload: reloadModels } = useModels(item.id);
   const [savingModel, setSavingModel] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [showRelogin, setShowRelogin] = useState(false);
@@ -712,55 +714,11 @@ function AgentDetailPage({
   const loggedIn = isAgentLoggedIn(probe);
   const effectiveProxy = probe?.diagnostics?.proxy_check ?? sharedProxyCheck;
 
-  const defModel = useMemo(() => models?.find((m) => m.is_default) ?? null, [models]);
-  const activeModel = useMemo(
-    () => (item.default_model ? models?.find((m) => m.id === item.default_model) ?? null : defModel),
-    [models, item.default_model, defModel],
-  );
-  const availableEfforts = activeModel?.efforts ?? [];
-
-  const modelOptions = useMemo<Option[]>(() => {
-    const opts: Option[] = [
-      {
-        value: "",
-        label: defModel ? `跟随默认（${defModel.name}）` : "跟随 CLI 默认",
-        hint: "未指定时使用 CLI 自身默认模型",
-      },
-    ];
-    const seen = new Set<string>();
-    for (const m of models ?? []) {
-      seen.add(m.id);
-      opts.push({
-        value: m.id,
-        label: m.name,
-        hint: m.description || m.id,
-      });
-    }
-    for (const cid of item.custom_models ?? []) {
-      if (cid && !seen.has(cid)) {
-        seen.add(cid);
-        opts.push({ value: cid, label: cid, hint: "自定义模型 ID" });
-      }
-    }
-    if (item.default_model && !seen.has(item.default_model)) {
-      opts.push({ value: item.default_model, label: item.default_model, hint: "当前已配置模型" });
-    }
-    return opts;
-  }, [models, defModel, item.custom_models, item.default_model]);
-
-  const persistModelChoice = async (nextModel: string | null, nextEffort: string | null) => {
+  const persistModelChoice = async (v: AgentDefaultsValue) => {
     setSavingModel(true);
     try {
-      const targetModel = nextModel ? models?.find((m) => m.id === nextModel) : defModel ?? undefined;
-      const fittedEffort = fitEffort(targetModel, nextEffort);
-      const cfg = buildAgentConfig(item, {
-        default_model: nextModel,
-        default_effort: fittedEffort,
-      });
-      const nextAgents = await api.agentsSave(cfg);
-      saveChoice(choiceKey(item.id), null);
-      actions.patchDiscoveredAgentConfig(cfg, nextAgents);
-      toast("已更新默认模型设置", cfg.name, "success");
+      await saveAgentDefaults(buildAgentConfig(item), v);
+      toast("已更新默认模型设置", item.name, "success");
     } catch (e) {
       toastError(e, "保存模型设置失败");
     } finally {
@@ -1068,76 +1026,13 @@ function AgentDetailPage({
       </Group>
 
       <Group title="模型与推理" note="作为该 Agent 新建任务时的默认选择，单次派活仍可临时切换。">
-        <Row
-          label="默认模型"
-          desc={
-            modelsLoading
-              ? "正在加载可用模型列表…"
-              : activeModel?.description || "留空时跟随 CLI 自身默认模型"
-          }
-        >
-          <div className="agent-detail-val">
-            <Select
-              label="默认模型"
-              value={item.default_model ?? ""}
-              onChange={(v) => {
-                if (savingModel) return;
-                const nextModel = v || null;
-                void persistModelChoice(nextModel, item.default_effort ?? null);
-              }}
-              options={modelOptions}
-            />
-            <button
-              type="button"
-              className="btn small"
-              disabled={modelsLoading}
-              aria-label="刷新模型列表"
-              onClick={reloadModels}
-            >
-              <Icon name="refresh" size={12} />
-            </button>
-          </div>
-        </Row>
-        <Row
-          label="推理强度"
-          desc={
-            availableEfforts.length > 0
-              ? "控制思考深度与响应耗时"
-              : "当前模型未提供可调节的推理强度档位"
-          }
-        >
-          {availableEfforts.length > 0 ? (
-            <div className="agent-effort-group" role="group" aria-label="默认推理强度">
-              <button
-                type="button"
-                className={"preset-chip" + (!item.default_effort ? " on" : "")}
-                aria-pressed={!item.default_effort}
-                disabled={savingModel}
-                onClick={() => void persistModelChoice(item.default_model ?? null, null)}
-              >
-                默认
-              </button>
-              {availableEfforts.map((ef) => {
-                const on = item.default_effort === ef.id;
-                return (
-                  <button
-                    key={ef.id}
-                    type="button"
-                    className={"preset-chip" + (on ? " on" : "")}
-                    aria-pressed={on}
-                    disabled={savingModel}
-                    title={ef.description}
-                    onClick={() => void persistModelChoice(item.default_model ?? null, ef.id)}
-                  >
-                    {effortLabel(ef.id)}
-                  </button>
-                );
-              })}
-            </div>
-          ) : (
-            <span className="muted small">自动</span>
-          )}
-        </Row>
+        <AgentDefaultsRows
+          agentId={item.id}
+          custom={item.custom_models ?? []}
+          disabled={savingModel}
+          value={{ model: item.default_model ?? null, effort: item.default_effort ?? null }}
+          onChange={(v) => void persistModelChoice(v)}
+        />
       </Group>
 
       <Group title="规则、Skills 与 MCP">
@@ -1474,7 +1369,7 @@ function EditAgentInline({
   );
 }
 
-function AddCustomAgentForm({ onSaved, onCancel }: { onSaved: () => Promise<void>; onCancel: () => void }) {
+function AddCustomAgentForm({ onSaved, onCancel }: { onSaved: (cfg: AgentConfig) => Promise<void>; onCancel: () => void }) {
   const [name, setName] = useState("");
   const [id, setId] = useState("");
   const [driver, setDriver] = useState<AgentDriver>("acp");
@@ -1523,7 +1418,7 @@ function AddCustomAgentForm({ onSaved, onCancel }: { onSaved: () => Promise<void
       };
       await api.agentsSave(cfg);
       toast("已添加并启用自定义 Agent", cfg.name, "success");
-      await onSaved();
+      await onSaved(cfg);
     } catch (e) {
       toastError(e, "添加失败");
     } finally {
