@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { agentDisplayName } from "../agent";
-import { api, errText, timeAgo, type FeishuItem, type KbCategory, type StoreItem, type CapsuleItem, type TaskGlance } from "../api";
+import { api, errText, timeAgo, type ContributedCommandView, type FeishuItem, type KbCategory, type StoreItem, type CapsuleItem, type TaskGlance } from "../api";
 import { CAPSULE_CATEGORIES, categoryLabel } from "../capsuleCategory";
 import { projectOptions } from "../projects";
 import {
@@ -31,7 +31,7 @@ const ICON: Record<SearchSource, IconName> = { task: "list", capsule: "relay", f
 /** 输入这些词时，结果顶部给出直达「设置 → 飞书」的命令。 */
 const FEISHU_CMD = /飞书|feishu|lark|绑定|诊断|体检/i;
 const EXPORT_CMD = /^\s*(导出|export|markdown|md$)/i;
-const KIND: Record<string, string> = { rule: "规则", skill: "技能", mcp: "MCP" };
+const KIND: Record<string, string> = { rule: "规则", skill: "技能", mcp: "MCP", plugin: "插件" };
 
 /** 读取一个来源；失败时保留空结果并给出说明，不影响其他来源。 */
 function useSource<T>(load: () => Promise<T[]>, deps: unknown[]) {
@@ -131,6 +131,28 @@ export function SearchPanel({ source, onClose }: { source?: SearchSource; onClos
   const current = flat[at] as SearchHit | undefined;
   const loading = capsules.loading || feishu.loading || store.loading || docs.loading || query.trim() !== term;
   const feishuCmd = !f.source && FEISHU_CMD.test(query);
+  const pluginCmds = useSource<ContributedCommandView>(
+    () => (api.pluginsListCommands?.(f.project || null) ?? Promise.resolve([])).then((r) => (Array.isArray(r) ? r : []), () => []),
+    [f.project],
+  );
+  const matchedPluginCmds = useMemo(() => {
+    if (f.source) return [];
+    const q = query.trim().replace(/^>\s*/, "").toLowerCase();
+    if (!q && !query.trim().startsWith(">")) return [];
+    return pluginCmds.list.filter(
+      (c) => !q || `${c.title} ${c.plugin_name} ${c.command_id} ${c.plugin_slug}`.toLowerCase().includes(q),
+    );
+  }, [pluginCmds.list, query, f.source]);
+  const runPluginCmd = async (c: ContributedCommandView) => {
+    onClose();
+    try {
+      const r = await api.pluginsExecuteCommand(c.plugin_slug, c.command_id, f.project || null);
+      const msg = typeof r?.message === "string" ? r.message : `已执行 ${c.plugin_name}`;
+      toast(c.title, msg, "success");
+    } catch (e) {
+      toastError(e, `执行插件命令「${c.title}」失败`);
+    }
+  };
   // 在任务页唤起时，可直接导出当前会话
   const here = useStore((s) => (s.view.kind === "task" ? s.view.id : null));
   const exportCmd = !!here && !f.source && EXPORT_CMD.test(query);
@@ -300,6 +322,12 @@ export function SearchPanel({ source, onClose }: { source?: SearchSource; onClos
                 {!picked && <kbd>Enter</kbd>}
               </button>
             )}
+            {matchedPluginCmds.map((c) => (
+              <button key={`${c.plugin_slug}:${c.command_id}`} type="button" className="sp-row sp-cmd" onClick={() => void runPluginCmd(c)}>
+                <span className="sp-ic"><Icon name="cpu" size={16} /></span>
+                <span className="sp-main"><span className="sp-t"><b>{c.title}</b><em>插件命令</em></span><span className="sp-s">{c.plugin_name} · {c.command_id}</span></span>
+              </button>
+            ))}
             {shown.map((g) => (
               <div key={g.key} role="group" aria-label={g.label}>
                 <div className="sp-h"><span>{g.label}</span><span>{g.hits.length}</span></div>

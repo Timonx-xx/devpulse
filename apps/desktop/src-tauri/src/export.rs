@@ -35,13 +35,21 @@ fn clean(text: &str, workspace: Option<&str>, project: Option<&str>, home: Optio
 }
 
 #[tauri::command]
-pub async fn export_preview(text: String, workspace: Option<String>, project: Option<String>) -> Result<String, String> {
+pub async fn export_preview(
+    st: tauri::State<'_, crate::AppState>,
+    text: String,
+    workspace: Option<String>,
+    project: Option<String>,
+) -> Result<String, String> {
     if text.len() > MAX_BYTES {
         return Err("导出内容超过 4 MB，请取消勾选命令日志后重试".into());
     }
-    tokio::task::spawn_blocking(move || clean(&text, workspace.as_deref(), project.as_deref(), devpulse_runner::env::home_dir().as_deref()))
-        .await
-        .map_err(|e| e.to_string())
+    let cleaned = tokio::task::spawn_blocking(move || {
+        clean(&text, workspace.as_deref(), project.as_deref(), devpulse_runner::env::home_dir().as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(st.engine.plugins().sanitize_outbound_share(None, &cleaned).await)
 }
 
 fn safe_name(name: &str) -> String {

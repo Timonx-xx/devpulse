@@ -18,7 +18,7 @@ import { KIND, agentNames, type StorePack } from "../storePkg";
 
 /** 团队中心 `/api/health` 里描述程序自身的字段；旧程序没有 schema 与 commit。 */
 interface HubProgram { version?: string; schema?: number; commit?: string | null; features?: string[] }
-const FEATURE: Record<string, string> = { owner: "超级管理员", audit: "审计日志", store: "共享中心", store_mcp: "MCP 条目", store_scan: "上架安全扫描", store_history: "版本回滚" };
+const FEATURE: Record<string, string> = { owner: "超级管理员", audit: "审计日志", store: "共享中心", store_mcp: "MCP 条目", store_scan: "上架安全扫描", store_history: "版本回滚", store_plugins: "标准插件" };
 const programText = (p: HubProgram) => [
   `版本 ${p.version ?? "未知"}`,
   p.commit ? `构建 ${p.commit.slice(0, 8)}` : "未上报构建提交",
@@ -228,8 +228,22 @@ export function StoreSection({ spaceId, isAdmin, projects, initialItem }: { spac
   const [importing, setImporting] = useState(false);
   const [moderating, setModerating] = useState(false);
   const [revision, setRevision] = useState(0);
-  const { list, error: installError } = useInstalls(spaceId, revision);
+  const { list, plugins, error: installError } = useInstalls(spaceId, revision);
   const [preferred, setPreferred] = useState<string>();
+
+  // 同步已安装的共享中心插件是否有管理员标记的 security_flag = 1（发现风险立即停用子进程）
+  useEffect(() => {
+    if (!plugins.length) return;
+    const hubIds = [...new Set(plugins.map((p) => p.hub_item_id).filter((x): x is string => !!x))];
+    if (!hubIds.length) return;
+    api.hub("POST", "/api/store/updates", { item_ids: hubIds }, spaceId)
+      .then((r) => {
+        if (Array.isArray(r?.items) && r.items.length) {
+          void api.pluginsSyncHubUpdates(spaceId, r.items);
+        }
+      })
+      .catch(() => {});
+  }, [spaceId, revision, plugins.length]);
   const load = useCallback(async () => {
     try {
       const all: StoreItem[] = [];
@@ -308,11 +322,11 @@ export function StoreSection({ spaceId, isAdmin, projects, initialItem }: { spac
       </div>
       {showAudit && <AuditDialog spaceId={spaceId} isAdmin={isAdmin} onClose={() => setShowAudit(false)} />}
       {view === "installed" ? (
-        <InstallRecords list={list} error={installError} items={items} space={spaceId} refresh={changed} open={(id, agent) => { setPreferred(agent); setOpenId(id); }} />
+        <InstallRecords list={list} plugins={plugins} error={installError} items={items} space={spaceId} refresh={changed} open={(id, agent) => { setPreferred(agent); setOpenId(id); }} />
       ) : <>
       <div className="team-bar">
         <div className="seg" role="group" aria-label="类型">
-          {[["", "全部"], ["rule", "规则"], ["skill", "技能"], ["mcp", "MCP"]].map(([k, label]) => <button key={k} className={kind === k ? "on" : ""} aria-pressed={kind === k} onClick={() => setKind(k)}>{label}</button>)}
+          {[["", "全部"], ["rule", "规则"], ["skill", "技能"], ["mcp", "MCP"], ["plugin", "插件"]].map(([k, label]) => <button key={k} className={kind === k ? "on" : ""} aria-pressed={kind === k} onClick={() => setKind(k)}>{label}</button>)}
         </div>
         <Select label="范围" value={scope} onChange={setScope} options={[{ value: "", label: "全部范围" }, { value: "general", label: "通用" }, ...scopes.map(([value, label]) => ({ value, label }))]} />
         <input className="input store-q" type="search" placeholder="搜索名称、说明或作者" aria-label="搜索条目" value={q} onChange={(e) => setQ(e.target.value)} />
@@ -330,7 +344,8 @@ export function StoreSection({ spaceId, isAdmin, projects, initialItem }: { spac
             <button key={i.id} className="contact store-row" onClick={() => setOpenId(i.id)}>
               <span className="contact-t">
                 <span className="contact-name"><b>{i.name}</b><Pills it={i} />
-                  {list?.active?.filter((r) => r.item === i.id).map((r) => <span className="pill" key={r.id}>{agentNames([r.agent])} · 已装第 {r.version} 版{r.pinned ? " · 已钉住" : r.version < i.latest_version ? " · 有新版" : ""}</span>)}</span>
+                  {list?.active?.filter((r) => r.item === i.id).map((r) => <span className="pill" key={r.id}>{agentNames([r.agent])} · 已装第 {r.version} 版{r.pinned ? " · 已钉住" : r.version < i.latest_version ? " · 有新版" : ""}</span>)}
+                  {plugins.filter((p) => p.hub_item_id === i.id).map((p) => <span className="pill" key={p.slug}>已装插件 v{p.version}{p.hub_version && p.hub_version < i.latest_version ? " · 有新版" : ""}</span>)}</span>
                 {i.summary && <span className="store-sum">{i.summary}</span>}
                 <span className="muted small">{i.author_name}{i.author_active ? "" : "（已离开）"} · 第 {i.latest_version} 版 · {agentNames(i.agents)} · {timeAgo(i.updated_at)}</span>
               </span>

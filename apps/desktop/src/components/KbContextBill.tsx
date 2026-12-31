@@ -329,6 +329,14 @@ export function KbContextBill({
               {showInjectionDetails && manifest.l0_degraded_count > 0 && (
                 <span className="warn">超长改为按需读取 {manifest.l0_degraded_count} 篇</span>
               )}
+              {(manifest.plugin_injected_tokens ?? 0) > 0 && (
+                <span>
+                  {showTokenBill
+                    ? `插件知识与钩子约 ${(manifest.plugin_injected_tokens ?? 0).toLocaleString()} / 1,200 token`
+                    : "已附带插件知识或钩子上下文"}
+                  {(manifest.plugin_degraded_count ?? 0) > 0 ? `（${manifest.plugin_degraded_count} 项超预算改为摘要）` : ""}
+                </span>
+              )}
               {showTokenBill && showNativeTax && nativeTax && (
                 <span className="kb-bill-native-tax">
                   本机自带（估算）：约 <b>{formatTokenBrief(nativeTotalTok)}</b> token

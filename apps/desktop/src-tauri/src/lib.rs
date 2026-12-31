@@ -18,6 +18,7 @@ mod kb_cache;
 mod migration;
 mod notify;
 mod open_location;
+mod plugins;
 mod requirements;
 mod store_mcp_import;
 mod store_pkg;
@@ -2646,10 +2647,22 @@ async fn git_pre_merge_check(st: State<'_, AppState>, target: String, branch: St
     } else {
         Vec::new()
     };
+    let plugin_gate_findings = st
+        .engine
+        .plugins()
+        .run_gate_hooks("before_merge", project_id.as_deref(), &repo, &[], &branch)
+        .await;
     tauri::async_runtime::spawn_blocking(move || {
         git::ensure_source_clean(&repo, &branch).map_err(err)?;
         let mut findings = project::pre_merge_check(&repo, &branch);
         findings.extend(drift_findings);
+        for pf in plugin_gate_findings {
+            findings.push(project::HookFinding {
+                level: pf.level,
+                rule: format!("plugin:{}", pf.plugin),
+                message: pf.message,
+            });
+        }
         Ok(findings)
     }).await.map_err(err)?
 }
@@ -2953,6 +2966,20 @@ async fn git_commit_execute(
             Some(&req.message),
             None,
         )?;
+    }
+    let gate_findings = st
+        .engine
+        .plugins()
+        .run_gate_hooks(
+            "before_commit",
+            ctx.project_id.as_deref(),
+            &ctx.repo,
+            &req.selected_paths,
+            &req.message,
+        )
+        .await;
+    if let Some(blocked) = gate_findings.iter().find(|f| f.level == "block") {
+        return Err(format!("插件门禁拦截（{}）：{}", blocked.plugin, blocked.message));
     }
     if ctx.enforced_by_team {
         // 团队管理员设强制时，成员通过一键提交也必须生成变更记录
@@ -4490,6 +4517,25 @@ pub fn run() {
             connectors::connectors_delete,
             connectors::connectors_test_connection,
             connectors::connectors_open_env_settings,
+            plugins::plugins_list,
+            plugins::plugins_set_dev_mode,
+            plugins::plugins_preview_mpkg,
+            plugins::plugins_read_mpkg_for_store,
+            plugins::plugins_preview_files,
+            plugins::plugins_install_mpkg,
+            plugins::plugins_install_url,
+            plugins::plugins_install_from_store,
+            plugins::plugins_preview_dev_dir,
+            plugins::plugins_link_dev_dir,
+            plugins::plugins_reload_dev,
+            plugins::plugins_confirm_permissions,
+            plugins::plugins_set_enabled,
+            plugins::plugins_save_settings,
+            plugins::plugins_remove,
+            plugins::plugins_sync_kb,
+            plugins::plugins_list_commands,
+            plugins::plugins_execute_command,
+            plugins::plugins_sync_hub_updates,
             updater::update_config,
             updater::update_save_config,
             updater::update_dismiss,

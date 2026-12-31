@@ -32,11 +32,11 @@ export function StorePublish({ spaceId, features, projects, draft, onClose, onDo
   const [agents, setAgents] = useState<string[]>(from?.pack.manifest.agents ?? local?.agents.filter((id) => features.includes("store_layouts") || legacyAgents.includes(id)) ?? legacyAgents);
   // 首次上架不预选范围：公开后收不回
   const [scope, setScope] = useState("");
-  const [slug, setSlug] = useState(from?.item.kind === "skill" ? from.item.slug : local ? slugOf(local.name) : "");
+  const [slug, setSlug] = useState(from && (from.item.kind === "skill" || from.item.kind === "plugin") ? from.item.slug : local ? slugOf(local.name) : "");
   const [changelog, setChangelog] = useState("");
   const seed = from?.pack.files ?? local?.files ?? [];
   const [body, setBody] = useState(kind === "rule" ? decodeText(seed[0]?.content ?? "") ?? "" : "");
-  const [skill, setSkill] = useState<StoreFile[]>(kind === "skill" ? seed : []);
+  const [skill, setSkill] = useState<StoreFile[]>(kind === "skill" || kind === "plugin" ? seed : []);
   const [mcp, setMcp] = useState<StoreMcp>(from?.pack.manifest.mcp ?? local?.mcp ?? EMPTY_MCP);
   const [preview, setPreview] = useState<(StoreInspection & { input: PublishInput }) | null>(null);
   const [confirmed, setConfirmed] = useState(false);
@@ -45,17 +45,21 @@ export function StorePublish({ spaceId, features, projects, draft, onClose, onDo
 
   const mine = projects.filter((p) => p.is_member && !p.archived_at);
   const noMcp = kind === "mcp" && !features.includes("store_mcp");
+  const noPlugin = kind === "plugin" && !features.includes("store_plugins");
+  const effectiveAgents = kind === "plugin" ? ["all"] : agents;
   const files = (): StoreFile[] => kind === "mcp" ? [] : kind === "rule"
     ? [{ path: "RULE.md", content: encodeText(body) }]
     : skill.map(({ path, content, exec, script }) => ({ path, content, exec: !!(exec ?? script) }));
   const lacking = [
     !update && !name.trim() && "名称",
     !update && !scope && "谁能看到",
-    !agents.length && "适用 Agent",
+    kind !== "plugin" && !agents.length && "适用 Agent",
     kind === "rule" && !body.trim() && "规则正文",
     kind === "mcp" && !(mcp.transport === "http" ? mcp.url : mcp.command).trim() && (mcp.transport === "http" ? "地址" : "启动命令"),
     kind === "skill" && !skill.length && "技能目录",
     kind === "skill" && !update && !slug.trim() && "技能标识",
+    kind === "plugin" && !skill.length && ".mpkg 插件包",
+    kind === "plugin" && !update && !slug.trim() && "插件标识",
   ].filter(Boolean);
   const run = async (f: () => Promise<void>) => {
     setBusy(true);
@@ -72,16 +76,27 @@ export function StorePublish({ spaceId, features, projects, draft, onClose, onDo
       if (!slug) setSlug(slugOf(got.name));
     }
   });
+  const pickPlugin = () => run(async () => {
+    const file = await open({ multiple: false, title: "选择已签名的 .mpkg 插件包", filters: [{ name: "Miaomo Plugin", extensions: ["mpkg"] }] });
+    if (!file || Array.isArray(file)) return;
+    const got = await api.pluginsReadMpkgForStore(file);
+    setSkill(got.files);
+    if (!update) {
+      if (!name) setName(got.name);
+      if (!summary && got.summary) setSummary(got.summary);
+      setSlug(got.slug);
+    }
+  });
   const check = () => run(async () => {
-    const pack = { agents, files: files(), ...(kind === "mcp" && { mcp }) };
+    const pack = { agents: effectiveAgents, files: files(), ...(kind === "mcp" && { mcp }) };
     const input: PublishInput = update ? { ...pack, changelog } : {
       ...pack, kind, name: name.trim(), summary, project_id: scope === "general" ? null : scope,
-      slug: kind === "skill" ? slug.trim() : null, forked_from: from?.item.id ?? null,
+      slug: kind === "skill" || kind === "plugin" ? slug.trim() : null, forked_from: from?.item.id ?? null,
     };
     const metadata = "changelog" in input
       ? { changelog: input.changelog }
       : { name: input.name, summary: input.summary, slug: input.slug ?? "" };
-    const inspection = await api.storeCheck(kind, agents, pack.files, metadata, pack.mcp ?? null);
+    const inspection = await api.storeCheck(kind, effectiveAgents, pack.files, metadata, pack.mcp ?? null);
     setConfirmed(false);
     setPreview({ ...inspection, input });
   });
@@ -117,7 +132,7 @@ export function StorePublish({ spaceId, features, projects, draft, onClose, onDo
         {lacking.length > 0 && <span className="muted small store-lack">还需填写：{lacking.join("、")}</span>}
         <button className="btn" disabled={busy} onClick={onClose}>{rest ? "全部取消" : "取消"}</button>
         {rest > 0 && <button className="btn" disabled={busy} onClick={() => onDone(null)}>跳过此项</button>}
-        <button className="btn primary" disabled={!!lacking.length || busy || noMcp} onClick={check}>{busy ? "处理中…" : "预览"}</button>
+        <button className="btn primary" disabled={!!lacking.length || busy || noMcp || noPlugin} onClick={check}>{busy ? "处理中…" : "预览"}</button>
       </>
     )}>
       <ol className="store-steps" aria-label="步骤">
@@ -126,6 +141,7 @@ export function StorePublish({ spaceId, features, projects, draft, onClose, onDo
       </ol>
       {error && <div className="banner warn" role="alert"><Icon name="alert" /><span className="banner-t">{error}</span></div>}
       {noMcp && <div className="banner warn"><Icon name="alert" /><span className="banner-t">团队中心版本较旧，还不支持 MCP 条目。请先由服务器维护者升级团队中心。</span></div>}
+      {noPlugin && <div className="banner warn"><Icon name="alert" /><span className="banner-t">团队中心版本较旧（需 Schema v11+），还不支持标准插件条目。请先由服务器维护者升级团队中心。</span></div>}
       {preview ? (
         <>
           <ScanResult report={preview.report} />
@@ -161,7 +177,7 @@ export function StorePublish({ spaceId, features, projects, draft, onClose, onDo
             {local && <p className="muted small">导入自 {local.path}，路径不会上传。可以修改后再发布，本机文件不变。</p>}
             {draft.mode === "new" && (
               <div className="seg" role="group" aria-label="类型">
-                {["rule", "skill", "mcp"].map((k) => <button key={k} className={kind === k ? "on" : ""} aria-pressed={kind === k} onClick={() => setKind(k)}>{KIND[k]}</button>)}
+                {["rule", "skill", "mcp", "plugin"].map((k) => <button key={k} className={kind === k ? "on" : ""} aria-pressed={kind === k} onClick={() => { setKind(k); if (k === "plugin" || kind === "plugin") setSkill([]); }}>{KIND[k]}</button>)}
               </div>
             )}
             {!update && (
@@ -174,7 +190,7 @@ export function StorePublish({ spaceId, features, projects, draft, onClose, onDo
                 </div>
               </>
             )}
-            <div className="field"><span>适用 Agent</span>
+            {kind !== "plugin" && <div className="field"><span>适用 Agent</span>
               {!features.includes("store_layouts") && <span className="muted small">升级团队中心后可选择更多产品。</span>}
               <div className="team-chips">
                 {AGENTS.filter(([id]) => features.includes("store_layouts") || legacyAgents.includes(id) || agents.includes(id)).map(([id, label]) => {
@@ -183,7 +199,7 @@ export function StorePublish({ spaceId, features, projects, draft, onClose, onDo
                     onClick={() => setAgents((a) => (on ? a.filter((x) => x !== id) : [...a, id]))}>{on ? "✓ " : ""}{label}</button>;
                 })}
               </div>
-            </div>
+            </div>}
             {update && <label className="field"><span>版本说明（选填）</span><input className="input block" maxLength={500} placeholder="这一版改了什么" value={changelog} onChange={(e) => setChangelog(e.target.value)} /></label>}
           </div>
           <div>
@@ -191,6 +207,17 @@ export function StorePublish({ spaceId, features, projects, draft, onClose, onDo
               <><StoreMcpImport onChange={setMcp} run={run} onName={(n) => { if (!update && !name.trim()) setName(n); }} /><StoreMcpForm value={mcp} onChange={setMcp} /></>
             ) : kind === "rule" ? (
               <label className="field"><span>规则正文（Markdown）</span><textarea className="input" rows={16} value={body} onChange={(e) => setBody(e.target.value)} /></label>
+            ) : kind === "plugin" ? (
+              <>
+                <div className="field"><span>标准插件包（需经 miaomo-plugin pack --sign 签名的 .mpkg）</span>
+                  <div className="team-bar">
+                    <button type="button" className="btn small" disabled={busy} onClick={pickPlugin}><Icon name="folder" size={14} />{skill.length ? "重新选择 .mpkg" : "选择 .mpkg 文件"}</button>
+                    {skill.length > 0 && <span className="muted small">共 {skill.length} 个文件（含 SIGNATURE.json）</span>}
+                  </div>
+                  {skill.length > 0 && <ul className="store-picked">{skill.map((f) => <li key={f.path}>{f.path}</li>)}</ul>}
+                </div>
+                {!update && <label className="field"><span>插件标识（来自 plugin.toml 的 slug）</span><input className="input block" readOnly value={slug} /></label>}
+              </>
             ) : (
               <>
                 <div className="field"><span>技能目录（需包含 SKILL.md）</span>

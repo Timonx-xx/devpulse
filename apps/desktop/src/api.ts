@@ -274,6 +274,8 @@ export interface KnowledgeManifest {
   resolutions?: RuleResolutionEntry[];
   ignored_conflicts?: IgnoredConflictEntry[];
   disabled_native_extensions?: string[];
+  plugin_injected_tokens?: number;
+  plugin_degraded_count?: number;
 }
 export interface TaskKbPrefs {
   pinned: string[];
@@ -591,7 +593,7 @@ export interface HubProjectMember {
 }
 /** 共享中心条目 */
 export interface StoreItem {
-  id: string; kind: "rule" | "skill" | "mcp"; scope: "general" | "project"; project_id: string | null; project_name: string | null;
+  id: string; kind: "rule" | "skill" | "mcp" | "plugin"; scope: "general" | "project"; project_id: string | null; project_name: string | null;
   slug: string; name: string; summary: string; author_id: string; author_name: string; author_active: boolean; forked_credit: string | null;
   latest_version: number; agents: string[] | null; has_script: boolean; status: "listed" | "withdrawn" | "removed"; security: boolean;
   status_reason: string | null; recommended: boolean; created_at: number; updated_at: number; can_edit: boolean; can_moderate: boolean;
@@ -2755,6 +2757,173 @@ export interface ConnectorTestResult {
   sample_labels: string[];
 }
 
+export interface PluginConfigProperty {
+  type: "string" | "number" | "integer" | "boolean" | string;
+  prop_type?: string;
+  title: string;
+  description?: string | null;
+  default?: unknown;
+  enum?: string[];
+  enum_values?: string[];
+  required?: boolean;
+}
+
+export interface PluginSecretDecl {
+  key: string;
+  label: string;
+  required: boolean;
+  inject_header?: string | null;
+}
+
+export interface PluginProcessPerm {
+  runtime: string;
+  entrypoint: string;
+  args: string[];
+}
+
+export interface PluginPermissions {
+  fs: string[];
+  net: string[];
+  secrets: PluginSecretDecl[];
+  process?: PluginProcessPerm | null;
+}
+
+export interface PluginPermissionDiff {
+  has_escalation: boolean;
+  added_fs: string[];
+  added_net: string[];
+  added_secrets: string[];
+  process_changed: boolean;
+}
+
+export interface PluginManifest {
+  slug: string;
+  name: string;
+  version: string;
+  plugin_api_version: string;
+  summary: string;
+  author: string;
+  homepage?: string | null;
+  activation_events: string[];
+  permissions: PluginPermissions;
+  contributes: {
+    agents: { id: string; name: string; driver: string; command: string; args: string[]; rule_dir?: string | null; skills_dir?: string | null }[];
+    channels: { id: string; title: string; supports_cards: boolean; supports_webhook: boolean }[];
+    mcp: { id: string; title: string; transport: string; url: string; command: string; args: string[]; readonly_only: boolean; env_guard: boolean }[];
+    hooks: { event: string; protocol: string; timeout_ms?: number | null }[];
+    kb_sources: { id: string; title: string }[];
+    commands: { id: string; title: string }[];
+  };
+  config_schema: {
+    properties: Record<string, PluginConfigProperty>;
+  };
+}
+
+export interface PluginRuntimeCheck {
+  runtime: string;
+  found: boolean;
+  resolved_path?: string | null;
+  hint?: string | null;
+}
+
+export interface PluginSecretStatus {
+  key: string;
+  label: string;
+  required: boolean;
+  configured: boolean;
+  inject_header?: string | null;
+}
+
+export interface PluginView {
+  slug: string;
+  name: string;
+  version: string;
+  plugin_api_version: string;
+  api_compatible: boolean;
+  summary: string;
+  author: string;
+  author_pubkey?: string | null;
+  digest: string;
+  source_kind: "mpkg" | "url" | "dev_link" | "hub_store" | string;
+  source_ref: string;
+  hub_space_id?: string | null;
+  hub_item_id?: string | null;
+  hub_version?: number | null;
+  enabled: boolean;
+  running: boolean;
+  disabled_reason?: string | null;
+  security_flagged: boolean;
+  crash_count: number;
+  last_error?: string | null;
+  stderr_tail?: string | null;
+  capabilities: string[];
+  manifest: PluginManifest;
+  granted_permissions: PluginPermissions;
+  pending_permissions?: PluginPermissions | null;
+  pending_permission_diff?: PluginPermissionDiff | null;
+  runtime_check?: PluginRuntimeCheck | null;
+  secrets_status: PluginSecretStatus[];
+  project_scope: "all" | "selected" | string;
+  enabled_project_ids: string[];
+  config: Record<string, unknown>;
+  installed_at: number;
+  updated_at: number;
+}
+
+export interface PluginListResponse {
+  developer_mode: boolean;
+  credential_backend_label: string;
+  plugins: PluginView[];
+}
+
+export interface PluginPreviewResponse {
+  manifest: PluginManifest;
+  digest: string;
+  author_pubkey?: string | null;
+  signed: boolean;
+  api_compatible: boolean;
+  capabilities: string[];
+  is_upgrade: boolean;
+  existing_version?: string | null;
+  permission_diff: PluginPermissionDiff;
+  runtime_check?: PluginRuntimeCheck | null;
+  scan_report: StoreScanReport;
+}
+
+export interface PluginInstallOutcome {
+  record: {
+    slug: string;
+    name: string;
+    version: string;
+  };
+  is_upgrade: boolean;
+  suspended_for_permissions: boolean;
+  suspended_for_api_version: boolean;
+  permission_diff?: PluginPermissionDiff | null;
+}
+
+export interface ContributedCommandView {
+  plugin_slug: string;
+  plugin_name: string;
+  command_id: string;
+  title: string;
+}
+
+export interface HubPluginStatusEntry {
+  item_id: string;
+  security: boolean;
+  status_reason?: string | null;
+  latest_version?: number | null;
+}
+
+export interface StorePluginPackageRead {
+  name: string;
+  summary: string;
+  slug: string;
+  version: string;
+  files: StoreFile[];
+}
+
 export type EngineEvent =
   | { type: "task_updated"; task: Task }
   | { type: "task_removed"; task_id: string }
@@ -3567,6 +3736,54 @@ export const api = {
   connectorsTestConnection: (id: string) =>
     invoke<ConnectorTestResult>("connectors_test_connection", { id }),
   connectorsOpenEnvSettings: () => invoke<string>("connectors_open_env_settings"),
+  pluginsList: () => invoke<PluginListResponse>("plugins_list"),
+  pluginsSetDevMode: (enabled: boolean) => invoke<boolean>("plugins_set_dev_mode", { enabled }),
+  pluginsPreviewMpkg: (path: string) => invoke<PluginPreviewResponse>("plugins_preview_mpkg", { path }),
+  pluginsReadMpkgForStore: (path: string) =>
+    invoke<StorePluginPackageRead>("plugins_read_mpkg_for_store", { path }),
+  pluginsPreviewFiles: (files: StoreFile[]) =>
+    invoke<PluginPreviewResponse>("plugins_preview_files", { files }),
+  pluginsInstallMpkg: (path: string, permissionsConfirmed: boolean) =>
+    invoke<PluginInstallOutcome>("plugins_install_mpkg", { path, permissionsConfirmed }),
+  pluginsInstallUrl: (url: string, permissionsConfirmed: boolean) =>
+    invoke<PluginInstallOutcome>("plugins_install_url", { url, permissionsConfirmed }),
+  pluginsInstallFromStore: (req: {
+    space_id: string;
+    item_id: string;
+    version: number;
+    files: StoreFile[];
+    permissions_confirmed: boolean;
+    secrets?: Record<string, string>;
+  }) => invoke<PluginInstallOutcome>("plugins_install_from_store", { req }),
+  pluginsPreviewDevDir: (dir: string) => invoke<PluginPreviewResponse>("plugins_preview_dev_dir", { dir }),
+  pluginsLinkDevDir: (dir: string, permissionsConfirmed: boolean) =>
+    invoke<PluginInstallOutcome>("plugins_link_dev_dir", { dir, permissionsConfirmed }),
+  pluginsReloadDev: (slug: string) => invoke<PluginView>("plugins_reload_dev", { slug }),
+  pluginsConfirmPermissions: (slug: string) => invoke<PluginView>("plugins_confirm_permissions", { slug }),
+  pluginsSetEnabled: (slug: string, enabled: boolean) =>
+    invoke<PluginView>("plugins_set_enabled", { slug, enabled }),
+  pluginsSaveSettings: (req: {
+    slug: string;
+    project_scope: string;
+    enabled_project_ids: string[];
+    config: Record<string, unknown>;
+    secrets?: Record<string, string>;
+    clear_secrets?: string[];
+  }) => invoke<PluginView>("plugins_save_settings", { req }),
+  pluginsRemove: (slug: string, deleteData = true) =>
+    invoke<void>("plugins_remove", { slug, deleteData }),
+  pluginsSyncKb: (slug: string, projectId?: string | null) =>
+    invoke<number>("plugins_sync_kb", { slug, projectId: projectId ?? null }),
+  pluginsListCommands: (projectId?: string | null) =>
+    invoke<ContributedCommandView[]>("plugins_list_commands", { projectId: projectId ?? null }),
+  pluginsExecuteCommand: (slug: string, commandId: string, projectId?: string | null) =>
+    invoke<Record<string, unknown>>("plugins_execute_command", {
+      slug,
+      commandId,
+      projectId: projectId ?? null,
+    }),
+  pluginsSyncHubUpdates: (spaceId: string, updates: HubPluginStatusEntry[]) =>
+    invoke<PluginView[]>("plugins_sync_hub_updates", { spaceId, updates }),
   updateConfig: () => invoke<UpdateConfig>("update_config"),
   updateSaveConfig: (req: { include_prerelease?: boolean; auto_check?: boolean }) =>
     invoke<UpdateConfig>("update_save_config", { req }),

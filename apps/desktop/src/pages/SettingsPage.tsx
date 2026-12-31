@@ -35,6 +35,7 @@ import { useSideSlot } from "../sideSlot";
 import { Toolbar } from "../components/Toolbar";
 import { AgentsSection } from "./AgentsSection";
 import { ConnectorsSection } from "./ConnectorsSection";
+import { PluginsSection } from "./PluginsSection";
 import { EnvCheckPage } from "./EnvCheckPage";
 import { scanReposFlow } from "../components/RepoScanDialog";
 import { addProjectFlow } from "./NewTaskPage";
@@ -42,7 +43,7 @@ import { notifyProjectBindResult } from "../workspaceMode";
 import { FeishuSection } from "./FeishuSection";
 import { SyncSection } from "./SyncSection";
 
-type Pane = "general" | "env_check" | "engine" | "prompt" | "projects" | "storage" | "feishu" | "connectors" | "sync" | "about";
+type Pane = "general" | "env_check" | "engine" | "prompt" | "projects" | "storage" | "feishu" | "connectors" | "plugins" | "sync" | "about";
 const PANES: [Pane, string, IconName][] = [
   ["general", "外观与常规", "sliders"],
   ["env_check", "环境自检", "shield"],
@@ -52,6 +53,7 @@ const PANES: [Pane, string, IconName][] = [
   ["storage", "数据目录", "archive"],
   ["feishu", "飞书", "link"],
   ["connectors", "连接器", "tool"],
+  ["plugins", "插件", "cpu"],
   ["sync", "多设备同步", "device"],
   ["about", "关于", "info"],
 ];
@@ -118,6 +120,7 @@ export function SettingsPage({
     storage: <Storage s={s} save={save} onOpenAutoArchive={() => setPane("general")} />,
     feishu: <FeishuSection />,
     connectors: <ConnectorsSection />,
+    plugins: <PluginsSection />,
     sync: <SyncSection />,
     about: <About onOpenStorage={() => setPane("storage")} />,
   };

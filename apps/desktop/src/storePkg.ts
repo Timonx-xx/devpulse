@@ -1,6 +1,6 @@
 import type { StoreFile, StoreManifest, StoreMcp } from "./api";
 
-export const KIND: Record<string, string> = { rule: "规则", skill: "技能", mcp: "MCP" };
+export const KIND: Record<string, string> = { rule: "规则", skill: "技能", mcp: "MCP", plugin: "插件" };
 import layouts from "../../../crates/devpulse-core/src/agent_layouts.json";
 export const AGENTS = layouts.map(({ id, name }) => [id, name] as const);
 export const legacyAgents = layouts.filter((l) => l.legacy).map((l) => l.id);
