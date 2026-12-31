@@ -1647,6 +1647,7 @@ async fn kb_qa_ask(
     qa_svc
         .start(
             kb_qa::KbQaRequest {
+                origin: kb_qa::AuxOrigin { purpose: "kb_qa", project_id: Some(req.project_id), task_id: None },
                 project_name,
                 project_root: cwd,
                 local_root,
@@ -1927,6 +1928,7 @@ async fn project_history_summarize_start(
     let summary_id = qa_svc
         .start_custom(
             kb_qa::CustomPromptRequest {
+                origin: kb_qa::AuxOrigin { purpose: "other", project_id: Some(req.project_id), task_id: None },
                 project_root: root,
                 agent: agent.clone(),
                 model: req.model,

@@ -1027,8 +1027,8 @@ pub(crate) fn merge_project_into(tx: &Transaction, me: &str, dup_id: &str, canon
         }
     }
     tx.execute("UPDATE feishu_items SET project_id=?1 WHERE project_id=?2", params![canon_id, dup_id])?;
-    // 5. 本机需求与审计记录不参与同步，但必须跟随项目归并。
-    for table in ["requirement_batches", "requirement_items", "task_drift_reports"] {
+    // 5. 本机需求、审计与用量记录不参与同步，但必须跟随项目归并。
+    for table in ["requirement_batches", "requirement_items", "task_drift_reports", "usage_runs"] {
         tx.execute(&format!("UPDATE {table} SET project_id=?1 WHERE project_id=?2"), params![canon_id, dup_id])?;
     }
     for key in ["pds_mcp_config", "grafana_loki_config"] {

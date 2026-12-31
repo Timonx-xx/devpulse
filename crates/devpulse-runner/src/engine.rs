@@ -24,6 +24,8 @@ use crate::agents::{self, AgentConfig, DriverKind, acp, stream_cli};
 use crate::appserver::{AppServer, Inbound, RpcError, SpawnOptions};
 use crate::codex::{self, CodexBinary};
 use crate::kb_qa::{KbQaEvent, QaEmit, QaUsage};
+use crate::usage::Tokens;
+use devpulse_core::store::usage::{AuxUsage, UsageEvidence};
 use crate::{attach, catalog, coauthor, commit_flow, connectors, git, grafana, guardrail, history, jobs, kb_mcp, knowledge, pds, project, quota};
 
 #[derive(Debug, thiserror::Error)]
@@ -495,6 +497,8 @@ struct AcpActiveTurn {
     agent_delta_id: String,
     think_delta_id: String,
     model: Option<String>,
+    /// 服务端确认的思考强度；不支持或未上报时为空，不用界面所选值代替。
+    effort: Option<String>,
     tool_titles: HashMap<String, String>,
     observed_tool_calls: HashSet<String>,
     tool_call_count: u32,
@@ -696,6 +700,7 @@ struct AcpSessionHandle {
     mode_config_id: Option<String>,
     available_modes: Vec<String>,
     current_mode: Mutex<Option<String>>,
+    thought: Mutex<AcpThought>,
     instructions_sent: AtomicBool,
     kb_mcp_url: Option<String>,
     grafana_fp: Option<String>,
@@ -708,6 +713,30 @@ struct AcpSessionHandle {
     disabled_native_mcps: Vec<String>,
     model: Mutex<Option<String>>,
     active_turn: Mutex<Option<AcpActiveTurn>>,
+}
+
+/// ACP 会话的思考强度配置项。
+#[derive(Debug, Clone, Default, PartialEq)]
+struct AcpThought {
+    config_id: Option<String>,
+    available: Vec<String>,
+    current: Option<String>,
+}
+
+impl AcpThought {
+    /// 从 `session/new`、`session/set_config_option` 响应或 `config_option_update` 通知读取；没有配置项列表时返回空。
+    fn read(v: &Value) -> Option<Self> {
+        v.get("configOptions").filter(|x| x.is_array())?;
+        let c = acp::parse_session_capabilities(v, false);
+        Some(Self { config_id: c.thought_config_id, available: c.available_thoughts, current: c.current_thought })
+    }
+
+    /// 需要下发的 `(配置项, 取值)`；服务端不支持该档位或已经是该档位时为空。
+    fn change_to(&self, desired: &str) -> Option<(String, String)> {
+        let id = self.config_id.clone()?;
+        let value = self.available.iter().find(|x| x.eq_ignore_ascii_case(desired.trim()))?;
+        (self.current.as_ref() != Some(value)).then(|| (id, value.clone()))
+    }
 }
 
 /// 按 ACP 服务端实际宣称的可用 mode 列表与当前阶段/权限档位挑选最匹配的模式值。
@@ -747,6 +776,8 @@ struct QaThread {
 struct Runtime {
     threads: HashMap<String, ThreadCtx>,
     qa_threads: HashMap<String, QaThread>,
+    /// 问答线程启动时确定的 `(模型, 思考强度)`；追问复用线程时不再返回，用量归类需要。
+    qa_models: HashMap<String, (Option<String>, Option<String>)>,
     approvals: HashMap<String, PendingApproval>,
     /// 引擎 turn id → 本地 turn id（历史回合晚到的通知也能落到正确回合）。
     turn_map: HashMap<String, String>,
@@ -3790,8 +3821,8 @@ impl Engine {
                         )
                         .await
                 };
-                let ok = if primary_res.is_ok() {
-                    true
+                let res = if primary_res.is_ok() {
+                    primary_res
                 } else if primary_is_config {
                     handle
                         .client
@@ -3801,7 +3832,6 @@ impl Engine {
                             Duration::from_secs(15),
                         )
                         .await
-                        .is_ok()
                 } else {
                     handle
                         .client
@@ -3811,10 +3841,33 @@ impl Engine {
                             Duration::from_secs(15),
                         )
                         .await
-                        .is_ok()
                 };
-                if ok {
+                if let Ok(v) = res {
                     *lock(&handle.model) = Some(m.clone());
+                    // 可选档位随模型变化
+                    if let Some(t) = AcpThought::read(&v) {
+                        *lock(&handle.thought) = t;
+                    }
+                }
+            }
+        }
+
+        let desired_effort = input.effort.as_deref().or(agent_cfg.default_effort.as_deref()).unwrap_or("");
+        let change = lock(&handle.thought).change_to(desired_effort);
+        if let Some((config_id, value)) = change {
+            let res = handle
+                .client
+                .request_timeout(
+                    "session/set_config_option",
+                    json!({"sessionId": handle.acp_session_id, "configId": config_id, "value": value}),
+                    Duration::from_secs(10),
+                )
+                .await;
+            if let Ok(v) = res {
+                let mut thought = lock(&handle.thought);
+                match AcpThought::read(&v) {
+                    Some(t) => *thought = t,
+                    None => thought.current = Some(value),
                 }
             }
         }
@@ -4021,6 +4074,7 @@ impl Engine {
                 agent_delta_id: format!("acp-msg-{}", turn.id),
                 think_delta_id: format!("acp-think-{}", turn.id),
                 model: effective_model.clone(),
+                effort: lock(&handle.thought).current.clone(),
                 tool_titles: HashMap::new(),
                 observed_tool_calls: HashSet::new(),
                 tool_call_count: 0,
@@ -4112,51 +4166,34 @@ impl Engine {
                         engine.emit(EngineEvent::ItemAppended { task_id: task_id.clone(), item: it });
                     }
                 }
-                let acp_usage = res.as_ref().ok().and_then(|v| {
-                    let u = v.get("usage").filter(|x| x.is_object())?;
-                    let raw_input = u.get("inputTokens").or_else(|| u.get("input_tokens")).and_then(Value::as_i64).unwrap_or(0);
-                    let cached = u.get("cachedReadTokens").or_else(|| u.get("cache_read_input_tokens")).or_else(|| u.get("cachedInputTokens")).and_then(Value::as_i64).unwrap_or(0);
-                    let cache_create = u.get("cachedWriteTokens").or_else(|| u.get("cache_creation_input_tokens")).and_then(Value::as_i64).unwrap_or(0);
-                    let output = u.get("outputTokens").or_else(|| u.get("output_tokens")).and_then(Value::as_i64).unwrap_or(0);
-                    let reasoning = u.get("thoughtTokens").or_else(|| u.get("reasoningTokens")).or_else(|| u.get("reasoning_tokens")).and_then(Value::as_i64).unwrap_or(0);
-                    let input_total = raw_input + cached + cache_create;
-                    let total = u.get("totalTokens").or_else(|| u.get("total_tokens")).and_then(Value::as_i64).unwrap_or(input_total + output);
-                    let explicit_last = u
-                        .get("lastInputTokens")
-                        .or_else(|| u.get("contextTokens"))
-                        .or_else(|| u.get("contextUsed"))
-                        .and_then(Value::as_i64)
-                        .filter(|&n| n > 0);
-                    let context_window = u
-                        .get("contextWindow")
-                        .or_else(|| u.get("context_window"))
-                        .or_else(|| u.get("modelContextWindow"))
-                        .and_then(Value::as_i64)
-                        .filter(|&w| w > 0);
-                    (total > 0).then_some((input_total, cached, output, reasoning, total, explicit_last, context_window))
-                });
+                let raw_usage = res.as_ref().ok().and_then(|v| v.get("usage")).filter(|x| x.is_object());
+                let acp_usage = raw_usage.and_then(Tokens::parse);
                 if acp_usage.is_some() || at.model.is_some() {
-                    let (input, cached, output, reasoning, total, explicit_last, context_window) =
-                        acp_usage.unwrap_or((0, 0, 0, 0, 0, None, None));
+                    let t = acp_usage.unwrap_or_default();
+                    let field = |keys: &[&str]| {
+                        keys.iter().find_map(|k| raw_usage?.get(*k)?.as_i64()).filter(|&n| n > 0)
+                    };
                     // ACP 只在回合末报一次汇总：若未发生工具调用（单次请求）或显式带单次上下文才记 last_context，
                     // 避免把多次工具调用后的累计输入误当单次上下文触发 75% 提醒。
-                    let single_ctx = explicit_last.unwrap_or_else(|| if at.tool_call_count == 0 { input } else { 0 });
-                    let calls = if total > 0 { (at.tool_call_count as i64).saturating_add(1) } else { 0 };
+                    let single_ctx = field(&["lastInputTokens", "contextTokens", "contextUsed"])
+                        .unwrap_or(if at.tool_call_count == 0 { t.input } else { 0 });
+                    let calls = if t.total > 0 { (at.tool_call_count as i64).saturating_add(1) } else { 0 };
                     let usage = TurnUsage {
                         turn_id: at.turn_id.clone(),
                         model: at.model.clone(),
-                        effort: None,
-                        input,
-                        cached,
-                        output,
-                        reasoning,
-                        total,
+                        effort: at.effort.clone(),
+                        input: t.input,
+                        cached: t.cache_read.unwrap_or(0),
+                        output: t.output,
+                        reasoning: t.reasoning,
+                        total: t.total,
                         calls,
                         last_context: single_ctx,
                         peak_context: single_ctx,
-                        context_window,
+                        context_window: field(&["contextWindow", "context_window", "modelContextWindow"]),
+                        cache_write: t.cache_write,
                     };
-                    let _ = lock(&engine.store).set_turn_usage(&usage);
+                    let _ = lock(&engine.store).set_turn_usage(&usage, t.evidence(false, true));
                     engine.check_l3_threshold(&task_id, &sess_id, &at.turn_id, &usage);
                     engine.emit(EngineEvent::UsageUpdated { task_id: task_id.clone(), usage });
                 }
@@ -4465,6 +4502,11 @@ impl Engine {
             mode_config_id: caps.mode_config_id,
             available_modes: caps.available_modes,
             current_mode: Mutex::new(caps.current_mode),
+            thought: Mutex::new(AcpThought {
+                config_id: caps.thought_config_id,
+                available: caps.available_thoughts,
+                current: caps.current_thought,
+            }),
             instructions_sent: AtomicBool::new(was_resumed),
             kb_mcp_url: kb_url,
             grafana_fp: desired_grafana_fp,
@@ -4539,6 +4581,11 @@ impl Engine {
         let Some(upd) = params.get("update") else { return };
         let kind = upd.get("sessionUpdate").and_then(Value::as_str).unwrap_or("");
         match kind {
+            "config_option_update" => {
+                if let Some(t) = AcpThought::read(upd) {
+                    *lock(&h.thought) = t;
+                }
+            }
             "agent_message_chunk" => {
                 let text = upd.pointer("/content/text").and_then(Value::as_str).unwrap_or("");
                 if text.is_empty() {
@@ -5241,11 +5288,9 @@ impl Engine {
             let mut pending_tools: HashMap<String, (ItemKind, String, String)> = HashMap::new();
             let plan_tracker = Mutex::new(StreamPlanTracker::default());
             let mut calls: i64 = 0;
-            let mut cum_input: i64 = 0;
-            let mut cum_cached: i64 = 0;
-            let mut cum_output: i64 = 0;
-            let mut cum_reasoning: i64 = 0;
-            let mut cum_total: i64 = 0;
+            let mut calls_exact = true;
+            let mut cum = Tokens::default();
+            let mut messages: HashMap<String, Tokens> = HashMap::new();
             let mut last_context: i64 = 0;
             let mut peak_context: i64 = 0;
             let mut context_window: Option<i64> = None;
@@ -5413,15 +5458,7 @@ impl Engine {
                         engine.observe_turn_guard(&task_id, &sess_id, &turn_id, None, obs);
                     }
                 }
-                stream_cli::StreamCliEvent::Usage {
-                    input,
-                    cached,
-                    output,
-                    reasoning,
-                    total,
-                    is_cumulative,
-                    context_window: reported_window,
-                } => {
+                stream_cli::StreamCliEvent::Usage { tokens, message_id, is_cumulative, context_window: reported_window } => {
                     if let Some(w) = reported_window {
                         context_window = Some(w);
                     }
@@ -5429,40 +5466,43 @@ impl Engine {
                         // 回合末 `result.usage` 是累计账单值：更新账单合计，但绝不把累计 input 覆盖到单次上下文占用 last_context
                         if calls == 0 {
                             calls = 1;
-                            last_context = input;
-                            peak_context = peak_context.max(input);
+                            calls_exact = false;
+                            last_context = tokens.input;
+                            peak_context = peak_context.max(tokens.input);
                         }
-                        cum_input = input;
-                        cum_cached = cached;
-                        cum_output = output;
-                        cum_reasoning = reasoning;
-                        cum_total = total;
+                        cum = tokens;
                     } else {
-                        // 逐条 `assistant.message.usage` 是单次模型调用的实时上下文占用
-                        calls += 1;
-                        last_context = input;
-                        peak_context = peak_context.max(input);
-                        cum_input += input;
-                        cum_cached += cached;
-                        cum_output += output;
-                        cum_reasoning += reasoning;
-                        cum_total += total;
+                        // 逐条 `assistant.message.usage` 是单次模型调用的实时上下文占用；同一消息的后续帧覆盖先前的值
+                        let seen = match message_id {
+                            Some(id) => messages.insert(id, tokens),
+                            None => {
+                                calls_exact = false;
+                                None
+                            }
+                        };
+                        if seen.is_none() {
+                            calls += 1;
+                        }
+                        last_context = tokens.input;
+                        peak_context = peak_context.max(tokens.input);
+                        cum.replace(seen, tokens);
                     }
                     let u = TurnUsage {
                         turn_id: turn_id.clone(),
                         model: detected_model.clone(),
                         effort: effort.clone(),
-                        input: cum_input,
-                        cached: cum_cached,
-                        output: cum_output,
-                        reasoning: cum_reasoning,
-                        total: cum_total,
+                        input: cum.input,
+                        cached: cum.cache_read.unwrap_or(0),
+                        output: cum.output,
+                        reasoning: cum.reasoning,
+                        total: cum.total,
                         calls,
                         last_context,
                         peak_context,
                         context_window,
+                        cache_write: cum.cache_write,
                     };
-                    let _ = lock(&engine.store).set_turn_usage(&u);
+                    let _ = lock(&engine.store).set_turn_usage(&u, cum.evidence(calls_exact, false));
                     engine.check_l3_threshold(&task_id, &sess_id, &turn_id, &u);
                     engine.emit(EngineEvent::UsageUpdated { task_id: task_id.clone(), usage: u });
                 }
@@ -6083,11 +6123,17 @@ impl Engine {
                     last_context: track.last_context,
                     peak_context: track.peak_context,
                     context_window: track.context_window,
+                    cache_write: None,
                 },
                 t.session_id.clone(),
             )
         };
-        lock(&self.store).set_turn_usage(&usage)?;
+        let evidence = UsageEvidence {
+            cache_read: p.pointer("/tokenUsage/total/cachedInputTokens").is_some(),
+            calls_exact: true,
+            effort_reported: false,
+        };
+        lock(&self.store).set_turn_usage(&usage, evidence)?;
         self.check_l3_threshold(task_id, &session_id, &turn_id, &usage);
         self.emit(EngineEvent::UsageUpdated { task_id: task_id.into(), usage });
         Ok(())
@@ -7715,6 +7761,7 @@ impl Engine {
                         q.last_total = total;
                     }
                     let d: [i64; 5] = std::array::from_fn(|i| (total[i] - base[i]).max(0));
+                    q.usage.evidence.cache_read |= p.pointer("/tokenUsage/total/cachedInputTokens").is_some();
                     q.usage.input = d[0];
                     q.usage.cached = d[1];
                     q.usage.output = d[2];
@@ -8063,6 +8110,13 @@ impl Engine {
         });
     }
 
+    /// 辅助调用的用量记入台账；失败只留日志。
+    pub fn record_aux_usage(&self, u: &AuxUsage) {
+        if let Err(e) = lock(&self.store).record_aux_usage(u) {
+            eprintln!("用量台账写入失败：{e}");
+        }
+    }
+
     /// 在共享 `codex app-server` 上启动一次只读、临时的知识库问答回合，通过 `emit` 推送流式事件。
     pub async fn start_kb_qa(
         self: &Arc<Self>,
@@ -8111,6 +8165,9 @@ impl Engine {
             .and_then(Value::as_str)
             .ok_or_else(|| EngineError::Invalid("codex thread/start 未返回线程 ID".into()))?
             .to_string();
+        let reported = |key: &str| resp.get(key).and_then(Value::as_str).map(str::to_string);
+        let used = (model.clone().or_else(|| reported("model")), effort.clone().or_else(|| reported("reasoningEffort")));
+        lock(&self.rt).qa_models.insert(tid.clone(), used.clone());
 
         lock(&self.rt).qa_threads.insert(
             tid.clone(),
@@ -8121,7 +8178,12 @@ impl Engine {
                 sink: emit,
                 usage_base: None,
                 last_total: [0; 5],
-                usage: QaUsage::default(),
+                usage: QaUsage {
+                    model: used.0,
+                    effort: used.1,
+                    evidence: UsageEvidence { calls_exact: true, ..Default::default() },
+                    ..Default::default()
+                },
             },
         );
 
@@ -8163,6 +8225,8 @@ impl Engine {
     ) -> Result<String> {
         let server = self.server().await?;
         let tid = thread_id.to_string();
+        let known = lock(&self.rt).qa_models.get(&tid).cloned().unwrap_or_default();
+        let used = (model.clone().or(known.0), effort.clone().or(known.1));
         lock(&self.rt).qa_threads.insert(
             tid.clone(),
             QaThread {
@@ -8172,7 +8236,12 @@ impl Engine {
                 sink: emit,
                 usage_base: None,
                 last_total: [0; 5],
-                usage: QaUsage::default(),
+                usage: QaUsage {
+                    model: used.0,
+                    effort: used.1,
+                    evidence: UsageEvidence { calls_exact: true, ..Default::default() },
+                    ..Default::default()
+                },
             },
         );
         let mut turn_params = json!({
@@ -9006,15 +9075,21 @@ for line in sys.stdin:
         resp = {"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1,"agentInfo":{"name":"mock-acp","title":"Mock ACP"},"agentCapabilities":{"loadSession":True,"promptCapabilities":{"image":True}}}}
         print(json.dumps(resp), flush=True)
     elif m == "session/new":
-        resp = {"jsonrpc":"2.0","id":mid,"result":{"sessionId":"acp-s-1","models":{"currentModelId":"mock-m1","availableModels":[{"modelId":"mock-m1","name":"Mock M1"},{"modelId":"mock-m2","name":"Mock M2"}]}}}
+        resp = {"jsonrpc":"2.0","id":mid,"result":{"sessionId":"acp-s-1","models":{"currentModelId":"mock-m1","availableModels":[{"modelId":"mock-m1","name":"Mock M1"},{"modelId":"mock-m2","name":"Mock M2"}]},
+            "configOptions":[{"id":"effort","category":"thought_level","currentValue":"low","options":[{"value":"low"},{"value":"high"}]}]}}
         print(json.dumps(resp), flush=True)
     elif m == "session/set_model":
         resp = {"jsonrpc":"2.0","id":mid,"result":{}}
         print(json.dumps(resp), flush=True)
+    elif m == "session/set_config_option":
+        p = msg["params"]
+        ok = p["configId"] == "effort"
+        resp = {"jsonrpc":"2.0","id":mid,"result":{"configOptions":[{"id":"effort","category":"thought_level","currentValue":p["value"],"options":[{"value":"low"},{"value":"high"}]}]}} if ok else {"jsonrpc":"2.0","id":mid,"error":{"code":-32602,"message":"unknown option"}}
+        print(json.dumps(resp), flush=True)
     elif m == "session/prompt":
         upd = {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-s-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ACP reply ok"}}}}
         print(json.dumps(upd), flush=True)
-        resp = {"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}
+        resp = {"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn","usage":{"inputTokens":100,"cachedReadTokens":40,"cachedWriteTokens":10,"outputTokens":20,"totalTokens":170}}}
         print(json.dumps(resp), flush=True)
 "#,
         )
@@ -9068,7 +9143,7 @@ for raw in sys.stdin:
                 command: Some(acp_script.to_string_lossy().into_owned()),
                 args: vec![],
                 default_model: Some("mock-m2".into()),
-                default_effort: None,
+                default_effort: Some("High".into()),
                 custom_models: vec![],
             })
             .unwrap();
@@ -9118,6 +9193,10 @@ for raw in sys.stdin:
         assert_eq!(d1.sessions[0].engine, "mock-acp");
         assert_eq!(d1.turns[0].status, TurnStatus::Completed);
         assert!(d1.items.iter().any(|i| i.kind == ItemKind::AgentMessage && i.payload["text"] == "ACP reply ok"));
+        // 默认强度按服务端给出的档位下发，记录的是服务端确认值；缓存写入单独保存
+        let u = &d1.usage[0];
+        assert_eq!((u.model.as_deref(), u.effort.as_deref()), (Some("mock-m2"), Some("high")));
+        assert_eq!((u.input, u.cached, u.cache_write, u.output, u.total), (150, 40, Some(10), 20, 170));
 
         // 同一任务自由切换 Agent 为 mock-claude 并指定模型 claude-opus-4-6
         engine
@@ -9538,6 +9617,7 @@ for line in sys.stdin:
 
         // 5. L3 75% 上下文阈值检测（TS-01）：累计 200 万但单次 3.8 万时不提醒；单次达真实窗口 75% 时提醒一次
         let u_low_ctx = devpulse_core::model::TurnUsage {
+            cache_write: None,
             turn_id: t3.id.clone(),
             model: Some("claude-sonnet-4".into()),
             effort: None,
@@ -9564,6 +9644,7 @@ for line in sys.stdin:
         );
 
         let u_high_ctx = devpulse_core::model::TurnUsage {
+            cache_write: None,
             turn_id: t3.id.clone(),
             model: Some("claude-sonnet-4".into()),
             effort: None,

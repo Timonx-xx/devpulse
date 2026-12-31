@@ -15,6 +15,7 @@ mod project_merge;
 pub mod race;
 mod requirements;
 pub mod sidechat;
+pub mod usage;
 
 use std::path::{Path, PathBuf};
 
@@ -932,14 +933,15 @@ impl Store {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
-    /// 写入（覆盖）某回合的 Token 用量。
-    pub fn set_turn_usage(&mut self, u: &TurnUsage) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO turn_usage(turn_id,model,effort,input,cached,output,reasoning,total,calls,last_context,peak_context,context_window,updated_at)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+    /// 写入（覆盖）某回合的 Token 用量，并同步到用量台账。台账写入失败只留日志，不影响任务。
+    pub fn set_turn_usage(&mut self, u: &TurnUsage, evidence: usage::UsageEvidence) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO turn_usage(turn_id,model,effort,input,cached,output,reasoning,total,calls,last_context,peak_context,context_window,updated_at,cache_write)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
              ON CONFLICT(turn_id) DO UPDATE SET
                model=?2,effort=?3,input=?4,cached=?5,output=?6,reasoning=?7,total=?8,
-               calls=?9,last_context=?10,peak_context=?11,context_window=?12,updated_at=?13",
+               calls=?9,last_context=?10,peak_context=?11,context_window=?12,updated_at=?13,cache_write=?14",
             params![
                 u.turn_id,
                 u.model,
@@ -953,9 +955,14 @@ impl Store {
                 u.last_context,
                 u.peak_context,
                 u.context_window,
-                now_ms()
+                now_ms(),
+                u.cache_write
             ],
         )?;
+        if let Err(e) = usage::record_turn_tokens(&tx, u, evidence) {
+            eprintln!("用量台账写入失败：{e}");
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -1157,7 +1164,7 @@ impl Store {
         self.get_task(id)
     }
 
-    /// 彻底删除任务（临时会话关闭即净场）；非临时任务写墓碑并同步删除。
+    /// 彻底删除任务（临时会话关闭即净场，用量一并删除）；非临时任务写墓碑并同步删除，用量去标识后保留。
     pub fn delete_task(&mut self, id: &str) -> Result<()> {
         let task = self.get_task(id)?;
         self.ensure_local_exec(id)?;
@@ -1171,6 +1178,7 @@ impl Store {
         tx.execute("DELETE FROM race_entries WHERE task_id=?1", [id])?;
         tx.execute("DELETE FROM task_side_chats WHERE task_id=?1", [id])?;
         if task.scratch {
+            tx.execute("DELETE FROM usage_runs WHERE task_id=?1", [id])?;
             tx.execute(
                 "DELETE FROM turn_items WHERE session_id IN (SELECT id FROM sessions WHERE task_id=?1)",
                 [id],
@@ -1180,6 +1188,7 @@ impl Store {
             tx.execute("DELETE FROM tasks WHERE id=?1", [id])?;
         } else {
             let now = now_ms();
+            usage::forget_task(&tx, id)?;
             tx.execute("UPDATE tasks SET deleted_at=?1, updated_at=?1, rev=rev+1 WHERE id=?2", params![now, id])?;
             log_change(&tx, "task", id, "delete", task.rev + 1, &self.device_id)?;
         }
@@ -1428,6 +1437,9 @@ impl Store {
              VALUES (?1,?2,?3,?4,'running',?5,?6,?6,?6,?7)",
             params![id, session_id, ordinal, intent.as_str(), prompt, now, self.device_id],
         )?;
+        if let Err(e) = usage::ensure_turn_run(&tx, &id) {
+            eprintln!("用量台账写入失败：{e}");
+        }
         tx.execute(
             "UPDATE tasks SET last_activity_at=?1, status='active', updated_at=?1, rev=rev+1 WHERE id=?2",
             params![now, ctx.task_id],
@@ -1973,7 +1985,7 @@ fn session_ctx(tx: &Transaction, session_id: &str) -> Result<SessionCtx> {
     .ok_or_else(|| StoreError::NotFound(format!("session {session_id}")))
 }
 
-const USAGE_COLS: &str = "u.turn_id,u.model,u.effort,u.input,u.cached,u.output,u.reasoning,u.total,u.calls,u.last_context,u.peak_context,u.context_window";
+const USAGE_COLS: &str = "u.turn_id,u.model,u.effort,u.input,u.cached,u.output,u.reasoning,u.total,u.calls,u.last_context,u.peak_context,u.context_window,u.cache_write";
 
 /// 从第 `at` 列起读取用量；左连接未命中时为空。
 fn usage_at(r: &Row, at: usize) -> rusqlite::Result<Option<TurnUsage>> {
@@ -1991,6 +2003,7 @@ fn usage_at(r: &Row, at: usize) -> rusqlite::Result<Option<TurnUsage>> {
         last_context: r.get(at + 9)?,
         peak_context: r.get(at + 10)?,
         context_window: r.get(at + 11)?,
+        cache_write: r.get(at + 12)?,
     }))
 }
 

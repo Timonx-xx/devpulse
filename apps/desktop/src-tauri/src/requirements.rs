@@ -147,6 +147,7 @@ pub async fn req_decompose_start(
     let run_id = qa_svc
         .start_custom(
             kb_qa::CustomPromptRequest {
+                origin: kb_qa::AuxOrigin { purpose: "other", project_id: Some(req.project_id), task_id: None },
                 project_root: cwd,
                 agent: agent.clone(),
                 model: req.model,
