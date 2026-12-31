@@ -478,34 +478,36 @@ pub fn pre_merge_check(repo: &Path, branch: &str) -> Vec<HookFinding> {
             message: format!("改动触及这些文档的关联代码，但文档没有一起更新：{}{more}", stale.iter().take(5).cloned().collect::<Vec<_>>().join("、")),
         });
     }
-    // 项目自定义钩子：.devpulse/hooks/pre-merge(.sh|.ps1|.cmd)，非零退出视为阻断
-    for name in ["pre-merge", "pre-merge.sh", "pre-merge.cmd", "pre-merge.ps1"] {
-        let hook = repo.join(".devpulse").join("hooks").join(name);
-        if hook.is_file() {
-            let mut cmd = if name.ends_with(".ps1") {
-                let mut c = std::process::Command::new("powershell");
-                c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]).arg(&hook);
-                c
-            } else if name.ends_with(".cmd") {
-                let mut c = std::process::Command::new("cmd");
-                c.arg("/C").arg(&hook);
-                c
-            } else {
-                let mut c = std::process::Command::new("sh");
-                c.arg(&hook);
-                c
-            };
-            cmd.arg(branch).current_dir(repo).env("PATH", crate::env::tool_path());
-            match crate::env::quiet_std(&mut cmd).output() {
-                Ok(o) if o.status.success() => {}
-                Ok(o) => out.push(HookFinding {
-                    level: "block".into(),
-                    rule: "custom-hook".into(),
-                    message: format!("自定义钩子 {name} 未通过（退出码 {}）：{}", o.status.code().map_or("信号终止".into(), |c| c.to_string()), hook_output(&o.stdout, &o.stderr)),
-                }),
-                Err(e) => out.push(HookFinding { level: "warn".into(), rule: "custom-hook".into(), message: format!("无法执行 {name}：{e}") }),
+    // 项目自定义钩子：优先读取 .miaomo/hooks/pre-merge*，兼容存量 .devpulse/hooks/pre-merge*，非零退出视为阻断
+    'hook_scan: for dir_name in [".miaomo", ".devpulse"] {
+        for name in ["pre-merge", "pre-merge.sh", "pre-merge.cmd", "pre-merge.ps1"] {
+            let hook = repo.join(dir_name).join("hooks").join(name);
+            if hook.is_file() {
+                let mut cmd = if name.ends_with(".ps1") {
+                    let mut c = std::process::Command::new("powershell");
+                    c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]).arg(&hook);
+                    c
+                } else if name.ends_with(".cmd") {
+                    let mut c = std::process::Command::new("cmd");
+                    c.arg("/C").arg(&hook);
+                    c
+                } else {
+                    let mut c = std::process::Command::new("sh");
+                    c.arg(&hook);
+                    c
+                };
+                cmd.arg(branch).current_dir(repo).env("PATH", crate::env::tool_path());
+                match crate::env::quiet_std(&mut cmd).output() {
+                    Ok(o) if o.status.success() => {}
+                    Ok(o) => out.push(HookFinding {
+                        level: "block".into(),
+                        rule: "custom-hook".into(),
+                        message: format!("自定义钩子 {name} 未通过（退出码 {}）：{}", o.status.code().map_or("信号终止".into(), |c| c.to_string()), hook_output(&o.stdout, &o.stderr)),
+                    }),
+                    Err(e) => out.push(HookFinding { level: "warn".into(), rule: "custom-hook".into(), message: format!("无法执行 {name}：{e}") }),
+                }
+                break 'hook_scan;
             }
-            break;
         }
     }
     out

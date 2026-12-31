@@ -859,6 +859,7 @@ pub struct Engine {
     pds: Arc<pds::PdsMcpService>,
     grafana: Arc<grafana::GrafanaService>,
     connectors: Arc<connectors::ConnectorsService>,
+    plugins: Arc<crate::plugins::PluginManager>,
     kb_mcp: Arc<kb_mcp::KbMcpService>,
     server: tokio::sync::Mutex<Option<Arc<AppServer>>>,
     server_mcp_fp: Mutex<Option<String>>,
@@ -902,6 +903,12 @@ impl Engine {
             grafana.clone(),
             mcp_gateway.clone(),
         ));
+        let plugins = crate::plugins::PluginManager::new(
+            store.clone(),
+            data_dir.clone(),
+            mcp_gateway.clone(),
+            Some(sink.clone()),
+        );
         let kb_mcp = Arc::new(kb_mcp::KbMcpService::with_gateway(mcp_gateway.clone()));
         let engine = Arc::new(Self {
             jobs: jobs::JobTracker::new(store.clone(), sink.clone()),
@@ -916,6 +923,7 @@ impl Engine {
             pds,
             grafana: grafana.clone(),
             connectors,
+            plugins,
             kb_mcp: kb_mcp.clone(),
             server: tokio::sync::Mutex::new(None),
             server_mcp_fp: Mutex::new(None),
@@ -956,7 +964,12 @@ impl Engine {
 
     pub fn set_data_dir(&self, dir: PathBuf) {
         attach::clear_inbox(&dir);
+        self.plugins.set_data_dir(dir.clone());
         *self.data_dir.write().unwrap_or_else(|e| e.into_inner()) = dir;
+    }
+
+    pub fn plugins(&self) -> &Arc<crate::plugins::PluginManager> {
+        &self.plugins
     }
 
     pub fn set_exec_dirs(&self, dirs: crate::storage::ExecDirs) {
@@ -1673,6 +1686,7 @@ impl Engine {
         self.grafana.shutdown().await;
         self.pds.shutdown().await;
         self.connectors.shutdown().await;
+        self.plugins.shutdown_all().await;
         self.mcp_gateway.shutdown().await;
         let cancels: Vec<tokio::sync::oneshot::Sender<()>> = {
             let mut rt = lock(&self.rt);
@@ -3050,7 +3064,12 @@ impl Engine {
                 tool_timeout_sec: 30,
             });
         }
-        let custom_mounted = self.connectors.mount_for_agent(&task.id, project_id, &agent_cfg.id).await;
+        let mut custom_mounted = self.connectors.mount_for_agent(&task.id, project_id, &agent_cfg.id).await;
+        custom_mounted.extend(
+            self.plugins
+                .mount_mcps_for_project(project_id, target_env.as_deref())
+                .await,
+        );
         for mc in &custom_mounted {
             dp_specs.push(agents::mcp_merge::DevPulseMcpSpec {
                 base_name: mc.server_name.clone(),
@@ -4301,7 +4320,12 @@ impl Engine {
         } else {
             None
         };
-        let custom_mounted = self.connectors.mount_for_agent(&task.id, project_id, &agent_cfg.id).await;
+        let mut custom_mounted = self.connectors.mount_for_agent(&task.id, project_id, &agent_cfg.id).await;
+        custom_mounted.extend(
+            self.plugins
+                .mount_mcps_for_project(project_id, target_env.as_deref())
+                .await,
+        );
         let parsed_native = self.agent_profile_context(&agent_cfg.id, project_id, Some(cwd), false);
         let scope_ov = self
             .agent_extension_overrides_get()
@@ -4855,8 +4879,52 @@ impl Engine {
             }
             return;
         }
-        // 完全放开模式下自动批准（仅在通过只读白名单与停用拦截之后）
-        if self.settings().mode == RuntimeMode::FullAccess {
+        // 插件钩子 on_approval_request（只能收紧 deny / force_human，严禁自动放行）
+        let project_id_for_hook = lock(&self.store)
+            .get_task(&h.task_id)
+            .ok()
+            .and_then(|t| if t.scratch { None } else { t.project_id });
+        let (hook_decision, hook_notices) = self
+            .plugins
+            .run_on_approval_request_hooks(
+                project_id_for_hook.as_deref(),
+                &h.task_id,
+                method,
+                &params,
+                None,
+            )
+            .await;
+        for note in hook_notices {
+            if let Ok(Some(it)) = lock(&self.store).append_item(
+                &turn_id,
+                ItemKind::Notice,
+                None,
+                &json!({"type": "notice", "text": note}),
+            ) {
+                self.emit(EngineEvent::ItemAppended { task_id: h.task_id.clone(), item: it });
+            }
+        }
+        let mut force_human_by_plugin = false;
+        match hook_decision {
+            crate::plugins::protocol::ApprovalTightenDecision::Deny { plugin, reason } => {
+                let _ = h.client.respond(id, acp::permission_response(&params, "cancel")).await;
+                if let Ok(Some(it)) = lock(&self.store).append_item(
+                    &turn_id,
+                    ItemKind::Notice,
+                    None,
+                    &json!({"type": "notice", "text": format!("插件「{plugin}」已拦截操作（{title}）：{reason}")}),
+                ) {
+                    self.emit(EngineEvent::ItemAppended { task_id: h.task_id.clone(), item: it });
+                }
+                return;
+            }
+            crate::plugins::protocol::ApprovalTightenDecision::ForceHuman { .. } => {
+                force_human_by_plugin = true;
+            }
+            crate::plugins::protocol::ApprovalTightenDecision::Pass => {}
+        }
+        // 完全放开模式下自动批准（仅在通过只读白名单、停用拦截且未被插件要求强制人工确认之后）
+        if self.settings().mode == RuntimeMode::FullAccess && !force_human_by_plugin {
             let _ = h.client.respond(id, acp::permission_response(&params, "acceptForSession")).await;
             return;
         }
@@ -4955,9 +5023,15 @@ impl Engine {
         } else {
             None
         };
-        let stream_custom_mounted = if agent_cfg.driver == DriverKind::ClaudeStream {
+        let mut stream_custom_mounted = if agent_cfg.driver == DriverKind::ClaudeStream {
             self.connectors.discover_best_effort(project_id).await;
-            self.connectors.mount_for_agent(&task.id, project_id, &agent_cfg.id).await
+            let mut m = self.connectors.mount_for_agent(&task.id, project_id, &agent_cfg.id).await;
+            m.extend(
+                self.plugins
+                    .mount_mcps_for_project(project_id, target_env.as_deref())
+                    .await,
+            );
+            m
         } else {
             Vec::new()
         };
@@ -6374,8 +6448,18 @@ impl Engine {
             slot_overrides: merged_slot_overrides,
             ignored_conflicts: scope_ov.ignored_conflicts,
         };
+        let text_for_hook = text.to_string();
+        let hook_out = self
+            .plugins
+            .run_before_turn_start_hooks(
+                project_id,
+                &task.id,
+                &text_for_hook,
+                local_root.as_deref(),
+            )
+            .await;
         let text = text.to_string();
-        let plan = tokio::task::spawn_blocking(move || {
+        let mut plan = tokio::task::spawn_blocking(move || {
             knowledge::build_layered_plan_with_context(
                 local_root.as_deref(),
                 &overlays,
@@ -6389,6 +6473,7 @@ impl Engine {
         })
         .await
         .ok()?;
+        plan.append_plugin_hook_blocks(&hook_out.injected_blocks);
         Some(plan)
     }
 
@@ -8128,6 +8213,49 @@ impl Engine {
             }
             return;
         };
+        let project_id_for_hook = lock(&self.store)
+            .get_task(&task_id)
+            .ok()
+            .and_then(|t| if t.scratch { None } else { t.project_id });
+        let (hook_decision, hook_notices) = self
+            .plugins
+            .run_on_approval_request_hooks(
+                project_id_for_hook.as_deref(),
+                &task_id,
+                method,
+                &params,
+                None,
+            )
+            .await;
+        for note in hook_notices {
+            if let Ok(Some(it)) = lock(&self.store).append_item(
+                &turn_id,
+                ItemKind::Notice,
+                None,
+                &json!({"type": "notice", "text": note}),
+            ) {
+                self.emit(EngineEvent::ItemAppended { task_id: task_id.clone(), item: it });
+            }
+        }
+        if let crate::plugins::protocol::ApprovalTightenDecision::Deny { plugin, reason } = hook_decision {
+            if let Some(s) = self.server.lock().await.clone() {
+                let decline = if method == "item/permissions/requestApproval" {
+                    json!({"permissions": {}})
+                } else {
+                    json!({"decision": "decline"})
+                };
+                let _ = s.respond(id, decline).await;
+            }
+            if let Ok(Some(it)) = lock(&self.store).append_item(
+                &turn_id,
+                ItemKind::Notice,
+                None,
+                &json!({"type": "notice", "text": format!("插件「{plugin}」已拦截审批请求：{reason}")}),
+            ) {
+                self.emit(EngineEvent::ItemAppended { task_id: task_id.clone(), item: it });
+            }
+            return;
+        }
         let approval_id = ids::new_id();
         lock(&self.rt).approvals.insert(
             approval_id.clone(),

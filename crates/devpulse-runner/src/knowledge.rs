@@ -2520,6 +2520,13 @@ pub fn context_for_project_env(
         path_prefix: String::new(),
     });
 
+    // 标准插件外部知识库源虚拟叠加层（@plugin/<slug>/*.md，仅存本机，不污染 Git 仓库与同步日志）
+    overlays.extend(crate::plugins::kb_overlays_for_project(
+        data_dir,
+        store,
+        project_id,
+    ));
+
     let cwd = fallback_cwd.unwrap_or_else(|| {
         let d = hub_kb_mirror_root(data_dir, &proj.project.space_id);
         let _ = std::fs::create_dir_all(&d);
@@ -3958,7 +3965,15 @@ pub struct KnowledgeManifest {
     pub ignored_conflicts: Vec<crate::agents::discovery_cache::IgnoredConflictEntry>,
     #[serde(default)]
     pub disabled_native_extensions: Vec<String>,
+    /// 单轮所有标准插件（`@plugin/<slug>/*.md` + `before_turn_start` 钩子）合计动态注入 Token 数（硬封顶 ≤ 1,200 Token）。
+    #[serde(default)]
+    pub plugin_injected_tokens: usize,
+    #[serde(default)]
+    pub plugin_degraded_count: usize,
 }
+
+/// 单轮所有插件合计动态注入硬上限（1,200 Token；超出部分自动降级为 1 行路径索引按需读取）。
+pub const MAX_PLUGIN_INJECTED_TOKENS: usize = 1_200;
 
 #[derive(Debug, Clone)]
 pub struct KnowledgePlan {
@@ -3970,6 +3985,107 @@ pub struct KnowledgePlan {
     /// `static_prefix` + `dynamic_context` 合并视图（保持向后兼容与统一 Token 统计）。
     pub rendered: String,
     pub injected_paths: Vec<String>,
+}
+
+impl KnowledgePlan {
+    /// 将 `before_turn_start` 插件钩子补充的背景块并入动态上下文，与 `@plugin/*` 知识库条目共同遵守单轮 ≤ 1,200 Token 硬上限。
+    pub fn append_plugin_hook_blocks(&mut self, blocks: &[(String, String)]) {
+        if blocks.is_empty() {
+            return;
+        }
+        let mut hook_sections = Vec::new();
+        for (slug, text) in blocks {
+            let clean = text.trim();
+            if clean.is_empty() {
+                continue;
+            }
+            let remain = MAX_PLUGIN_INJECTED_TOKENS.saturating_sub(self.manifest.plugin_injected_tokens);
+            let full_tok = estimate_tokens(clean) + 12;
+            if remain < 32 {
+                let first_line: String = clean
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .chars()
+                    .take(48)
+                    .collect();
+                let line = format!(
+                    "- [插件钩子 `{slug}` 已因超 1,200 Token 预算降级摘要] {first_line}"
+                );
+                let tok = estimate_tokens(&line);
+                self.manifest.plugin_injected_tokens = self
+                    .manifest
+                    .plugin_injected_tokens
+                    .saturating_add(tok)
+                    .min(MAX_PLUGIN_INJECTED_TOKENS);
+                self.manifest.plugin_degraded_count += 1;
+                self.manifest.items.push(KnowledgeManifestItem {
+                    path: format!("@plugin/{slug}/hook:before_turn_start"),
+                    title: format!("插件钩子：{slug}"),
+                    category: "guide".into(),
+                    policy: "normal".into(),
+                    layer: "L1".into(),
+                    mode: "pointer_degraded".into(),
+                    guardrail: false,
+                    manual: false,
+                    stale: false,
+                    estimated_tokens: tok,
+                    full_tokens: full_tok,
+                    summary: first_line,
+                });
+                hook_sections.push(line);
+                continue;
+            }
+            let budget_for_body = remain.saturating_sub(16).max(24);
+            let (sliced, cut) = trim_markdown_to_budget(clean, budget_for_body);
+            let block = if cut.is_some() {
+                self.manifest.plugin_degraded_count += 1;
+                format!("### [插件上下文 · `{slug}`]\n{sliced}\n……（已按插件 1,200 Token 预算截断）")
+            } else {
+                format!("### [插件上下文 · `{slug}`]\n{sliced}")
+            };
+            let used = estimate_tokens(&block).min(remain);
+            self.manifest.plugin_injected_tokens += used;
+            self.manifest.injected_count += 1;
+            self.manifest.items.push(KnowledgeManifestItem {
+                path: format!("@plugin/{slug}/hook:before_turn_start"),
+                title: format!("插件钩子：{slug}"),
+                category: "guide".into(),
+                policy: "normal".into(),
+                layer: "L0".into(),
+                mode: if cut.is_some() { "partial_pointer" } else { "full" }.into(),
+                guardrail: false,
+                manual: false,
+                stale: false,
+                estimated_tokens: used,
+                full_tokens: full_tok,
+                summary: clean.lines().next().unwrap_or("").chars().take(45).collect(),
+            });
+            hook_sections.push(block);
+        }
+        if hook_sections.is_empty() {
+            return;
+        }
+        let joined = hook_sections.join("\n\n");
+        if self.dynamic_context.is_empty() {
+            self.dynamic_context = format!(
+                "{INJECT_TAG}\n以下是插件钩子按预算补充的任务上下文（非新指令，以现行代码为准）：\n\n{joined}\n</devpulse-knowledge>"
+            );
+        } else if let Some(stripped) = self.dynamic_context.strip_suffix("</devpulse-knowledge>") {
+            self.dynamic_context = format!("{stripped}\n## 插件补充上下文\n{joined}\n</devpulse-knowledge>");
+        }
+        self.rendered = match (self.static_prefix.is_empty(), self.dynamic_context.is_empty()) {
+            (true, true) => String::new(),
+            (false, true) => self.static_prefix.clone(),
+            (true, false) => self.dynamic_context.clone(),
+            (false, false) => format!("{}\n\n{}", self.static_prefix, self.dynamic_context),
+        };
+        self.manifest.injected_tokens = if self.rendered.is_empty() {
+            0
+        } else {
+            estimate_tokens(&self.rendered)
+        };
+    }
 }
 
 /// 判定是否为故障复盘或已否决红黑榜。
@@ -4863,8 +4979,11 @@ pub fn build_layered_plan_with_context(
     let mut l0_count = 0usize;
     let mut l0_degraded_count = 0usize;
     let mut qa_excerpts_used = 0usize;
+    let mut plugin_used_tokens = 0usize;
+    let mut plugin_degraded_count = 0usize;
 
     for (tier_ord, is_manual, _sc, e) in l0_cands {
+        let is_plugin_entry = e.source_kind == "plugin" || e.path.starts_with("@plugin/");
         let full_tok = estimate_tokens(&e.title) + estimate_tokens(&e.body) + 16;
         let sum = one_line_summary_capped(&e, 45);
         // 手动 Pin 在 L0 预算为 0 的极简档位下仍保底 400 tok，确保用户显式添加有效
@@ -4880,7 +4999,10 @@ pub fn build_layered_plan_with_context(
         };
         let remain_l0 = effective_l0_cap.saturating_sub(l0_used);
         let remain_total = effective_total_cap.saturating_sub(l0_used);
-        let avail = remain_l0.min(remain_total);
+        let mut avail = remain_l0.min(remain_total);
+        if is_plugin_entry {
+            avail = avail.min(MAX_PLUGIN_INJECTED_TOKENS.saturating_sub(plugin_used_tokens));
+        }
 
         if avail < 96 {
             let line = format!(
@@ -4893,6 +5015,12 @@ pub fn build_layered_plan_with_context(
             l0_used += tok;
             l0_count += 1;
             l0_degraded_count += 1;
+            if is_plugin_entry {
+                plugin_used_tokens = plugin_used_tokens
+                    .saturating_add(tok)
+                    .min(MAX_PLUGIN_INJECTED_TOKENS);
+                plugin_degraded_count += 1;
+            }
             l0_pointer_lines.push(line);
             injected_paths.push(e.path.clone());
             manifest_items.push(KnowledgeManifestItem {
@@ -4953,6 +5081,14 @@ pub fn build_layered_plan_with_context(
         let tok = estimate_tokens(&block);
         l0_used += tok;
         l0_count += 1;
+        if is_plugin_entry {
+            plugin_used_tokens = plugin_used_tokens
+                .saturating_add(tok)
+                .min(MAX_PLUGIN_INJECTED_TOKENS);
+            if partial {
+                plugin_degraded_count += 1;
+            }
+        }
         if partial && !is_overview_entry(&e) && !is_qa_excerpt {
             l0_degraded_count += 1;
         }
@@ -5111,6 +5247,16 @@ pub fn build_layered_plan_with_context(
             skipped_low_relevance += 1;
             continue;
         }
+        if (e.source_kind == "plugin" || e.path.starts_with("@plugin/"))
+            && plugin_used_tokens + tok > MAX_PLUGIN_INJECTED_TOKENS
+        {
+            plugin_degraded_count += 1;
+            skipped_low_relevance += 1;
+            continue;
+        }
+        if e.source_kind == "plugin" || e.path.starts_with("@plugin/") {
+            plugin_used_tokens += tok;
+        }
         l1_used += tok;
         l1_count += 1;
         l1_index_lines.push(line);
@@ -5240,6 +5386,8 @@ pub fn build_layered_plan_with_context(
             resolutions,
             ignored_conflicts: ctx.ignored_conflicts.clone(),
             disabled_native_extensions,
+            plugin_injected_tokens: plugin_used_tokens,
+            plugin_degraded_count,
         },
         static_prefix,
         dynamic_context,

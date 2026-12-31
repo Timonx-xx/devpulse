@@ -31,6 +31,7 @@ pub mod knowledge;
 pub mod mcp_loopback;
 pub mod oplog;
 pub mod pds;
+pub mod plugins;
 pub mod project;
 pub mod quota;
 pub mod race;

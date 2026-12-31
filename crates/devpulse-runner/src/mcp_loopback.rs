@@ -20,7 +20,8 @@ use axum::{Json, Router};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-/// 跨任务复用同一确定性 MCP 端点时，用于区分审计/去重归属的 HTTP Header 名。
+/// 跨任务复用同一确定性 MCP 端点时，用于区分审计/去重归属的 HTTP Header 名（新增契约使用 `x-miaomo-task-id`，同时兼容读取 `x-devpulse-task-id`）。
+pub const HEADER_MIAOMO_TASK_ID: &str = "x-miaomo-task-id";
 pub const HEADER_TASK_ID: &str = "x-devpulse-task-id";
 
 /// DevPulse 默认固定回环 MCP 端口（仅绑定 `127.0.0.1`，不对外监听）。
@@ -162,10 +163,11 @@ pub fn deterministic_route_path(prefix: &str, scope_parts: &[&str]) -> String {
     format!("/mcp/{prefix}/{}", &digest[..16])
 }
 
-/// 从 HTTP Header 中提取任务标识（未传或为空时回退至默认任务 ID，兼容未带 Header 的直接调用）。
+/// 从 HTTP Header 中提取任务标识（优先读取 `X-Miaomo-Task-Id`，兼容回退 `X-DevPulse-Task-Id` 及默认任务 ID）。
 pub fn extract_task_id<'a>(headers: &'a HeaderMap, fallback: &'a str) -> &'a str {
     headers
-        .get(HEADER_TASK_ID)
+        .get(HEADER_MIAOMO_TASK_ID)
+        .or_else(|| headers.get(HEADER_TASK_ID))
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty())

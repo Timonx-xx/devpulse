@@ -1261,10 +1261,62 @@ pub fn remove_custom(store: &mut Store, id: &str) -> Result<Vec<AgentConfig>, St
     Ok(list)
 }
 
-/// 解析某个 Agent 的有效配置（优先已保存配置，其次内置规格）。
+/// 枚举已启用标准插件（`[[contributes.agents]]`）贡献的 ACP Agent 配置（不写入 `meta["agent_configs"]`）。
+pub fn plugin_contributed_configs(store: &Store) -> Vec<AgentConfig> {
+    let Ok(records) = store.list_plugins() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for rec in records {
+        if !rec.enabled || rec.security_flagged || rec.pending_permissions.is_some() {
+            continue;
+        }
+        for ag in &rec.manifest.contributes.agents {
+            if ag.driver != "acp" {
+                continue;
+            }
+            let (command, args) = if !ag.command.trim().is_empty() {
+                (Some(ag.command.trim().to_string()), ag.args.clone())
+            } else if let Some(ref proc) = rec.manifest.permissions.process
+                && let Ok((bin, proc_args)) = crate::plugins::supervisor::resolve_spawn_command(
+                    std::path::Path::new(&rec.install_dir),
+                    proc,
+                )
+            {
+                (Some(bin.to_string_lossy().into_owned()), proc_args)
+            } else {
+                continue;
+            };
+            out.push(AgentConfig {
+                id: format!("plugin:{}:{}", rec.slug, ag.id),
+                name: ag.name.clone(),
+                vendor: format!("插件 · {}", rec.author),
+                builtin: false,
+                enabled: true,
+                driver: DriverKind::Acp,
+                explorer_tier: Some(ExplorerTier::GuidedExplorer),
+                command,
+                args,
+                default_model: None,
+                default_effort: None,
+                custom_models: Vec::new(),
+            });
+        }
+    }
+    out
+}
+
+/// 解析某个 Agent 的有效配置（优先已保存配置，其次已启用插件贡献的 ACP Agent，最后内置规格）。
 pub fn resolve_config(store: &Store, id: &str) -> Option<AgentConfig> {
     let list = load_configs(store);
     if let Some(found) = list.into_iter().find(|x| x.id == id) {
+        return Some(found);
+    }
+    let plugin_agents = plugin_contributed_configs(store);
+    if let Some(found) = plugin_agents
+        .into_iter()
+        .find(|x| x.id == id || x.id.rsplit(':').next() == Some(id))
+    {
         return Some(found);
     }
     builtin_spec(id).map(|spec| AgentConfig::from_builtin(spec, false))
