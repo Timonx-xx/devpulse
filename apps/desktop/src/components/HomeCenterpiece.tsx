@@ -1,21 +1,19 @@
 import { Icon } from "./Icon";
+import { ART } from "../overview/miaomo";
 
-/** 方案 D 蜷猫主视觉轮廓（单色 currentColor，适配深浅双主题）。 */
+/** 方案 D 蜷猫主视觉轮廓（采用 neon 蜷云精修版单闭合路径，单色 currentColor 适配深浅双主题）。 */
 export function MiaomoCurlMark({ size = 60 }: { size?: number }) {
+  const [vx, vy, vw, vh] = ART.logo.viewBox;
   return (
     <svg
       width={size}
       height={size}
-      viewBox="0 0 64 64"
+      viewBox={`${vx} ${vy} ${vw} ${vh}`}
       fill="none"
       xmlns="http://www.w3.org/2000/svg"
       aria-hidden="true"
-    >
-      <path
-        fill="currentColor"
-        d="M10 33 Q10 29 12 26 L12 19 Q12 16.6 14 18 L21 23 Q24 22 27 23 L34 18 Q36 16.6 36 19 V27 C38 29 40 32 40 35 Q40 40 35 40 H19 Q10 40 10 33 Z M12 42 Q15 44 21 44 H34 C41 44 44 40 44 35 Q44 29 40 25 V18 Q40 11 33 14 L23 18 C20 19.2 19.5 18 22 15.5 C26 11.5 31 10 36 10 C47 10 55 19 55 32 C55 45 46 53 32 53 Q16 53 10 44 Q8 40 12 42 Z"
-      />
-    </svg>
+      dangerouslySetInnerHTML={{ __html: ART.logo.body }}
+    />
   );
 }
 
@@ -113,7 +111,7 @@ export function HomeCenterpiece({
       <div className="nt-home-centerpiece" data-testid="nt-home-centerpiece">
         <div className="nt-home-orbit" aria-hidden="true">
           <span className="nt-home-axis" />
-          <div className="nt-home-medal" title="Miaomo · DevPulse">
+          <div className="nt-home-medal" title="Miaomo（喵蘑）">
             <MiaomoCurlMark size={60} />
           </div>
         </div>
