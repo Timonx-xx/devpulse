@@ -41,6 +41,7 @@ pub const CONFIG_META_KEY: &str = "agent_configs";
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum DriverKind {
+    ExternalBot,
     /// 原生 `codex app-server` JSON-RPC 驱动
     CodexAppServer,
     /// 原生 Claude Code `stream-json` 驱动
@@ -58,6 +59,7 @@ impl DriverKind {
             Self::CodexAppServer => "原生 Codex App-Server",
             Self::ClaudeStream => "原生 Claude Stream",
             Self::GrokStream => "原生 Grok Stream",
+            Self::ExternalBot => "私人绑定 Bot",
             Self::Acp => "ACP 统一驱动",
         }
     }
@@ -1879,6 +1881,7 @@ where
         .flatten();
 
     match cfg.driver {
+        DriverKind::ExternalBot => {},
         DriverKind::CodexAppServer => {
             // 自定义路径 codex：补齐 account/read 校验，避免未登录时误报就绪
             let bin_struct = codex::CodexBinary { path: bin, native: true, extra_path: vec![], env: vec![] };
@@ -2144,6 +2147,7 @@ pub async fn list_models_for_agent_with_timeouts(
         .flatten();
 
     match cfg.driver {
+        DriverKind::ExternalBot => {},
         DriverKind::Acp => {
             if let Some(ref b) = bin {
                 let args = cfg.effective_args();

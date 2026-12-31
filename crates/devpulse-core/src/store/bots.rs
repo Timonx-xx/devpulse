@@ -1,0 +1,506 @@
+use super::*;
+use crate::bot::{hash, sas};
+use serde_json::{Value, json};
+
+pub const SCHEMA: &str = r#"
+CREATE TABLE external_bots(
+ id TEXT PRIMARY KEY, endpoint TEXT NOT NULL, hub_space TEXT,
+ owner_key TEXT NOT NULL, peer TEXT, ticket_hash TEXT UNIQUE, expires INTEGER NOT NULL,
+ token_hash TEXT UNIQUE, profile TEXT NOT NULL DEFAULT '{}', enabled INTEGER NOT NULL DEFAULT 0,
+ last_seen INTEGER,wake_ticket TEXT,wake_expires INTEGER);
+CREATE TABLE external_bot_projects(bot TEXT REFERENCES external_bots(id) ON DELETE CASCADE,
+ project TEXT REFERENCES projects(id), remote INTEGER NOT NULL DEFAULT 0, slot TEXT UNIQUE NOT NULL,PRIMARY KEY(bot,project));
+CREATE TABLE bot_tasks(task TEXT PRIMARY KEY,bot TEXT NOT NULL,remote INTEGER NOT NULL,trace TEXT UNIQUE);
+CREATE TABLE bot_turn_state(turn TEXT PRIMARY KEY,task TEXT NOT NULL,bot TEXT NOT NULL,role TEXT,
+ event_seq INTEGER NOT NULL DEFAULT 0,lease INTEGER,frozen INTEGER,terminal INTEGER NOT NULL DEFAULT 0,readonly INTEGER NOT NULL);
+CREATE TABLE bot_inbox(seq INTEGER PRIMARY KEY AUTOINCREMENT,bot TEXT NOT NULL,turn TEXT NOT NULL,
+ role TEXT,slot TEXT NOT NULL,kind TEXT NOT NULL,body TEXT NOT NULL,acked INTEGER DEFAULT 0,woken INTEGER DEFAULT 0);
+CREATE INDEX bot_pending ON bot_inbox(bot,acked,seq);
+CREATE TABLE bot_receipts(id TEXT PRIMARY KEY,expires INTEGER NOT NULL,response TEXT);
+"#;
+fn denied() -> StoreError {
+    StoreError::Invalid("私人 Bot 未授权或请求已失效".into())
+}
+fn rows(st: &mut rusqlite::Statement<'_>, p: impl rusqlite::Params) -> Result<Vec<Value>> {
+    st.query_map(p, |r| r.get::<_, String>(0))?
+        .map(|r| Ok(serde_json::from_str(&r?)?))
+        .collect()
+}
+pub fn clean(s: &str) -> String {
+    static PATH: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re=PATH.get_or_init(||regex::Regex::new(r"(?i)(?:[a-z]:[\\/]|/(?:users|home|root|tmp|private|var|opt|etc|volumes)/|dp[ bp]_)[^\s]+").unwrap());
+    re.replace_all(
+        &crate::sanitize::scan_and_redact_text(s).redacted,
+        "[已隐藏]",
+    )
+    .into()
+}
+impl Store {
+    pub fn bot_private(&self, entity: &str, id: &str) -> Result<bool> {
+        let sql = match entity {
+            "task" => "SELECT 1 FROM bot_tasks WHERE task=?1",
+            "session" => {
+                "SELECT 1 FROM bot_tasks JOIN sessions ON task=task_id WHERE sessions.id=?1"
+            }
+            "turn" => {
+                "SELECT 1 FROM bot_tasks JOIN sessions ON task=task_id JOIN turns ON session_id=sessions.id WHERE turns.id=?1"
+            }
+            _ => return Ok(false),
+        };
+        Ok(self.conn.prepare(sql)?.exists([id])?)
+    }
+    pub fn bot_invite(
+        &self,
+        id: &str,
+        endpoint: &str,
+        space: Option<&str>,
+        owner: &str,
+        ticket: &str,
+        projects: &[String],
+        remote: bool,
+    ) -> Result<()> {
+        if projects.is_empty() {
+            return Err(denied());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("INSERT INTO external_bots(id,endpoint,hub_space,owner_key,ticket_hash,expires) VALUES(?,?,?,?,?,?)",params![id,endpoint,space,owner,hash(ticket),now_ms()+900000])?;
+        for p in projects {
+            self.get_project(p)?;
+            tx.execute(
+                "INSERT INTO external_bot_projects VALUES(?,?,?,?)",
+                params![id, p, remote, new_id()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn bots(&self) -> Result<Vec<Value>> {
+        rows(&mut self.conn.prepare("SELECT json_object('id',id,'endpoint',endpoint,'space',hub_space,'owner',owner_key,'peer',peer,'profile',json(profile),'enabled',enabled,'seen',last_seen,'expires',expires,'projects',json((SELECT json_group_array(json_object('id',project,'remote',remote,'slot',slot)) FROM external_bot_projects WHERE bot=b.id))) FROM external_bots b WHERE enabled OR expires>?")?,[now_ms()])
+    }
+    pub fn bot_claim(
+        &self,
+        id: &str,
+        ticket: &str,
+        peer: &str,
+        token_hash: &str,
+        profile: &Value,
+    ) -> Result<String> {
+        if profile["name"]
+            .as_str()
+            .is_none_or(|n| n.trim().is_empty() || n.len() > 100)
+            || profile.to_string().len() > 8192
+            || token_hash.len() != 64
+        {
+            return Err(denied());
+        }
+        let owner:String=self.conn.query_row("UPDATE external_bots SET peer=?,profile=?,token_hash=?,ticket_hash=NULL WHERE id=? AND ticket_hash=? AND expires>? AND peer IS NULL RETURNING owner_key",params![peer,profile.to_string(),token_hash,id,hash(ticket),now_ms()],|r|r.get(0)).map_err(|_|denied())?;
+        Ok(sas(&owner, peer))
+    }
+    pub fn bot_confirm(&self, id: &str, code: &str) -> Result<()> {
+        let (owner, peer): (String, String) = self.conn.query_row(
+            "SELECT owner_key,peer FROM external_bots WHERE id=? AND expires>? AND NOT enabled",
+            params![id, now_ms()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if sas(&owner, &peer) != code {
+            return Err(denied());
+        }
+        self.conn
+            .execute("UPDATE external_bots SET enabled=1 WHERE id=?", [id])?;
+        Ok(())
+    }
+    pub fn bot_auth(&self, id: &str, token: &str) -> Result<String> {
+        self.conn
+            .query_row(
+                "SELECT peer FROM external_bots WHERE id=? AND enabled AND token_hash=?",
+                params![id, hash(token)],
+                |r| r.get(0),
+            )
+            .map_err(|_| denied())
+    }
+    pub fn bot_receipt(&self, id: &str, expiry: i64) -> Result<Option<Value>> {
+        self.conn
+            .execute("DELETE FROM bot_receipts WHERE expires<?", [now_ms()])?;
+        if self.conn.execute(
+            "INSERT OR IGNORE INTO bot_receipts VALUES(?,?,NULL)",
+            params![id, expiry],
+        )? == 1
+        {
+            return Ok(None);
+        }
+        let old: Option<String> =
+            self.conn
+                .query_row("SELECT response FROM bot_receipts WHERE id=?", [id], |r| {
+                    r.get(0)
+                })?;
+        Ok(Some(serde_json::from_str(&old.ok_or_else(denied)?)?))
+    }
+    pub fn bot_reply(&self, id: &str, v: &Value) -> Result<()> {
+        self.conn.execute(
+            "UPDATE bot_receipts SET response=? WHERE id=?",
+            params![v.to_string(), id],
+        )?;
+        Ok(())
+    }
+    pub fn bot_grant(&self, bot: &str, project: &str, remote: bool) -> Result<String> {
+        self.get_project(project)?;
+        self.conn.query_row("SELECT slot FROM external_bot_projects JOIN external_bots ON bot=id WHERE enabled AND bot=? AND project=? AND remote>=?",params![bot,project,remote],|r|r.get(0)).map_err(|_|denied())
+    }
+    pub fn bot_remote(&self, task: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT bot FROM bot_tasks WHERE task=? AND remote",
+                [task],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+    pub fn bot_mark_remote(&self, task: &str, bot: &str, trace: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO bot_tasks VALUES(?,?,1,?)",
+            params![task, bot, trace],
+        )?;
+        Ok(())
+    }
+    pub fn bot_limit(&self, bot: &str) -> Result<()> {
+        let (all,own):(i64,i64)=self.conn.query_row("SELECT count(*),count(*) FILTER(WHERE bot=?) FROM bot_tasks JOIN tasks ON task=id WHERE status IN ('active','attention') AND archived_at IS NULL AND deleted_at IS NULL AND (remote OR EXISTS(SELECT 1 FROM bot_turn_state b WHERE b.task=tasks.id AND NOT terminal))",[bot],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        if own >= 3 || all >= 12 {
+            return Err(denied());
+        }
+        Ok(())
+    }
+    pub fn bot_dispatch(
+        &mut self,
+        task: &str,
+        bot: &str,
+        text: &str,
+        role: Option<&str>,
+        fresh: bool,
+        readonly: bool,
+    ) -> Result<Turn> {
+        let t = self.get_task(task)?;
+        let project = t.project_id.ok_or_else(denied)?;
+        let slot = self.bot_grant(bot, &project, false)?;
+        if self.bot_remote(task)?.is_some() || t.archived_at.is_some() {
+            return Err(denied());
+        }
+        let mut s = self.current_session(task)?;
+        let engine = format!("bot:{bot}");
+        let text = clean(text);
+        if text.len() > 128000 {
+            return Err(denied());
+        }
+        if self.is_task_busy(task)? {
+            let (turn,role):(String,Option<String>)=self.conn.query_row("SELECT turn,role FROM bot_turn_state WHERE task=? AND bot=? AND NOT terminal AND frozen IS NULL",params![task,bot],|r|Ok((r.get(0)?,r.get(1)?))).map_err(|_|denied())?;
+            let answer = self.get_turn(&turn)?.status == TurnStatus::WaitingInput;
+            let tx = self.conn.transaction()?;
+            let kind = if answer { "turn.answer" } else { "turn.steer" };
+            tx.execute(
+                "INSERT INTO bot_inbox(bot,turn,role,slot,kind,body) VALUES(?,?,?,?,?,?)",
+                params![
+                    bot,
+                    turn,
+                    role,
+                    slot,
+                    kind,
+                    json!({"text":text}).to_string()
+                ],
+            )?;
+            if answer {
+                state(&tx, &turn, "running", now_ms())?;
+            }
+            tx.commit()?;
+            self.append_item(&turn, ItemKind::UserMessage, None, &json!({"text":text}))?;
+            return self.get_turn(&turn);
+        }
+        self.bot_limit(bot)?;
+        if s.engine != engine {
+            s = self.add_session_for_agent(task, &engine)?;
+        }
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO bot_tasks VALUES(?,?,0,NULL)",
+            params![task, bot],
+        )?;
+        let now = now_ms();
+        let turn = new_id();
+        let ordinal: i64 = tx.query_row(
+            "SELECT coalesce(max(ordinal),0)+1 FROM turns WHERE session_id=?",
+            [&s.id],
+            |r| r.get(0),
+        )?;
+        let intent = if fresh {
+            "fresh_context"
+        } else if ordinal == 1 {
+            "start"
+        } else {
+            "follow_up"
+        };
+        tx.execute("UPDATE sessions SET workspace_mode='remote_bot',cwd=NULL,branch=NULL,base_commit=NULL WHERE id=?",[&s.id])?;
+        tx.execute("INSERT INTO turns(id,session_id,ordinal,intent,status,prompt,created_at,updated_at,origin_device) VALUES(?,?,?,?,'queued',?,?,?,?)",params![turn,s.id,ordinal,intent,text,now,now,self.device_id])?;
+        tx.execute(
+            "UPDATE tasks SET status='active',last_activity_at=?,updated_at=? WHERE id=?",
+            params![now, now, task],
+        )?;
+        tx.execute(
+            "INSERT INTO bot_turn_state(turn,task,bot,role,readonly) VALUES(?,?,?,?,?)",
+            params![turn, task, bot, role, readonly],
+        )?;
+        tx.execute("INSERT INTO bot_inbox(bot,turn,role,slot,kind,body) VALUES(?,?,?,?,?,?)",params![bot,turn,role,slot,format!("turn.{intent}"),json!({"text":text,"task_id":task,"read_only":readonly,"origin_trace_id":turn,"dispatch_chain":[bot],"hop_count":1}).to_string()])?;
+        tx.commit()?;
+        self.append_item(&turn, ItemKind::UserMessage, None, &json!({"text":text}))?;
+        self.get_turn(&turn)
+    }
+    pub fn bot_pull(&self, bot: &str, role: Option<&str>, after: i64) -> Result<Vec<Value>> {
+        self.conn.execute(
+            "UPDATE external_bots SET last_seen=? WHERE id=? AND enabled",
+            params![now_ms(), bot],
+        )?;
+        rows(&mut self.conn.prepare("SELECT json_object('cmd_seq',seq,'turn_id',turn,'kind',kind,'as_role',role,'route_slot',slot,'body',json(body)) FROM bot_inbox i WHERE bot=?1 AND NOT acked AND seq>?2 AND (?3 IS NULL OR role=?3) AND EXISTS(SELECT 1 FROM external_bot_projects p JOIN external_bots b ON b.id=p.bot WHERE p.bot=i.bot AND slot=i.slot AND enabled) ORDER BY kind='turn.stop' DESC, kind='turn.steer' DESC,seq LIMIT 3")?,params![bot,after,role])
+    }
+    pub fn bot_ack(&mut self, bot: &str, seq: i64) -> Result<String> {
+        let tx = self.conn.transaction()?;
+        let (turn, kind): (String, String) = tx.query_row(
+            "UPDATE bot_inbox SET acked=1 WHERE bot=? AND seq=? RETURNING turn,kind",
+            params![bot, seq],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if matches!(
+            kind.as_str(),
+            "turn.start" | "turn.follow_up" | "turn.fresh_context"
+        ) && tx
+            .prepare("SELECT 1 FROM turns WHERE id=? AND status='queued'")?
+            .exists([&turn])?
+        {
+            state(&tx, &turn, "running", now_ms())?;
+        }
+        tx.commit()?;
+        Ok(turn)
+    }
+    pub fn bot_event(
+        &mut self,
+        bot: &str,
+        turn: &str,
+        seq: i64,
+        kind: &str,
+        payload: &Value,
+    ) -> Result<String> {
+        let (task,last,frozen,readonly):(String,i64,bool,bool)=self.conn.query_row("SELECT b.task,event_seq,frozen IS NOT NULL,readonly FROM bot_turn_state b JOIN tasks t ON b.task=t.id JOIN external_bot_projects p ON p.project=t.project_id AND p.bot=b.bot WHERE b.bot=? AND turn=? AND NOT terminal AND t.deleted_at IS NULL",params![bot,turn],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).map_err(|_|denied())?;
+        if seq <= last {
+            return Ok(task);
+        }
+        if seq != last + 1
+            || frozen && kind != "interrupted"
+            || self.get_turn(turn)?.status == TurnStatus::Queued
+        {
+            return Err(denied());
+        }
+        let status = match kind {
+            "question" => "waiting_input",
+            "completed" => "completed",
+            "failed" => "failed",
+            "interrupted" => "interrupted",
+            "progress" | "item" | "plan" | "heartbeat" => "",
+            _ => return Err(denied()),
+        };
+        let mut value = payload.clone();
+        fn scrub(v: &mut Value) {
+            match v {
+                Value::String(s) => *s = clean(s),
+                Value::Object(m) => m.values_mut().for_each(scrub),
+                Value::Array(a) => a.iter_mut().for_each(scrub),
+                _ => {}
+            }
+        }
+        scrub(&mut value);
+        if !value.is_object() {
+            return Err(denied());
+        }
+        if kind != "heartbeat" {
+            let k = match kind {
+                "plan" => ItemKind::Todo,
+                "failed" => ItemKind::Error,
+                "question" => ItemKind::Notice,
+                _ => ItemKind::AgentMessage,
+            };
+            value["type"] = json!(format!("bot_{kind}"));
+            self.append_item(turn, k, Some(&format!("bot:{turn}:{seq}")), &value)?;
+        }
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "UPDATE bot_turn_state SET event_seq=?,lease=? WHERE turn=?",
+            params![seq, now_ms() + 180000, turn],
+        )?;
+        if !status.is_empty() {
+            state(&tx, turn, status, now_ms())?;
+        }
+        if readonly && kind == "completed" {
+            tx.execute("UPDATE tasks SET status='attention' WHERE id=?", [&task])?;
+        }
+        tx.commit()?;
+        Ok(task)
+    }
+    pub fn bot_stop(&mut self, task: &str) -> Result<Option<String>> {
+        let tx = self.conn.transaction()?;
+        let Some((turn,queued))=tx.query_row("SELECT turn,status='queued' FROM bot_turn_state JOIN turns ON turn=id WHERE task=? AND NOT terminal",[task],|r|Ok((r.get::<_,String>(0)?,r.get::<_,bool>(1)?))).optional()? else{return Ok(None)};
+        if queued {
+            state(&tx, &turn, "interrupted", now_ms())?;
+        } else if tx.execute(
+            "UPDATE bot_turn_state SET frozen=? WHERE turn=? AND frozen IS NULL",
+            params![now_ms(), turn],
+        )? == 1
+        {
+            tx.execute("UPDATE bot_inbox SET acked=1 WHERE turn=?", [&turn])?;
+            tx.execute("INSERT INTO bot_inbox(bot,turn,role,slot,kind,body) SELECT bot,turn,role,slot,'turn.stop','{}' FROM bot_inbox WHERE turn=? LIMIT 1",[&turn])?;
+        }
+        tx.commit()?;
+        Ok(Some(turn))
+    }
+    pub fn bot_tick(&mut self) -> Result<Vec<String>> {
+        let tx = self.conn.transaction()?;
+        let ids = tx
+            .prepare(
+                "SELECT turn FROM bot_turn_state WHERE NOT terminal AND (frozen<=? OR lease<=?)",
+            )?
+            .query_map(params![now_ms() - 9500, now_ms() - 86400000], |r| {
+                r.get::<_, String>(0)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for id in &ids {
+            state(&tx, id, "interrupted", now_ms())?;
+        }
+        tx.commit()?;
+        Ok(ids)
+    }
+    pub fn bot_archive(&self, task: &str) -> Result<()> {
+        self.conn.execute("INSERT INTO bot_inbox(bot,turn,role,slot,kind,body) SELECT bot,turn,role,slot,'task.archive',json_object('task_id',?1) FROM bot_inbox WHERE turn IN (SELECT turn FROM bot_turn_state WHERE task=?1 AND terminal) ORDER BY seq DESC LIMIT 1",[task])?;
+        Ok(())
+    }
+    pub fn bot_revoke(&mut self, id: &str) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        let turns = tx
+            .prepare("SELECT turn FROM bot_turn_state WHERE bot=? AND NOT terminal")?
+            .query_map([id], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for turn in turns {
+            state(&tx, &turn, "interrupted", now_ms())?;
+        }
+        tx.execute("DELETE FROM bot_inbox WHERE bot=?", [id])?;
+        tx.execute("DELETE FROM external_bots WHERE id=?", [id])?;
+        tx.commit()?;
+        Ok(())
+    }
+}
+fn state(tx: &Transaction, turn: &str, status: &str, now: i64) -> Result<()> {
+    let (task, session) = match status {
+        "running" => ("active", "running"),
+        "waiting_input" => ("attention", "waiting_input"),
+        "completed" => ("done", "idle"),
+        "failed" => ("attention", "idle"),
+        _ => ("stopped", "idle"),
+    };
+    let end = session == "idle";
+    if tx.execute(
+        "UPDATE bot_turn_state SET terminal=?,lease=? WHERE turn=? AND NOT terminal",
+        params![end, now + 180000, turn],
+    )? != 1
+    {
+        return Err(denied());
+    }
+    tx.execute("UPDATE turns SET status=?1,started_at=CASE WHEN ?1='running' THEN coalesce(started_at,?2) ELSE started_at END,ended_at=CASE WHEN ?3 THEN coalesce((SELECT frozen FROM bot_turn_state WHERE turn=?4),?2) END,updated_at=?2 WHERE id=?4",params![status,now,end,turn])?;
+    tx.execute("UPDATE sessions SET status=?,updated_at=? WHERE id=(SELECT session_id FROM turns WHERE id=?)",params![session,now,turn])?;
+    tx.execute("UPDATE tasks SET status=?,updated_at=?,last_activity_at=? WHERE id=(SELECT task FROM bot_turn_state WHERE turn=?)",params![task,now,now,turn])?;
+    if end {
+        tx.execute(
+            "UPDATE bot_inbox SET acked=1 WHERE turn=? AND kind!='turn.stop'",
+            [turn],
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn private_lifecycle() {
+        let mut s = Store::open_in_memory().unwrap();
+        let pid = s.add_project("p", "/tmp/p", None).unwrap().project.id;
+        let bot = new_id();
+        s.bot_invite(
+            &bot,
+            "local",
+            None,
+            "owner",
+            "ticket",
+            std::slice::from_ref(&pid),
+            false,
+        )
+        .unwrap();
+        let code = s
+            .bot_claim(
+                &bot,
+                "ticket",
+                "peer",
+                &hash("token"),
+                &json!({"name":"Muse"}),
+            )
+            .unwrap();
+        assert!(
+            s.bot_claim(
+                &bot,
+                "ticket",
+                "peer",
+                &hash("token"),
+                &json!({"name":"Muse"})
+            )
+            .is_err()
+        );
+        assert!(s.bot_auth(&bot, "token").is_err());
+        s.bot_confirm(&bot, &code).unwrap();
+        assert!(s.bot_grant(&bot, &pid, true).is_err());
+        let task = s
+            .create_task(
+                &serde_json::from_value(json!({"project_id":pid,"engine":format!("bot:{bot}")}))
+                    .unwrap(),
+            )
+            .unwrap()
+            .task
+            .id;
+        let t = s
+            .bot_dispatch(&task, &bot, "hi /Users/alice/x", Some("ops"), false, false)
+            .unwrap();
+        assert_eq!(t.started_at, None);
+        let inbox = s.bot_pull(&bot, Some("ops"), 0).unwrap();
+        assert!(!json!(inbox).to_string().contains("alice"));
+        s.bot_ack(&bot, inbox[0]["cmd_seq"].as_i64().unwrap())
+            .unwrap();
+        assert!(s.get_turn(&t.id).unwrap().started_at.is_some());
+        for _ in 0..2 {
+            s.bot_event(&bot, &t.id, 1, "question", &json!({"text":"ok?"}))
+                .unwrap();
+        }
+        assert_eq!(s.get_task(&task).unwrap().status, TaskStatus::Attention);
+        s.bot_dispatch(&task, &bot, "yes", None, false, false)
+            .unwrap();
+        assert_eq!(s.bot_pull(&bot, None, 0).unwrap()[0]["kind"], "turn.answer");
+        s.bot_stop(&task).unwrap();
+        s.conn
+            .execute("UPDATE bot_turn_state SET frozen=frozen-10000", [])
+            .unwrap();
+        s.bot_tick().unwrap();
+        assert!(
+            s.bot_event(&bot, &t.id, 2, "completed", &json!({}))
+                .is_err()
+        );
+        assert_eq!(s.get_turn(&t.id).unwrap().status, TurnStatus::Interrupted);
+        assert!(
+            !serde_json::to_string(&s.export_since(0).unwrap())
+                .unwrap()
+                .contains(&task)
+        );
+        s.bot_revoke(&bot).unwrap();
+        assert!(s.bot_auth(&bot, "token").is_err());
+    }
+}

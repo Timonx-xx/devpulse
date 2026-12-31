@@ -215,6 +215,7 @@ fn format_duration_zh(ms: i64) -> String {
 fn check_workspace_safety(session: &Session, project_root: Option<&Path>) -> WorkspaceCheck {
     let cwd = session.cwd.as_deref().map(PathBuf::from);
     match session.workspace_mode {
+        WorkspaceMode::RemoteBot => WorkspaceCheck::Clean { worktree_exists:false, actual_branch:None },
         WorkspaceMode::Worktree => {
             let Some(cwd) = cwd else {
                 return WorkspaceCheck::Clean {

@@ -1679,6 +1679,21 @@ impl Engine {
 
     // ------------------------------------------------------------ 多 Agent 发现、配置与探活
 
+    pub fn emit_bot_turn(&self, id: &str) {
+        let (turn, session, item) = {
+            let db = lock(&self.store);
+            let Ok(turn) = db.get_turn(id) else {return};
+            let Ok(session) = db.get_session(&turn.session_id) else {return};
+            let item = db.task_detail(&session.task_id).ok().and_then(|d| d.items.into_iter().rev().find(|i| i.turn_id == id));
+            (turn, session, item)
+        };
+        let task_id = session.task_id.clone();
+        self.emit_task(&task_id);
+        self.emit(EngineEvent::SessionUpdated{task_id:task_id.clone(),session});
+        self.emit(EngineEvent::TurnUpdated{task_id:task_id.clone(),turn});
+        if let Some(item) = item { self.emit(EngineEvent::ItemAppended{task_id,item}); }
+    }
+
     pub fn agents_list(&self) -> Vec<AgentConfig> {
         agents::load_configs(&lock(&self.store))
     }
@@ -2104,6 +2119,20 @@ impl Engine {
                 EngineError::Invalid("尚未选择执行 Agent，请先在「设置 → Agent」启用并登录至少一个已就绪的 Agent 后再派活".into())
             })?;
         input.engine = Some(chosen_agent.clone());
+        if let Some(bot) = chosen_agent.strip_prefix("bot:") {
+            if input.scratch || !first.attachments.is_empty() { return Err(EngineError::Invalid("私人 Bot 仅接受项目文本任务".into())); }
+            let (id, turn) = {
+                let mut db = lock(&self.store);
+                db.bot_grant(bot, input.project_id.as_deref().unwrap_or_default(), false)?;
+                db.bot_limit(bot)?;
+                input.title.get_or_insert_with(|| auto_title(&first.text));
+                let id = db.create_task(&input)?.task.id;
+                let turn = db.bot_dispatch(&id, bot, &first.text, first.model.as_deref(), false, first.read_only)?;
+                (id, turn)
+            };
+            self.emit_bot_turn(&turn.id);
+            return Ok(lock(&self.store).task_detail(&id)?);
+        }
         first.agent = Some(chosen_agent);
 
         let detail = lock(&self.store).create_task(&input)?;
@@ -2555,6 +2584,8 @@ impl Engine {
         let short: String = task.id.chars().rev().take(8).collect::<String>().chars().rev().collect();
         let mut fallback_info: Option<WorkspaceFallbackInfo> = None;
         let mut actual_mode = session.workspace_mode;
+        let remote = lock(&self.store).bot_remote(&task.id)?.is_some();
+        if remote && actual_mode != WorkspaceMode::Worktree { return Err(EngineError::Invalid("远程派活必须使用独立工作区".into())); }
         let mut notify_fallback = false;
 
         let (cwd, branch, base) = match session.workspace_mode {
@@ -2609,6 +2640,7 @@ impl Engine {
                         // 建任务兜底复检：先做 4 项预检，不通过则自动降级为直接改原项目目录（绝不静默、不直接失败）
                         let preflight = self.preflight_worktree(&root);
                         if !preflight.supported {
+                            if remote { return Err(EngineError::Invalid("远程派活无法创建独立工作区".into())); }
                             let _ = lock(&self.store).set_project_worktree_preflight(pid, &preflight);
                             actual_mode = WorkspaceMode::InPlace;
                             notify_fallback = true;
@@ -2651,6 +2683,7 @@ impl Engine {
                                     (dir, Some(wt_branch), Some(base))
                                 }
                                 Err(git_err) => {
+                                    if remote { return Err(git_err.into()); }
                                     // 运行期 worktree 创建失败：清理残留空目录并自动降级为直接改原项目目录
                                     let _ = crate::win_longpath::remove_dir_all_long(&dir);
                                     let _ = git::run(&root, &["worktree", "prune"]);
@@ -2687,6 +2720,7 @@ impl Engine {
                         }
                     }
                 } else {
+                    if remote { return Err(EngineError::Invalid("项目尚未检出".into())); }
                     actual_mode = WorkspaceMode::EmptyDir;
                     let dir = self.new_exec_dir()?.join("workspaces").join(&task.id);
                     std::fs::create_dir_all(devpulse_core::store::prepare_long_fs_path(&dir))
@@ -3268,7 +3302,13 @@ impl Engine {
             .map(str::to_lowercase)
             .unwrap_or_else(|| session.engine.clone());
 
-        let switched_agent = target_agent != session.engine;
+        if let Some(bot) = target_agent.strip_prefix("bot:") {
+            if !input.attachments.is_empty() { return Err(EngineError::Invalid("私人 Bot 不支持本机附件".into())); }
+            let turn = lock(&self.store).bot_dispatch(task_id, bot, &text, input.model.as_deref(), input.intent.as_deref()==Some("fresh_context"), input.read_only)?;
+            self.emit_bot_turn(&turn.id);
+            return Ok(turn);
+        }
+        let mut switched_agent = target_agent != session.engine;
         let agent_cfg = agents::resolve_config(&lock(&self.store), &target_agent)
             .ok_or_else(|| EngineError::Invalid(format!("未找到 Agent 配置：{target_agent}")))?;
         let intent = input.intent.as_deref().unwrap_or("auto");
@@ -3290,6 +3330,7 @@ impl Engine {
                 }
             } else {
                 match agent_cfg.driver {
+                    DriverKind::ExternalBot => return Err(EngineError::Invalid("无效 Bot".into())),
                     DriverKind::CodexAppServer => {
                         if busy_non_codex || busy_codex_pending {
                             return Err(EngineError::Invalid("当前回合正在启动或运行中，请稍候".into()));
@@ -3313,6 +3354,13 @@ impl Engine {
             }
         };
 
+        if session.workspace_mode == WorkspaceMode::RemoteBot {
+            let mut db = lock(&self.store);
+            db.ensure_task_idle(task_id)?;
+            session = db.add_session_for_agent(task_id, &target_agent)?;
+            session.workspace_mode = WorkspaceMode::Worktree;
+            switched_agent = false;
+        }
         // 若工作区因归档已被释放，先从保留的 Git 分支重建 worktree，再取消归档并派活
         self.restore_worktree_if_missing(&task, &session).await?;
         self.prepare_workspace_if_missing(&task, &session, input.text.trim()).await?;
@@ -3386,6 +3434,7 @@ impl Engine {
         }
 
         match agent_cfg.driver {
+            DriverKind::ExternalBot => Err(EngineError::Invalid("无效 Bot".into())),
             DriverKind::CodexAppServer => self.dispatch_codex(&task, &session, &agent_cfg, input, switched_agent).await,
             DriverKind::Acp => self.dispatch_acp(&task, &session, &agent_cfg, input, switched_agent).await,
             DriverKind::ClaudeStream | DriverKind::GrokStream => {
@@ -6413,6 +6462,11 @@ impl Engine {
     }
 
     pub(crate) async fn interrupt_with_grace(self: &Arc<Self>, task_id: &str, grace: Duration) -> Result<()> {
+        let stopped = lock(&self.store).bot_stop(task_id)?;
+        if let Some(turn) = stopped {
+            self.emit_bot_turn(&turn);
+            return Ok(());
+        }
         // 终止状态机入口：指令发出立即冻结计时并进入「终止中」态（同源冻结时间，不允许后续非终态事件覆盖）
         let frozen_at = {
             let mut rt = lock(&self.rt);
@@ -6861,7 +6915,7 @@ impl Engine {
                         let _ = std::fs::remove_dir_all(&cwd);
                     }
                 }
-                WorkspaceMode::InPlace => {}
+                WorkspaceMode::InPlace | WorkspaceMode::RemoteBot => {}
             }
         }
         let race = lock(&self.store).race_entry_of_task(task_id).ok().flatten();

@@ -4,6 +4,7 @@
 //! `change_log`（临时会话除外），保证“状态 + 增量游标”原子一致。
 
 pub mod bitable;
+pub mod bots;
 mod drift;
 mod feishu;
 pub mod fork;
@@ -1126,6 +1127,7 @@ impl Store {
 
     pub fn set_task_archived(&mut self, id: &str, archived: bool) -> Result<Task> {
         if archived {
+            self.bot_archive(id)?;
             let v = now_ms().to_string();
             self.update_task(id, "archived_at=CAST(?2 AS INTEGER)", "", &v)
         } else {
@@ -1303,7 +1305,7 @@ impl Store {
                 task_id,
                 engine,
                 self.device_id,
-                prev.workspace_mode.as_str(),
+                if prev.workspace_mode == WorkspaceMode::RemoteBot { "worktree" } else { prev.workspace_mode.as_str() },
                 prev.cwd,
                 prev.branch,
                 prev.base_commit,
@@ -1834,7 +1836,7 @@ fn converge_after_restart(conn: &mut Connection, device_id: &str) -> Result<()> 
                  ended_at=CASE WHEN started_at IS NOT NULL AND ?1 < started_at THEN started_at ELSE ?1 END,
                  updated_at=?1, rev=rev+1
              WHERE status IN ('queued','running','waiting_input')
-               AND session_id IN (SELECT id FROM sessions WHERE exec_device=?2) RETURNING id, rev",
+               AND session_id IN (SELECT id FROM sessions WHERE exec_device=?2 AND engine NOT LIKE 'bot:%') RETURNING id, rev",
             "SELECT k.scratch FROM turns t JOIN sessions s ON s.id=t.session_id JOIN tasks k ON k.id=s.task_id WHERE t.id=?1",
         ),
         // 2) 补齐本机已终态但缺失 ended_at 的历史异常回合，防止计时器继续读秒
@@ -1849,7 +1851,7 @@ fn converge_after_restart(conn: &mut Connection, device_id: &str) -> Result<()> 
         (
             "session",
             "UPDATE sessions SET status='idle', updated_at=?1, rev=rev+1
-             WHERE status IN ('running','waiting_input') AND exec_device=?2 RETURNING id, rev",
+             WHERE status IN ('running','waiting_input') AND exec_device=?2 AND engine NOT LIKE 'bot:%' RETURNING id, rev",
             "SELECT k.scratch FROM sessions s JOIN tasks k ON k.id=s.task_id WHERE s.id=?1",
         ),
         // 4) 本次重启刚因崩溃中止回合的 active 任务收敛为 attention（提示用户关注/重试）

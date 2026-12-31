@@ -424,6 +424,7 @@ impl Store {
     }
 
     fn export_one(&self, entity: &str, id: String, seq: i64, share_titles: bool) -> Result<Option<SyncRecord>> {
+        if self.bot_private(entity, &id)? { return Ok(None); }
         let (table, deleted) = match entity {
             "project" => ("projects", "deleted_at"),
             "task" => ("tasks", "deleted_at"),

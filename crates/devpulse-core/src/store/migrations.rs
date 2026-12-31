@@ -400,4 +400,6 @@ ALTER TABLE project_checkouts ADD COLUMN worktree_preflight_json TEXT;
     super::race::SCHEMA,
     // 0020 —— 任务附属的只读边聊与消息，仅本机使用
     super::sidechat::SCHEMA,
+    // 0021 —— 私人 Bot 绑定、授权与信箱
+    super::bots::SCHEMA,
 ];
