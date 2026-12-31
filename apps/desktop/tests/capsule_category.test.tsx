@@ -9,7 +9,7 @@ vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
 
 import { api, type HubSpaceState, type Space } from "../src/api";
 import { capsuleCategoryOf, composeCapsuleTitle, splitCapsuleTitle } from "../src/capsuleCategory";
-import { CapsulesPage } from "../src/pages/CapsulesPage";
+import { CapsulesPage, loadLocalCapsules } from "../src/pages/CapsulesPage";
 import { actions } from "../src/store";
 
 const cap = (no: number, title: string, category?: string | null) => ({
@@ -95,11 +95,12 @@ test("选择类别并输入内容后按「类别：内容」提交", async () =>
   expect(hub).toHaveBeenCalledWith("POST", "/api/capsules", expect.objectContaining({ title: "缺陷：登录白屏", category: "bug", to_user: null }), "a");
 });
 
-test("本机旧快照按标题前缀回填并可筛选", async () => {
+test("本机旧快照底层回填逻辑保留，但未连接团队时不展示本机快照入口", async () => {
   const old = (no: number, title: string) => ({ id: `l${no}`, no, title, body: "", project_remote: null, task_title: null, context: null, created_at: 1, updated_at: 1 });
   localStorage.setItem("dp.localCapsules.v1", JSON.stringify([old(1, "接力：重构"), old(2, "决策：选型")]));
+  expect(loadLocalCapsules().map((c) => [c.category, c.title])).toEqual([["relay", "接力：重构"], ["decision", "决策：选型"]]);
   await mount(false);
-  expect(cards()).toEqual([["接力", "重构"], ["决策", "选型"]]);
-  await click("决策");
-  expect(cards()).toEqual([["决策", "选型"]]);
+  expect(cards()).toEqual([]);
+  expect(el.textContent).toContain("团队未连接");
+  expect(el.textContent).not.toContain("本机快照");
 });

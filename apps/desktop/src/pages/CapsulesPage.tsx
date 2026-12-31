@@ -24,7 +24,8 @@ import {
   prepareCapsuleAttachment,
   type PendingCapsuleAttachment,
 } from "../capsuleAttachments";
-import { actions, activeTeamOf, scopedProjectsOf, scopedTasksOf, toast, toastError, useStore } from "../store";
+import { actions, activeTeamOf, getState, scopedProjectsOf, scopedTasksOf, toast, toastError, useStore } from "../store";
+import { LOCAL_SNAPSHOTS_ENABLED } from "../localSnapshots";
 import { CollabHeader, SubtaskList, progressText } from "../components/CollabView";
 import { CapsuleContextCard } from "../components/CapsuleCard";
 import { AgentReadyGuardBanner, AgentSetupRequiredModal, checkLocalAgentReadiness } from "../components/AgentReadyGuard";
@@ -190,6 +191,7 @@ let pendingDraft: CapsuleDraft | null = null;
 
 /** 从任务发起接力胶囊：直接跳到左栏一级入口「协作胶囊」并自动采集该任务的结构化现场。 */
 export function startCapsuleFromTask(detail: TaskDetail, projectRemote: string | null) {
+  if (!LOCAL_SNAPSHOTS_ENABLED && !activeTeamOf(getState())?.connected) return;
   pendingDraft = {
     title: `接力：${detail.task.title}`,
     body: "",
@@ -345,7 +347,9 @@ export function CapsulesPage({ openHub, openLocal }: { openHub?: string; openLoc
   const activeTeam = useStore(activeTeamOf);
   const spaceId = activeTeam?.space_id ?? null;
   const connected = !!activeTeam?.connected;
-  const [box, setBox] = useState<"pool" | "inbox" | "outbox" | "collab" | "local">(connected && !openLocal ? "inbox" : "local");
+  const [box, setBox] = useState<"pool" | "inbox" | "outbox" | "collab" | "local">(
+    LOCAL_SNAPSHOTS_ENABLED ? (connected && !openLocal ? "inbox" : "local") : "inbox",
+  );
   const [queue, setQueue] = useState<Awaited<ReturnType<typeof api.capsuleQueue>>>([]);
   useEffect(() => {
     setQueue([]);
@@ -381,7 +385,7 @@ export function CapsulesPage({ openHub, openLocal }: { openHub?: string; openLoc
     return d;
   });
   const [openHubId, setOpenHubId] = useState<string | null>(openHub ?? null);
-  const [openLocalId, setOpenLocalId] = useState<string | null>(openLocal ?? null);
+  const [openLocalId, setOpenLocalId] = useState<string | null>(LOCAL_SNAPSHOTS_ENABLED ? (openLocal ?? null) : null);
   const mounted = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const tasks = useStore(scopedTasksOf);
@@ -395,7 +399,7 @@ export function CapsulesPage({ openHub, openLocal }: { openHub?: string; openLoc
     setCategoryFilter("");
     setOpenHubId(null);
     if (connected) setBox((cur) => (cur === "local" ? "inbox" : cur));
-    else setBox("local");
+    else if (LOCAL_SNAPSHOTS_ENABLED) setBox("local");
   }, [spaceId, connected]);
 
   const loadHub = async (targetBox = box, targetProjectId = projectFilter) => {
@@ -423,8 +427,12 @@ export function CapsulesPage({ openHub, openLocal }: { openHub?: string; openLoc
       const latest = await api.hubState(spaceId).catch(() => null);
       if (latest && !latest.connected) {
         await actions.refreshSpaces().catch(() => {});
-        setBox("local");
-        toast("团队登录已失效", "已切换到本机快照", "info");
+        if (LOCAL_SNAPSHOTS_ENABLED) {
+          setBox("local");
+          toast("团队登录已失效", "已切换到本机快照", "info");
+        } else {
+          toast("团队登录已失效", "请前往团队管理重新连接", "info");
+        }
         return;
       }
       setError(errText(e));
@@ -659,9 +667,12 @@ export function CapsulesPage({ openHub, openLocal }: { openHub?: string; openLoc
   const hasCollab = hubProjects.some((p) => typeof p.multi_assignee_enabled === "boolean");
   const localProjs = [...new Set(localCapsules.map((c) => c.context?.project?.name).filter((n): n is string => !!n))];
   const shownLocal = localCapsules.filter((c) => (!categoryFilter || c.category === categoryFilter) && (!localProj || !localProjs.includes(localProj) || c.context?.project?.name === localProj));
-  const activeLocal = useMemo(() => localCapsules.find((c) => c.id === openLocalId) ?? null, [localCapsules, openLocalId]);
+  const activeLocal = useMemo(
+    () => (LOCAL_SNAPSHOTS_ENABLED ? (localCapsules.find((c) => c.id === openLocalId) ?? null) : null),
+    [localCapsules, openLocalId],
+  );
 
-  const quickMenu = box === "local" && quickSources.length > 0;
+  const quickMenu = LOCAL_SNAPSHOTS_ENABLED && box === "local" && quickSources.length > 0;
 
   if (activeLocal) return (
         <LocalCapsuleView
@@ -698,7 +709,7 @@ export function CapsulesPage({ openHub, openLocal }: { openHub?: string; openLoc
           onClose={() => setAgentNeedPrompt(null)}
         />
       )}
-      <Toolbar title={activeTeam ? "协作胶囊" : "本机快照"}>
+      <Toolbar title={activeTeam || !LOCAL_SNAPSHOTS_ENABLED ? "协作胶囊" : "本机快照"}>
         {connected && <ViewTabs label="胶囊视图" foldBelow={640} value={box} onChange={setBox} items={[
           ...(connected ? [
             { key: "pool" as const, label: "待认领池", count: poolCount },
@@ -706,12 +717,14 @@ export function CapsulesPage({ openHub, openLocal }: { openHub?: string; openLoc
             { key: "outbox" as const, label: "发出的" },
             ...(hasCollab ? [{ key: "collab" as const, label: "协作需求" }] : []),
           ] : []),
-          { key: "local" as const, label: "本机快照", count: localCapsules.length },
+          ...(LOCAL_SNAPSHOTS_ENABLED ? [{ key: "local" as const, label: "本机快照", count: localCapsules.length }] : []),
         ]} />}
         <div className="spacer" data-tauri-drag-region />
-        <button ref={newBtn} className="btn primary" aria-haspopup={quickMenu ? "menu" : undefined} onClick={() => (quickMenu ? setNewMenu(true) : blankDraft())}>
-          <Icon name="plus" size={14} />{connected ? "提单或发送胶囊" : "新建本机快照"}
-        </button>
+        {(connected || LOCAL_SNAPSHOTS_ENABLED) && (
+          <button ref={newBtn} className="btn primary" aria-haspopup={quickMenu ? "menu" : undefined} onClick={() => (quickMenu ? setNewMenu(true) : blankDraft())}>
+            <Icon name="plus" size={14} />{connected ? "提单或发送胶囊" : "新建本机快照"}
+          </button>
+        )}
         {newMenu && (
           <Menu anchor={{ el: newBtn.current!, align: "right", minWidth: 260 }} onClose={() => setNewMenu(false)}>
             <MenuItem icon="plus" onClick={() => { setNewMenu(false); blankDraft(); }}>{connected ? "空白胶囊…" : "空白快照…"}</MenuItem>
@@ -744,6 +757,7 @@ export function CapsulesPage({ openHub, openLocal }: { openHub?: string; openLoc
       {error && <div className="banner warn"><Icon name="alert" />{error}</div>}
 
       <div className="page-body cap-page">
+        {(connected || LOCAL_SNAPSHOTS_ENABLED) && (
         <div className="cap-filter-row">
           <div className="team-chips" role="group" aria-label="按类别筛选">
             {[{ key: "" as const, label: "全部" }, ...CAPSULE_CATEGORIES].map((x) => (
@@ -770,11 +784,29 @@ export function CapsulesPage({ openHub, openLocal }: { openHub?: string; openLoc
               ]}
             />
           )}
-          {box === "local" && localProjs.length > 1 && (
+          {LOCAL_SNAPSHOTS_ENABLED && box === "local" && localProjs.length > 1 && (
             <Select label="按项目筛选" icon="folder" value={localProj} onChange={setLocalProj}
               options={[{ value: "", label: "全部项目" }, ...localProjs.map((n) => ({ value: n, label: n }))]} />
           )}
         </div>
+        )}
+
+        {!connected && !LOCAL_SNAPSHOTS_ENABLED && (
+          <EmptyState
+            icon="team"
+            title={activeTeam ? "团队未连接" : "协作胶囊仅在团队空间可用"}
+            description={activeTeam ? "请先在团队管理中重新连接，再查看或发送协作胶囊。" : "加入或部署团队后，即可在这里与同事流转协作胶囊。"}
+            action={
+              <button
+                type="button"
+                className="btn primary"
+                onClick={() => (activeTeam ? actions.go({ kind: "team" }) : actions.enterNewTeamConnect())}
+              >
+                {activeTeam ? "前往团队管理" : "加入或部署团队"}
+              </button>
+            }
+          />
+        )}
 
         {box !== "local" && connected && (
           <>
@@ -926,7 +958,7 @@ export function CapsulesPage({ openHub, openLocal }: { openHub?: string; openLoc
           </>
         )}
 
-        {box === "local" && (
+        {LOCAL_SNAPSHOTS_ENABLED && box === "local" && (
           <>
             {shownLocal.length === 0 && (
               <EmptyState
@@ -1044,7 +1076,7 @@ function NewCapsuleDialog({
 
   const POOL_SENTINEL = "__pool__";
   const canSendTeam = connected && (contacts.length > 0 || hubProjects.length > 0);
-  const [targetMode, setTargetMode] = useState<"team" | "local">(canSendTeam || draft.to ? "team" : "local");
+  const [targetMode, setTargetMode] = useState<"team" | "local">(!LOCAL_SNAPSHOTS_ENABLED || canSendTeam || draft.to ? "team" : "local");
   const [modeTouched, setModeTouched] = useState(false);
   const [to, setTo] = useState(draft.to ?? (hubProjects.length > 0 ? POOL_SENTINEL : contacts[0]?.id ?? ""));
   const [hubProjectId, setHubProjectId] = useState<string>(() =>
@@ -1304,7 +1336,7 @@ function NewCapsuleDialog({
     const remote = effectiveContext?.project?.remote_url ?? draft.project_remote ?? null;
     const taskTitle = effectiveContext?.task?.title ?? draft.task_title ?? null;
 
-    if (targetMode === "local") {
+    if (LOCAL_SNAPSHOTS_ENABLED && targetMode === "local") {
       onSavedLocal({
         title,
         category,
@@ -1428,7 +1460,7 @@ function NewCapsuleDialog({
     !sending &&
     !patchLoading &&
     patchReady &&
-    (targetMode === "local" || (!!hubProjectId && (toPool || !!to)));
+    ((LOCAL_SNAPSHOTS_ENABLED && targetMode === "local") || (!!hubProjectId && (toPool || !!to)));
 
   return (
     <Dialog
@@ -1444,7 +1476,7 @@ function NewCapsuleDialog({
         </>
       }
     >
-      {connected && (
+      {connected && LOCAL_SNAPSHOTS_ENABLED && (
         <div className="row-flex">
           <div className="seg">
             <button className={targetMode === "team" ? "on" : ""} onClick={() => { setModeTouched(true); setTargetMode("team"); }}>发送到团队</button>
@@ -1456,7 +1488,7 @@ function NewCapsuleDialog({
       {targetMode === "team" && hubProjects.length === 0 && (
         <div className="banner warn">
           <Icon name="alert" />
-          <span className="banner-t">请联系管理员创建团队项目，或改为保存本机快照。</span>
+          <span className="banner-t">{LOCAL_SNAPSHOTS_ENABLED ? "请联系管理员创建团队项目，或改为保存本机快照。" : "请联系管理员创建团队项目后再提单或发送胶囊。"}</span>
         </div>
       )}
 

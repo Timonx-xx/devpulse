@@ -338,16 +338,14 @@ test("③ 设置页重开回到首项「外观与常规」，显式指定子页�
   expect(container.querySelector(".set-form h2")?.textContent).toBe("项目");
 });
 
-test("追加① 个人空间左栏「更多」里有本机快照并可直达快照页", async () => {
+test("追加① 个人空间左栏隐藏「更多」与本机快照入口", async () => {
   await act(async () => {
     root.render(<Sidebar />);
   });
-  const more = [...container.querySelectorAll(".nav-list button")].find((b) => b.textContent?.includes("更多")) as HTMLButtonElement;
-  await act(async () => more.click());
-  const btn = [...document.querySelectorAll(".menu button")].find((b) => b.textContent?.includes("本机快照")) as HTMLButtonElement;
-  expect(btn).toBeTruthy();
-  await act(async () => btn.click());
-  expect(mockGo).toHaveBeenCalledWith({ kind: "capsules" });
+  const more = [...container.querySelectorAll(".nav-list button")].find((b) => b.textContent?.includes("更多"));
+  const snap = [...container.querySelectorAll(".nav-list button")].find((b) => b.textContent?.includes("本机快照"));
+  expect(more).toBeUndefined();
+  expect(snap).toBeUndefined();
 });
 
 test("追加② 创建胶囊预览对已绑定团队仓库正确识别本机项目，不误报「本机未绑定该仓库」", async () => {

@@ -52,7 +52,7 @@ const plan = { plan: [{ step: "一", status: "completed" }, { step: "二", statu
 
 describe.each(["mac", "windows"] as const)("侧栏布局（%s）", (os) => {
   const names = () => [...el.querySelectorAll(".nav-l")].map((n) => n.textContent);
-  const all = ["新任务", "概览", "代码与分支", "项目知识库", "飞书文档", "更多"];
+  const all = ["新任务", "概览", "代码与分支", "项目知识库", "飞书文档"];
 
   test("每个入口都有图标和文字，归在可收起的「工作区」下；收起后仍保留当前页", async () => {
     data.feishu = "bot_only";
@@ -71,18 +71,17 @@ describe.each(["mac", "windows"] as const)("侧栏布局（%s）", (os) => {
     expect(names()).toEqual(all);
   });
 
-  test("个人空间没绑定飞书时不显示飞书文档，绑定后出现；本机快照在「更多」里", async () => {
+  test("个人空间没绑定飞书时不显示飞书文档，绑定后出现；不展示本机快照入口", async () => {
     actions.go({ kind: "new" });
     await mount(os, <Sidebar />);
     expect(names()).toEqual(all.filter((n) => n !== "飞书文档"));
     data.feishu = "bot_only";
     await act(async () => { await actions.refreshFeishuLinked(); });
     expect(names()).toEqual(all);
-    await click([...el.querySelectorAll(".nav")].find((b) => b.textContent === "更多"));
-    const item = [...document.querySelectorAll(".menu button")].find((b) => b.textContent?.includes("本机快照"));
-    await click(item);
-    expect(getState().view.kind).toBe("capsules");
-    expect([...el.querySelectorAll(".nav")].find((b) => b.textContent === "更多")!.className).toContain("sel");
+    expect(el.textContent).not.toContain("本机快照");
+    expect([...el.querySelectorAll(".nav")].find((b) => b.textContent === "更多")).toBeUndefined();
+    actions.go({ kind: "capsules" });
+    expect(getState().view.kind).toBe("new");
   });
 
   test("没有任务时只留一句引导，有任务时不显示空的「进行中」", async () => {
