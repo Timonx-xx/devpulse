@@ -71,8 +71,8 @@ A local-first desktop workbench for dispatching coding agents, picking up ticket
   </tr>
   <tr>
     <td colspan="2">
-      <img src="docs/assets/usage-card.png" alt="Usage view with the Miaomo usage card" />
-      <br /><sub><strong>Usage card</strong>: local token usage by vendor, model, reasoning effort, and project. Export everything as one long image; project names are masked by default.</sub>
+      <img src="docs/assets/usage-card.png" alt="Miaomo usage share page" />
+      <br /><sub><strong>Usage share page</strong>: click Share on the Usage view to export local token usage as one long image. Project names are masked by default.</sub>
     </td>
   </tr>
   <tr>
@@ -159,7 +159,7 @@ It does not provide models or resell quota. Solo use needs no server. Teams can 
 
 - Press **Ctrl+K** (**⌘K** on macOS) to search tasks, capsules, pending Feishu items, knowledge docs, and Shared Center listings.
 - Notification center groups updates by time with agent icons and `+/-` line counts, while transient in-app toasts appear uniformly at the top-right below the toolbar across macOS and Windows. Both platforms share the streamlined layout (Workspace sidebar group, In-Progress/Finished task sections, flattened right inspector); Overview adds an execution-device column to the collapsible route graph and running task cards, and personal multi-device sync is now always available in Settings without enabling Expert Mode.
-- **Overview → Usage** counts tokens recorded on this machine, with presets from today to 365 days or a custom range. It covers runs started from Miaomo only and does not estimate cost.
+- **Overview → Usage** charts tasks and tokens recorded on this machine. **Share** opens a usage card by vendor, model, reasoning effort, and project, from today to 365 days or a custom range. It covers runs started from Miaomo only and does not estimate cost.
 - Share rules, Skills, MCP templates, and Ed25519-signed `.mpkg` standard plugins across [25 product layouts](crates/devpulse-core/src/agent_layouts.json) with dual-side security scanning and admin risk auto-disable; MCP and plugin secrets stay strictly in the local OS credential store. See [store-install.md](docs/store-install.md) and [plugin-api.md](docs/plugin-api.md).
 
 ## Architecture

@@ -4,6 +4,12 @@
 
 ## 近期重点版本速览
 
+### [v0.2.146](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.146)（用量页恢复原界面、用量卡移到分享页 · 无需升级 Hub · Schema 仍为 v12）
+- **用量页恢复原来的界面**：任务与 Token 柱状图、分组、模型明细和近一年热力图都回来了，右上角新增「分享」按钮。
+- **用量卡移到分享页**：点「分享」进入，会带上当前的时间范围和筛选；在这里选时间、预览、复制或保存长图，项目名默认脱敏。
+- **修复「连续使用」显示 0 天**：改为从最近一次使用那天往前数，隔几天没用也不会变成 0。
+- **Hub 同步说明**：**无需升级 Hub，Schema 仍为 v12**。
+
 ### [v0.2.145](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.145)（统一纯英文品牌名 Miaomo、仓库更名 Timonx-xx/miaomo 与旧版重定向升级验证 · 无需强制同步 Hub · Schema 仍为 v12）
 - **品牌名精简**：全量移除代码、界面、README、工程文档与在线手册中的中文别名，全端统一使用 **Miaomo**。
 - **GitHub 仓库与 Updater 主端点切换**：官方仓库正式更名为 `Timonx-xx/miaomo`（在线手册地址同步为 `https://timonx-xx.github.io/miaomo/`）；桌面端 Updater 主端点切至 `Timonx-xx/miaomo`，同时保留 `Timonx-xx/devpulse` 备用端点与 GitHub 301 重定向，实测旧版 DevPulse 与新版 Miaomo 均可顺畅获取 `latest.json` 并完成签名升级；Hub 原生与镜像升级脚本同步切换至 `Timonx-xx/miaomo` / `ghcr.io/timonx-xx/miaomo-hub`。
