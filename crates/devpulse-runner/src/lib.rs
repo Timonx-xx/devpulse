@@ -38,6 +38,7 @@ pub mod race;
 pub mod repo_scan;
 pub mod requirements;
 pub mod sidechat;
+pub mod snapshot;
 pub mod storage;
 pub mod sync;
 pub mod usage;
