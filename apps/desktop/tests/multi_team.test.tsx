@@ -74,7 +74,10 @@ test("已在一个团队时可从空间切换器加入第二个团队，并来�
 
 test("成员只读团队名称；管理员改名后同步到本机", async () => {
   expect(el.querySelector(".team-name-v")!.textContent).toBe("研发一组");
-  expect(find("重命名…")).toBeUndefined();
+  await click("团队菜单");
+  expect(find("更换中心地址…")).toBeTruthy();
+  expect(find("重命名团队…")).toBeUndefined();
+  await act(async () => document.querySelector<HTMLElement>(".menu-scrim")!.click());
 
   hubs = [hubOf("a", "研发一组", "admin")];
   const hub = vi.spyOn(api, "hub").mockImplementation(async (m, _p, body: any) => {
@@ -82,7 +85,8 @@ test("成员只读团队名称；管理员改名后同步到本机", async () =>
     return {};
   });
   await act(async () => { await actions.refreshSpaces(); });
-  await click("重命名…");
+  await click("团队菜单");
+  await click("重命名团队…");
   await type(document.querySelector<HTMLInputElement>(".scrim input")!, "平台组");
   await act(async () => { [...document.querySelectorAll<HTMLElement>(".scrim button")].at(-1)!.click(); });
   expect(hub).toHaveBeenCalledWith("PUT", "/api/team", { name: "平台组" }, "a");

@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { api, timeAgo, type BranchInfo, type CommitInfo, type GitOverview, type HookFinding, errText } from "../api";
 import { actions, activeTeamOf, scopedProjectsOf, toast, toastError, useStore } from "../store";
 import { confirmDialog, promptDialog } from "../components/Modals";
@@ -17,14 +17,13 @@ import { paneVar, Splitter, usePaneWidth } from "../components/Splitter";
 import { Overflow, Toolbar, useNarrow } from "../components/Toolbar";
 import { projectOptions, validProjectId } from "../projects";
 
-const SIDE = { min: 180, max: 520, def: 272 };
+const SIDE = { min: 180, max: 520, def: 248 };
 /** 与 styles.css 中 --git-side 的百分比上限一致。 */
 const sideLimit = (el: HTMLElement) => el.clientWidth * 0.5;
 const sideNow = (el: HTMLElement) => el.querySelector<HTMLElement>(":scope > .git-side")?.offsetWidth;
 const COLORS = [1, 2, 3, 4, 5, 6, 7].map((n) => `var(--series-${n})`);
 const LANE_W = 15;
-const ROW_H = 34;
-const DAY_H = 30;
+const ROW_H = 36;
 
 /** nextLanes：本行向下连出的车道（父提交；时钟偏差下也可能是排在下方的子提交）。 */
 interface GraphRow { lane: number; before: (string | null)[]; after: (string | null)[]; nextLanes: number[] }
@@ -94,11 +93,6 @@ function GraphCell({ row, width, head, merge }: { row: GraphRow; width: number; 
   );
 }
 
-/** 日期行也画出贯通的车道，图线不断开。 */
-const DayLanes = ({ lanes, width }: { lanes: (string | null)[]; width: number }) => (
-  <svg width={width} height={DAY_H} className="graph" aria-hidden="true">{lanes.map((h, i) => h && <path key={i} d={`M${laneX(i)} 0V${DAY_H}`} {...stroke(i)} />)}</svg>
-);
-
 const SESSION: [string, string][] = [["hermesh/", "Hermesh 会话"], ["devpulse/", "DevPulse 任务"], ["codex/", "Codex 会话"], ["claude/", "Claude 会话"]];
 const bare = (b: BranchInfo) => (b.remote ? b.name.slice(b.name.indexOf("/") + 1) : b.name);
 const sessionOf = (name: string) => SESSION.find(([p]) => name.startsWith(p))?.[0];
@@ -114,7 +108,7 @@ function groupBranches(all: BranchInfo[]): Group[] {
   const count = new Map<string, number>();
   for (const b of plain) count.set(pre(b), (count.get(pre(b)) ?? 0) + 1);
   const common = plain.filter((b) => !pre(b) || count.get(pre(b))! < 2);
-  const out: Group[] = [{ id: "common", name: "分支", list: common }];
+  const out: Group[] = [{ id: "common", name: "本地分支", list: common }];
   for (const [p, n] of [...count].sort()) if (p && n >= 2) out.push({ id: p, name: p, list: plain.filter((b) => pre(b) === p) });
   for (const [p, name] of SESSION) out.push({ id: p, name, session: true, closed: true, list: local.filter((b) => !b.current && b.name.startsWith(p)) });
   out.push({ id: "remote", name: "仅在远程", closed: true, list: all.filter((b) => b.remote && !names.has(bare(b)) && !b.name.endsWith("/HEAD")).sort(by) });
@@ -148,13 +142,13 @@ export function GitPage({ initialProject }: { initialProject?: string }) {
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [rev, setRev] = useState<string>("");
-  const [showCommit, setShowCommit] = useState<CommitInfo | null>(null);
+  /** undefined：未选过，宽窗默认显示最新一条；null：已手动关闭。 */
+  const [picked, setPicked] = useState<CommitInfo | null | undefined>(undefined);
   const [sessions, setSessions] = useState(false);
   const [q, setQ] = useState("");
   const [flip, setFlip] = useState<Record<string, boolean>>({});
   const [all, setAll] = useState<Record<string, boolean>>({});
-  const [files, setFiles] = useState(false);
-  const [commitOpen, setCommitOpen] = useState(false);
+    const [commitOpen, setCommitOpen] = useState(false);
   const [pushOpen, setPushOpen] = useState(false);
   const [mergeGate, setMergeGate] = useState<{
     taskId: string;
@@ -171,6 +165,7 @@ export function GitPage({ initialProject }: { initialProject?: string }) {
   const { run: cur, undo, tick } = useGitRepo(target);
   const busy = cur?.phase === "running";
   const narrow = useNarrow(600);
+  const docked = !useNarrow(960);
   useEffect(() => { setVisibleRepo(target); return () => setVisibleRepo(null); }, [target]);
   const load = async () => {
     if (!pid) return;
@@ -235,6 +230,7 @@ export function GitPage({ initialProject }: { initialProject?: string }) {
     if (ok) run(`合并 ${b.name}`, { op: "merge", branch: b.name });
   };
 
+  const showCommit = picked ?? (picked === undefined && docked ? ov?.commits[0] ?? null : null);
   const graph = useMemo(() => computeGraph(ov?.commits ?? []), [ov]);
   const st = ov?.status;
   const groups = useMemo(() => groupBranches(ov?.branches ?? []), [ov]);
@@ -243,7 +239,7 @@ export function GitPage({ initialProject }: { initialProject?: string }) {
   const shown = groups.map((g) => ({ ...g, list: needle ? g.list.filter((b) => (b.name + " " + b.subject).toLowerCase().includes(needle)) : g.list })).filter((g) => g.list.length);
   const nSessions = groups.filter((g) => g.session).reduce((n, g) => n + g.list.length, 0);
   const changes = st?.files.length ?? 0;
-  const pickProject = (id: string) => { setOv(null); setRev(""); setQ(""); setShowCommit(null); setPid(id); };
+  const pickProject = (id: string) => { setOv(null); setRev(""); setQ(""); setPicked(undefined); setPid(id); };
   const remove = async (b: BranchInfo) => {
     if (await confirmDialog(`删除分支 ${b.name}`, <p>删除前会记录撤销点，可恢复。未合并的分支需强制删除。</p>, { danger: true, okText: "删除" })) run(`删除 ${b.name}`, { op: "delete_branch", branch: b.name, force: false });
   };
@@ -252,6 +248,7 @@ export function GitPage({ initialProject }: { initialProject?: string }) {
     <div className="page gitpage">
       <Toolbar title="代码与分支">
         <Select label="项目" icon="folder" value={pid} onChange={pickProject} placeholder="还没有项目" options={projectOptions(projects)} />
+        {st && !narrow && <span className="git-cur" title={st.upstream ? `上游 ${st.upstream}，领先 ${st.ahead}、落后 ${st.behind}` : "没有上游分支"}><b>{st.branch ?? "游离 HEAD"}</b> · {st.upstream ? `↑${st.ahead} ↓${st.behind}` : "无上游"}</span>}
         <div className="spacer" data-tauri-drag-region />
         {!narrow && <OpButton op="fetch" label="获取" running={busy ? cur?.args.op : undefined} disabled={!ov} onClick={() => run("获取", { op: "fetch" })} />}
         <OpButton op="pull" label="拉取" icon="arrowDown" running={busy ? cur?.args.op : undefined} disabled={!ov} onClick={() => run("拉取", { op: "pull" })}>{!!st?.behind && <em className="num">{st.behind}</em>}</OpButton>
@@ -282,19 +279,6 @@ export function GitPage({ initialProject }: { initialProject?: string }) {
         <div className="center"><Loading /></div>
       ) : (
         <>
-          <div className="gs">
-            <span className="gs-i"><Icon name="branch" size={18} /></span>
-            <div className="gs-t">
-              <b title={st?.branch ?? ""}>{st?.branch ?? "游离 HEAD"}</b>
-              <small>{!st?.upstream ? "没有上游分支" : <>{st.upstream} · {st.ahead || st.behind ? [st.ahead && `领先 ${st.ahead}`, st.behind && `落后 ${st.behind}`].filter(Boolean).join("，") : "已同步"}</>}</small>
-            </div>
-            <div className="spacer" />
-            {changes > 0 ? (
-              <button className="gs-c" aria-expanded={files} onClick={() => setFiles(!files)}><b>{changes}</b> 个文件有改动<Icon name="chevron" size={12} className="chev" /></button>
-            ) : <span className="gs-ok"><Icon name="checkCircle" size={14} />工作区干净</span>}
-            {changes > 0 && !st?.merging && <button className="btn small primary" disabled={busy} onClick={() => setCommitOpen(true)}><Icon name="check" size={14} />一键提交…</button>}
-          </div>
-          {files && changes > 0 && <div className="gs-files">{st!.files.map(([c, f]) => { const k = c.trim()[0] ?? "M"; return <div key={f} title={f}><span className={`st st-${k === "?" ? "A" : k}`}>{k === "?" ? "新" : k}</span><span>{f}</span></div>; })}</div>}
           {st?.merging && (
             <div className="banner warn small gs-b">
               <span className="banner-t">合并进行中{st.conflicted.length ? `，冲突：${st.conflicted.join(", ")}` : "，冲突已全部解决"}</span>
@@ -302,20 +286,20 @@ export function GitPage({ initialProject }: { initialProject?: string }) {
               {st.conflicted.length === 0 && <button className="btn small primary" disabled={busy} onClick={async () => { const m = await promptDialog("完成合并提交", "Merge"); if (m) run("完成合并", { op: "commit", message: m }); }}>完成合并提交</button>}
             </div>
           )}
-          {undo && !undoInBar && !busy && (
-            <div className="banner info small gs-b">
-              <span className="banner-t">{undo.label} 可撤销</span>
-              <button className="btn small" disabled={busy} onClick={undoLast}>撤销</button>
-              <button className="link small" onClick={() => dismissUndo(target)}>忽略</button>
-            </div>
-          )}
-          <div className="git-body" style={paneVar("--git-side-w", sideW, SIDE)}>
+          <div className={"git-body" + (docked && showCommit ? " docked" : "")} style={paneVar("--git-side-w", sideW, SIDE)}>
             <Splitter className="git-split" label="调整分支列表宽度" cssVar="--git-side-w" size={SIDE} width={sideW} onCommit={setSideW} limit={sideLimit} current={sideNow} />
             <div className="git-side">
               <div className="gb-top">
                 <label className="gb-q"><Icon name="search" size={13} /><input value={q} onChange={(e) => setQ(e.target.value)} placeholder="筛选分支" aria-label="筛选分支" />{q && <button aria-label="清除" onClick={() => setQ("")}><Icon name="x" size={11} /></button>}</label>
                 <button className="btn icon ghost" title="新建分支" aria-label="新建分支" disabled={busy} onClick={async () => { const n = await promptDialog("新建分支（基于当前 HEAD）", "feat/"); if (n) run("新建分支", { op: "create_branch", name: n }); }}><Icon name="plus" /></button>
               </div>
+              {changes > 0 ? (
+                <details className="gb-dirty">
+                  <summary title="展开查看改动的文件"><Icon name="diff" size={13} /><b>未提交改动 ({changes})</b>
+                    {!st?.merging && <button className="btn small" disabled={busy} onClick={(e) => { e.preventDefault(); setCommitOpen(true); }}>提交…</button>}</summary>
+                  <div className="gs-files">{st!.files.map(([c, f]) => { const k = c.trim()[0] ?? "M"; return <div key={f} title={f}><span className={`st st-${k === "?" ? "A" : k}`}>{k === "?" ? "新" : k}</span><span>{f}</span></div>; })}</div>
+                </details>
+              ) : <p className="gb-clean"><Icon name="checkCircle" size={13} />工作区干净</p>}
               <button className={"gb-all" + (rev ? "" : " on")} aria-pressed={!rev} onClick={() => setRev("")}><Icon name="merge" size={14} />全部提交</button>
               {shown.map((g) => {
                 const open = needle ? true : flip[g.id] ? !!g.closed : !g.closed;
@@ -334,6 +318,13 @@ export function GitPage({ initialProject }: { initialProject?: string }) {
               {shown.length === 0 && <p className="muted small pad">没有匹配的分支</p>}
             </div>
             <div className="git-log">
+              {undo && !undoInBar && !busy && (
+                <div className="git-undo">
+                  <span title={undo.label}>{undo.label} 可撤销{undo.before && <>：<code>{undo.before.slice(0, 8)}</code></>}</span>
+                  <button className="link small" onClick={() => dismissUndo(target)}>忽略</button>
+                  <button className="btn small" disabled={busy} onClick={undoLast}>撤销…</button>
+                </div>
+              )}
               <div className="git-log-h">
                 <b title={rev}>{rev || "全部提交"}</b><span>{ov.commits.length}{ov.commits.length >= 400 ? "+" : ""} 条</span>
                 <div className="spacer" />
@@ -341,29 +332,25 @@ export function GitPage({ initialProject }: { initialProject?: string }) {
               </div>
               <div className="git-rows">
                 {ov.commits.map((c, i) => {
-                  const day = dayName(c.committed_at);
                   const refs = mergeRefs(c.refs, remoteNames);
                   return (
-                    <Fragment key={c.hash}>
-                      {(i === 0 || day !== dayName(ov.commits[i - 1].committed_at)) && <div className="git-day"><DayLanes lanes={i ? graph.rows[i].before : []} width={graph.width} /><span>{day}</span></div>}
-                      <button className={"git-row" + (c.parents.length > 1 ? " mg" : "") + (showCommit?.hash === c.hash ? " on" : "")} onClick={() => setShowCommit(c)}>
-                        <GraphCell row={graph.rows[i]} width={graph.width} head={c.hash === st?.head} merge={c.parents.length > 1} />
-                        <span className="git-subj">
-                          {refs.slice(0, 2).map((r) => <span key={r.name} className={"ref" + r.cls + (r.name === st?.branch ? " cur" : "")} title={r.name + (r.both ? "，与远程一致" : "")}><Icon name={r.icon} size={10} /><i>{r.name}</i>{r.both && <Icon name="check" size={10} />}</span>)}
-                          {refs.length > 2 && <span className="ref remote" title={refs.slice(2).map((r) => r.name).join("\n")}>+{refs.length - 2}</span>}
-                          <span>{c.subject}</span>
-                        </span>
-                        <span className="git-who"><Avatar name={c.author} /><i>{c.author}</i></span>
-                        <time title={new Date(c.committed_at).toLocaleString()}>{hm(c.committed_at)}</time>
-                        <code className="git-hash">{c.short}</code>
-                      </button>
-                    </Fragment>
+                    <button key={c.hash} className={"git-row" + (c.parents.length > 1 ? " mg" : "") + (showCommit?.hash === c.hash ? " on" : "")} onClick={() => setPicked(c)}>
+                      <GraphCell row={graph.rows[i]} width={graph.width} head={c.hash === st?.head} merge={c.parents.length > 1} />
+                      <span className="git-subj" title={c.subject}>{c.subject}</span>
+                      <span className="git-refs">
+                        {refs.slice(0, 2).map((r) => <span key={r.name} className={"ref" + r.cls + (r.name === st?.branch ? " cur" : "")} title={r.name + (r.both ? "，与远程一致" : "")}>{r.icon === "tag" && <Icon name="tag" size={10} />}<i>{r.name}</i>{r.both && <Icon name="check" size={10} />}</span>)}
+                        {refs.length > 2 && <span className="ref remote" title={refs.slice(2).map((r) => r.name).join("\n")}>+{refs.length - 2}</span>}
+                      </span>
+                      <span className="git-who" title={c.author}><i>{c.author}</i></span>
+                      <code className="git-hash">{c.short}</code>
+                      <time title={new Date(c.committed_at).toLocaleString()}>{dayName(c.committed_at)} {hm(c.committed_at)}</time>
+                    </button>
                   );
                 })}
                 {ov.commits.length === 0 && <p className="muted pad">还没有提交</p>}
               </div>
             </div>
-            {showCommit && <CommitPanel key={showCommit.hash} target={target} commit={showCommit} onClose={() => setShowCommit(null)} />}
+            {showCommit && <CommitPanel key={showCommit.hash} target={target} commit={showCommit} docked={docked} onClose={() => setPicked(null)} />}
           </div>
           {commitOpen && (
             <CommitDialog
@@ -436,7 +423,7 @@ function BranchRow({ b, prefix, session, on, busy, onView, onCheckout, onMerge, 
   );
 }
 
-function CommitPanel({ target, commit: c, onClose }: { target: string; commit: CommitInfo; onClose: () => void }) {
+function CommitPanel({ target, commit: c, docked, onClose }: { target: string; commit: CommitInfo; docked: boolean; onClose: () => void }) {
   const [text, setText] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const ref = useRef<HTMLElement>(null);
@@ -445,19 +432,23 @@ function CommitPanel({ target, commit: c, onClose }: { target: string; commit: C
     api.gitCommitDiff(target, c.hash).then((t) => !off && setText(t)).catch((e) => !off && setError(errText(e)));
     const key = (e: KeyboardEvent) => e.key === "Escape" && !document.querySelector(".menu-scrim, .dialog") && onClose();
     window.addEventListener("keydown", key);
-    ref.current?.focus({ preventScroll: true });
     return () => { off = true; window.removeEventListener("keydown", key); };
   }, []);
+  // 并排常驻时不抢焦点，盖在提交图上时才接管键盘
+  useEffect(() => { if (!docked) ref.current?.focus({ preventScroll: true }); }, [docked]);
   const at = text === null ? -1 : text.startsWith("diff --git") ? 0 : text.indexOf("\ndiff --git");
   const diffs = at < 0 ? [] : text!.slice(at).trim().split(/\n(?=diff --git )/);
   return (
     <aside ref={ref} className="cp" tabIndex={-1} aria-label="提交详情">
       <div className="cp-h">
-        <div><h2>{c.subject}</h2><p><Avatar name={c.author} />{c.author} · {new Date(c.committed_at).toLocaleString()}</p></div>
-        <button className="btn icon ghost" aria-label="关闭" title="关闭" onClick={onClose}><Icon name="x" /></button>
+        <b>提交详情</b>
+        <button className="cp-sha" title="复制完整提交号" onClick={() => navigator.clipboard.writeText(c.hash).then(() => toast("已复制提交号"), toastError)}><code>{c.short}</code><Icon name="copy" size={12} /></button>
+        <button className="btn icon ghost mini" aria-label="关闭" title="关闭" onClick={onClose}><Icon name="x" size={14} /></button>
       </div>
       <div className="cp-b">
-        <div className="cp-m"><button title="复制完整提交号" onClick={() => navigator.clipboard.writeText(c.hash).then(() => toast("已复制提交号"), toastError)}><code>{c.short}</code><Icon name="copy" size={12} /></button>{diffs.length > 0 && <span>{diffs.length} 个文件</span>}{c.parents.length > 1 && <span>合并提交</span>}</div>
+        <h2>{c.subject}</h2>
+        <p className="cp-by"><Avatar name={c.author} />{c.author} · {new Date(c.committed_at).toLocaleString()}{c.parents.length > 1 && " · 合并提交"}</p>
+        {diffs.length > 0 && <div className="cp-n">改动文件（{diffs.length}）</div>}
         {error ? <p className="bad">{error}</p> : text === null ? <p><Loading /></p> : diffs.length === 0 ? <pre className="out">{text}</pre> : diffs.map((d, i) => {
           const name = /^diff --git .* "?b\/(.*?)"?$/m.exec(d)?.[1] ?? "文件";
           const body = d.indexOf("\n@@");

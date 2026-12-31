@@ -46,7 +46,7 @@ import {
   TransferDialog,
   type ResetPasswordResult,
 } from "../components/TeamOwner";
-import { Overflow, Toolbar, ViewTabs } from "../components/Toolbar";
+import { Overflow, Toolbar } from "../components/Toolbar";
 import { TeamStoragePanel } from "../components/TeamStoragePanel";
 import { humanizePilotError } from "../pilot";
 import { startCapsuleToUser } from "./CapsulesPage";
@@ -515,7 +515,7 @@ function Connect({
         <button className="btn small" onClick={onBack}>返回</button>
       </Toolbar>
       <div className="page-body team-body">
-        <div className="team-wrap">
+        <div className="team-wrap join">
           <header className="team-hero">
             <h2>{reconnectSpace ? `重新登录「${reconnectSpace.name}」` : "连接团队中心"}</h2>
             <p className="muted">
@@ -973,8 +973,8 @@ function TeamMenu({
   };
   return (
     <>
-      <button ref={btn} className="btn icon ghost" aria-label="团队更多操作" title="更多操作" aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(true)}>
-        <Icon name="more" />
+      <button ref={btn} className="btn" aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(true)}>
+        团队菜单<Icon name="chevronDown" size={12} />
       </button>
       {open && (
         <Menu anchor={{ el: btn.current!, align: "right", minWidth: 216 }} onClose={() => setOpen(false)}>
@@ -1469,7 +1469,7 @@ function TeamHome({
 
   const tabs: [TeamTab, string, number?][] = [
     ["projects", "项目", hubProjects.length],
-    ["contacts", "通讯录"],
+    ["contacts", "通讯录", memberStats.total],
     ["store", "共享中心"],
     ["backup", "备份"],
     ...(isAdmin ? ([["storage", "存储治理"], ["invites", "邀请码", inviteView.active]] as [TeamTab, string, number?][]) : []),
@@ -1482,13 +1482,11 @@ function TeamHome({
 
   return (
     <div className="page">
-      <Toolbar title={team.name}>
-        <ViewTabs label="团队管理分区" foldBelow={780} value={tab} onChange={setTab}
-          items={tabs.map(([key, label, count]) => ({ key, label, count: count || undefined }))} />
-        <div className="spacer" data-tauri-drag-region />
+      <Toolbar title={<span className="team-title" title={`${stream.hint}\n${team.url}${team.team_id ? `\n团队 ID ${team.team_id}` : ""}`}><span className={"dot " + stream.dot} /><b className="team-name-v">{team.name}</b></span>}>
         <span className="team-conn" role="status" title={`${stream.hint}\n${team.url}`}>
-          <span className={"dot " + stream.dot} />{stream.label}
+          {memberStats.total > 0 && `${memberStats.total} 名成员 · `}{hubProjects.length} 个项目 · {stream.label}
         </span>
+        <div className="spacer" data-tauri-drag-region />
         <TeamMenu
           who={`${team.user?.display_name ?? ""}${myRole?.is_owner ? "（超级管理员）" : isAdmin ? "（管理员）" : ""}`}
           host={team.url.replace(/^https?:\/\//, "")}
@@ -1538,81 +1536,16 @@ function TeamHome({
 
       <div className="page-body team-body">
         <div className="team-wrap">
+          <div className="utabs" role="group" aria-label="团队管理分区">
+            {tabs.map(([k, label, count]) => (
+              <button key={k} className={tab === k ? "on" : ""} aria-pressed={tab === k} onClick={() => setTab(k)}>{label}{!!count && <span>{count}</span>}</button>
+            ))}
+          </div>
           {tab === "projects" && (
             <>
-              <div className="team-overview-card">
-                <div className="team-overview-row">
-                  <div className="team-policy-t">
-                    <div className="hook-title-row">
-                      <Icon name="team" size={14} />
-                      <b className="team-name-v" title={team.name}>{team.name}</b>
-                      {team.team_id && (
-                        <Tag title={`team_id: ${team.team_id}`}>ID {team.team_id.slice(0, 8)}</Tag>
-                      )}
-                    </div>
-                    <small className="muted">
-                      <code title={team.url}>{team.url}</code>
-                    </small>
-                  </div>
-                  <div className="team-overview-acts">
-                    {isAdmin && <button type="button" className="btn small" onClick={renameTeam}>重命名…</button>}
-                    <button
-                      type="button"
-                      className="btn small"
-                      onClick={() => setSwitchUrlModal({ open: true, initialUrl: migrationBanner?.target ?? undefined })}
-                    >
-                      更换地址…
-                    </button>
-                    {isOwner && (
-                      <button
-                        type="button"
-                        className="btn small"
-                        onClick={() => setShowMigrationWizard(true)}
-                      >
-                        迁移服务器…
-                      </button>
-                    )}
-                  </div>
-                </div>
-                {isAdmin ? (
-                  <div className="team-overview-row">
-                    <div className="team-policy-t">
-                      <div className="hook-title-row">
-                        <Icon name="shield" size={14} />
-                        <b>提交时强制记录变更</b>
-                        {team.require_commit_hook && <Tag tone="accent">强制生效中</Tag>}
-                      </div>
-                      <small className="muted">团队项目的每次提交都需附上变更记录，成员无法关闭。</small>
-                    </div>
-                    <input
-                      type="checkbox"
-                      className="switch"
-                      aria-label="提交时强制记录变更"
-                      checked={!!team.require_commit_hook}
-                      disabled={savingHookPolicy}
-                      onChange={(e) => toggleTeamCommitHookPolicy(e.target.checked)}
-                    />
-                  </div>
-                ) : team.require_commit_hook ? (
-                  <div className="team-overview-row">
-                    <div className="team-policy-t">
-                      <div className="hook-title-row">
-                        <Icon name="shield" size={14} />
-                        <b>团队要求提交时记录变更</b>
-                      </div>
-                    </div>
-                    <button
-                      className="btn small"
-                      onClick={() => actions.go({ kind: "settings", pane: "prompt" })}
-                    >
-                      管理提交钩子
-                    </button>
-                  </div>
-                ) : null}
-              </div>
               <div className="team-bar">
                 <span className="muted small">
-                  提单、认领和查阅知识库无需本地仓库，修改代码时再绑定目录。
+                  共 {hubProjects.length} 个团队项目。提单、认领和查阅知识库无需本地仓库，修改代码时再绑定目录。
                   <span tabIndex={0} title="仅项目成员可访问私有项目的胶囊和知识库。" aria-label="仅项目成员可访问私有项目的胶囊和知识库。"><Icon name="shield" size={12} /></span>
                 </span>
                 <div className="spacer" />
@@ -1643,7 +1576,6 @@ function TeamHome({
                         <div className="team-proj-row">
                           <div className="team-proj-main">
                             <div className="team-proj-head">
-                              <Icon name="folder" size={14} />
                               <b>{hp.name}</b>
                               <code className="team-proj-slug">#{hp.slug}</code>
                               <Tag tone={hp.visibility === "team" ? "success" : "neutral"}>
@@ -1813,6 +1745,45 @@ function TeamHome({
                     );
                   })}
                 </div>
+              )}
+              {(isAdmin || team.require_commit_hook) && (
+              <div className="team-overview-card">
+                {isAdmin ? (
+                  <div className="team-overview-row">
+                    <div className="team-policy-t">
+                      <div className="hook-title-row">
+                        <Icon name="shield" size={14} />
+                        <b>提交时强制记录变更</b>
+                        {team.require_commit_hook && <Tag tone="accent">强制生效中</Tag>}
+                      </div>
+                      <small className="muted">团队项目的每次提交都需附上变更记录，成员无法关闭。</small>
+                    </div>
+                    <input
+                      type="checkbox"
+                      className="switch"
+                      aria-label="提交时强制记录变更"
+                      checked={!!team.require_commit_hook}
+                      disabled={savingHookPolicy}
+                      onChange={(e) => toggleTeamCommitHookPolicy(e.target.checked)}
+                    />
+                  </div>
+                ) : team.require_commit_hook ? (
+                  <div className="team-overview-row">
+                    <div className="team-policy-t">
+                      <div className="hook-title-row">
+                        <Icon name="shield" size={14} />
+                        <b>团队要求提交时记录变更</b>
+                      </div>
+                    </div>
+                    <button
+                      className="btn small"
+                      onClick={() => actions.go({ kind: "settings", pane: "prompt" })}
+                    >
+                      管理提交钩子
+                    </button>
+                  </div>
+                ) : null}
+              </div>
               )}
             </>
           )}

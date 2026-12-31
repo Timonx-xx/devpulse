@@ -30,7 +30,7 @@ html[data-os] .side .sec-stat { order: 1; padding-right: 6px; }
 html[data-os] .side .sec-h > .sec-chev { order: 2; opacity: 1; color: inherit; }
 html[data-os] .side .sec-h:not(:has(.sec-stat)) > .sec-chev { margin-left: auto; }
 html[data-os] .side .sec { margin: 0; }
-html[data-os] .side-group > .sec-h { height: 28px; }
+html[data-os] .side-group > .sec-h { height: 24px; }
 /* 任务行：标题 13px，副行 11px */
 html[data-os] .side .row { height: 50px; padding: 6px 8px; border-radius: 7px; }
 html[data-os] .side .row.slim { height: 31px; }

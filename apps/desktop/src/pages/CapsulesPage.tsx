@@ -497,6 +497,7 @@ export function CapsulesPage({ openHub, openLocal }: { openHub?: string; openLoc
     if (openLocalId === id) setOpenLocalId(null);
   };
 
+  const [localProj, setLocalProj] = useState("");
   const quickSources = useMemo(() => {
     const out: { target: string; label: string; sub: string; title: string; remote: string | null }[] = [];
     for (const t of tasks) {
@@ -652,8 +653,29 @@ export function CapsulesPage({ openHub, openLocal }: { openHub?: string; openLoc
   }, [hubProjects, projectFilter, spaceId, hubCapsules]);
 
   const hasCollab = hubProjects.some((p) => typeof p.multi_assignee_enabled === "boolean");
-  const shownLocal = localCapsules.filter((c) => !categoryFilter || c.category === categoryFilter);
+  const localProjs = [...new Set(localCapsules.map((c) => c.context?.project?.name).filter((n): n is string => !!n))];
+  const shownLocal = localCapsules.filter((c) => (!categoryFilter || c.category === categoryFilter) && (!localProj || !localProjs.includes(localProj) || c.context?.project?.name === localProj));
   const activeLocal = useMemo(() => localCapsules.find((c) => c.id === openLocalId) ?? null, [localCapsules, openLocalId]);
+
+  if (activeLocal) return (
+        <LocalCapsuleView
+          capsule={activeLocal}
+          connected={connected}
+          onClose={() => setOpenLocalId(null)}
+          onDelete={() => deleteLocalCapsule(activeLocal.id)}
+          onSendToTeam={() => {
+            setOpenLocalId(null);
+            setDraft({
+              title: activeLocal.title,
+              body: activeLocal.body,
+              project_remote: activeLocal.project_remote,
+              task_title: activeLocal.task_title,
+              source_target: null,
+              preloaded_context: activeLocal.context,
+            });
+          }}
+        />
+  );
 
   return (
     <div className="page">
@@ -671,7 +693,7 @@ export function CapsulesPage({ openHub, openLocal }: { openHub?: string; openLoc
         />
       )}
       <Toolbar title={activeTeam ? "协作胶囊" : "本机快照"}>
-        <ViewTabs label="胶囊视图" foldBelow={640} value={box} onChange={setBox} items={[
+        {connected && <ViewTabs label="胶囊视图" foldBelow={640} value={box} onChange={setBox} items={[
           ...(connected ? [
             { key: "pool" as const, label: "待认领池", count: poolCount },
             { key: "inbox" as const, label: "收到的" },
@@ -679,10 +701,10 @@ export function CapsulesPage({ openHub, openLocal }: { openHub?: string; openLoc
             ...(hasCollab ? [{ key: "collab" as const, label: "协作需求" }] : []),
           ] : []),
           { key: "local" as const, label: "本机快照", count: localCapsules.length },
-        ]} />
+        ]} />}
         <div className="spacer" data-tauri-drag-region />
         <button className="btn primary" onClick={() => setDraft({ title: "", body: "", project_remote: null, task_title: null })}>
-          <Icon name="plus" size={14} />{connected ? "提单或发送胶囊" : "新建快照"}
+          <Icon name="plus" size={14} />{connected ? "提单或发送胶囊" : "新建本机快照"}
         </button>
         <Overflow caption={connected ? `${activeTeam?.name} · ${activeTeam?.user?.display_name}` : undefined} items={[
           connected ? { icon: "team", label: "团队管理", onClick: () => actions.go({ kind: "team" }) }
@@ -702,19 +724,10 @@ export function CapsulesPage({ openHub, openLocal }: { openHub?: string; openLoc
 
       {error && <div className="banner warn"><Icon name="alert" />{error}</div>}
 
-      <div className="page-body narrow">
-        {!connected && (
-          <div className="banner info">
-            <Icon name="relay" />
-            <span className="banner-t">
-              保存本机快照即可稍后继续任务，连接团队后还可将胶囊发给同事。
-            </span>
-          </div>
-        )}
-
+      <div className="page-body cap-page">
         <div className="cap-filter-row">
           <div className="team-chips" role="group" aria-label="按类别筛选">
-            {[{ key: "" as const, label: "全部类别" }, ...CAPSULE_CATEGORIES].map((x) => (
+            {[{ key: "" as const, label: "全部" }, ...CAPSULE_CATEGORIES].map((x) => (
               <button
                 key={x.key}
                 type="button"
@@ -738,6 +751,10 @@ export function CapsulesPage({ openHub, openLocal }: { openHub?: string; openLoc
               ]}
             />
           )}
+          {box === "local" && localProjs.length > 1 && (
+            <Select label="按项目筛选" icon="folder" value={localProj} onChange={setLocalProj}
+              options={[{ value: "", label: "全部项目" }, ...localProjs.map((n) => ({ value: n, label: n }))]} />
+          )}
         </div>
 
         {box !== "local" && connected && (
@@ -757,6 +774,7 @@ export function CapsulesPage({ openHub, openLocal }: { openHub?: string; openLoc
                 }
               />
             )}
+            <div className="cap-grid">
             {hubCapsules.map((c) => {
               const previewText = (c.body || c.context?.task?.last_summary || c.context?.task?.goal || "").replace(/\s+/g, " ").trim();
               const srcDisp = resolveCapsuleSourceDisplay(c);
@@ -773,12 +791,15 @@ export function CapsulesPage({ openHub, openLocal }: { openHub?: string; openLoc
                   onKeyDown={(e) => e.key === "Enter" && setOpenHubId(c.id)}
                 >
                   <div className="cap-card-top">
-                    <span className="cap-no">#H-{c.no}</span>
-                    <span className="cap-t" title={c.title}>{cardTitle(c)}</span>
-                    <span className={"cap-st " + capsuleDisplayStatus(c)}>{STATUS_LABEL[capsuleDisplayStatus(c)] ?? c.status}</span>
-                  </div>
-                  <div className="cap-card-meta">
                     <CategoryPill capsule={c} />
+                    <span className={"cap-st " + capsuleDisplayStatus(c)}>{STATUS_LABEL[capsuleDisplayStatus(c)] ?? c.status}</span>
+                    <span className="cap-when">#H-{c.no} · {timeAgo(c.updated_at)}</span>
+                  </div>
+                  <span className="cap-t" title={c.title}>{cardTitle(c)}</span>
+                  {c.is_parent ? (
+                    <SubtaskList items={c.subtasks ?? []} onOpen={setOpenHubId} />
+                  ) : previewText && <div className="cap-preview">{previewText}</div>}
+                  <div className="cap-card-meta">
                     {c.project_name && <Tag>{c.project_name}</Tag>}
                     {branch && <Tag mono><Icon name="branch" size={11} />{branch}</Tag>}
                     <SourceBadge kind={srcDisp.kind} label={srcDisp.label} size={12} />
@@ -830,16 +851,13 @@ export function CapsulesPage({ openHub, openLocal }: { openHub?: string; openLoc
                         );
                       })()}
                   </div>
-                  {c.is_parent ? (
-                    <SubtaskList items={c.subtasks ?? []} onOpen={setOpenHubId} />
-                  ) : previewText && <div className="cap-preview">{previewText}</div>}
                   <div className="cap-card-foot">
                     <span className="muted small">
-                      {c.is_parent ? `提单人 ${formatCapsuleReporter(c)} · ${timeAgo(c.updated_at)}` : box === "pool"
-                        ? `${meta?.chat_name ? `群「${meta.chat_name}」 · ` : ""}${meta?.reporter_name || meta?.sender_name || meta?.reporter_unbound ? `提出人 ${formatCapsuleReporter(c)}` : c.from_name} · ${timeAgo(c.updated_at)}`
+                      {c.is_parent ? `提单人 ${formatCapsuleReporter(c)}` : box === "pool"
+                        ? `${meta?.chat_name ? `群「${meta.chat_name}」 · ` : ""}${meta?.reporter_name || meta?.sender_name || meta?.reporter_unbound ? `提出人 ${formatCapsuleReporter(c)}` : c.from_name}`
                         : box === "inbox"
-                          ? `来自 ${c.source_kind?.startsWith("feishu") || meta?.reporter_unbound ? formatCapsuleReporter(c) : c.from_name} · ${timeAgo(c.updated_at)}`
-                          : `给 ${c.to_name ?? "待认领池"} · ${timeAgo(c.updated_at)}`}
+                          ? `来自 ${c.source_kind?.startsWith("feishu") || meta?.reporter_unbound ? formatCapsuleReporter(c) : c.from_name}`
+                          : `给 ${c.to_name ?? "待认领池"}`}
                       {c.comments ? ` · ${c.comments} 条回复` : ""}
                     </span>
                     <div className="row-flex" onClick={(e) => e.stopPropagation()}>
@@ -885,11 +903,47 @@ export function CapsulesPage({ openHub, openLocal }: { openHub?: string; openLoc
                 </div>
               );
             })}
+            </div>
           </>
         )}
 
         {box === "local" && (
           <>
+            {shownLocal.length === 0 && (
+              <EmptyState
+                icon="relay"
+                title={categoryFilter ? `暂无「${categoryLabel(categoryFilter)}」类快照` : "暂无本机快照"}
+                description={connected ? "保存项目或任务进度后，可随时从这里恢复继续。" : "保存项目或任务进度后，可随时从这里恢复继续；连接团队后还可发给同事。"}
+              />
+            )}
+
+            <div className="cap-grid">
+            {shownLocal.map((c) => {
+              const previewText = (c.body || c.context?.task?.last_summary || c.context?.task?.goal || "").replace(/\s+/g, " ").trim();
+              const ptr = c.context?.code_pointers?.[0] ?? null;
+              const git = c.context?.git ?? null;
+              const branch = ptr?.branch ?? git?.branch ?? null;
+              const sha = (ptr?.commit ?? git?.head_commit)?.slice(0, 8);
+              const nFiles = c.context?.diff?.total_files ?? ptr?.total_files ?? 0;
+              const nAtt = c.context?.attachments?.length ?? 0;
+              return (
+                <button key={c.id} className="capsule-card" onClick={() => setOpenLocalId(c.id)}>
+                  <div className="cap-card-top">
+                    <CategoryPill capsule={c} />
+                    {ptr?.pushed === false && <Tag tone="warning" title="保存时有本地提交尚未推送到远端">未推送</Tag>}
+                    {git?.dirty && <Tag tone="warning" title="保存时工作区有未提交改动">未提交</Tag>}
+                    <span className="cap-when" title={`保存于 ${new Date(c.updated_at).toLocaleString()}`}>#L-{c.no} · {timeAgo(c.updated_at)}</span>
+                  </div>
+                  <span className="cap-t" title={c.title}>{cardTitle(c)}</span>
+                  {previewText && <div className="cap-preview">{previewText}</div>}
+                  <div className="cap-card-foot">
+                    <span className="cap-where" title={branch ? `分支 ${branch}` : undefined}>{[c.context?.project?.name, sha ?? branch, nFiles > 0 && `${nFiles} 文件`, nAtt > 0 && `${nAtt} 附件`].filter(Boolean).join(" · ") || "未关联代码"}</span>
+                    <span className="btn small">恢复继续…</span>
+                  </div>
+                </button>
+              );
+            })}
+            </div>
             {quickSources.length > 0 && (
               <div className="cap-quick-bar">
                 <span className="muted small">从项目或任务创建快照</span>
@@ -913,40 +967,6 @@ export function CapsulesPage({ openHub, openLocal }: { openHub?: string; openLoc
                 ))}
               </div>
             )}
-
-            {shownLocal.length === 0 && (
-              <EmptyState
-                icon="relay"
-                title={categoryFilter ? `暂无「${categoryLabel(categoryFilter)}」类快照` : "暂无本机快照"}
-                description="保存项目或任务进度后，可随时从这里恢复继续。"
-              />
-            )}
-
-            {shownLocal.map((c) => {
-              const previewText = (c.body || c.context?.task?.last_summary || c.context?.task?.goal || "").replace(/\s+/g, " ").trim();
-              const branch = c.context?.code_pointers?.[0]?.branch ?? c.context?.git?.branch ?? null;
-              const proj = c.context?.project?.name ?? null;
-              return (
-                <button key={c.id} className="capsule-card" onClick={() => setOpenLocalId(c.id)}>
-                  <div className="cap-card-top">
-                    <span className="cap-no">#L-{c.no}</span>
-                    <span className="cap-t" title={c.title}>{cardTitle(c)}</span>
-                    <span className="cap-st accepted">本机快照</span>
-                  </div>
-                  <div className="cap-card-meta">
-                    <CategoryPill capsule={c} />
-                    {proj && <Tag>{proj}</Tag>}
-                    {branch && <Tag mono><Icon name="branch" size={11} />{branch}</Tag>}
-                    <SourceBadge kind="snapshot" label="本机快照" size={12} />
-                  </div>
-                  {previewText && <div className="cap-preview">{previewText}</div>}
-                  <div className="cap-card-foot">
-                    <span className="muted small">保存于 {timeAgo(c.updated_at)}</span>
-                    <span className="cap-ready-hint"><Icon name="spark" size={11} />查看快照并继续任务</span>
-                  </div>
-                </button>
-              );
-            })}
           </>
         )}
       </div>
@@ -986,25 +1006,6 @@ export function CapsulesPage({ openHub, openLocal }: { openHub?: string; openLoc
         />
       )}
 
-      {activeLocal && (
-        <LocalCapsuleView
-          capsule={activeLocal}
-          connected={connected}
-          onClose={() => setOpenLocalId(null)}
-          onDelete={() => deleteLocalCapsule(activeLocal.id)}
-          onSendToTeam={() => {
-            setOpenLocalId(null);
-            setDraft({
-              title: activeLocal.title,
-              body: activeLocal.body,
-              project_remote: activeLocal.project_remote,
-              task_title: activeLocal.task_title,
-              source_target: null,
-              preloaded_context: activeLocal.context,
-            });
-          }}
-        />
-      )}
     </div>
   );
 }
@@ -2378,14 +2379,12 @@ function LocalCapsuleView({
   };
 
   return (
-    <Dialog title={`#L-${c.no} ${c.title}`} onClose={onClose} wide>
-      <div className="cap-detail-meta">
+    <div className="page">
+      <Toolbar title={<span className="cap-back"><button className="btn ghost" onClick={onClose}><Icon name="chevron" size={12} className="flip" />返回列表</button>{cardTitle(c)}</span>}>
         <CategoryPill capsule={c} />
-        <span className="cap-st accepted">本机快照</span>
-        <span className="muted small">保存于 {new Date(c.created_at).toLocaleString()}</span>
-        <div className="spacer" />
+        <div className="spacer" data-tauri-drag-region />
         <button
-          className="btn small"
+          className="btn"
           onClick={() => {
             const md = formatCapsuleMarkdown(`#L-${c.no}`, c.title, c.body, c.context);
             navigator.clipboard.writeText(md).then(() => toast("已复制 Markdown", "可直接发给同事", "success")).catch(toastError);
@@ -2394,20 +2393,21 @@ function LocalCapsuleView({
           <Icon name="copy" size={13} />复制 Markdown
         </button>
         {connected && (
-          <button className="btn small" onClick={onSendToTeam}>
+          <button className="btn" onClick={onSendToTeam}>
             <Icon name="relay" size={13} />发给同事…
           </button>
         )}
         <button
-          className="btn small danger"
+          className="btn danger"
           onClick={async () => {
             if (await confirmDialog("删除本机快照", <p>确认删除 #L-{c.no}「{c.title}」？</p>, { danger: true, okText: "删除" })) onDelete();
           }}
         >
           <Icon name="trash" size={13} />删除
         </button>
-      </div>
-
+      </Toolbar>
+      <div className="page-body cap-page cap-detail">
+      <p className="muted small">#L-{c.no} · 保存于 {new Date(c.created_at).toLocaleString()}</p>
       {c.body.trim() && (
         <div className="cap-note-box">
           <div className="cap-block-l">交接说明</div>
@@ -2436,7 +2436,8 @@ function LocalCapsuleView({
         onBindProject={bindLocalProject}
         onClose={onClose}
       />
-    </Dialog>
+      </div>
+    </div>
   );
 }
 

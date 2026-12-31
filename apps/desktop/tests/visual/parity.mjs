@@ -152,7 +152,8 @@ export function buildParity(now) {
     task_jobs: [], "task_jobs:t1": [], diff_stat: files, "diff_stat:t1": files, "diff_stat:t2": [], task_report: { branch: "dp/pay-idemp-retry", files, commits: [], truncated: false }, drift_task_spec_get: null, drift_reports_list: [], "drift_task_spec_get:t3": null, "drift_reports_list:t3": [],
     diff_file: "@@ -1,8 +1,16 @@\n const seen = new Map<string, number>();\n \n-export const makeKey = (o: string, e: string) => `${o}:${e}`;\n+export function makeKey(orderNo: string, eventId: string): string {\n+  if (!orderNo || !eventId) {\n+    throw new Error(\"orderNo and eventId are required\");\n+  }\n+  return `${orderNo}:${eventId}`;\n+}\n \n-export function isDuplicate(key: string) {\n+export function isDuplicate(key: string, ttlMs = 86_400_000) {\n   return seen.has(key);\n }\n",
     task_highlights_list: [], "task_highlights_list:t1": [{ id: "h1", task_id: "t1", turn_id: "u1", item_id: "i6", turn_ordinal: 1, source_role: "agent", agent_id: "codex", quote: "后续建议", prefix: "", suffix: "", start_offset: 0, end_offset: 4, color: "amber", created_at: ago(MIN) }],
-    git_overview: { ...git, path: "/Users/dev/code/p1", status: { ...git.status, branch: "dp/pay-idemp-retry", head: "74a672e4", upstream: null, ahead: 0, unstaged: 2 }, branches: ["dp/pay-idemp-retry", "main", "dp/webhook-sign-test"].map((name, i) => ({ ...git.branches[1], name, current: !i, checked_out: !i, merged: false, upstream: i === 1 ? "origin/main" : null })).concat({ ...git.branches[3] }),
+    git_commit_diff: "diff --git a/src/idempotency.ts b/src/idempotency.ts\n--- a/src/idempotency.ts\n+++ b/src/idempotency.ts\n@@ -1,3 +1,5 @@\n const seen = new Map<string, number>();\n+const DEFAULT_TTL_MS = 86_400_000;\n+if (!orderNo || !eventId) throw new Error(\"empty\");\n return orderNo + \":\" + eventId;\ndiff --git a/src/webhook.ts b/src/webhook.ts\n--- a/src/webhook.ts\n+++ b/src/webhook.ts\n@@ -8,1 +8,2 @@\n verify(sign);\n+dedupe(key);\n",
+    git_overview: { ...git, path: "/Users/dev/code/p1", status: { ...git.status, branch: "dp/pay-idemp-retry", head: "74a672e4", upstream: "origin/dp/pay-idemp-retry", ahead: 2, unstaged: 2, files: [[" M", "src/idempotency.ts"], [" M", "src/webhook.ts"]] }, branches: ["dp/pay-idemp-retry", "main", "dp/webhook-sign-test"].map((name, i) => ({ ...git.branches[1], name, current: !i, checked_out: !i, merged: false, upstream: i === 1 ? "origin/main" : null })).concat({ ...git.branches[3] }),
       commits: commitDef.map(([hash, p, subject, a, refs]) => ({ hash, short: hash, parents: p ? [p] : [], author: "dev", committed_at: ago(a), subject, refs })) },
     ...Object.fromEntries(def.flatMap((d) => [[`task_detail:${d[0]}`, detail(d)], [`task_glance:${d[0]}`, glance(d)]])),
     ...lanes(3),
@@ -167,6 +168,12 @@ export function buildParity(now) {
   const keyK = `window.dispatchEvent(new KeyboardEvent("keydown", { key: "k", metaKey: true, bubbles: true }))`;
   const expert = { "dp.expertFlags": JSON.stringify({ multiDeviceSync: true }) };
   const codexLs = { "dp.lastAgent": "codex" };
+  const cap = (no, category, title, body, proj, commit, files, att, pushed, a) => ({ id: `lc${no}`, no, title, category, body, project_remote: null, task_title: null, created_at: ago(a), updated_at: ago(a), context: { project: { name: proj }, code_pointers: [{ repo_id: "r", branch: "dp/pay-idemp-retry", commit, total_files: files, pushed }], attachments: Array.from({ length: att }, (_, i) => ({ id: `a${i}`, filename: `附件${i + 1}.png`, size_bytes: 1024, mime_type: "image/png", sha256: "0" })) } });
+  const capLs = { "dp.localCapsules.v1": JSON.stringify([
+    cap(3, "relay", "支付回调幂等键压测收尾", "已合入本地 TTL Map 校验与 15s 超时预算，下一步补充 Redis NX 开关与预发压测回归。", "支付网关", "74a672e4", 2, 1, false, 12 * MIN),
+    cap(2, "decision", "Redis SET NX 与数据库唯一索引双层防重", "来自边聊归档：确认入口挡流用 Redis，最终账务一致性依赖 DB 唯一约束。", "支付网关", "029b6515", 0, 0, true, 26 * H),
+    cap(1, "bug", "CSV 导出公式前缀转义遗漏复现记录", "以 = 或 @ 开头的商户备注在 Excel 打开时被解析为公式，已附最小复现样本。", "对账后台", "cc915038", 1, 2, false, 50 * H),
+  ]) };
   const views = [
     v("task-info", t("t1")), v("task-approval", t("t2")), v("task-running", t("t3"), [`window.__live({ t3: { plan: ${JSON.stringify({ plan: plans.t3.map(([step, s]) => ({ step, status: ["pending", "inProgress", "completed"][s] })) })} } })`]), v("task-fallback", t("t4")), v("task-failed", t("t7")), v("task-merged", t("t5")),
     v("task-changes", t("t1"), css('.ctool [title^="改动面板"]')),
@@ -178,8 +185,8 @@ export function buildParity(now) {
     v("overview-usage", ov, click("用量", "[role=tab]")), v("overview-commits", ov, click("提交", "[role=tab]")), v("overview-limits", ov, click("额度", "[role=tab]")),
     v("new", { kind: "new", projectId: "p3" }, [], { ls: codexLs }), v("new-race", { kind: "new", projectId: "p3" }, [css(".race-add"), `[...document.querySelectorAll(".menu [role=menuitem]")].at(1)?.click()`], { ls: codexLs }), v("new-adv", { kind: "new", projectId: "p3" }, click("高级"), { ls: codexLs }),
     ...["general", "engine", "prompt", "storage", "sync", "about", "feishu", "projects", "connectors"].map((p) => v(`settings-${p}`, pane(p), [], { ls: expert })), v("settings-env", pane("env_check")),
-    v("team", { kind: "team" }, [], { space: TEAM, cmd: teamCmd }), v("team-join", { kind: "team", connect: true }), v("capsules", { kind: "capsules" }, [], { space: TEAM, cmd: teamCmd }),
-    v("capsule-detail", { kind: "capsules" }, css(".capsule-card"), { space: TEAM, cmd: teamCmd }), v("kb", { kind: "docs", projectId: "p1" }, css(".kb-row")), v("kb-qa", { kind: "docs", projectId: "p1" }, [css(".kb-row"), click("问知识库", ".ctool button")]), v("git", { kind: "git", projectId: "p1" }), v("space-menu", ov, css(".space-sw")), v("search", ov, keyK), v("notif", ov, css('.side [aria-label^="通知"]')),
+    v("team", { kind: "team" }, [], { space: TEAM, cmd: teamCmd }), v("team-join", { kind: "team", connect: true }), v("capsules", { kind: "capsules" }, [], { ls: capLs }), v("capsules-team", { kind: "capsules" }, [], { space: TEAM, cmd: teamCmd }),
+    v("capsule-detail", { kind: "capsules" }, css(".capsule-card"), { ls: capLs }), v("capsule-team-detail", { kind: "capsules" }, css(".capsule-card"), { space: TEAM, cmd: teamCmd }), v("kb", { kind: "docs", projectId: "p1" }, css(".kb-row")), v("kb-qa", { kind: "docs", projectId: "p1" }, [css(".kb-row"), click("问知识库", ".ctool button")]), v("git", { kind: "git", projectId: "p1" }), v("space-menu", ov, css(".space-sw")), v("search", ov, keyK), v("notif", ov, css('.side [aria-label^="通知"]')),
   ];
   return { cmd, hub: base.hub, views };
 }

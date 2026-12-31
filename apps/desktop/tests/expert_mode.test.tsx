@@ -112,7 +112,7 @@ test("设置页外观与常规提供总开关与 4 个独立子开关；多设�
   expect(subInjection.checked).toBe(false);
   expect(subConflicts.checked).toBe(false);
   expect(subAcp.checked).toBe(false);
-  expect(el.textContent).toContain("默认全关（0/4 项）");
+  expect(el.textContent).toContain("默认全关，仅展示简洁界面");
   expect([...el.querySelectorAll(".set-nav .nav-l")].map((n) => n.textContent)).toContain("多设备同步");
 
   // 单独打开「Token 用量账单」

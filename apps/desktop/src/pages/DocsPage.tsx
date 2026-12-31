@@ -17,7 +17,7 @@ import { ProjectHistoryPanel } from "../components/ProjectHistoryPanel";
 import { RequirementSplitPanel } from "../components/RequirementSplitPanel";
 import { Select } from "../components/Select";
 import { Splitter, usePaneWidth } from "../components/Splitter";
-import { Overflow, Toolbar, ViewTabs } from "../components/Toolbar";
+import { useNarrow, Overflow, Toolbar, ViewTabs } from "../components/Toolbar";
 import { projectOptions, validProjectId } from "../projects";
 import { ATTR_LABEL, CAT_LABEL } from "../kbLabels";
 import { layout } from "../layout";
@@ -56,8 +56,8 @@ function matchEntryPath(list: KbEntry[], want: string | null): string | null {
   return hit ? hit.path : null;
 }
 
-const NAV = { min: 220, max: 560, def: 296 };
-const QA = { min: 320, max: 720, def: 390 };
+const NAV = { min: 220, max: 560, def: 268 };
+const QA = { min: 320, max: 720, def: 332 };
 /** 与 styles.css 中 --kb-nav / --kb-qa 的百分比上限一致，保证正文始终可见。 */
 const navLimit = (el: HTMLElement) => el.clientWidth * 0.4;
 const qaLimit = (el: HTMLElement) => el.clientWidth * (window.matchMedia("(max-width: 1080px)").matches ? 0.88 : 0.42);
@@ -142,6 +142,10 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
   const [healthTick, setHealthTick] = useState(0);
   const [busy, setBusy] = useState(false);
   const [qaOpen, setQaOpen] = useState(false);
+  /** 问答打开且正文放不下时先收起条目列表；用户可手动展开。 */
+  const [navPinned, setNavPinned] = useState(false);
+  const tight = useNarrow(1080);
+  const hideNav = qaOpen && tight && !navPinned;
   const [qaFocusTick, setQaFocusTick] = useState(0);
   const [viewMode, setViewMode] = useState<"docs" | "history" | "health" | "requirements">("docs");
   const [navW, setNavW] = usePaneWidth("dp.kbNavWidth", NAV);
@@ -562,14 +566,14 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
     const pm = POLICY_META[e.policy] ?? POLICY_META.normal;
     const srcDisp = resolveKbSourceDisplay(e.source_kind);
     return (
-      <button key={e.path} className={"kb-row" + (sel === e.path ? " sel" : "")} aria-current={sel === e.path || undefined} title={`${e.path}${pm.tip ? ` · ${pm.tip}` : ""}`} onClick={() => pick(e.path)}>
+      <button key={e.path} className={"kb-row" + (sel === e.path ? " sel" : "")} aria-current={sel === e.path || undefined} title={[e.path, e.tags.length > 0 && e.tags.map((t) => `#${t}`).join(" "), e.summary, pm.tip].filter(Boolean).join("\n")} onClick={() => pick(e.path)}>
         <span className="kb-row-t">
           <b>{e.title}</b>
           {srcDisp && <SourceBadge kind={srcDisp.kind} label={srcDisp.label} size={11} className="kb-src-badge" />}
           {pm.short && <em className={"kb-pol " + pm.cls}>{pm.short}</em>}
           {e.freshness.state === "stale" && <i className="dot dot-w" title={ATTR_LABEL.stale} />}
         </span>
-        <small>{snippet.get(e.path)?.snippet || (e.scope ? `${e.scope} · ` : "") + (e.tags.join(" · ") || e.summary || e.path)}</small>
+        <small className={snippet.get(e.path)?.snippet ? "" : "mono"}>{snippet.get(e.path)?.snippet || e.path}</small>
       </button>
     );
   };
@@ -581,7 +585,7 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
       <div key={g.key} className={sub ? "kb-sub" : "sec"}>
         {!bare && (
           <button className="sec-h clickable kb-gh" aria-expanded={!closed} title={g.label} onClick={() => saveFolds({ [g.key]: !closed })}>
-            <Icon name="chevron" size={11} className="chev" /><span className="kb-gh-t">{g.label}</span><span className="sec-n">{sizeOf(g)}</span>
+            <span className="kb-gh-t">{g.label}</span><span className="kb-gh-n">· {sizeOf(g)}</span><Icon name="chevron" size={11} className="chev" />
           </button>
         )}
         {!closed && <>{g.items.map(row)}{g.subs?.map((s) => group(s, true))}</>}
@@ -629,7 +633,7 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
           <>
             {pid && curProject && (
               <button
-                className={"btn " + (qaOpen ? "on" : "primary")}
+                className={"btn " + (qaOpen ? "on" : draft !== null ? "" : "primary")}
                 title="让本机 Agent 结合知识库回答问题"
                 aria-pressed={qaOpen}
                 onClick={() => setQaOpen((v) => !v)}
@@ -765,8 +769,8 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
           onShowCategory={(c, staleOnly) => { clearFilters(); setCat(c); if (staleOnly) setAttrs(["stale"]); setViewMode("docs"); }}
         />
       ) : (
-        <div className={"docs-body" + (qaOpen ? " with-qa" : "")} style={paneVars}>
-          <div className="docs-nav">
+        <div className={"docs-body" + (qaOpen ? " with-qa" : "") + (hideNav ? " no-nav" : "")} style={paneVars}>
+          {!hideNav && <div className="docs-nav">
             <div className="kb-top">
               <div className="kb-search-row">
                 <label className="side-filter">
@@ -790,6 +794,7 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
                     {extraFilterCount > 0 && <em className="kb-filter-cnt">{extraFilterCount}</em>}
                   </button>
                 )}
+                {!hits && foldKeys.length > 0 && <button type="button" className="btn icon ghost kb-fold" title={anyOpen ? "全部收起" : "全部展开"} aria-label={anyOpen ? "全部收起" : "全部展开"} onClick={() => saveFolds(Object.fromEntries(foldKeys.map((k) => [k, anyOpen])))}><Icon name="chevUD" size={14} /></button>}
               </div>
               {showEnvSwitcher && curProject && (
                 <div className="seg kb-env" role="group" aria-label="环境分支快照">
@@ -835,7 +840,16 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
                   <Icon name="branch" size={14} />{activeEnvs[0].branch_name}{activeEnvs[0].head_commit ? ` @ ${activeEnvs[0].head_commit.slice(0, 7)}` : ""}
                 </p>
               )}
-              <FilterTabs label="类型" value={cat} items={typeTabs} onChange={setCat} />
+              <div className="kb-types">
+                <FilterTabs label="类型" value={cat} items={typeTabs} onChange={setCat} />
+                {!hits && shown.length > 0 && (
+                  <div className="seg" role="group" aria-label="分组方式">
+                    {([["cat", "分类"], ["dir", "目录"], ...(apiCount ? [["mod", "模块"] as const] : [])] as const).map(([k, label]) => (
+                      <button key={k} className={groupBy === k ? "on" : ""} aria-pressed={groupBy === k} title={`按${k === "mod" ? "接口模块" : label}分组`} onClick={() => { setGroupPref(k); try { localStorage.setItem("dp.kbGroup", k); } catch { /* 忽略 */ } }}>{label}</button>
+                    ))}
+                  </div>
+                )}
+              </div>
               {filterOpen && filterBtnRef.current && (
                 <Menu anchor={{ el: filterBtnRef.current, align: "right", minWidth: 276 }} onClose={() => setFilterOpen(false)}>
                   <div className="kb-filter-pop" onClick={(e) => e.stopPropagation()}>
@@ -912,18 +926,6 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
                 </Menu>
               )}
             </div>
-            {!hits && shown.length > 0 && (
-              <div className="kb-group">
-                <span>分组</span>
-                <div className="seg" role="group" aria-label="分组方式">
-                  {([["cat", "分类"], ["dir", "目录"], ...(apiCount ? [["mod", "接口模块"] as const] : [])] as const).map(([k, label]) => (
-                    <button key={k} className={groupBy === k ? "on" : ""} aria-pressed={groupBy === k} onClick={() => { setGroupPref(k); try { localStorage.setItem("dp.kbGroup", k); } catch { /* 忽略 */ } }}>{label}</button>
-                  ))}
-                </div>
-                <span className="spacer" />
-                {foldKeys.length > 0 && <button className="link" onClick={() => saveFolds(Object.fromEntries(foldKeys.map((k) => [k, anyOpen])))}>{anyOpen ? "全部收起" : "全部展开"}</button>}
-              </div>
-            )}
             <div className="kb-list">
               {shown.length === 0 && <p className="sec-empty">{query ? `没有找到“${query}”` : "没有符合条件的条目"}</p>}
               {hits ? shown.map(row) : groups.map((g) => group(g))}
@@ -932,20 +934,24 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
                   <button className="link" onClick={() => act(async () => { const c = await api.scaffoldDocs(pid); toast("已补齐骨架", c.join("、") || "无需新建", "success"); await load(); })}>补齐骨架</button></p>
               )}
             </div>
-          </div>
+          </div>}
           <div className="docs-content">
             {!cur ? <p className="muted center">已发现的目录里还没有 Markdown 文档，点右上角“新建条目”开始</p> : (
-              <article className="kb-doc">
+              <>
                 <header className="kb-h">
+                  <div className="kb-h-row">
+                  {hideNav && <button className="btn small" title="展开左侧条目列表" onClick={() => setNavPinned(true)}><Icon name="list" size={13} />条目</button>}
                   <span className="pill">{CATS[cur.category].label}</span>
                   {(() => {
                     const sd = resolveKbSourceDisplay(cur.source_kind);
                     return sd ? <SourceBadge kind={sd.kind} label={sd.label} size={12} /> : null;
                   })()}
                   <span className={"kb-pol " + (POLICY_META[cur.policy]?.cls ?? "normal")} title={POLICY_META[cur.policy]?.tip}>{POLICY_META[cur.policy]?.label ?? "常规"}</span>
-                  {cur.tags.map((t) => <button key={t} className="kb-tag" onClick={() => setTag(tag === t ? "" : t)}>#{t}</button>)}
-                  <span className="kb-path">{cur.api ? "导入于" : `${cur.path} ·`} {timeAgo(cur.updated_at)}</span>
+                  <span className="kb-path" title={cur.path}>{cur.api ? "导入于" : `${cur.path} ·`} {timeAgo(cur.updated_at)}</span>
                   <span className="spacer" />
+                  {draft === null && !isReadOnlyEntry(cur) && cur.freshness.state !== "stale" && <FreshHint e={cur} onSet={() => setForm("meta")} />}
+                  </div>
+                  <div className="kb-h-row">
                   {draft === null ? <>
                     <button className="btn small" title="打开问答面板并附带当前文档" onClick={askCurrentDoc}><Icon name="spark" size={12} />问这篇</button>
                     {!isReadOnlyEntry(cur) && <><button className="btn small" onClick={() => setForm("meta")}>属性</button>
@@ -954,7 +960,11 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
                     <button className="btn small" onClick={async () => { if (await leave()) setDraft(null); }}>取消</button>
                     <button className="btn small primary" disabled={busy || draft === text} onClick={() => act(async () => { await api.kbSave(pid, cur.path, draft, text ?? ""); setText(draft); setDraft(null); await load(); })}>保存</button>
                   </>}
+                  <span className="spacer" />
+                  {cur.tags.map((t) => <button key={t} className="kb-tag" onClick={() => setTag(tag === t ? "" : t)}>#{t}</button>)}
+                  </div>
                 </header>
+              <article className="kb-doc">
                 {cur.api && (
                   <div className="kb-api-h">
                     <h1>{cur.api.name || cur.api.path}</h1>
@@ -962,11 +972,12 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
                     <p className="muted small">所属模块：{cur.api.module}</p>
                   </div>
                 )}
-                {draft === null && !isReadOnlyEntry(cur) && <Fresh e={cur} busy={busy}
+                {draft === null && !isReadOnlyEntry(cur) && cur.freshness.state === "stale" && <Fresh e={cur} busy={busy}
                   onVerify={() => act(async () => { await api.kbVerify(pid, cur.path); await load(); toast("已标记核对", "核对记录写在文档头部，记得随代码提交", "success"); })}
                   onDispatch={() => actions.go({ kind: "new", projectId: pid, prompt: `${cur.path} 写成之后，这些关联代码有改动：${cur.freshness.changed.join("、")}。请对照当前代码核对这篇文档，原位更新不一致的内容；如果没有不一致，说明核对结论即可，不要改代码。` })} />}
                 {draft !== null ? <textarea className="kb-edit" aria-label="编辑文档" autoFocus spellCheck={false} value={draft} onChange={(e) => setDraft(e.target.value)} /> : text !== null && <Markdown text={cur.api ? body(text).replace(/^\s*# .*\n/, "") : body(text)} />}
               </article>
+              </>
             )}
           </div>
           {qaOpen && curProject && (
@@ -982,7 +993,7 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
               onClose={() => setQaOpen(false)}
             />
           )}
-          <Splitter className="kb-split-nav" label="调整条目列表宽度" cssVar="--kb-nav-w" size={NAV} width={navW} onCommit={setNavW} limit={navLimit} />
+          {!hideNav && <Splitter className="kb-split-nav" label="调整条目列表宽度" cssVar="--kb-nav-w" size={NAV} width={navW} onCommit={setNavW} limit={navLimit} />}
           {qaOpen && curProject && qaSplitter}
         </div>
       )}
@@ -1101,12 +1112,16 @@ function TeamKbDialog({
 }
 
 /** 保鲜状态：一致时只占一行小字，需复核时给出原因与两种处理方式。 */
+/** 保鲜状态并进标题行：未关联代码时可点开属性去填。 */
+function FreshHint({ e, onSet }: { e: KbEntry; onSet: () => void }) {
+  const st = e.freshness.state as Exclude<KbEntry["freshness"]["state"], "stale">;
+  const why = st === "fresh" ? `关联 ${e.covers.length} 处代码，文档之后没有改动` : st === "unlinked" ? "在“属性”里填写关联代码后，可自动提醒更新" : "不是 git 仓库，或文档还没有提交记录";
+  const body = <><span className={"dot " + (st === "fresh" ? "dot-ok" : "dot-n")} />{FRESH[st]}{st === "unlinked" && "（点击设置）"}</>;
+  return st === "unlinked" ? <button type="button" className="kb-ok" title={why} onClick={onSet}>{body}</button> : <span className="kb-ok" title={why}>{body}</span>;
+}
+
 function Fresh({ e, busy, onVerify, onDispatch }: { e: KbEntry; busy: boolean; onVerify: () => void; onDispatch: () => void }) {
   const f = e.freshness;
-  if (f.state !== "stale") {
-    const why = f.state === "fresh" ? `关联 ${e.covers.length} 处代码，文档之后没有改动` : f.state === "unlinked" ? "在“属性”里填写关联代码后，可自动提醒更新" : "不是 git 仓库，或文档还没有提交记录";
-    return <p className="kb-ok"><span className={"dot " + (f.state === "fresh" ? "dot-ok" : "dot-n")} />{FRESH[f.state]}<span>{why}</span></p>;
-  }
   return (
     <div className="banner warn kb-stale">
       <Icon name="alert" />
