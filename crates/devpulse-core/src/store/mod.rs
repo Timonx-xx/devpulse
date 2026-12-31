@@ -15,6 +15,7 @@ pub mod migrations;
 pub mod plugins;
 mod project_merge;
 pub mod race;
+pub mod relay;
 mod requirements;
 pub mod sidechat;
 pub mod usage;
@@ -151,6 +152,7 @@ impl Store {
         };
         converge_after_restart(&mut conn, &device_id)?;
         sidechat::converge_streaming(&conn)?;
+        relay::converge_running(&conn)?;
         backfill_legacy_feishu_task_titles(&mut conn, &device_id)?;
         Ok(Self { conn, device_id, local_space_id })
     }
@@ -841,6 +843,7 @@ impl Store {
                      WHERE m.session_id=s.id AND u.model IS NOT NULL ORDER BY m.ordinal DESC LIMIT 1),
                     (SELECT value FROM meta WHERE key='task_source:' || k.id),
                     k.status='attention' AND (s.status='waiting_input' OR t.status='waiting_input' OR
+                      EXISTS (SELECT 1 FROM relay_chains rc WHERE rc.task_id=k.id AND rc.status='awaiting') OR
                       (t.status IN ('completed','interrupted') AND EXISTS (
                         SELECT 1 FROM turn_items i WHERE i.session_id=s.id AND i.turn_id=t.id AND i.kind='notice'
                           AND ((t.status='completed' AND json_extract(i.payload,'$.type')='phase'
@@ -1191,6 +1194,7 @@ impl Store {
         // 项目任务只打删除标记，外键级联不会触发，附属的本机记录在此显式清理
         tx.execute("DELETE FROM race_entries WHERE task_id=?1", [id])?;
         tx.execute("DELETE FROM task_side_chats WHERE task_id=?1", [id])?;
+        tx.execute("DELETE FROM relay_chains WHERE task_id=?1", [id])?;
         if task.scratch {
             tx.execute("DELETE FROM usage_runs WHERE task_id=?1", [id])?;
             tx.execute(

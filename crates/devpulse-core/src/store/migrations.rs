@@ -406,4 +406,6 @@ ALTER TABLE project_checkouts ADD COLUMN worktree_preflight_json TEXT;
     super::bots::SCHEMA,
     // 0023 —— 标准插件本机安装登记、权限确认与熔断状态，仅本机使用（不写 change_log）
     super::plugins::SCHEMA,
+    // 0024 —— 接力链与各棒状态，仅本机使用
+    super::relay::SCHEMA,
 ];
