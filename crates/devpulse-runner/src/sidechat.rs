@@ -11,8 +11,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use devpulse_core::ids;
-use devpulse_core::model::{ItemKind, TaskDetail};
+use devpulse_core::model::{ItemKind, TaskDetail, TurnUsage};
 use devpulse_core::store::sidechat::{SideChat, SideContext, SideMessage, SideMessageFinish};
+use devpulse_core::store::usage::AuxUsage;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, oneshot};
@@ -20,6 +21,7 @@ use tokio::sync::{Notify, oneshot};
 use crate::agents::{self, AgentConfig, DriverKind, acp, mcp_merge, stream_cli};
 use crate::engine::{Engine, EngineError, Result, RuntimeMode, pick_acp_mode};
 use crate::kb_qa::{KbQaEvent, QaUsage};
+use crate::usage::{CliUsage, Tokens};
 
 const SYSTEM_PROMPT: &str = "\
 你在 DevPulse 的只读边聊里回答问题。用户的主任务正由另一个 Agent 在同一目录中进行，文件可能随时变化。\n\
@@ -78,6 +80,8 @@ struct Partial {
     /// 正文与思考摘要的 UTF-16 长度
     len: [usize; 2],
     usage: QaUsage,
+    /// 流式驱动逐条上报的用量，中途停止也不丢
+    stream: CliUsage,
     tools: u32,
     /// ACP 写入类工具调用的 ID；之后若报告完成，说明只读没有生效
     writes: std::collections::HashSet<String>,
@@ -228,6 +232,7 @@ struct RunSpec {
     model: Option<String>,
     effort: Option<String>,
     native_mcps: Vec<String>,
+    project_id: Option<String>,
 }
 
 /// 边聊用的目录，以及需要告诉 Agent 的目录说明。
@@ -304,6 +309,7 @@ impl Engine {
         let model = pick(&req.model, &cfg.default_model);
         let effort = pick(&req.effort, &cfg.default_effort);
         let project_id = if detail.task.scratch { None } else { detail.task.project_id.as_deref() };
+        let owner = project_id.map(str::to_string);
         let native = self.agent_profile_context(&cfg.id, project_id, Some(&place.cwd), false);
         let native_mcps = mcp_merge::collect_readonly_blocked_native_mcps(&native.native_mcps);
 
@@ -348,7 +354,7 @@ impl Engine {
             tool_limit: self.settings().readonly_stop_calls,
             halt: Notify::new(),
         });
-        let spec = RunSpec { cfg, bin, cwd: place.cwd, prompt, model, effort, native_mcps };
+        let spec = RunSpec { cfg, bin, cwd: place.cwd, prompt, model, effort, native_mcps, project_id: owner };
         let engine = self.clone();
         let task_id = req.task_id;
         tokio::spawn(async move { engine.side_chat_run(task_id, spec, sink, cancel_rx).await });
@@ -364,6 +370,8 @@ impl Engine {
         let (stop_tx, stop_rx) = oneshot::channel();
         let name = spec.cfg.name.clone();
         let cwd = spec.cwd.clone();
+        let (agent_id, project_id, asked) = (spec.cfg.id.clone(), spec.project_id.clone(), (spec.model.clone(), spec.effort.clone()));
+        let started_at = ids::now_ms();
         sink.status(&format!("正在启动 {name}（只读）…"));
         let run = self.side_chat_drive(spec, sink.clone(), stop_rx);
         tokio::pin!(run);
@@ -384,7 +392,10 @@ impl Engine {
         };
 
         let (content, reasoning, usage, tools, violation) = {
-            let p = lock(&sink.partial);
+            let mut p = lock(&sink.partial);
+            if let Some(u) = std::mem::take(&mut p.stream).finish() {
+                p.usage = u;
+            }
             (p.content.trim().to_string(), p.reasoning.trim().to_string(), p.usage.clone(), p.tools, p.violation.clone())
         };
         let (status, error) = match why {
@@ -400,6 +411,30 @@ impl Engine {
                 Ok(()) => ("completed", None),
             },
         };
+        if usage.total > 0 {
+            self.record_aux_usage(&AuxUsage {
+                purpose: "side_chat".into(),
+                project_id,
+                task_id: Some(task_id.clone()),
+                engine: agent_id,
+                status: status.into(),
+                started_at,
+                ended_at: ids::now_ms(),
+                usage: TurnUsage {
+                    model: usage.model.clone().or(asked.0),
+                    effort: usage.effort.clone().or(asked.1),
+                    input: usage.input,
+                    cached: usage.cached,
+                    cache_write: usage.cache_write,
+                    output: usage.output,
+                    reasoning: usage.reasoning,
+                    total: usage.total,
+                    calls: usage.calls,
+                    ..Default::default()
+                },
+                evidence: usage.evidence,
+            });
+        }
         let citations = cited_files(&content, &cwd);
         let usage_json = (usage.total > 0 || usage.calls > 0).then(|| serde_json::to_value(&usage).unwrap_or(Value::Null));
         let message = {
@@ -624,14 +659,7 @@ async fn side_run_stream(spec: RunSpec, sink: Arc<Sink>, mut stop: oneshot::Rece
             E::Delta { kind, text, .. } => sink.text(if kind == "agent" { "agent" } else { "reasoning" }, &text),
             E::AgentText(t) => sink.full_text(&t),
             E::ToolUse { name, .. } => sink.tool(&tool_label(&name)),
-            E::Usage { input, cached, output, reasoning, total, is_cumulative, .. } => {
-                let u = &mut lock(&sink.partial).usage;
-                if is_cumulative {
-                    *u = QaUsage { calls: u.calls.max(1), input, cached, output, reasoning, total };
-                } else {
-                    u.calls += 1;
-                }
-            }
+            ev @ (E::Usage { .. } | E::Model(_)) => lock(&sink.partial).stream.observe(&ev),
             E::ApprovalRequest { responder, .. } => {
                 let _ = responder.respond(false, Some("边聊只读，不能执行这个操作"));
             }
@@ -714,6 +742,7 @@ async fn acp_turn(
         // 只读模式没有切换成功时不能继续
         set.map_err(|e| format!("{name} 未能切换到只读模式：{e}"))?;
     }
+    let mut model = caps.current_model.clone();
     if let Some(m) = spec.model.as_ref().filter(|m| caps.current_model.as_ref() != Some(*m)) {
         let by_config = caps.model_switch == acp::AcpModelSwitchMethod::SetConfigOption;
         for use_config in [by_config, !by_config] {
@@ -723,14 +752,19 @@ async fn acp_turn(
                 ("session/set_model", json!({"sessionId": sid, "modelId": m}))
             };
             if client.request_timeout(method, params, short).await.is_ok() {
+                model = Some(m.clone());
                 break;
             }
         }
     }
+    let mut effort = caps.current_thought.clone();
     if let (Some(id), Some(e)) = (&caps.thought_config_id, &spec.effort)
         && caps.available_thoughts.contains(e)
     {
-        let _ = client.request_timeout("session/set_config_option", json!({"sessionId": sid, "configId": id, "value": e}), short).await;
+        let set = client.request_timeout("session/set_config_option", json!({"sessionId": sid, "configId": id, "value": e}), short).await;
+        if set.is_ok() {
+            effort = Some(e.clone());
+        }
     }
 
     let text = format!("{SYSTEM_PROMPT}\n\n{}", spec.prompt);
@@ -748,6 +782,22 @@ async fn acp_turn(
     };
     while let Ok(ev) = rx.try_recv() {
         on_acp_event(client, sink, &spec.native_mcps, ev).await;
+    }
+    // ACP 只在结尾报一次汇总，请求数按工具调用次数估算
+    if let Some(t) = res.as_ref().ok().and_then(|v| v.get("usage")).and_then(Tokens::parse) {
+        let p = &mut lock(&sink.partial);
+        p.usage = QaUsage {
+            calls: i64::from(p.tools) + 1,
+            input: t.input,
+            cached: t.cache_read.unwrap_or(0),
+            cache_write: t.cache_write,
+            output: t.output,
+            reasoning: t.reasoning,
+            total: t.total,
+            evidence: t.evidence(false, effort.is_some()),
+            model,
+            effort,
+        };
     }
     res.map(|_| ()).map_err(|e| e.to_string())
 }

@@ -261,6 +261,9 @@ pub struct TurnUsage {
     pub peak_context: i64,
     #[serde(default)]
     pub context_window: Option<i64>,
+    /// 写入缓存的输入，含在 `input` 内；上游未上报时为空，不等于 0。
+    #[serde(default)]
+    pub cache_write: Option<i64>,
 }
 
 /// 单个回合的时间与结果，供活动统计按本地日期归集。

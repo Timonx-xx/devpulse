@@ -39,6 +39,7 @@ pub mod requirements;
 pub mod sidechat;
 pub mod storage;
 pub mod sync;
+pub mod usage;
 pub mod win_longpath;
 
 pub use engine::{DispatchInput, Engine, EngineEvent, EngineSettings, EventSink, RuntimeMode};

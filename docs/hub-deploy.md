@@ -1,6 +1,6 @@
 # DevPulse Hub 部署与管理教程
 
-> **私人 Bot 中继升级**　直连无需部署或同步 Hub。启用中继前先备份数据库，再升级到 v0.2.141 或更新版本，启动后自动迁至 Schema v11，协议仍为 1。反向代理保留 HTTPS、Authorization、X-DevPulse-Protocol 和 X-Bot-Token-Hash，允许 POST /api/bot/v1/ 下的子路径和 /api/stream 长连接。避免记录请求体及认证头。降级前还原升级前的数据库。详见[配对、备份和换服说明](private-bots.md)。
+> **私人 Bot 中继升级**　直连无需部署或同步 Hub。启用中继前先备份数据库，再升级到 v0.2.142 或更新版本，启动后自动迁至 Schema v11，协议仍为 1。反向代理保留 HTTPS、Authorization、X-DevPulse-Protocol 和 X-Bot-Token-Hash，允许 POST /api/bot/v1/ 下的子路径和 /api/stream 长连接。避免记录请求体及认证头。降级前还原升级前的数据库。详见[配对、备份和换服说明](private-bots.md)。
 
 DevPulse Hub 使用 Rust 和 SQLite WAL，提供账号与权限、项目、提单、协作胶囊、共享知识库、共享中心和备份接口。Hub 存储主动分享的内容（包括技能脚本）、团队元数据、加密快照和校验回执。Agent 在成员机器执行，不通过 Hub 代理模型订阅。
 

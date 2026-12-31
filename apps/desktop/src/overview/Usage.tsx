@@ -1,882 +1,358 @@
-import { Loading } from "../components/Status";
-import { AgentMark } from "../components/AgentMark";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { agentDisplayName } from "../agent";
-import { api, errText, type AgentConfig, type ProjectView, type TurnActivity } from "../api";
+import { api, errText, type AgentConfig, type UsageCommitCount, type UsageFilter, type UsageStats, type UsageSum } from "../api";
+import { AgentMark } from "../components/AgentMark";
 import { Icon } from "../components/Icon";
 import { Menu } from "../components/Menu";
-import { modelName, useModels } from "../components/ModelPicker";
-import { onPulse } from "../store";
-import { fmtTok } from "../time";
-import {
-  assignStableColors,
-  BarChart,
-  calcDelta,
-  dayKey,
-  dayKeyMs,
-  dayText,
-  formatRangeDelta,
-  Legend,
-  localDayStart,
-  Measure,
-  OVERVIEW_RANGES,
-  PopButton,
-  RangeMenu,
-  SERIES_COLORS,
-  WD,
-  type OverviewRange,
-} from "./shared";
+import { Loading } from "../components/Status";
+import { actions, onPulse, toast, toastError, useStore } from "../store";
+import { calcDelta, dayKey, dayText, localDayStart, PopButton } from "./shared";
+import { UsageCard } from "./UsageCard";
+import { buildUsageCard, type UsageCardData } from "./usageCardData";
+import { imageName, paintUsageImage, usageImagePng } from "./usageImage";
+import { exact, maskedText, maskProjects, percent, short, spanError, USAGE_RANGES, usagePlan, type DaySpan, type UsageRange } from "./usageRange";
 
-export type UsageRange = OverviewRange;
-export type UsageGroup = "total" | "agent" | "place";
-export interface UsageFilter {
-  agent: string;
-  deviceId: string;
-  projectId: string;
-}
 export interface UsageViewState {
   range: UsageRange;
+  /** 自定义范围；从未用过时为空。 */
+  custom: DaySpan | null;
   filter: UsageFilter;
-  group: UsageGroup;
+  showNames: boolean;
 }
 
 export const USAGE_INITIAL_STATE: UsageViewState = {
-  range: "week",
-  filter: { agent: "", deviceId: "", projectId: "" },
-  group: "agent",
+  range: "30",
+  custom: null,
+  filter: { engine: null, project: null, space: null, purpose: null },
+  showNames: false,
 };
 
-const GROUPS: { id: UsageGroup; label: string }[] = [
-  { id: "total", label: "不分组" },
-  { id: "agent", label: "Agent" },
-  { id: "place", label: "项目" },
-];
+const PURPOSES: Record<string, string> = { turn: "任务", kb_qa: "知识库问答", side_chat: "任务边聊", drift_audit: "需求偏离检测", other: "其他辅助调用" };
 const WEEKS = 53;
 
-function hasRealTokens(t: TurnActivity): boolean {
-  const u = t.usage;
-  return !!u && (u.total > 0 || u.input > 0 || u.output > 0);
-}
-function tokOf(t: TurnActivity): number {
-  if (!hasRealTokens(t)) return 0;
-  const u = t.usage!;
-  return u.total > 0 ? u.total : u.input + u.output;
-}
-function workedMs(t: TurnActivity): number {
-  return t.started_at && t.ended_at ? Math.max(0, t.ended_at - t.started_at) : 0;
-}
 function durationText(ms: number): string {
-  if (ms <= 0) return "—";
   const m = Math.round(ms / 60_000);
+  if (ms <= 0) return "—";
   if (m < 1) return "不到 1 分";
   if (m < 60) return `${m} 分`;
-  const h = Math.floor(m / 60);
-  const rem = m % 60;
-  return rem ? `${h} 小时 ${rem} 分` : `${h} 小时`;
+  return `${Math.floor(m / 60)} 小时${m % 60 ? ` ${m % 60} 分` : ""}`;
 }
 
-interface BucketVal {
-  tasks: number;
-  tokens: number;
-}
-interface PartSeries {
-  id: string;
-  color: number; // 0..5, or -1 for Other
-  tasks: number;
-  tokens: number;
-  buckets: BucketVal[];
+/** 跨过零点后让「今天」自动前进。 */
+function useToday(): string {
+  const [day, setDay] = useState(() => dayKey(new Date()));
+  useEffect(() => {
+    const t = setInterval(() => setDay(dayKey(new Date())), 60_000);
+    return () => clearInterval(t);
+  }, []);
+  return day;
 }
 
-interface UsageProps {
-  projects: ProjectView[];
-  agents: AgentConfig[];
-  devices: Record<string, string>;
-  localId: string | null;
-  state: UsageViewState;
-  onChange: (next: UsageViewState) => void;
+/** 当前生效的主题；切换后预览要按新颜色重画。 */
+function useAppliedTheme(): string {
+  const read = () => document.documentElement.dataset.theme ?? "light";
+  const [theme, setTheme] = useState(read);
+  useEffect(() => {
+    const ob = new MutationObserver(() => setTheme(read()));
+    ob.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+    return () => ob.disconnect();
+  }, []);
+  return theme;
 }
 
-export function Usage({ projects, agents, devices, localId, state, onChange }: UsageProps) {
-  const [turns, setTurns] = useState<TurnActivity[] | null>(null);
+type Loaded = { key: string; stats: UsageStats; plan: ReturnType<typeof usagePlan>; now: Date };
+type Commits = { key: string; value: UsageCommitCount | null };
+
+export function Usage({ agents, state, onChange }: { agents: AgentConfig[]; state: UsageViewState; onChange: (next: UsageViewState) => void }) {
+  const { range, custom, filter, showNames } = state;
+  const spaces = useStore((s) => s.spaces);
+  const today = useToday();
+  const span = custom ?? { from: dayKey(localDayStart(new Date(), -29)), to: today };
+  const [draft, setDraft] = useState<DaySpan | null>(null);
+  const [loaded, setLoaded] = useState<Loaded | null>(null);
+  const [commits, setCommits] = useState<Commits | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [lit, setLit] = useState<string | null>(null);
-  const [solo, setSolo] = useState<string | null>(null);
-  const [openMenu, setOpenMenu] = useState<{ kind: "range" | "agent" | "place"; el: HTMLElement } | null>(null);
-  const { models } = useModels();
+  const [menu, setMenu] = useState<{ kind: keyof UsageFilter; el: HTMLElement } | null>(null);
+  const [preview, setPreview] = useState(false);
+  const [busy, setBusy] = useState<"copy" | "save" | null>(null);
+  const turn = useRef(0);
+
+  const key = JSON.stringify([range, range === "custom" ? span : null, filter, today]);
+  // 提交与 Agent、用途没有对应关系，带这两种筛选时不统计
+  const commitsApply = filter.engine === null && filter.purpose === null;
 
   const load = () => {
-    const since = localDayStart(new Date(), -(WEEKS * 7 + 7)).getTime();
-    api.turnActivity(since).then((rows) => { setTurns(rows); setError(null); }).catch((e) => setError(errText(e)));
+    const id = ++turn.current;
+    const now = new Date();
+    const plan = usagePlan(range, span, now);
+    api.usageStats({ edges: plan.edges, previous: plan.previous, filter })
+      .then((stats) => { if (id === turn.current) { setLoaded({ key, stats, plan, now }); setError(null); } })
+      .catch((e) => { if (id === turn.current) setError(errText(e)); });
+    if (!commitsApply) return;
+    api.usageCommitCount(plan.edges[0], plan.edges.at(-1)!, filter.space, filter.project)
+      .then((value) => { if (id === turn.current) setCommits({ key, value }); })
+      .catch(() => { if (id === turn.current) setCommits({ key, value: null }); });
   };
-
+  const latest = useRef(load);
+  latest.current = load;
+  useEffect(() => { latest.current(); }, [key]);
   useEffect(() => {
-    load();
-    return onPulse((p) => { if (p.kind === "done" || p.kind === "sync") load(); });
+    const off = onPulse((p) => { if (p.kind === "done" || p.kind === "sync") latest.current(); });
+    return () => { turn.current++; off(); };
   }, []);
 
-  const { range, filter, group } = state;
-  const now = new Date();
-  const todayStamp = dayKey(now);
-  const currentHour = now.getHours();
+  const set = (patch: Partial<UsageViewState>) => onChange({ ...state, ...patch });
+  const setFilter = (patch: Partial<UsageFilter>) => { set({ filter: { ...filter, ...patch } }); setMenu(null); };
 
-  const deviceLabel = (id: string) => (id && id === localId ? "本机" : devices[id] || "本机");
-  const projectLabel = (id: string) => (id === "__scratch__" ? "独立 / 临时任务" : projects.find((p) => p.id === id)?.name ?? "已移除的项目");
+  const stats = loaded?.stats;
+  const spaceName = (id: string) => spaces.find((s) => s.id === id)?.name ?? "已移除的空间";
+  const projectName = (k: string) => stats?.directory.find((p) => p.key === k)?.name ?? "独立 / 临时任务";
+  const commitsReady = !commitsApply || commits?.key === key;
+  const ready = loaded?.key === key && commitsReady;
 
-  const computed = useMemo(() => {
-    const all = turns ?? [];
-    const nowDate = new Date();
-    const today0 = localDayStart(nowDate, 0).getTime();
-    const elapsedTodayMs = Math.max(1, nowDate.getTime() - today0);
-    const rangeDays = OVERVIEW_RANGES.find((r) => r.id === range)!.days;
-    const hourly = range === "today";
+  const card = useMemo<UsageCardData | null>(() => {
+    if (!loaded) return null;
+    const masks = maskProjects(loaded.stats.directory);
+    const project = filter.project;
+    const filters = [
+      filter.engine !== null && agentDisplayName(filter.engine, agents),
+      project !== null && (project && !showNames ? masks.has(project) ? maskedText(masks.get(project)!) : "一个项目" : projectName(project)),
+      filter.purpose !== null && (PURPOSES[filter.purpose] ?? filter.purpose),
+      filter.space !== null && (showNames ? spaceName(filter.space) : "一个空间"),
+    ].filter((x): x is string => !!x);
+    return buildUsageCard({ ...loaded, commits: commitsApply && commits?.key === loaded.key ? commits.value : null, showNames, filters });
+  }, [loaded, commits, showNames, agents, spaces]);
 
-    // 当前周期起止与上一对比周期起止
-    const curStart = hourly ? today0 : localDayStart(nowDate, -(rangeDays - 1)).getTime();
-    const prevStart = hourly ? localDayStart(nowDate, -1).getTime() : localDayStart(nowDate, -(rangeDays * 2 - 1)).getTime();
-    const prevEnd = hourly ? prevStart + elapsedTodayMs : curStart;
-
-    const inRangeAll = all.filter((t) => t.created_at >= curStart);
-
-    // 筛选菜单选项（基于当前时间范围内的真实数据统计）
-    const agentMap = new Map<string, { tasks: Set<string>; tokens: number }>();
-    const devMap = new Map<string, { tasks: Set<string>; tokens: number; projects: Map<string, { tasks: Set<string>; tokens: number }> }>();
-    for (const t of inRangeAll) {
-      const eng = t.engine || "codex";
-      const aEntry = agentMap.get(eng) ?? { tasks: new Set(), tokens: 0 };
-      aEntry.tasks.add(t.task_id);
-      aEntry.tokens += tokOf(t);
-      agentMap.set(eng, aEntry);
-
-      const dev = t.exec_device || localId || "local";
-      const dEntry = devMap.get(dev) ?? { tasks: new Set(), tokens: 0, projects: new Map() };
-      dEntry.tasks.add(t.task_id);
-      dEntry.tokens += tokOf(t);
-      const pid = t.project_id ?? "__scratch__";
-      const pEntry = dEntry.projects.get(pid) ?? { tasks: new Set(), tokens: 0 };
-      pEntry.tasks.add(t.task_id);
-      pEntry.tokens += tokOf(t);
-      dEntry.projects.set(pid, pEntry);
-      devMap.set(dev, dEntry);
+  const exportImage = async (kind: "copy" | "save") => {
+    if (!card || busy) return;
+    setBusy(kind);
+    try {
+      const png = await usageImagePng(card);
+      if (kind === "copy") {
+        await api.copyUsageImage(png);
+        toast("完整长图已复制", undefined, "success");
+      } else if (await api.saveUsageImage(png, imageName(card))) toast("完整长图已保存", undefined, "success");
+    } catch (e) {
+      toastError(e, kind === "copy" ? "复制图片失败" : "保存图片失败");
+    } finally {
+      setBusy(null);
     }
-    // 补齐已启用 Agent 与已知项目，即便本周期无记录也可切换查看
-    for (const a of agents) {
-      if (a.enabled && !agentMap.has(a.id)) agentMap.set(a.id, { tasks: new Set(), tokens: 0 });
-    }
-    const agentChoices = [...agentMap.entries()]
-      .map(([id, v]) => ({ id, tasks: v.tasks.size, tokens: v.tokens }))
-      .sort((a, b) => b.tokens - a.tokens || b.tasks - a.tasks || a.id.localeCompare(b.id));
-
-    const projectMap = new Map<string, { tasks: Set<string>; tokens: number }>();
-    for (const t of inRangeAll) {
-      if (filter.deviceId && (t.exec_device || localId || "local") !== filter.deviceId) continue;
-      const pid = t.project_id ?? "__scratch__";
-      const pEntry = projectMap.get(pid) ?? { tasks: new Set(), tokens: 0 };
-      pEntry.tasks.add(t.task_id);
-      pEntry.tokens += tokOf(t);
-      projectMap.set(pid, pEntry);
-    }
-    for (const p of projects) {
-      if (!projectMap.has(p.id)) projectMap.set(p.id, { tasks: new Set(), tokens: 0 });
-    }
-    const projectChoices = [...projectMap.entries()]
-      .map(([id, v]) => ({ id, tasks: v.tasks.size, tokens: v.tokens }))
-      .sort((a, b) => b.tokens - a.tokens || b.tasks - a.tasks || a.id.localeCompare(b.id));
-
-    const deviceChoices = [...devMap.entries()]
-      .map(([id, v]) => ({
-        id,
-        tasks: v.tasks.size,
-        tokens: v.tokens,
-        projects: [...v.projects.entries()]
-          .map(([pid, pv]) => ({ id: pid, tasks: pv.tasks.size, tokens: pv.tokens }))
-          .sort((a, b) => b.tokens - a.tokens || b.tasks - a.tasks),
-      }))
-      .sort((a, b) => (a.id === localId ? -1 : b.id === localId ? 1 : b.tasks - a.tasks));
-
-    // 应用顶部筛选器（作用于大数字、柱状图和全年热力图）
-    const matchesFilter = (t: TurnActivity) => {
-      if (filter.agent && (t.engine || "codex") !== filter.agent) return false;
-      if (filter.deviceId && (t.exec_device || localId || "local") !== filter.deviceId) return false;
-      if (filter.projectId) {
-        const pid = t.project_id ?? "__scratch__";
-        if (pid !== filter.projectId) return false;
-      }
-      return true;
-    };
-
-    const filteredAll = all.filter(matchesFilter);
-    const cur = filteredAll.filter((t) => t.created_at >= curStart);
-    const prev = filteredAll.filter((t) => t.created_at >= prevStart && t.created_at < prevEnd);
-
-    const bucketCount = hourly ? 24 : rangeDays;
-    const nowIdx = hourly ? nowDate.getHours() : bucketCount - 1;
-    const bucketIndexOf = (ms: number): number => {
-      if (hourly) return new Date(ms).getHours();
-      const d = localDayStart(new Date(ms), 0).getTime();
-      const idx = Math.round((d - curStart) / 86_400_000);
-      return idx >= 0 && idx < bucketCount ? idx : -1;
-    };
-
-    const bucketTaskSets = Array.from({ length: bucketCount }, () => new Set<string>());
-    const buckets: BucketVal[] = Array.from({ length: bucketCount }, () => ({ tasks: 0, tokens: 0 }));
-    const curTaskSet = new Set<string>();
-    const doneTaskSet = new Set<string>();
-    let failedTurns = 0;
-    let busyMs = 0;
-    let inputTok = 0;
-    let cachedTok = 0;
-    let outputTok = 0;
-    let reasoningTok = 0;
-    let totalTok = 0;
-    let tokenRecTurns = 0;
-
-    for (const t of cur) {
-      curTaskSet.add(t.task_id);
-      if (t.task_status === "done") doneTaskSet.add(t.task_id);
-      if (t.status === "failed") failedTurns += 1;
-      busyMs += workedMs(t);
-      const bi = bucketIndexOf(t.created_at);
-      if (bi >= 0) bucketTaskSets[bi].add(t.task_id);
-      if (hasRealTokens(t)) {
-        tokenRecTurns += 1;
-        const u = t.usage!;
-        const tot = tokOf(t);
-        inputTok += u.input;
-        cachedTok += u.cached;
-        outputTok += u.output;
-        reasoningTok += u.reasoning;
-        totalTok += tot;
-        if (bi >= 0) buckets[bi].tokens += tot;
-      }
-    }
-    for (let i = 0; i < bucketCount; i++) buckets[i].tasks = bucketTaskSets[i].size;
-
-    const prevTaskSet = new Set(prev.map((t) => t.task_id));
-    const prevRecTurns = prev.filter(hasRealTokens);
-    const prevTotalTok = prevRecTurns.reduce((a, t) => a + tokOf(t), 0);
-
-    // 模型明细（仅含真实 Token 记录）
-    const byModel = new Map<string, { n: number; input: number; cached: number; output: number; total: number }>();
-    for (const t of cur) {
-      if (!hasRealTokens(t)) continue;
-      const u = t.usage!;
-      const mid = u.model || "";
-      const row = byModel.get(mid) ?? { n: 0, input: 0, cached: 0, output: 0, total: 0 };
-      row.n += 1;
-      row.input += u.input;
-      row.cached += u.cached;
-      row.output += u.output;
-      row.total += tokOf(t);
-      byModel.set(mid, row);
-    }
-    const modelRows = [...byModel.entries()]
-      .map(([id, r]) => ({ id, ...r }))
-      .sort((a, b) => b.total - a.total);
-
-    // 分组拆解（参考 Hermesh usageParts：按 Agent / 环境或项目拆分，最多 6 色 + 其他，颜色稳定）
-    let split: { by: "agent" | "device" | "project"; parts: PartSeries[] } | null = null;
-    if (group !== "total") {
-      const distinctDevices = new Set(cur.map((t) => t.exec_device || localId || "local"));
-      const by: "agent" | "device" | "project" =
-        group === "agent"
-          ? "agent"
-          : !filter.deviceId && distinctDevices.size > 1
-            ? "device"
-            : "project";
-
-      const keyOf = (t: TurnActivity) =>
-        by === "agent"
-          ? t.engine || "codex"
-          : by === "device"
-            ? t.exec_device || localId || "local"
-            : t.project_id ?? "__scratch__";
-
-      const partMap = new Map<string, { taskSet: Set<string>; tokens: number; bucketSets: Set<string>[]; bucketTok: number[] }>();
-      for (const t of cur) {
-        const k = keyOf(t);
-        let p = partMap.get(k);
-        if (!p) {
-          p = {
-            taskSet: new Set(),
-            tokens: 0,
-            bucketSets: Array.from({ length: bucketCount }, () => new Set()),
-            bucketTok: Array.from({ length: bucketCount }, () => 0),
-          };
-          partMap.set(k, p);
-        }
-        p.taskSet.add(t.task_id);
-        const bi = bucketIndexOf(t.created_at);
-        if (bi >= 0) p.bucketSets[bi].add(t.task_id);
-        if (hasRealTokens(t)) {
-          const tot = tokOf(t);
-          p.tokens += tot;
-          if (bi >= 0) p.bucketTok[bi] += tot;
-        }
-      }
-
-      const sortedRaw = [...partMap.entries()]
-        .map(([id, p]) => ({
-          id,
-          tasks: p.taskSet.size,
-          tokens: p.tokens,
-          buckets: Array.from({ length: bucketCount }, (_, i) => ({
-            tasks: p.bucketSets[i].size,
-            tokens: p.bucketTok[i],
-          })),
-        }))
-        .filter((p) => p.tasks > 0 || p.tokens > 0)
-        .sort((a, b) => b.tokens - a.tokens || b.tasks - a.tasks || a.id.localeCompare(b.id));
-
-      // 稳定色序：优先按 Agent 注册序 / 设备序 / 名称序分配颜色
-      const stableOrder =
-        by === "agent"
-          ? agents.map((a) => a.id)
-          : by === "device"
-            ? deviceChoices.map((d) => d.id)
-            : [...projects.map((p) => p.id), "__scratch__"];
-
-      const head = sortedRaw.slice(0, SERIES_COLORS);
-      const tail = sortedRaw.slice(SERIES_COLORS);
-      const colorById = assignStableColors(head, stableOrder);
-
-      const parts: PartSeries[] = head.map((p) => ({
-        ...p,
-        color: colorById.get(p.id) ?? 0,
-      }));
-      if (tail.length > 0) {
-        const other: PartSeries = {
-          id: "__other__",
-          color: -1,
-          tasks: tail.reduce((a, x) => a + x.tasks, 0),
-          tokens: tail.reduce((a, x) => a + x.tokens, 0),
-          buckets: Array.from({ length: bucketCount }, (_, i) => ({
-            tasks: tail.reduce((a, x) => a + x.buckets[i].tasks, 0),
-            tokens: tail.reduce((a, x) => a + x.buckets[i].tokens, 0),
-          })),
-        };
-        parts.push(other);
-      }
-      if (parts.length > 0) split = { by, parts };
-    }
-
-    // 近一年热力图（遵守筛选器，不受时间范围切换影响；分位点 4 档色阶）
-    const yearTokens = new Map<string, number>();
-    const yearTasks = new Map<string, Set<string>>();
-    let everTokens = false;
-    for (const t of filteredAll) {
-      const k = dayKeyMs(t.created_at);
-      const ts = yearTasks.get(k) ?? new Set<string>();
-      ts.add(t.task_id);
-      yearTasks.set(k, ts);
-      if (hasRealTokens(t)) {
-        everTokens = true;
-        yearTokens.set(k, (yearTokens.get(k) ?? 0) + tokOf(t));
-      }
-    }
-
-    const todayDate = localDayStart(nowDate, 0);
-    const totalCells = WEEKS * 7;
-    const startOffset = (WEEKS - 1) * 7 + todayDate.getDay();
-    const startDay = localDayStart(todayDate, -startOffset);
-    const cells: ({ date: Date; key: string; tokens: number; tasks: number; value: number; level: number } | null)[] = [];
-    for (let i = 0; i < totalCells; i++) {
-      const d = localDayStart(startDay, i);
-      if (d.getTime() > todayDate.getTime()) {
-        cells.push(null);
-      } else {
-        const key = dayKey(d);
-        const tokens = yearTokens.get(key) ?? 0;
-        const tasks = yearTasks.get(key)?.size ?? 0;
-        cells.push({ date: d, key, tokens, tasks, value: everTokens ? tokens : tasks, level: 0 });
-      }
-    }
-    const shownCells = cells.filter((c): c is NonNullable<typeof c> => c !== null);
-    const positive = shownCells.map((c) => c.value).filter((n) => n > 0).sort((a, b) => a - b);
-    const quantile = (p: number) => positive[Math.min(positive.length - 1, Math.floor(p * positive.length))];
-    const cuts = positive.length > 0 ? [quantile(0.25), quantile(0.5), quantile(0.75)] : [];
-    for (const c of shownCells) {
-      c.level = c.value === 0 ? 0 : Math.min(4, 1 + cuts.filter((x) => c.value >= x).length);
-    }
-    let streak = 0;
-    const lastIdx = shownCells.length - (shownCells.at(-1)?.value ? 1 : 2);
-    for (let i = lastIdx; i >= 0 && shownCells[i].value > 0; i--) streak++;
-    const yearTotalTok = shownCells.reduce((a, c) => a + c.tokens, 0);
-    const yearTotalTasks = shownCells.reduce((a, c) => a + c.tasks, 0);
-
-    return {
-      hourly,
-      rangeDays,
-      nowIdx,
-      buckets,
-      tasks: curTaskSet.size,
-      doneTasks: doneTaskSet.size,
-      failedTurns,
-      busyMs,
-      turnsCount: cur.length,
-      tokenRecTurns,
-      inputTok,
-      cachedTok,
-      outputTok,
-      reasoningTok,
-      totalTok,
-      tasksDelta: calcDelta(curTaskSet.size, prevTaskSet.size),
-      tokensDelta: prevRecTurns.length > 0 && tokenRecTurns > 0 ? calcDelta(totalTok, prevTotalTok) : null,
-      modelRows,
-      split,
-      agentChoices,
-      projectChoices,
-      deviceChoices,
-      year: {
-        cells,
-        active: positive.length,
-        streak,
-        everTokens,
-        totalTok: yearTotalTok,
-        totalTasks: yearTotalTasks,
-      },
-    };
-  }, [turns, range, filter, group, agents, projects, localId, todayStamp, currentHour]);
-
-  if (error) return <div className="ov-card ov-empty">读取活动记录失败：{error}</div>;
-  if (!turns) return <div className="ov-card ov-empty"><Loading /></div>;
-
-  const parts = computed.split?.parts ?? [];
-  const alone = parts.find((p) => p.id === solo) ?? null;
-
-  const partName = (p: PartSeries) => {
-    if (p.color < 0) return "其他";
-    if (!computed.split) return p.id;
-    if (computed.split.by === "agent") return agentDisplayName(p.id, agents);
-    if (computed.split.by === "device") return deviceLabel(p.id);
-    return projectLabel(p.id);
   };
 
-  const rangeObj = OVERVIEW_RANGES.find((r) => r.id === range)!;
-  const formatDelta = (d: number | null) => formatRangeDelta(range, d);
+  if (error && !loaded) return <div className="ov-card ov-empty">读取用量失败：{error}<br /><button className="btn" onClick={() => load()}>重试</button></div>;
+  if (!loaded || !stats || !card) return <div className="ov-card ov-empty"><Loading /></div>;
+  if (stats.first_at === null) {
+    return (
+      <div className="ov-card ov-empty">
+        还没有用量记录。通过 DevPulse 发起任务、边聊或知识库问答后，会自动记到这里。<br />
+        <button className="btn" onClick={() => actions.go({ kind: "new" })}>新建任务</button>
+      </div>
+    );
+  }
 
-  const dayOfBucket = (i: number) => localDayStart(now, -(computed.buckets.length - 1 - i));
-  const xLabel = (i: number) => {
-    if (computed.hourly) {
-      if (i === computed.nowIdx) return "现在";
-      return i % 6 === 0 && Math.abs(i - computed.nowIdx) > 1 ? `${i} 时` : "";
-    }
-    if (i === computed.nowIdx) return "今天";
-    const d = dayOfBucket(i);
-    if (range === "week") return `周${WD[d.getDay()]}`;
-    return (computed.nowIdx - i) % 7 === 0 ? `${d.getMonth() + 1}/${d.getDate()}` : "";
+  const chosen = (k: keyof UsageFilter) => filter[k] !== null;
+  const chips: { kind: keyof UsageFilter; label: string; text: string }[] = [
+    { kind: "engine", label: "Agent", text: filter.engine !== null ? agentDisplayName(filter.engine, agents) : "全部 Agent" },
+    { kind: "project", label: "项目", text: filter.project !== null ? projectName(filter.project) : "全部项目" },
+    { kind: "purpose", label: "用途", text: filter.purpose !== null ? PURPOSES[filter.purpose] ?? filter.purpose : "全部用途" },
+    ...(stats.spaces.length > 1 || chosen("space") ? [{ kind: "space" as const, label: "空间", text: filter.space !== null ? spaceName(filter.space) : "全部空间" }] : []),
+  ];
+  const engines = [...new Set([...stats.engines.map((e) => e.key), ...agents.filter((a) => a.enabled).map((a) => a.id)])];
+  const options: Record<keyof UsageFilter, { id: string; name: string }[]> = {
+    engine: engines.map((id) => ({ id, name: agentDisplayName(id, agents) })),
+    project: [...stats.directory, ...(stats.directory.some((p) => !p.key) ? [] : [{ key: "", name: "独立 / 临时任务" }])].map((p) => ({ id: p.key, name: p.name })),
+    purpose: Object.entries(PURPOSES).map(([id, name]) => ({ id, name })),
+    space: stats.spaces.map((id) => ({ id, name: spaceName(id) })),
   };
-  const whenOfBucket = (i: number) => (computed.hourly ? `${i} 时` : dayText(dayOfBucket(i)));
-
-  const hasMultiDevice = computed.deviceChoices.length > 1;
-  const placeChipLabel = filter.projectId
-    ? `${filter.deviceId && hasMultiDevice ? `${deviceLabel(filter.deviceId)} / ` : ""}${projectLabel(filter.projectId)}`
-    : filter.deviceId
-      ? deviceLabel(filter.deviceId)
-      : hasMultiDevice
-        ? "环境 / 项目"
-        : "全部项目";
-
-  const setFilter = (patch: Partial<UsageFilter>) => {
-    setSolo(null);
-    onChange({ ...state, filter: { ...filter, ...patch } });
-  };
-
-  const countHint = (tasks: number, tokens: number) =>
-    tasks || tokens ? `${tasks} 个任务${tokens ? ` · ${fmtTok(tokens)} token` : ""}` : "没有任务";
-
-  const cacheHit = computed.inputTok > 0 ? `${Math.round((computed.cachedTok / computed.inputTok) * 100)}%` : "—";
+  const draftError = draft && spanError(draft, new Date());
 
   return (
     <section className="us" aria-label="用量">
       <div className="us-filters">
-        <PopButton
-          label="时间范围"
-          onClick={(el) => setOpenMenu({ kind: "range", el })}
-        >
-          {/^\d/.test(rangeObj.label) ? `近 ${rangeObj.label}` : rangeObj.label}
-        </PopButton>
-        <PopButton
-          label="Agent"
-          on={!!filter.agent}
-          onClick={(el) => setOpenMenu({ kind: "agent", el })}
-        >
-          {filter.agent ? agentDisplayName(filter.agent, agents) : "全部 Agent"}
-        </PopButton>
-        <PopButton
-          label={hasMultiDevice ? "环境 / 项目" : "项目"}
-          on={!!filter.deviceId || !!filter.projectId}
-          onClick={(el) => setOpenMenu({ kind: "place", el })}
-        >
-          {placeChipLabel}
-        </PopButton>
-        <span className="us-group">
-          <span className="seg" role="radiogroup" aria-label="分组">
-            {GROUPS.map((g) => (
-              <button
-                key={g.id}
-                role="radio"
-                aria-checked={group === g.id}
-                className={group === g.id ? "on" : ""}
-                onClick={() => {
-                  setSolo(null);
-                  onChange({ ...state, group: g.id });
-                }}
-              >
-                {g.label}
-              </button>
+        {chips.map((c) => <PopButton key={c.kind} label={c.label} on={chosen(c.kind)} onClick={(el) => setMenu({ kind: c.kind, el })}>{c.text}</PopButton>)}
+        {chips.some((c) => chosen(c.kind)) && <button type="button" className="link" onClick={() => set({ filter: USAGE_INITIAL_STATE.filter })}>清除筛选</button>}
+        {error && <span className="bad small">刷新失败：{error}</span>}
+      </div>
+      {menu && (
+        <Menu anchor={{ el: menu.el, minWidth: 220 }} onClose={() => setMenu(null)}>
+          <button role="menuitemradio" aria-checked={!chosen(menu.kind)} onClick={() => setFilter({ [menu.kind]: null })}>
+            <Icon name="check" className={chosen(menu.kind) ? "invisible" : ""} /><span>全部{chips.find((c) => c.kind === menu.kind)?.label}</span>
+          </button>
+          <div className="menu-sep" />
+          {options[menu.kind].map((o) => (
+            <button key={o.id} role="menuitemradio" aria-checked={filter[menu.kind] === o.id} onClick={() => setFilter({ [menu.kind]: o.id })}>
+              <Icon name="check" className={filter[menu.kind] === o.id ? "" : "invisible"} />
+              {menu.kind === "engine" && <AgentMark engine={o.id} />}<span>{o.name}</span>
+            </button>
+          ))}
+        </Menu>
+      )}
+
+      <div className="mm" aria-busy={!ready}>
+        <div className="mm-bar">
+          <div className="mm-ranges" role="radiogroup" aria-label="时间范围">
+            {USAGE_RANGES.map((r) => (
+              <button key={r.id} type="button" role="radio" aria-checked={range === r.id}
+                onClick={() => { if (r.id === "custom") setDraft(draft ? null : span); else { setDraft(null); set({ range: r.id }); } }}>{r.label}</button>
             ))}
-          </span>
-        </span>
-      </div>
-
-      {openMenu?.kind === "range" && (
-        <RangeMenu
-          anchorEl={openMenu.el}
-          range={range}
-          onSelect={(next) => {
-            setSolo(null);
-            onChange({ ...state, range: next });
-          }}
-          onClose={() => setOpenMenu(null)}
-        />
-      )}
-
-      {openMenu?.kind === "agent" && (
-        <Menu anchor={{ el: openMenu.el, minWidth: 230 }} onClose={() => setOpenMenu(null)}>
-          <button
-            role="menuitemradio"
-            aria-checked={!filter.agent}
-            onClick={() => { setFilter({ agent: "" }); setOpenMenu(null); }}
-          >
-            <Icon name="check" className={!filter.agent ? "" : "invisible"} />
-            <span>全部 Agent</span>
-          </button>
-          <div className="menu-sep" />
-          {computed.agentChoices.map((c) => (
-            <button
-              key={c.id}
-              role="menuitemradio"
-              aria-checked={filter.agent === c.id}
-              className="us-mitem"
-              onClick={() => { setFilter({ agent: c.id }); setOpenMenu(null); }}
-            >
-              <Icon name="check" className={filter.agent === c.id ? "" : "invisible"} />
-              <AgentMark engine={c.id} />
-              <span className="us-mitem-t">
-                <b>{agentDisplayName(c.id, agents)}</b>
-                <small>{countHint(c.tasks, c.tokens)}</small>
-              </span>
-            </button>
-          ))}
-        </Menu>
-      )}
-
-      {openMenu?.kind === "place" && (
-        <Menu anchor={{ el: openMenu.el, minWidth: 248 }} onClose={() => setOpenMenu(null)}>
-          <button
-            role="menuitemradio"
-            aria-checked={!filter.deviceId && !filter.projectId}
-            onClick={() => { setFilter({ deviceId: "", projectId: "" }); setOpenMenu(null); }}
-          >
-            <Icon name="check" className={!filter.deviceId && !filter.projectId ? "" : "invisible"} />
-            <span>全部项目</span>
-          </button>
-          {hasMultiDevice && (
-            <>
-              <div className="menu-sep" />
-              {computed.deviceChoices.map((d) => (
-                <button
-                  key={`dev-${d.id}`}
-                  role="menuitemradio"
-                  aria-checked={filter.deviceId === d.id && !filter.projectId}
-                  className="us-mitem"
-                  onClick={() => { setFilter({ deviceId: d.id, projectId: "" }); setOpenMenu(null); }}
-                >
-                  <Icon name="check" className={filter.deviceId === d.id && !filter.projectId ? "" : "invisible"} />
-                  <span className="us-mitem-t">
-                    <b>{deviceLabel(d.id)}</b>
-                    <small>{countHint(d.tasks, d.tokens)}</small>
-                  </span>
-                </button>
-              ))}
-            </>
-          )}
-          <div className="menu-sep" />
-          {computed.projectChoices.map((p) => (
-            <button
-              key={`proj-${p.id}`}
-              role="menuitemradio"
-              aria-checked={filter.projectId === p.id}
-              className="us-mitem"
-              onClick={() => { setFilter({ projectId: p.id }); setOpenMenu(null); }}
-            >
-              <Icon name="check" className={filter.projectId === p.id ? "" : "invisible"} />
-              <span className="us-mitem-t">
-                <b>{projectLabel(p.id)}</b>
-                <small>{countHint(p.tasks, p.tokens)}</small>
-              </span>
-            </button>
-          ))}
-        </Menu>
-      )}
-
-      <div className="us-stack">
-        <Measure
-          title="任务"
-          big={String(computed.tasks)}
-          unit="个任务运行过"
-          delta={formatDelta(computed.tasksDelta)}
-          facts={[
-            ["已完成", String(computed.doneTasks)],
-            ["出错", `${computed.failedTurns} 轮`],
-            ["工作时长", durationText(computed.busyMs)],
-          ]}
-          legend={
-            computed.split && parts.length > 0 && (
-              <Legend
-                parts={parts}
-                name={partName}
-                value={(p) => String(p.tasks)}
-                share={(p) => p.tasks}
-                whole={computed.tasks}
-                lit={setLit}
-                solo={solo}
-                onSolo={setSolo}
-              />
-            )
-          }
-        >
-          <BarChart
-            values={computed.buckets.map((b) => b.tasks)}
-            now={computed.nowIdx}
-            whole
-            label={xLabel}
-            scale={String}
-            tip={(i) => {
-              const n = (alone ? alone.buckets[i] : computed.buckets[i]).tasks;
-              return [whenOfBucket(i), n ? `${n} 个任务运行过` : "没有任务"];
-            }}
-            parts={
-              computed.split && parts.length > 0
-                ? {
-                    parts,
-                    value: (b) => b.tasks,
-                    name: partName,
-                    text: String,
-                    lit,
-                    alone,
-                  }
-                : null
-            }
-          />
-        </Measure>
-
-        <Measure
-          title="Token"
-          big={computed.tokenRecTurns > 0 ? fmtTok(computed.totalTok) : "—"}
-          bigMuted={computed.tokenRecTurns === 0}
-          unit={computed.tokenRecTurns > 0 ? "token" : ""}
-          delta={
-            computed.tokenRecTurns === 0
-              ? "暂无 Token 用量记录"
-              : computed.tokenRecTurns < computed.turnsCount
-                ? `${computed.turnsCount} 轮中有 ${computed.tokenRecTurns} 轮有记录`
-                : formatDelta(computed.tokensDelta)
-          }
-          facts={[
-            ["输入", computed.tokenRecTurns > 0 ? fmtTok(computed.inputTok) : "—"],
-            ["输出", computed.tokenRecTurns > 0 ? fmtTok(computed.outputTok) : "—"],
-            ["缓存命中", computed.tokenRecTurns > 0 ? cacheHit : "—"],
-          ]}
-          legend={
-            computed.split && computed.tokenRecTurns > 0 && parts.some((p) => p.tokens > 0) && (
-              <Legend
-                parts={parts.filter((p) => p.tokens > 0)}
-                name={partName}
-                value={(p) => fmtTok(p.tokens)}
-                share={(p) => p.tokens}
-                whole={computed.totalTok}
-                lit={setLit}
-                solo={solo}
-                onSolo={setSolo}
-              />
-            )
-          }
-        >
-          <BarChart
-            values={computed.buckets.map((b) => b.tokens)}
-            now={computed.nowIdx}
-            whole={false}
-            label={xLabel}
-            scale={fmtTok}
-            tip={(i) => {
-              const n = (alone ? alone.buckets[i] : computed.buckets[i]).tokens;
-              return [whenOfBucket(i), n ? `${fmtTok(n)} token` : "没有用量"];
-            }}
-            parts={
-              computed.split && computed.tokenRecTurns > 0 && parts.some((p) => p.tokens > 0)
-                ? {
-                    parts: parts.filter((p) => p.tokens > 0),
-                    value: (b) => b.tokens,
-                    name: partName,
-                    text: fmtTok,
-                    lit,
-                    alone: alone && alone.tokens > 0 ? alone : null,
-                  }
-                : null
-            }
-          />
-        </Measure>
-
-        {computed.modelRows.length > 0 && (
-          <section className="ov-card us-models" aria-label="模型明细">
-            <table>
-              <thead>
-                <tr>
-                  <th>模型</th>
-                  <th>回合</th>
-                  <th>输入</th>
-                  <th>缓存命中</th>
-                  <th>输出</th>
-                  <th>合计</th>
-                </tr>
-              </thead>
-              <tbody>
-                {computed.modelRows.map((m) => (
-                  <tr key={m.id || "unknown"}>
-                    <th>
-                      {modelName(models, m.id) || m.id || "未知模型"}
-                      <i>
-                        <u style={{ width: `${(m.total / computed.modelRows[0].total) * 100}%` }} />
-                      </i>
-                    </th>
-                    <td>{m.n}</td>
-                    <td>{fmtTok(m.input)}</td>
-                    <td>{m.input ? `${Math.round((m.cached / m.input) * 100)}%` : "—"}</td>
-                    <td>{fmtTok(m.output)}</td>
-                    <td><b>{fmtTok(m.total)}</b></td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </section>
+          </div>
+          <button type="button" disabled={!ready || !!busy} onClick={() => exportImage("copy")}><Icon name="copy" />{busy === "copy" ? "正在复制" : "复制图片"}</button>
+          <button type="button" className="primary" disabled={!ready || !!busy} onClick={() => exportImage("save")}><Icon name="arrowDown" />{busy === "save" ? "正在保存" : "保存图片"}</button>
+        </div>
+        {draft && (
+          <form className="mm-bar mm-dates" onSubmit={(e) => { e.preventDefault(); if (!draftError) { set({ range: "custom", custom: draft }); setDraft(null); } }}>
+            {draftError && <span className="err" role="alert">{draftError}</span>}
+            <label>从 <input type="date" required max={today} value={draft.from} onChange={(e) => setDraft({ ...draft, from: e.target.value })} /></label>
+            <label>至 <input type="date" required max={today} value={draft.to} onChange={(e) => setDraft({ ...draft, to: e.target.value })} /></label>
+            <button type="submit" disabled={!!draftError}>应用</button>
+          </form>
         )}
-
-        <YearHeatmap
-          cells={computed.year.cells}
-          active={computed.year.active}
-          streak={computed.year.streak}
-          everTokens={computed.year.everTokens}
-          totalTok={computed.year.totalTok}
-          totalTasks={computed.year.totalTasks}
-        />
+        <div className="mm-bar sub">
+          <span className="mm-note">长图包含全部 {card.models.length} 组模型和 {card.projectCount} 个项目</span>
+          <label className="mm-switch">显示完整项目名<input type="checkbox" role="switch" className="switch" checked={showNames} onChange={(e) => set({ showNames: e.target.checked })} /></label>
+          <button type="button" aria-pressed={preview} onClick={() => setPreview(!preview)}>{preview ? "返回分页视图" : "预览长图"}</button>
+        </div>
+        {preview ? <LongImage data={card} onFail={() => setPreview(false)} /> : <UsageCard data={card} />}
       </div>
 
+      <Overview sum={stats.sum} previous={stats.previous} foreign={stats.foreign_turns} compare={loaded.plan.days === 1 ? "前一天同一时刻" : `前 ${loaded.plan.days} 天`} />
+      {stats.models.length > 0 && <ModelTable stats={stats} />}
+      <div className="us-ranks">
+        <Rank title="Agent" rows={stats.engines.map((e) => ({ key: e.key, name: <><AgentMark engine={e.key} />{agentDisplayName(e.key, agents)}</>, sum: e.sum }))} total={stats.sum.total} />
+        <Rank title="用途" rows={stats.purposes.map((p) => ({ key: p.key, name: PURPOSES[p.key] ?? p.key, sum: p.sum }))} total={stats.sum.total} />
+        <Rank title="任务" rows={stats.tasks.map((t) => ({ key: t.task_id ?? "-", name: t.title, sum: t.sum, open: t.task_id ? () => actions.go({ kind: "task", id: t.task_id! }) : undefined }))} total={stats.sum.total} />
+      </div>
+      <YearHeatmap days={stats.days} />
       <div className="us-foot">
-        仅统计本机记录，输入包括缓存读写。
+        只统计本机通过 DevPulse 发起的用量，直接在终端里使用 Agent 不计入。输入包含缓存读写，输出包含推理，请求为模型调用次数。删除任务后保留去掉标识的数字。
       </div>
     </section>
   );
 }
 
-function YearHeatmap({
-  cells,
-  active,
-  streak,
-  everTokens,
-  totalTok,
-  totalTasks,
-}: {
-  cells: ({ date: Date; key: string; tokens: number; tasks: number; value: number; level: number } | null)[];
-  active: number;
-  streak: number;
-  everTokens: boolean;
-  totalTok: number;
-  totalTasks: number;
-}) {
+/** 与导出完全相同的长图；画布直接上屏，不经过图片地址。 */
+function LongImage({ data, onFail }: { data: UsageCardData; onFail: () => void }) {
+  const box = useRef<HTMLDivElement>(null);
+  const [ready, setReady] = useState(false);
+  const theme = useAppliedTheme();
+  useEffect(() => {
+    let off = false;
+    paintUsageImage(data).then((canvas) => {
+      if (off || !box.current) return;
+      canvas.className = "mm-long";
+      canvas.setAttribute("role", "img");
+      canvas.setAttribute("aria-label", "全部模型组合和项目的完整导出长图");
+      box.current.replaceChildren(canvas);
+      setReady(true);
+    }).catch((e) => { if (!off) { toastError(e, "长图生成失败"); onFail(); } });
+    return () => { off = true; };
+  }, [data, theme]);
+  return <>{!ready && <Loading />}<div ref={box} /></>;
+}
+
+function Overview({ sum, previous, foreign, compare }: { sum: UsageSum; previous: UsageSum | null; foreign: number; compare: string }) {
+  const delta = previous ? calcDelta(sum.total, previous.total) : null;
+  const facts: [string, string][] = [
+    ["Token 变化", delta === null ? "—" : `${delta >= 0 ? "↑" : "↓"} ${Math.abs(delta)}%`],
+    ["回合", exact(sum.turns)],
+    ["完成 / 出错 / 中断", `${exact(sum.completed)} / ${exact(sum.failed)} / ${exact(sum.interrupted)}`],
+    ["工作时长", durationText(sum.busy_ms)],
+    ["推理 Token", sum.reasoning ? short(sum.reasoning, 1e4) : "—"],
+    ["用量记录", sum.turns_ended ? `${sum.turns_ended} 轮中 ${sum.turns_recorded} 轮有记录` : "—"],
+  ];
+  return (
+    <div className="ov-card us-over" role="group" aria-label="运行情况">
+      <dl className="us-facts">{facts.map(([k, v]) => <div key={k}><dt>{k}</dt><dd>{v}</dd></div>)}</dl>
+      <small>{delta === null ? "上一周期没有用量，暂不对比。" : `Token 变化为与${compare}相比。`}{foreign > 0 && ` 另有 ${foreign} 轮由其他设备执行，请在对应设备上查看。`}</small>
+    </div>
+  );
+}
+
+const tok = (n: number | null) => (n === null ? "—" : short(n, 1e4));
+
+function ModelTable({ stats }: { stats: UsageStats }) {
+  // 同一厂家、同一模型相邻显示，重复的名称只写一次
+  const groups = new Map<string, Map<string, UsageStats["models"]>>();
+  for (const m of stats.models) {
+    const vendor = groups.get(m.vendor) ?? new Map<string, UsageStats["models"]>();
+    vendor.set(m.model, [...(vendor.get(m.model) ?? []), m]);
+    groups.set(m.vendor, vendor);
+  }
+  return (
+    <section className="ov-card us-models" aria-label="模型明细">
+      <table>
+        <thead><tr><th>厂家 / 模型</th><th className="l">思考强度</th><th>输入</th><th>缓存读</th><th>缓存写</th><th>命中率</th><th>输出</th><th>请求</th><th>合计</th></tr></thead>
+        <tbody>
+          {[...groups].flatMap(([vendor, models]) => [...models].flatMap(([id, rows]) => rows.map((m, i) => (
+            <tr key={`${vendor}/${id}/${m.effort}`} className={i ? "cont" : ""}>
+              <th scope="row" title={m.raw_ids.filter(Boolean).join("、") || undefined}>{!i && <><small>{vendor}</small> {m.name}</>}</th>
+              <td className="l" title={m.effort_requested ? "按发起时的设置记录，上游没有回报实际强度" : undefined}>{m.effort || "未上报"}{m.effort_requested && <span className="muted"> *</span>}</td>
+              <td>{tok(m.sum.input)}</td><td>{tok(m.sum.cache_read)}</td><td>{tok(m.sum.cache_write)}</td>
+              <td>{m.sum.cache_read === null ? "—" : percent(m.sum.cache_read, m.sum.cache_base)}</td>
+              <td>{tok(m.sum.output)}</td><td>{exact(m.sum.requests)}{m.sum.requests_estimated && <span className="muted"> *</span>}</td><td><b title={exact(m.sum.total)}>{tok(m.sum.total)}</b></td>
+            </tr>
+          ))))}
+        </tbody>
+      </table>
+      <small className="us-tnote">「—」表示上游没有上报。带 * 的思考强度取自发起时的设置，请求数为估算。</small>
+    </section>
+  );
+}
+
+function Rank({ title, rows, total }: { title: string; rows: { key: string; name: ReactNode; sum: UsageSum; open?: () => void }[]; total: number }) {
+  if (!rows.length) return null;
+  return (
+    <section className="ov-card us-rank" aria-label={`${title}用量`}>
+      <h3>{title}</h3>
+      {rows.map((r) => {
+        const body = <><span>{r.name}</span><b title={exact(r.sum.total)}>{tok(r.sum.total)}</b><em>{percent(r.sum.total, total)}</em></>;
+        return r.open ? <button key={r.key} type="button" onClick={r.open}>{body}</button> : <div key={r.key}>{body}</div>;
+      })}
+    </section>
+  );
+}
+
+function YearHeatmap({ days }: { days: [string, number][] }) {
   const card = useRef<HTMLDivElement>(null);
   const [tip, setTip] = useState<{ i: number; x: number; y: number } | null>(null);
-
-  const hover = (i: number, el: HTMLElement) => {
-    const r = el.getBoundingClientRect();
-    const b = card.current?.getBoundingClientRect();
-    if (!b) return;
-    setTip({
-      i,
-      x: Math.min(Math.max(r.left - b.left + r.width / 2, 72), b.width - 72),
-      y: r.top - b.top,
+  const today = localDayStart(new Date());
+  const todayKey = dayKey(today);
+  const { cells, active, total } = useMemo(() => {
+    const byDay = new Map(days);
+    const start = localDayStart(today, -((WEEKS - 1) * 7 + today.getDay()));
+    const all = Array.from({ length: WEEKS * 7 }, (_, i) => {
+      const date = localDayStart(start, i);
+      return date > today ? null : { date, value: byDay.get(dayKey(date)) ?? 0, level: 0 };
     });
-  };
+    const used = all.flatMap((c) => (c?.value ? [c.value] : [])).sort((a, b) => a - b);
+    const cuts = [0.25, 0.5, 0.75].map((p) => used[Math.min(used.length - 1, Math.floor(p * used.length))]);
+    for (const c of all) if (c?.value) c.level = Math.min(4, 1 + cuts.filter((x) => c.value >= x).length);
+    return { cells: all, active: used.length, total: used.reduce((a, b) => a + b, 0) };
+  }, [days, todayKey]);
 
-  let lastMonth = -1;
+  let month = -1;
   const months = Array.from({ length: WEEKS }, (_, w) => {
-    const c = cells[w * 7];
-    const m = c ? c.date.getMonth() : lastMonth;
-    const text = c && m !== lastMonth ? `${m + 1}月` : "";
-    lastMonth = m;
+    const m = cells[w * 7]?.date.getMonth() ?? month;
+    const text = m !== month ? `${m + 1}月` : "";
+    month = m;
     return text;
   });
-
-  const at = tip ? cells[tip.i] : null;
-  const ariaSummary = everTokens
-    ? `近一年 ${fmtTok(totalTok)} token，${active} 天有用量`
-    : `近一年 ${totalTasks} 个任务，${active} 天有活动`;
-
+  const hover = (i: number, el: HTMLElement) => {
+    const r = el.getBoundingClientRect(), b = card.current!.getBoundingClientRect();
+    setTip({ i, x: Math.min(Math.max(r.left - b.left + r.width / 2, 72), b.width - 72), y: r.top - b.top });
+  };
+  const at = tip && cells[tip.i];
   return (
     <div className="ov-card us-year" ref={card} role="group" aria-label="近一年">
-      <div className="us-year-h">
-        <b>近一年</b>
-        <span>活跃天数 {active} · 连续使用 {streak} 天</span>
-      </div>
-      <div className="us-heat" style={{ ["--weeks" as string]: WEEKS }}>
-        <div
-          className="us-cells"
-          role="img"
-          aria-label={ariaSummary}
-          onMouseLeave={() => setTip(null)}
-        >
-          {cells.map((c, i) =>
-            c ? (
-              <div
-                key={i}
-                className={`l${c.level}`}
-                onMouseEnter={(e) => hover(i, e.currentTarget)}
-              />
-            ) : (
-              <div key={i} className="none" />
-            ),
-          )}
+      <div className="us-year-h"><b>近一年</b><span>{short(total)} Token · 活跃 {active} 天</span></div>
+      <div style={{ ["--weeks" as string]: WEEKS }}>
+        <div className="us-cells" role="img" aria-label={`近一年 ${short(total)} Token，${active} 天有用量`} onMouseLeave={() => setTip(null)}>
+          {cells.map((c, i) => (c ? <div key={i} className={`l${c.level}`} onMouseEnter={(e) => hover(i, e.currentTarget)} /> : <div key={i} className="none" />))}
         </div>
-        <div className="us-months" aria-hidden="true">
-          {months.map((m, i) => (
-            <span key={i}>{m}</span>
-          ))}
-        </div>
+        <div className="us-months" aria-hidden="true">{months.map((m, i) => <span key={i}>{m}</span>)}</div>
       </div>
-      <div className="us-scale" aria-hidden="true">
-        少
-        {[0, 1, 2, 3, 4].map((l) => (
-          <div key={l} className={`l${l}`} />
-        ))}
-        多
-      </div>
-      {tip && at && (
-        <div className="u-tip" style={{ left: tip.x, top: tip.y }}>
-          <b>
-            {everTokens
-              ? at.tokens > 0
-                ? `${fmtTok(at.tokens)} token`
-                : at.tasks > 0
-                  ? `${at.tasks} 个任务（无 Token 记录）`
-                  : "没有用量"
-              : at.tasks > 0
-                ? `${at.tasks} 个任务运行过`
-                : "没有用量"}
-          </b>
-          <br />
-          {dayText(at.date)}
-        </div>
-      )}
+      <div className="us-scale" aria-hidden="true">少{[0, 1, 2, 3, 4].map((l) => <div key={l} className={`l${l}`} />)}多</div>
+      {tip && at && <div className="u-tip" style={{ left: tip.x, top: tip.y }}><b>{at.value ? `${exact(at.value)} Token` : "没有用量"}</b><br />{dayText(at.date)}</div>}
     </div>
   );
 }

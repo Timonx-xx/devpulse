@@ -1,4 +1,5 @@
 import { changelogNotes } from "../../scripts/generate-latest-json.mjs";
+import { USAGE_COMMITS, usageStats } from "./usage.mjs";
 // 新手手册与 README 的配图场景：全部为虚构数据，只供截图工具使用，不进正式产物。
 // 用法：pnpm test:visual --set manual --size 1440x900 --dpr 1.25 --out <目录>
 const MIN = 60e3, H = 60 * MIN, D = 24 * H, MB = 1024 * 1024;
@@ -210,13 +211,6 @@ export function buildManual(now) {
   const ends = [{ id: "backend", name: "后端服务", paths: ["src/"], role: "backend", auto: true }, { id: "admin", name: "管理端", paths: ["web/"], role: "web", auto: true }];
 
   // ---- 用量、额度、提交 ----
-  let r = 11;
-  const rnd = () => (r = (r * 16807) % 2147483647) / 2147483647;
-  const turns = [];
-  for (let d = 0; d < 300; d++) for (let k = 0; k < (d < 7 ? 4 : Math.floor(rnd() * (d < 120 ? 3.6 : 1.7))); k++) {
-    const claude = rnd() > 0.62, input = Math.round(9000 + rnd() * 26000), at = Math.min(now - 20 * MIN, ago(d * D) - (rnd() * 6 - 1) * H);
-    turns.push({ task_id: `x${d}-${k}`, project_id: rnd() > 0.35 ? "p1" : "p2", engine: claude ? "claude" : "codex", exec_device: "dev1", task_status: "done", status: "completed", created_at: at, started_at: at, ended_at: at + 7 * MIN, usage: { turn_id: "u", model: claude ? "claude-sonnet" : "gpt-5.4", effort: "high", input, cached: Math.round(input * 0.58), output: Math.round(input * 0.17), reasoning: 600, total: Math.round(input * 1.17), calls: 5 } });
-  }
   const win = (minutes, used, left) => ({ group: null, minutes, used_percent: used, left_percent: 100 - used, resets_at: now + left });
   const quotas = [["codex", "Codex", "Plus", 28, 41], ["claude", "Claude Code", "Pro", 16, 33]].map(([agent, name, plan, a, b]) => ({ agent, name, plan, allowed: true, reached: null, status: "ok", error: null, windows: [win(300, a, 3.2 * H), win(10080, b, 4.1 * D)], credits_unlimited: false, credits: null, resets: 0, observed_at: ago(MIN) }));
   const commits = [
@@ -273,7 +267,7 @@ export function buildManual(now) {
     req_project_ends: ends, req_import_feishu_doc: { source_kind: "feishu_doc", source_title: "支付回调幂等与对账补偿二期 PRD", source_ref: "docxPayPrd02", source_url: `${DOC}docx/docxPayPrd02`, content: prd, char_count: 664, truncated: false, warnings: [] }, req_decompose_start: { run_id: "rd1", mode: "deterministic", agent: null, model: null, detected_ends: ends, immediate: { summary: "已按章节拆出 2 条可独立验收的需求。", items: drafts, warnings: [] } },
     feishu_config: { app_id: "cli_demo", has_app_secret: true, api_base: "", oauth_port: 17870, redirect_uri: "", poll_enabled: true, poll_interval_secs: 180, storage_backend: "keyring", identity: { open_id: "ou_admin9a03", union_id: null, tenant_key: null, name: "管理员老王", avatar_url: null, bound_at: ago(D), token_expires_at: null, has_refresh_token: true }, shared_with_bot: true, user_authorized: true },
     feishu_list_bindings: fsBindings, feishu_list_items: fsItems, feishu_bot_config: botNone, feishu_app_link: link("none"), feishu_bot_qr_begin: reg, feishu_bot_qr_poll: { status: "pending" }, feishu_bot_diagnostics: diagOk, feishu_bot_verify_status: ping("confirmed"), feishu_bot_verify_send: ping("sent"), feishu_merge_preview: [],
-    turn_activity: turns, agent_quotas: quotas, local_git_commits: { projects: projects.slice(0, 2).map((p) => ({ project_id: p.id, project_name: p.name, current_branch: "main", identity: "研发爱丽丝", branches: ["main", "feat/pay-idempotent"], has_local_repo: true, truncated: false, error: null })), commits, fetched_at: ago(MIN) },
+    usage_commit_count: USAGE_COMMITS, usage_stats: usageStats(now, { projects: projects.map((p) => p.name), tasks: tasks.slice(0, 5).map((t) => [t.id, t.title]) }), agent_quotas: quotas, local_git_commits: { projects: projects.slice(0, 2).map((p) => ({ project_id: p.id, project_name: p.name, current_branch: "main", identity: "研发爱丽丝", branches: ["main", "feat/pay-idempotent"], has_local_repo: true, truncated: false, error: null })), commits, fetched_at: ago(MIN) },
     env_self_check: envCheck, pilot_env_check: { app_version: "0.2.135", build_tag: "v0.2.135", build_commit: "demo127", os: "windows", arch: "x86_64", git: gitProbe, data_dir_on_c_drive: false, data_dir_source: "custom" }, codex_config_diagnose: codexCfg, storage_info: storageInfo, worktree_quota_status: quota, connectors_list: connectors, collect_diagnostics_snapshot: diagSnapshot,
     get_close_behavior: "ask", get_autostart: { enabled: true, start_minimized: true, supported: true, mechanism: "registry" }, get_notifications_enabled: true,
     codex_probe: { state: "ready", found: true, binary_path: null, native: true, version: "0.118.0", app_server_ok: true, account_type: "chatgpt", plan_type: "plus", logged_in: true, error: null, elapsed_ms: 320 },

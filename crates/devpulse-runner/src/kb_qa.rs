@@ -18,6 +18,9 @@ use tokio::process::Command;
 use tokio::sync::oneshot;
 
 use crate::agents::{self, DriverKind, acp, stream_cli};
+use crate::usage::CliUsage;
+use devpulse_core::model::TurnUsage;
+use devpulse_core::store::usage::{AuxUsage, UsageEvidence};
 use crate::codex;
 use crate::engine::{Engine, RuntimeMode};
 use crate::env::{apply_agent_proxy_env_tokio, find_tool, home_dir, quiet_tokio, tool_path};
@@ -56,10 +59,28 @@ pub struct QaUsage {
     pub output: i64,
     pub reasoning: i64,
     pub total: i64,
+    #[serde(default)]
+    pub cache_write: Option<i64>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(skip)]
+    pub evidence: UsageEvidence,
+}
+
+/// 只读调用的来由，决定用量记到台账的哪个用途与归属下。
+#[derive(Debug, Clone, Default)]
+pub struct AuxOrigin {
+    /// `kb_qa` / `side_chat` / `drift_audit` / `other`
+    pub purpose: &'static str,
+    pub project_id: Option<String>,
+    pub task_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
 pub struct KbQaRequest {
+    pub origin: AuxOrigin,
     pub project_name: String,
     /// Agent 只读工作目录（已克隆时为本机仓库根；未克隆团队项目时为本地共享知识库镜像目录）
     pub project_root: PathBuf,
@@ -159,6 +180,7 @@ pub fn classify_connectivity_error(agent_id: &str, raw: &str) -> (String, Option
 
 #[derive(Debug, Clone)]
 pub struct CustomPromptRequest {
+    pub origin: AuxOrigin,
     pub project_root: PathBuf,
     pub agent: String,
     pub model: Option<String>,
@@ -360,6 +382,42 @@ impl KbQaService {
         Self { engine, active: Arc::new(Mutex::new(HashMap::new())) }
     }
 
+    /// 结束时清理活跃集合，并把用量记入台账；所有只读调用都经由此处。
+    fn wrap_emit(&self, qa_id: &str, agent: &str, origin: AuxOrigin, emit: QaEmit) -> QaEmit {
+        let (active, engine) = (self.active.clone(), self.engine.clone());
+        let (id, agent, started_at) = (qa_id.to_string(), agent.to_string(), ids::now_ms());
+        Arc::new(move |ev: KbQaEvent| {
+            if let KbQaEvent::Done { status, usage, .. } = &ev {
+                let _ = active.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+                if let Some(u) = usage {
+                    engine.record_aux_usage(&AuxUsage {
+                        purpose: origin.purpose.into(),
+                        project_id: origin.project_id.clone(),
+                        task_id: origin.task_id.clone(),
+                        engine: agent.clone(),
+                        status: status.clone(),
+                        started_at,
+                        ended_at: ids::now_ms(),
+                        usage: TurnUsage {
+                            model: u.model.clone(),
+                            effort: u.effort.clone(),
+                            input: u.input,
+                            cached: u.cached,
+                            cache_write: u.cache_write,
+                            output: u.output,
+                            reasoning: u.reasoning,
+                            total: u.total,
+                            calls: u.calls,
+                            ..Default::default()
+                        },
+                        evidence: u.evidence,
+                    });
+                }
+            }
+            emit(ev);
+        })
+    }
+
     pub async fn start(&self, req: KbQaRequest, emit: QaEmit) -> Result<KbQaStartResult, String> {
         let question = req.question.trim().to_string();
         if question.is_empty() {
@@ -429,15 +487,7 @@ impl KbQaService {
             thread_id: None,
         };
 
-        // 包装 emit：在 Done 时自动从 active 集合清理
-        let active_ref = self.active.clone();
-        let cleanup_id = qa_id.clone();
-        let wrapped_emit: QaEmit = Arc::new(move |ev: KbQaEvent| {
-            if matches!(ev, KbQaEvent::Done { .. }) {
-                let _ = active_ref.lock().unwrap_or_else(|e| e.into_inner()).remove(&cleanup_id);
-            }
-            emit(ev);
-        });
+        let wrapped_emit = self.wrap_emit(&qa_id, &agent, req.origin.clone(), emit);
 
         if agent == "codex" {
             let full_prompt = build_qa_prompt_with_repo_mode(
@@ -587,14 +637,7 @@ impl KbQaService {
         let model = req.model.filter(|m| !m.trim().is_empty());
         let effort = req.effort.filter(|e| !e.trim().is_empty());
 
-        let active_ref = self.active.clone();
-        let cleanup_id = qa_id.clone();
-        let wrapped_emit: QaEmit = Arc::new(move |ev: KbQaEvent| {
-            if matches!(ev, KbQaEvent::Done { .. }) {
-                let _ = active_ref.lock().unwrap_or_else(|e| e.into_inner()).remove(&cleanup_id);
-            }
-            emit(ev);
-        });
+        let wrapped_emit = self.wrap_emit(&qa_id, &agent, req.origin.clone(), emit);
 
         wrapped_emit(KbQaEvent::Started {
             qa_id: qa_id.clone(),
@@ -877,6 +920,7 @@ impl KbQaService {
         });
 
         let req = CustomPromptRequest {
+            origin: AuxOrigin { purpose: "other", ..Default::default() },
             project_root: std::env::temp_dir(),
             agent: agent.clone(),
             model: model_clean.clone(),
@@ -1514,6 +1558,7 @@ async fn run_cli_qa(
     let mut saw_delta = false;
     let mut last_error: Option<String> = None;
     let mut interrupted = false;
+    let mut usage = CliUsage::default();
 
     loop {
         tokio::select! {
@@ -1525,6 +1570,7 @@ async fn run_cli_qa(
             next = lines.next_line() => {
                 match next {
                     Ok(Some(line)) => {
+                        usage.feed(&agent, &line);
                         let chunks = match agent.as_str() {
                             "claude" => parse_claude_line(&line, &mut saw_delta),
                             "opencode" => parse_opencode_line(&line, &mut saw_delta),
@@ -1556,8 +1602,10 @@ async fn run_cli_qa(
         }
     }
 
+    // 失败与中途停止同样消耗用量
+    let usage = usage.finish();
     if interrupted {
-        emit(KbQaEvent::Done { qa_id, status: "interrupted".into(), error: None, usage: None });
+        emit(KbQaEvent::Done { qa_id, status: "interrupted".into(), error: None, usage });
         return;
     }
 
@@ -1568,7 +1616,7 @@ async fn run_cli_qa(
     };
 
     if let Some(err) = last_error {
-        emit(KbQaEvent::Done { qa_id, status: "failed".into(), error: Some(err), usage: None });
+        emit(KbQaEvent::Done { qa_id, status: "failed".into(), error: Some(err), usage });
         return;
     }
 
@@ -1579,11 +1627,11 @@ async fn run_cli_qa(
         } else {
             format!("{agent} 异常退出（状态码 {:?}）", exit_status.and_then(|s| s.code()))
         };
-        emit(KbQaEvent::Done { qa_id, status: "failed".into(), error: Some(msg), usage: None });
+        emit(KbQaEvent::Done { qa_id, status: "failed".into(), error: Some(msg), usage });
         return;
     }
 
-    emit(KbQaEvent::Done { qa_id, status: "completed".into(), error: None, usage: None });
+    emit(KbQaEvent::Done { qa_id, status: "completed".into(), error: None, usage });
 }
 
 /// 解析 Claude Code `--output-format stream-json --verbose --include-partial-messages` 单行事件。
@@ -1785,6 +1833,27 @@ pub fn parse_gemini_line(line: &str, saw_delta: &mut bool) -> Vec<ParsedChunk> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn readonly_calls_are_recorded_once_with_their_purpose() {
+        use devpulse_core::store::usage::UsageQuery;
+        let store = Arc::new(Mutex::new(devpulse_core::Store::open_in_memory().unwrap()));
+        let dir = std::env::temp_dir().join(format!("dp-aux-{}", ids::new_id()));
+        let svc = KbQaService::new(Engine::new(store.clone(), dir, Arc::new(|_| {})));
+        let seen = Arc::new(Mutex::new(0));
+        let count = seen.clone();
+        let origin = AuxOrigin { purpose: "drift_audit", project_id: Some("p1".into()), task_id: None };
+        let emit = svc.wrap_emit("q1", "claude", origin, Arc::new(move |_| *count.lock().unwrap() += 1));
+        let done = |usage| KbQaEvent::Done { qa_id: "q1".into(), status: "failed".into(), error: None, usage };
+        emit(KbQaEvent::Status { qa_id: "q1".into(), text: "…".into() });
+        emit(done(None));
+        emit(done(Some(QaUsage { calls: 1, input: 9, output: 1, total: 10, model: Some("claude-opus-4-6".into()), ..Default::default() })));
+        assert_eq!(*seen.lock().unwrap(), 3, "事件照常转发给界面");
+        let q = UsageQuery { edges: vec![0, ids::now_ms() + 1000], ..Default::default() };
+        let st = store.lock().unwrap().usage_stats(&q).unwrap();
+        assert_eq!((st.sum.total, st.sum.turns, st.purposes.len()), (10, 0, 1), "没有用量的调用不记");
+        assert_eq!((st.purposes[0].key.as_str(), st.models[0].vendor.as_str()), ("drift_audit", "Anthropic"));
+    }
 
     #[test]
     fn discover_agents_lists_canonical_engines() {

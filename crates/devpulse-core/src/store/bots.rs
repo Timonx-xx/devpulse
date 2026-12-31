@@ -442,17 +442,26 @@ impl Store {
         }
         if let Some(u) = value.get("usage").filter(|_| kind == "completed") {
             let n = |k: &str| u[k].as_i64().unwrap_or_default().clamp(0, 1_000_000_000);
-            self.set_turn_usage(&TurnUsage {
-                turn_id: turn.into(),
-                model: u["model"].as_str().map(str::to_owned),
-                input: n("input"),
-                output: n("output"),
-                cached: n("cached"),
-                reasoning: n("reasoning"),
-                total: n("total").max(n("input") + n("output")),
-                calls: n("calls"),
-                ..Default::default()
-            })?;
+            self.set_turn_usage(
+                &TurnUsage {
+                    turn_id: turn.into(),
+                    model: u["model"].as_str().map(str::to_owned),
+                    input: n("input"),
+                    output: n("output"),
+                    cached: n("cached"),
+                    reasoning: n("reasoning"),
+                    total: n("total").max(n("input") + n("output")),
+                    calls: n("calls"),
+                    cache_write: u["cache_write"].as_u64().map(|_| n("cache_write")),
+                    effort: u["effort"].as_str().map(str::to_owned),
+                    ..Default::default()
+                },
+                usage::UsageEvidence {
+                    cache_read: u["cached"].as_u64().is_some(),
+                    calls_exact: u["calls"].as_u64().is_some(),
+                    effort_reported: u["effort"].is_string(),
+                },
+            )?;
         }
         if kind != "heartbeat" {
             let k = match kind {

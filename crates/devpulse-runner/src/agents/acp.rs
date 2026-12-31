@@ -458,6 +458,8 @@ pub struct AcpSessionCapabilities {
     pub available_modes: Vec<String>,
     pub thought_config_id: Option<String>,
     pub available_thoughts: Vec<String>,
+    /// 服务端报告的当前思考强度。
+    pub current_thought: Option<String>,
 }
 
 /// 当 CLI 因版本差异不识别 `--acp` 或 `--experimental-acp` 时生成双向回退参数（兼容新旧版 Gemini CLI）。
@@ -1731,8 +1733,8 @@ pub fn parse_session_capabilities(session_resp: &Value, supports_images: bool) -
                 id: id.to_string(),
                 name,
                 description,
-                efforts: Vec::new(),
-                default_effort: None,
+                efforts: thought_efforts.clone(),
+                default_effort: default_thought.clone(),
                 images: supports_images,
                 is_default: current == Some(id),
             });
@@ -1752,6 +1754,7 @@ pub fn parse_session_capabilities(session_resp: &Value, supports_images: bool) -
             available_modes,
             thought_config_id,
             available_thoughts,
+            current_thought: default_thought,
         };
     }
 
@@ -1799,6 +1802,7 @@ pub fn parse_session_capabilities(session_resp: &Value, supports_images: bool) -
         available_modes,
         thought_config_id,
         available_thoughts,
+        current_thought: default_thought,
     }
 }
 

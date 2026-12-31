@@ -52,7 +52,7 @@ for line in sys.stdin:
         ctx = "ctx" if "workspace_gate" in m["params"]["prompt"][0]["text"] else "noctx"
         prev = "prev" if "之前的边聊" in m["params"]["prompt"][0]["text"] else "first"
         upd({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"%s %s %s %s `a.txt:3` locks=%s" % (mode, t.strip(), ctx, prev, os.environ.get("GIT_OPTIONAL_LOCKS"))}})
-        out({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}})
+        out({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn","usage":{"inputTokens":100,"cachedReadTokens":40,"outputTokens":20,"totalTokens":120}}})
 "##;
 
 /// 模拟 Claude：先尝试 Write，再按宿主的回复作答。
@@ -247,4 +247,17 @@ async fn stop_keeps_partial_and_deleting_task_kills_process_before_removing_work
         assert!(!alive, "边聊进程 {pid} 仍在运行");
     }
     assert!(e.store.lock().unwrap().list_side_chats(&e.task).unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn side_chat_usage_goes_to_the_ledger_not_the_turn_count() {
+    let e = setup();
+    e.ask(e.req("ro", "锁顺序？", None)).await;
+    e.ask(e.req("cl", "再看看", None)).await;
+    let q = devpulse_core::store::usage::UsageQuery { edges: vec![0, i64::MAX], ..Default::default() };
+    let s = e.store.lock().unwrap().usage_stats(&q).unwrap();
+    assert_eq!(s.purposes.iter().map(|p| p.key.as_str()).collect::<Vec<_>>(), ["side_chat"]);
+    assert_eq!((s.sum.input, s.sum.output, s.sum.cache_read), (110, 25, Some(40)), "ACP 与 Claude 两种边聊都入账");
+    assert_eq!((s.sum.turns, s.sum.tasks), (0, 0), "边聊不算任务回合");
+    assert_eq!(s.projects[0].name, "demo");
 }

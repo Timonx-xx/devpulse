@@ -136,6 +136,27 @@
   --series-4: #8a63d2;
   --series-5: #d95d8f;
   --series-6: #1a9ca6;
+
+  /* Miaomo 用量卡：手帐纸面，长图导出使用同一组颜色 */
+  --mm-paper: #fffef8;
+  --mm-desk: #e3e6e2;
+  --mm-check: rgba(38, 58, 54, 0.06);
+  --mm-ink: #202c2c;
+  --mm-muted: #586664;
+  --mm-wash: #eef1ea;
+  --mm-pad: #91a49b;
+  --mm-mist: #eee8d9;
+  --mm-sky: #dce6dd;
+  --mm-highlight: #2c635c;
+  --mm-bar: #437c72;
+  --mm-rail: #e8ede7;
+  --mm-soft: #9db5a9;
+  --mm-accent: #416f68;
+  --mm-rust: #b55d32;
+  --mm-slate: #7185a0;
+  --mm-tape: rgba(184, 173, 139, 0.57);
+  --mm-shade: rgba(37, 52, 48, 0.16);
+  --mm-rust-soft: #d9a07b;
 }
 
 :root[data-theme="dark"] {
@@ -291,6 +312,27 @@
   --series-4: #b292f5;
   --series-5: #eb8bb7;
   --series-6: #5bc6cd;
+
+  /* Miaomo 用量卡：手帐纸面，长图导出使用同一组颜色 */
+  --mm-paper: #20292a;
+  --mm-desk: #101617;
+  --mm-check: rgba(165, 183, 172, 0.05);
+  --mm-ink: #f4f2e8;
+  --mm-muted: #b2c0bc;
+  --mm-wash: #2a3636;
+  --mm-pad: #738984;
+  --mm-mist: #494237;
+  --mm-sky: #364e4c;
+  --mm-highlight: #a2c9bd;
+  --mm-bar: #90bcaf;
+  --mm-rail: #354443;
+  --mm-soft: #567770;
+  --mm-accent: #99bcb3;
+  --mm-rust: #e7a578;
+  --mm-slate: #7185a0;
+  --mm-tape: rgba(184, 173, 139, 0.57);
+  --mm-shade: rgba(0, 0, 0, 0.32);
+  --mm-rust-soft: #d9a07b;
 }
 
 /* 衍生焦点环、语法高亮与 8 色图表序列（双主题自动联动） */

@@ -22,6 +22,7 @@ use tokio::process::{Child, ChildStdout, Command};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::agents::DriverKind;
+use crate::usage::Tokens;
 use crate::engine::RuntimeMode;
 use crate::env::{ProcessTreeGuard, apply_agent_proxy_env_tokio, isolate_process_group, kill_process_tree, quiet_tokio, tool_path};
 
@@ -322,11 +323,9 @@ pub enum StreamCliEvent {
         summary: String,
     },
     Usage {
-        input: i64,
-        cached: i64,
-        output: i64,
-        reasoning: i64,
-        total: i64,
+        tokens: Tokens,
+        /// 所属消息；同一消息会分多帧重复上报，据此去重。
+        message_id: Option<String>,
         /// `true` 表示回合末汇总累计值（如 `result.usage`）；`false` 表示单次模型调用的实时上下文占用（如 `assistant.message.usage`）。
         is_cumulative: bool,
         /// 引擎上报的真实上下文窗口（如 Claude `result.modelUsage.<model>.contextWindow`）。
@@ -1593,7 +1592,11 @@ pub fn process_json_event(
             }
         }
         "assistant" => {
-            if let Some(model) = v.pointer("/message/model").and_then(Value::as_str) {
+            // 子智能体可能用别的模型，不能覆盖主会话的模型；`<synthetic>` 是 CLI 自己生成的占位消息
+            if let Some(model) = v.pointer("/message/model").and_then(Value::as_str)
+                && v.get("parent_tool_use_id").is_none_or(Value::is_null)
+                && !model.starts_with('<')
+            {
                 on_event(StreamCliEvent::Model(model.to_string()));
             }
             // Grok `--include-partial-messages` 会为每个增量 token 发出带 `timestamp_ms` 的 `type: "assistant"` 帧，
@@ -1663,7 +1666,7 @@ pub fn process_json_event(
                     on_event(StreamCliEvent::AgentText(t.to_string()));
                 }
             }
-            emit_usage(v.pointer("/message/usage"), false, None, on_event);
+            emit_usage(v.pointer("/message/usage"), v.pointer("/message/id").and_then(Value::as_str), false, None, on_event);
         }
         "user" => {
             if let Some(blocks) = v.pointer("/message/content").and_then(Value::as_array) {
@@ -1707,7 +1710,7 @@ pub fn process_json_event(
                 *stream_err = Some(err_msg.to_string());
             }
             let ctx_window = extract_model_context_window(v);
-            emit_usage(v.get("usage"), true, ctx_window, on_event);
+            emit_usage(v.get("usage"), None, true, ctx_window, on_event);
         }
         "rate_limit_event" => {
             if let Some(w) = parse_rate_limit_event(v) {
@@ -1792,43 +1795,15 @@ fn extract_model_context_window(v: &Value) -> Option<i64> {
 
 fn emit_usage(
     u: Option<&Value>,
+    message_id: Option<&str>,
     is_cumulative: bool,
     context_window: Option<i64>,
     on_event: &mut impl FnMut(StreamCliEvent),
 ) {
-    let Some(u) = u.filter(|x| x.is_object()) else { return };
-    let raw_input = u.get("input_tokens").or_else(|| u.get("inputTokens")).and_then(Value::as_i64).unwrap_or(0);
-    let cache_read = u
-        .get("cache_read_input_tokens")
-        .or_else(|| u.get("cachedInputTokens"))
-        .or_else(|| u.get("cacheReadTokens"))
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
-    let cache_create = u
-        .get("cache_creation_input_tokens")
-        .or_else(|| u.get("cacheCreationInputTokens"))
-        .or_else(|| u.get("cacheWriteTokens"))
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
-    let output = u.get("output_tokens").or_else(|| u.get("outputTokens")).and_then(Value::as_i64).unwrap_or(0);
-    let reasoning = u
-        .get("reasoning_tokens")
-        .or_else(|| u.get("reasoningOutputTokens"))
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
-    let input_total = raw_input + cache_read + cache_create;
-    let total = u
-        .get("total_tokens")
-        .or_else(|| u.get("totalTokens"))
-        .and_then(Value::as_i64)
-        .unwrap_or(input_total + output);
-    if total > 0 {
+    if let Some(tokens) = u.and_then(Tokens::parse) {
         on_event(StreamCliEvent::Usage {
-            input: input_total,
-            cached: cache_read,
-            output,
-            reasoning,
-            total,
+            tokens,
+            message_id: message_id.map(str::to_string),
             is_cumulative,
             context_window,
         });
@@ -1875,10 +1850,7 @@ mod tests {
         assert!(events.iter().any(|e| matches!(
             e,
             StreamCliEvent::Usage {
-                input: 150,
-                cached: 20,
-                output: 50,
-                total: 200,
+                tokens: Tokens { input: 150, cache_read: Some(20), cache_write: Some(30), output: 50, total: 200, .. },
                 is_cumulative: true,
                 ..
             }
@@ -2401,7 +2373,7 @@ for raw in sys.stdin:
                 StreamCliEvent::Delta { kind, text, .. } if kind == "agent" => agent_deltas.push_str(&text),
                 StreamCliEvent::Delta { kind, text, .. } if kind == "reasoning" => reason_deltas.push_str(&text),
                 StreamCliEvent::AgentText(t) => agent_msgs.push(t),
-                StreamCliEvent::Usage { cached, .. } => cached_seen = cached,
+                StreamCliEvent::Usage { tokens, .. } => cached_seen = tokens.cache_read.unwrap_or(0),
                 _ => {}
             });
         }

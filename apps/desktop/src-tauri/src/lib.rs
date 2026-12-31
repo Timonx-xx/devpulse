@@ -23,6 +23,7 @@ mod store_mcp_import;
 mod store_pkg;
 mod sync;
 mod updater;
+mod usage;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1656,6 +1657,7 @@ async fn kb_qa_ask(
     qa_svc
         .start(
             kb_qa::KbQaRequest {
+                origin: kb_qa::AuxOrigin { purpose: "kb_qa", project_id: Some(req.project_id), task_id: None },
                 project_name,
                 project_root: cwd,
                 local_root,
@@ -1936,6 +1938,7 @@ async fn project_history_summarize_start(
     let summary_id = qa_svc
         .start_custom(
             kb_qa::CustomPromptRequest {
+                origin: kb_qa::AuxOrigin { purpose: "other", project_id: Some(req.project_id), task_id: None },
                 project_root: root,
                 agent: agent.clone(),
                 model: req.model,
@@ -2098,11 +2101,6 @@ fn list_tasks(st: State<'_, AppState>) -> CmdResult<Vec<Task>> {
 #[tauri::command]
 fn task_briefs(st: State<'_, AppState>) -> CmdResult<Vec<TaskBrief>> {
     store(&st).task_briefs().map_err(err)
-}
-
-#[tauri::command]
-fn turn_activity(st: State<'_, AppState>, since: i64) -> CmdResult<Vec<TurnActivity>> {
-    store(&st).turn_activity(since).map_err(err)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -3965,6 +3963,7 @@ pub fn run() {
     }
     builder
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -4341,7 +4340,10 @@ pub fn run() {
             task_git_marks,
             task_diff_totals,
             task_report,
-            turn_activity,
+            usage::usage_stats,
+            usage::usage_commit_count,
+            usage::save_usage_image,
+            usage::copy_usage_image,
             local_git_commits,
             task_detail,
             create_task,

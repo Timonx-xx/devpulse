@@ -391,18 +391,73 @@ export interface AgentQuotaCard {
   resets: number;
   observed_at: number | null;
 }
-export interface TurnActivity {
-  task_id: string;
-  project_id: string | null;
-  engine: string;
-  exec_device: string;
-  task_status: TaskStatus;
-  status: Turn["status"];
-  created_at: number;
-  started_at: number | null;
-  ended_at: number | null;
-  usage: TurnUsage | null;
+/** `input = fresh + cache_read + cache_write`，`total = input + output`，推理含在输出内；空值表示上游没有上报。 */
+export interface UsageSum {
+  total: number;
+  input: number;
+  fresh: number;
+  cache_read: number | null;
+  cache_write: number | null;
+  /** 命中率分母：上报了缓存读取的输入合计。 */
+  cache_base: number;
+  output: number;
+  reasoning: number;
+  requests: number;
+  requests_estimated: boolean;
+  tasks: number;
+  turns: number;
+  turns_ended: number;
+  turns_recorded: number;
+  completed: number;
+  failed: number;
+  interrupted: number;
+  busy_ms: number;
 }
+export interface UsageFilter {
+  engine: string | null;
+  /** 项目分组键；空串为无项目。 */
+  project: string | null;
+  space: string | null;
+  purpose: string | null;
+}
+export interface UsageQuery {
+  /** 各柱的毫秒边界，n 根柱有 n+1 个。 */
+  edges: number[];
+  previous: [number, number] | null;
+  filter: UsageFilter;
+}
+export interface UsageModelRow {
+  vendor: string;
+  model: string;
+  name: string;
+  raw_ids: string[];
+  /** 空串为未上报。 */
+  effort: string;
+  effort_requested: boolean;
+  sum: UsageSum;
+}
+export interface UsageProjectRef { key: string; name: string }
+export interface UsageProjectRow extends UsageProjectRef { sum: UsageSum }
+export interface UsageGroupRow { key: string; sum: UsageSum }
+export interface UsageTaskRow { task_id: string | null; title: string; sum: UsageSum }
+export interface UsageStats {
+  sum: UsageSum;
+  previous: UsageSum | null;
+  buckets: number[];
+  models: UsageModelRow[];
+  projects: UsageProjectRow[];
+  engines: UsageGroupRow[];
+  purposes: UsageGroupRow[];
+  tasks: UsageTaskRow[];
+  /** 全部历史的每日 Token，本地日期升序。 */
+  days: [string, number][];
+  /** 台账中出现过的全部项目，按首次出现排序。 */
+  directory: UsageProjectRef[];
+  spaces: string[];
+  first_at: number | null;
+  foreign_turns: number;
+}
+export interface UsageCommitCount { count: number; partial: boolean; failed: string[] }
 export interface Space {
   id: string;
   kind: "local" | "team";
@@ -3130,7 +3185,13 @@ export const api = {
   taskGitMarks: () => invoke<Record<string, TaskGitMark>>("task_git_marks"),
   taskDiffTotals: (taskIds?: string[]) =>
     invoke<Record<string, DiffLineTotals>>("task_diff_totals", { taskIds: taskIds ?? null }),
-  turnActivity: (since: number) => invoke<TurnActivity[]>("turn_activity", { since }),
+  usageStats: (query: UsageQuery) => invoke<UsageStats>("usage_stats", { query }),
+  usageCommitCount: (from: number, to: number, space: string | null, project: string | null) =>
+    invoke<UsageCommitCount>("usage_commit_count", { from, to, space, project }),
+  /** 弹出保存对话框；取消时返回 false。 */
+  saveUsageImage: (png: Uint8Array, name: string) =>
+    invoke<boolean>("save_usage_image", png, { headers: { "x-file-name": encodeURIComponent(name) } }),
+  copyUsageImage: (png: Uint8Array) => invoke<void>("copy_usage_image", png),
   localGitCommits: (since: number, spaceId?: string | null) =>
     invoke<LocalGitCommitsOverview>("local_git_commits", { since, spaceId: spaceId ?? null }),
   taskDetail: (id: string) => invoke<TaskDetail>("task_detail", { id }),

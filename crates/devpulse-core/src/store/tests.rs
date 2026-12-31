@@ -214,8 +214,8 @@ fn briefs_and_activity_use_latest_turn_and_skip_deleted() {
         context_window: Some(258_400),
         ..Default::default()
     };
-    s.set_turn_usage(&TurnUsage { total: 1, ..u.clone() }).unwrap();
-    s.set_turn_usage(&u).unwrap();
+    s.set_turn_usage(&TurnUsage { total: 1, ..u.clone() }, Default::default()).unwrap();
+    s.set_turn_usage(&u, Default::default()).unwrap();
     // 摘要取最近一次记录到的模型；最新回合还没有用量时沿用上一回合，从未记录则为空
     let model = |s: &Store, id: &str| s.task_briefs().unwrap().into_iter().find(|b| b.task_id == id).unwrap().model;
     assert_eq!((model(&s, &a.task.id).as_deref(), model(&s, &empty.task.id)), (Some("m"), None));
@@ -225,7 +225,7 @@ fn briefs_and_activity_use_latest_turn_and_skip_deleted() {
     assert_eq!(s.changes_since(0, 1000).unwrap().len(), seq);
     // 临时会话关闭即净场，用量一并清除
     let st = s.start_turn(&empty.sessions[0].id, TurnIntent::Start, "x").unwrap();
-    s.set_turn_usage(&TurnUsage { turn_id: st.id.clone(), ..Default::default() }).unwrap();
+    s.set_turn_usage(&TurnUsage { turn_id: st.id.clone(), ..Default::default() }, Default::default()).unwrap();
     s.finish_turn(&st.id, TurnStatus::Completed, None).unwrap();
     s.delete_task(&empty.task.id).unwrap();
     assert_eq!(s.turn_activity(0).unwrap().len(), 2);

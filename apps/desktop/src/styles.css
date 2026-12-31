@@ -928,15 +928,18 @@ mark.dp-hl.dp-hl-flash { box-shadow: 0 0 0 2px var(--accent), 0 0 0 5px var(--ac
 .us-x { display: flex; margin: 6px 42px 0 0; height: 15px; font-size: var(--fs-micro); color: var(--text-tertiary); font-variant-numeric: tabular-nums; }
 .us-x span { flex: 1; min-width: 0; text-align: center; white-space: nowrap; }
 .us-x span.now { color: var(--text-primary); font-weight: var(--fw-medium); }
+.us-over { padding: 16px 20px; } .us-over small { display: block; margin-top: 12px; color: var(--text-secondary); } html[data-os] .us-over .us-facts { gap: 12px 32px; padding-top: 0; }
 .us-models { padding: 16px 20px; overflow-x: auto; }
 .us-models table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
 .us-models th, .us-models td { padding: 6px 0 6px 12px; text-align: right; font-weight: var(--fw-regular); white-space: nowrap; }
-.us-models th:first-child { padding-left: 0; text-align: left; width: 38%; }
+.us-models th:first-child { padding-left: 0; text-align: left; } .us-models .l { text-align: left; }
 .us-models thead th { padding-top: 0; font-size: var(--fs-caption); color: var(--text-secondary); }
-.us-models tbody tr { border-top: 1px solid var(--border-subtle); }
-.us-models td b { font-weight: var(--fw-strong); }
-.us-models th i { display: block; height: 3px; margin-top: 4px; border-radius: var(--r-bar); background: var(--fill-hover); }
-.us-models th u { display: block; height: 100%; border-radius: var(--r-bar); background: linear-gradient(90deg, var(--accent), var(--cat-violet)); }
+.us-models tbody tr { border-top: 1px solid var(--border-subtle); } .us-models tbody tr.cont { border-top-color: transparent; }
+.us-models th small, .us-tnote { color: var(--text-secondary); } .us-models th small { margin-right: 4px; } .us-models td b { font-weight: var(--fw-strong); } .us-tnote { display: block; margin-top: 8px; }
+.us-ranks { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; align-items: start; }
+.us-rank { padding: 12px 8px; min-width: 0; } .us-rank h3 { margin: 0 0 4px; padding: 0 12px; font-size: var(--fs-body); color: var(--text-secondary); }
+.us-rank > :is(div, button) { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 32px; padding: 0 12px; border: 0; border-radius: var(--r-sm); background: none; text-align: left; font-variant-numeric: tabular-nums; } .us-rank > button:hover { background: var(--fill-hover); }
+.us-rank span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .us-rank b { font-weight: var(--fw-strong); } .us-rank em { flex: none; width: 44px; font-size: var(--fs-caption); font-style: normal; text-align: right; color: var(--text-secondary); }
 .us-year { position: relative; padding: 16px 20px; }
 .us-year-h { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
 .us-year-h b { font-weight: var(--fw-strong); }
@@ -949,9 +952,9 @@ mark.dp-hl.dp-hl-flash { box-shadow: 0 0 0 2px var(--accent), 0 0 0 5px var(--ac
 .us-cells .l2, .us-scale .l2 { background: color-mix(in srgb, var(--accent) 46%, transparent); }
 .us-cells .l3, .us-scale .l3 { background: color-mix(in srgb, var(--accent) 70%, transparent); }
 .us-cells .l4, .us-scale .l4 { background: var(--accent); }
-.us-months { display: grid; grid-template-columns: repeat(var(--weeks, 53), minmax(0, 1fr)); gap: 4px; margin-top: 6px; height: 15px; font-size: var(--fs-micro); color: var(--text-tertiary); }
+.us-months { display: grid; grid-template-columns: repeat(var(--weeks, 53), minmax(0, 1fr)); gap: 4px; margin-top: 6px; height: 15px; font-size: var(--fs-caption); color: var(--text-tertiary); }
 .us-months span { width: 0; white-space: nowrap; }
-.us-scale { display: flex; align-items: center; justify-content: flex-end; gap: 4px; margin-top: 8px; font-size: var(--fs-micro); color: var(--text-tertiary); }
+.us-scale { display: flex; align-items: center; justify-content: flex-end; gap: 4px; margin-top: 8px; font-size: var(--fs-caption); color: var(--text-tertiary); }
 .us-scale div { width: 11px; height: 11px; border-radius: var(--r-bar); }
 .us-scale div:first-child { margin-left: 4px; }
 .us-scale div:last-child { margin-right: 4px; }

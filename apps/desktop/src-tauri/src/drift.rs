@@ -554,6 +554,7 @@ pub async fn drift_run_check(
                         &app,
                         qa_svc.inner(),
                         &task.id,
+                        task.project_id.as_deref(),
                         &project_name,
                         &task.title,
                         &root_dir,
@@ -708,6 +709,7 @@ async fn run_readonly_ai_audit(
     app: &tauri::AppHandle,
     qa_svc: &Arc<kb_qa::KbQaService>,
     task_id: &str,
+    project_id: Option<&str>,
     project_name: &str,
     task_title: &str,
     root_dir: &Path,
@@ -813,6 +815,11 @@ async fn run_readonly_ai_audit(
     let audit_id = match qa_svc
         .start_custom(
             kb_qa::CustomPromptRequest {
+                origin: kb_qa::AuxOrigin {
+                    purpose: "drift_audit",
+                    project_id: project_id.map(str::to_string),
+                    task_id: Some(task_id.to_string()),
+                },
                 project_root: root_dir.to_path_buf(),
                 agent: agent_id.clone(),
                 model: model_used.clone(),
