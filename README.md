@@ -21,8 +21,8 @@
 
 ## 私人绑定 Bot 与轻量标准插件
 
-- **私人绑定 Bot**：在「设置 → Agent」按项目绑定自己的外部 Bot。本机、局域网或 Tailscale 直连无需 Hub。需要跨网时可选 HTTPS 端到端加密中继，**仅启用中继需升级 Hub 至 Schema v11**。可用独立 CLI 接单、上报、处理追问与唤醒，也可单独授权 Bot 向本机 Agent 派活。[配对与命令示例](docs/private-bots.md)
-- **轻量标准插件（`.mpkg`）**：在「设置 → 插件」导入签名插件包、填 HTTPS 地址直装，或开启开发者模式挂载本地目录免打包热重载，按需扩展 Agent 驱动、消息渠道（如钉钉/Webhook）、MCP 工具、外部知识库叠加层与任务钩子。**单机使用无需 Hub；仅团队共享中心上架插件、风险联动停用与团队渠道托管需升级 Hub 至 Schema v12。**[10 分钟插件开发指南](docs/plugin-api.md)
+- **私人绑定 Bot**：在「设置 → Agent」按项目绑定自己的外部 Bot。本机、局域网或 Tailscale 直连无需 Hub。需要跨网时可选 HTTPS 端到端加密中继，**仅启用中继需升级 Hub 至 Schema v11**。可用随版发布的独立 `miaomo-bot` CLI（保留 `devpulse-bot` 旧别名）接单、上报、处理追问与唤醒，也可单独授权 Bot 向本机 Agent 派活。[配对与命令示例](docs/private-bots.md)
+- **轻量标准插件（`.mpkg`）**：在「设置 → 插件」导入签名插件包、填 HTTPS 地址直装，或开启开发者模式挂载本地目录免打包热重载，按需扩展 Agent 驱动、消息渠道（如钉钉/Webhook）、MCP 工具、外部知识库叠加层与任务钩子；Releases 同步提供 `miaomo-plugin` 预编译脚手架 CLI（Linux / Windows / macOS）。**单机使用无需 Hub；仅团队共享中心上架插件、风险联动停用与团队渠道托管需升级 Hub 至 Schema v12。**[10 分钟插件开发指南](docs/plugin-api.md)
 
 ## 下载与快速入口
 
@@ -31,7 +31,8 @@
 | **Windows 桌面安装包** | [前往 Releases 下载最新 x64 安装包](https://github.com/Timonx-xx/miaomo/releases/latest) | 下载 `Miaomo_<版本>_x64-setup.exe`，无需管理员权限 |
 | **macOS 桌面安装包** | [前往 Releases 下载 Apple Silicon 安装包](https://github.com/Timonx-xx/miaomo/releases/latest) | 下载 `Miaomo_<版本>_aarch64.dmg`，需要 M 系列芯片与 macOS 13 以上；首次打开需[手动放行一次](#在-macos-上安装) |
 | **新手图文入门手册** | [在线阅读图文手册（含真实截图）](https://timonx-xx.github.io/miaomo/) | 面向零门槛同事：安装向导、连 Agent、飞书个人/成员/管理员三路径绑定、胶囊协作、需求拆解与偏离检测；桌面端「设置 → 关于」也可一键打开 |
-| **团队中心（Hub，可选）** | [Releases 原生二进制](https://github.com/Timonx-xx/miaomo/releases/latest) · [部署指南](docs/hub-deploy.md) | 个人使用无需部署；团队支持免 Docker 静态二进制（`x86_64` / `aarch64`）与 Docker / GHCR 镜像 |
+| **Bot / 插件开发者 CLI** | [Releases 预编译二进制](https://github.com/Timonx-xx/miaomo/releases/latest) | 随版发布 `miaomo-bot-*`（附 `devpulse-bot-*` 兼容别名）与 `miaomo-plugin-*`（Linux musl / macOS arm64 / Windows x64） |
+| **团队中心（Hub，可选）** | [Releases 原生二进制](https://github.com/Timonx-xx/miaomo/releases/latest) · [部署指南](docs/hub-deploy.md) | 个人使用无需部署；团队支持免 Docker 静态二进制（`x86_64` / `aarch64`，包内含 `devpulse-hub` 与 `miaomo-hub` 软链）与 Docker / GHCR 镜像 |
 | **版本更新记录** | [近期版本速览](CHANGELOG.md) · [完整变更明细](docs/CHANGELOG.md) | 团队升级请留意每版是否标注「先升 Hub 再升桌面端」 |
 
 ## 界面预览

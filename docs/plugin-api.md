@@ -23,16 +23,18 @@ summary: 10 分钟用 miaomo-plugin CLI 与 @miaomo/plugin-sdk 开发、本地�
 
 ## 一、10 分钟快速上手（`init → dev → scan → pack`）
 
+> **获取 `miaomo-plugin` CLI**：可直接从 [GitHub Releases](https://github.com/Timonx-xx/miaomo/releases/latest) 下载对应平台预编译二进制（`miaomo-plugin-macos-aarch64`、`miaomo-plugin-windows-x86_64.exe`、`miaomo-plugin-linux-x86_64-musl`、`miaomo-plugin-linux-aarch64-musl`），重命名为 `miaomo-plugin` 并加入 `PATH`；也可在源码仓库内用 `cargo run -p devpulse-runner --bin miaomo-plugin -- <命令>` 运行。
+
 ### 1. 生成作者签名密钥对（首次一次）
 ```bash
-cargo run -p devpulse-runner --bin miaomo-plugin -- keygen --out ~/.miaomo/keys
+miaomo-plugin keygen --out ~/.miaomo/keys
 # 产出 author.key（32B Ed25519 私钥种子，请妥善保管）与 author.pub（公钥指纹）
 ```
 
 ### 2. 初始化插件模板
 支持 5 种单文件模板：`channel`（含钉钉/Webhook 样板）、`mcp`、`kb`、`hook`、`acp`：
 ```bash
-cargo run -p devpulse-runner --bin miaomo-plugin -- init my-dingtalk --kind channel
+miaomo-plugin init my-dingtalk --kind channel
 ```
 
 ### 3. 本地免打包热重载联调
@@ -40,11 +42,12 @@ cargo run -p devpulse-runner --bin miaomo-plugin -- init my-dingtalk --kind chan
 
 ### 4. 静态扫描与签名打包 `.mpkg`
 ```bash
-cargo run -p devpulse-runner --bin miaomo-plugin -- scan ./my-dingtalk
-cargo run -p devpulse-runner --bin miaomo-plugin -- pack ./my-dingtalk --sign ~/.miaomo/keys/author.key
+miaomo-plugin scan ./my-dingtalk
+miaomo-plugin pack ./my-dingtalk --sign ~/.miaomo/keys/author.key
 # 产出确定性签名的 my-dingtalk-0.1.0.mpkg（上限 ≤ 15 MiB）
 ```
 生成的 `.mpkg` 可直接在「设置 → 插件」导入、放入 GitHub Release 供 HTTPS 直装，或在团队「共享中心 → 上架 → 插件」发布。
+> **团队 HTTP 渠道入站校验**：调用 Hub `POST /api/plugins/channels/{slug}/{intake,card-action}` 时，对应 `slug` 必须已在团队共享中心上架启用、未触发安全风险停用、作用域匹配目标项目且清单声明 `channel-provider` 能力，否则 Hub 将返回 `404` / `403` 拦截。
 
 ---
 

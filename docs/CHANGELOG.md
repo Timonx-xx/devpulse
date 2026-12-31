@@ -1,5 +1,25 @@
 # 变更记录
 
+## devpulse：全量测试清单 B1–B10 修复与发布链路加固（v0.2.147）（Hub 同步：建议同步升级 Hub，非强制，Schema 仍为 v12）
+
+- **Hub 同步说明（建议同步升级 Hub，非强制 · Schema 仍为 v12）**：本次无数据库 Schema 变更（仍为 v12），旧版 Hub 与新版 Miaomo 桌面端保持向后兼容；**建议团队同步升级 Hub 至 v0.2.147**，以启用 `X-Miaomo-Protocol` 协议头校验（B2）、渠道插件 `intake`/`card-action` 注册与安全停用前置校验（B5）以及 `/api/health` 真实发布版本号（B9）。
+- **1. B1 — GitHub Release `Latest` 防竞态校验**：
+  - 核实线上 `v0.2.146` 已替代被 `v0.2.144` 抢占的 `Latest`；本次在 `apps/desktop/scripts/generate-latest-json.mjs` 新增 SemVer 2.0.0 比较器（`compareSemver` / `resolveLatestDecision` / `--check-latest`）及单测。
+  - `.github/workflows/release.yml` 在 `publish-release` 与 `publish-macos` 创建 Release 前比对线上最高正式版决定 `--latest` 或 `--latest=false`，发布后再做一次线上最高正式版校准，彻底消除并发打包旧版覆盖 `Latest` 的竞态。
+- **2. B2 / B5 / B9 — Hub 协议头双读、渠道插件入站校验与版本细节**：
+  - `crates/devpulse-hub/src/main.rs` 的 `team_guard` 同时校验 `X-Miaomo-Protocol` 与 `X-DevPulse-Protocol` 请求头，不兼容版本返回 `426`，格式错误返回 `400`；`bot_gateway` 回归测试同步覆盖 `X-Miaomo-Protocol` 双发与版本拒绝。
+  - `crates/devpulse-hub/src/plugins.rs` 的 `http_channel_intake` / `http_channel_card_action` 校验插件已在共享中心注册上架（未注册返回 `404`）、未下架或安全停用（`403`）、作用域匹配目标项目（`403`）且声明 `channel-provider` 能力（`403`）；`stdio` 入口同步拦截安全停用插件。
+  - 新增 `crates/devpulse-hub/build.rs` 读取 `MIAOMO_RELEASE_TAG` / `DEVPULSE_RELEASE_TAG` 或精确标签注入 `MIAOMO_HUB_VERSION`，`/api/health` 与迁移元数据输出真实发布版本号；Hub Linux 静态压缩包同时打包 `devpulse-hub` 与 `miaomo-hub` 软链（完全兼容存量更新脚本）。
+- **3. B3 / B4 — 分屏与边聊防遮挡及加载失败兜底**：
+  - `TaskPage.tsx` 在进入分屏或新增分屏窗格时自动收起已打开的边聊与其他侧栏面板，并在窄窗格（`≤ 760px`）限制抽屉宽度保留左侧遮罩点击关闭区域。
+  - `store.ts` 新增 `detailErrors` 记录 `taskDetail` 失败原因，`TaskPage.tsx` 在加载失败时呈现可读错误兜底页与「重试加载」「选择其他会话」「关闭窗格」按钮，不再永久停在「加载中」。
+- **4. B6 / B7 / B8 / B9 / B10 — 插件 CLI 随版发布、私人 Bot / 插件页体验与 CI 修复**：
+  - `.github/workflows/release.yml` 在 Linux（`x86_64`/`aarch64` musl + SHA256）、Windows（`x86_64`）与 macOS（`aarch64`）三端随版编译发布 `miaomo-plugin` CLI 二进制。
+  - 私人 Bot 生成的配对与唤醒命令前缀改为 `miaomo-bot`，命令框升级为全宽等宽文本框便于完整阅读复制；`list` 返回 `wake_configured`，未配置唤醒时禁用「测试」按钮并在后端返回明确中文提示，吊销同时清理新旧系统凭据。
+  - 「设置 → 插件」修正 `本机 macOS 系统钥匙串` 等中英混排空格，「开发者模式」改为全局 `.switch` 开关对齐操作栏。
+  - `apps/desktop/src-tauri/tauri.macos.conf.json` 设置 `"mainBinaryName": "Miaomo"`，使 `Miaomo.app/Contents/MacOS/Miaomo` 与品牌统一，并通过完整签名与启动冒烟验收。
+  - `.github/workflows/ci.yml` 将 `refs/heads/main` 改为按提交 SHA 独立并发且不取消运行中任务，避免后续推送中断 `Desktop macOS` 交叉检查。
+
 ## devpulse：用量页恢复原界面，用量卡移到分享页（v0.2.146）（Hub 同步：无需升级 Hub，Schema 仍为 v12）
 
 - **Hub 同步说明（无需升级 Hub · Schema 仍为 v12）**：本次只改桌面端与本机统计查询，没有新增数据库迁移。

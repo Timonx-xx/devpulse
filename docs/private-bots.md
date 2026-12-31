@@ -20,40 +20,40 @@
 4. 在 Bot 端执行以下命令。用返回的 `cmd_seq` 替换 7，用 `turn_id` 替换 TURN。选择了子角色时可给 pull 追加 `--as ops`。每条新指令都要单独 ACK，只有成功认领的消费者才执行。
 
 ```sh
-devpulse-bot pull --wait 25s
-devpulse-bot ack --seq 7
-devpulse-bot emit --turn TURN --seq 1 --kind progress --text '正在梳理测试范围'
-devpulse-bot emit --turn TURN --seq 2 --kind question --json '{"text":"测试哪些平台？","options":["macOS","Windows"],"multiple":true}'
-devpulse-bot pull --wait 25s
+miaomo-bot pull --wait 25s
+miaomo-bot ack --seq 7
+miaomo-bot emit --turn TURN --seq 1 --kind progress --text '正在梳理测试范围'
+miaomo-bot emit --turn TURN --seq 2 --kind question --json '{"text":"测试哪些平台？","options":["macOS","Windows"],"multiple":true}'
+miaomo-bot pull --wait 25s
 # 在桌面回答后，认领返回的 turn.answer，换成实际序号
-devpulse-bot ack --seq 8
-devpulse-bot emit --turn TURN --seq 3 --kind completed --text '已整理两个平台的测试计划'
+miaomo-bot ack --seq 8
+miaomo-bot emit --turn TURN --seq 3 --kind completed --text '已整理两个平台的测试计划'
 ```
 
 命令序号与回合事件序号相互独立。每回合从 1 连续上报。长任务定期发 heartbeat，180 秒未续租会显示中断。增量文本 delta 仅用于临时展示，不消耗持久事件序号，最终内容请用 completed 提交。运行中补充要求会收到 turn.steer，停止会收到 turn.stop，桌面约 10 秒后强制收敛。停止后执行器仍须主动取消外部进程。已完成的任务可继续追问、切换本机 Agent 接力或手动审阅交接胶囊。远端提交可拉取比对，合并另行确认。
 
 ## 常驻与唤醒
 
-`devpulse-bot daemon --handler /path/to/handler` 持续拉取并认领指令，每条通过标准输入传一份 JSON。处理器按 turn_id 协调并发的启动、回答、补充、停止与归档，负责实际执行和 emit。认领后处理器崩溃不会自动重新执行，请监控处理器并主动报告失败。无需开放 Bot 入站端口。
+`miaomo-bot daemon --handler /path/to/handler` 持续拉取并认领指令，每条通过标准输入传一份 JSON（同时保留旧别名 `devpulse-bot`）。处理器按 turn_id 协调并发的启动、回答、补充、停止与归档，负责实际执行和 emit。认领后处理器崩溃不会自动重新执行，请监控处理器并主动报告失败。无需开放 Bot 入站端口。
 
-可选「配置唤醒」生成 30 分钟一次性票据。使用可信的公网 HTTPS 域名、443 端口和至少 32 字节的随机密钥执行生成的 wake 命令。避免将参数留在 shell 历史或日志。接收方用共享密钥对原始正文做 HMAC-SHA256，核对 `X-Miaomo-Signature`（同时随发兼容头 `X-DevPulse-Signature`）十六进制值、时间和重复投递。通知只含路由、角色、意图和计数等信息。收到通知后再拉取，Webhook 故障时仍可轮询。
+可选「配置唤醒」生成 30 分钟一次性票据（未完成唤醒配置前，绑定行上的「测试」按钮保持禁用）。使用可信的公网 HTTPS 域名、443 端口和至少 32 字节的随机密钥执行生成的 `miaomo-bot wake` 命令。避免将参数留在 shell 历史或日志。接收方用共享密钥对原始正文做 HMAC-SHA256，核对 `X-Miaomo-Signature`（同时随发兼容头 `X-DevPulse-Signature`）十六进制值、时间和重复投递。通知只含路由、角色、意图和计数等信息。收到通知后再拉取，Webhook 故障时仍可轮询。
 
 ## 反向派活
 
 仅对可信 Bot 开启「允许反向派活」。以下示例中的设备、项目和本机 Agent 标识均取自 devices。目标项目要有本地 Git 仓库，执行使用独立 worktree，审批留在桌面。默认五分钟未认领作废，最多两跳，禁止同一 Bot 重入。
 
 ```sh
-devpulse-bot remote devices
-devpulse-bot remote start --json '{"target_device_id":"DEVICE","project_id":"PROJECT","local_agent":"codex","text":"运行项目测试","hop_count":1,"expire_if_unclaimed_ms":300000}'
-devpulse-bot remote watch --json '{"task_id":"TASK","after":0}'
-devpulse-bot remote steer --json '{"task_id":"TASK"}' --text '优先跑单测'
-devpulse-bot remote stop --json '{"task_id":"TASK"}'
+miaomo-bot remote devices
+miaomo-bot remote start --json '{"target_device_id":"DEVICE","project_id":"PROJECT","local_agent":"codex","text":"运行项目测试","hop_count":1,"expire_if_unclaimed_ms":300000}'
+miaomo-bot remote watch --json '{"task_id":"TASK","after":0}'
+miaomo-bot remote steer --json '{"task_id":"TASK"}' --text '优先跑单测'
+miaomo-bot remote stop --json '{"task_id":"TASK"}'
 ```
 
-按任务状态使用 answer、follow_up、fresh_context 或 archive。桌面可修改授权、吊销绑定。用 `devpulse-bot rotate` 轮换令牌，运行中的 daemon 随后重启。
+按任务状态使用 answer、follow_up、fresh_context 或 archive。桌面可修改授权、吊销绑定。用 `miaomo-bot rotate` 轮换令牌，运行中的 daemon 随后重启。
 
 ## 离线、换服与隐私
 
 中继只转发已签名的端到端加密信封。Hub 能看到归属账号、公钥、随机标识、方向、时间与流量大小。项目、指令、回答和 Bot 显示名位于密文内。非本人账号（包括管理员）访问私人信箱返回 404。桌面休眠时中继可暂存请求，最长 24 小时，唤醒联网后由原执行设备处理，过期的派活不会补跑。CLI 等待期间不要重复提交相同任务。
 
-换服前备份并保留原端凭据库。恢复后用 `devpulse-bot endpoint https://新域名/api/bot/v1` 更新中继地址。备份内容密钥可封装给本人设备，内层信封仍需原配对端密钥。密钥遗失时，在绑定行点「重置加密通道」并重新配对，未解密内容不能靠 Hub 找回。
+换服前备份并保留原端凭据库。恢复后用 `miaomo-bot endpoint https://新域名/api/bot/v1` 更新中继地址。备份内容密钥可封装给本人设备，内层信封仍需原配对端密钥。密钥遗失时，在绑定行点「重置加密通道」并重新配对，未解密内容不能靠 Hub 找回。
