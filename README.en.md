@@ -68,6 +68,16 @@ A local-first desktop workbench for dispatching coding agents, picking up ticket
   </tr>
   <tr>
     <td width="50%">
+      <img src="docs/assets/relay-plan.png" alt="Planning a relay on the new task page" />
+      <br /><sub><strong>Relay plan</strong>: line up plan, execute and review legs in one sentence; fully automatic by default.</sub>
+    </td>
+    <td width="50%">
+      <img src="docs/assets/relay-stop.png" alt="A relay stopped by an out-of-scope change" />
+      <br /><sub><strong>Stops only when needed</strong>: out-of-scope files are listed; restore just those, or accept and continue.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
       <img src="docs/assets/race-compare.png" alt="Comparing changes from two agents on the same task" />
       <br /><sub><strong>Race mode</strong>: give several agents the same task, compare changes file by file, and pick the one to merge.</sub>
     </td>
@@ -123,14 +133,16 @@ It does not provide models or resell quota. Solo use needs no server. Teams can 
 - 21 built-in agent definitions plus custom ACP or CLI agents. Codex, Claude Code and Grok use native drivers; the others connect through ACP. No default agent (no silent Codex fallback): before creating or dispatching a task, Miaomo reuses local CLI discovery and login probes to verify readiness—if no agent is selected or the selected agent is not enabled/installed/signed in, it clearly prompts you to switch to a ready agent or jump to **Settings → Agent** instead of failing mid-start.
 - For WorkBuddy Code, select **CodeBuddy** (`codebuddy --acp`). Sign in locally and verify that your CLI supports this flag.
 - Run tasks in an isolated Git worktree by default, directly in the project folder, or in a scratch session. Binding a local repository immediately preflights worktree readiness (Git/worktree support, lock files, path permissions, free disk space) to pick the default mode, with a second safeguard check at task creation; if worktrees are unavailable, Miaomo automatically falls back to in-place editing without failing the turn, clearly displays machine, branch, active mode, fallback reason, and branch-protection notice, and lets you re-check to restore worktree isolation once fixed.
+- Pick a default model and reasoning effort when you enable an agent, or let it follow the agent's own settings.
 - Send follow-ups, steer a running turn, approve commands, or stop. Switching agents keeps the workspace and starts a fresh agent session.
 - At the end of each turn, the session footer shows a diff summary with a single primary action (View Changes / Commit / Merge); suspected secret files are excluded by default, and pushing is a separate step with force push disabled. You can also scan local Git repositories for one-click import and export any session to redacted Markdown.
 
-### Split view, race mode and side chat
+### Relay, split view, race mode and side chat
 
 - **Split view**: show up to 4 sessions side by side. Press `⌘\` / `Ctrl+\`, `Alt`-click a task in the sidebar, or drag it to an edge of the main area. Closing a pane only hides the view; the task keeps running.
 - **New task home**: pairs a quiet curled-cat centerpiece with a bottom-anchored single-layer composer—pick project, live branch, workspace mode, agent, and model in the fused top collar, and expand race lanes or advanced options (read-only plan first, scratch session, requirement link, and project knowledge bill) inline inside the card.
 - **Race mode** (「同题赛马」 on the new task page): give the same task to 2–4 agents or models. Every lane starts from the same commit in its own worktree. Three lanes sit side by side; four become a 2×2 grid. Compare changes file by file, pick one to merge, and clean up the rest; a merge can be undone and re-picked. Miaomo does not score or recommend. Each lane uses its own quota.
+- **Relay** (「接力」): type `@Gemini规划→@Claude执行→@Grok检查 fix the login timeout` (plan → execute → review) and several agents work through the task in turn, in the same workspace. It is fully automatic by default, including up to two rework rounds when the review fails. It stops for you on out-of-scope changes, exhausted quota, a plan that does not match the code, or failing verification. Semi-automatic mode pauses after every leg so you can read and edit the handoff first. Miaomo runs the verification commands itself, and you can roll back to before any leg. The overview and the desktop widget show which leg is running. Typing `@` lists agents and models, with brand names and fuzzy matching. See [relay mode](docs/relay.md) (Chinese).
 - **Side chat** (「边聊」): press `⌘⇧;` / `Ctrl+Shift+;` to ask about the code while a task runs. It is read-only and never interrupts the task. Bring an answer back to the main chat or turn it into a separate task.
 - **Open folder and terminal**: from the task page, open the project folder or worktree in Finder / File Explorer, or start a terminal in the project root.
 
