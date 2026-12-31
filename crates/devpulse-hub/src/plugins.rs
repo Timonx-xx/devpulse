@@ -442,6 +442,8 @@ impl HubChannelPluginBridge {
             .env("NO_PROXY", "127.0.0.1,localhost,::1")
             .env("MIAOMO_PLUGIN_SLUG", slug)
             .env("MIAOMO_PLUGIN_API_VERSION", HOST_PLUGIN_API_VERSION)
+            .env("DEVPULSE_PLUGIN_SLUG", slug)
+            .env("DEVPULSE_PLUGIN_API_VERSION", HOST_PLUGIN_API_VERSION)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

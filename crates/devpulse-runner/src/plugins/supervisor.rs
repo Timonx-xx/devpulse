@@ -322,7 +322,10 @@ pub fn build_isolated_plugin_command(
         .env("TMP", &tmp_dir)
         .env("MIAOMO_PLUGIN_SLUG", &spec.manifest.slug)
         .env("MIAOMO_PLUGIN_DATA_DIR", spec.plugin_data_dir)
-        .env("MIAOMO_PLUGIN_API_VERSION", HOST_PLUGIN_API_VERSION);
+        .env("MIAOMO_PLUGIN_API_VERSION", HOST_PLUGIN_API_VERSION)
+        .env("DEVPULSE_PLUGIN_SLUG", &spec.manifest.slug)
+        .env("DEVPULSE_PLUGIN_DATA_DIR", spec.plugin_data_dir)
+        .env("DEVPULSE_PLUGIN_API_VERSION", HOST_PLUGIN_API_VERSION);
 
     #[cfg(windows)]
     {

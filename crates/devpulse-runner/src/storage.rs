@@ -1,8 +1,9 @@
 //! 本机数据目录配置与安全迁移：
-//! - 支持自定义数据保存目录（配置文件保存在应用固定配置目录 `storage.json`，环境变量 `DEVPULSE_DATA_DIR` 优先）；
-//! - Windows 默认数据目录若位于 C 盘时主动提示迁移到非 C 盘（如 `D:\DevPulseData`）；
+//! - 支持自定义数据保存目录（配置文件保存在应用固定配置目录 `storage.json`，环境变量 `MIAOMO_DATA_DIR` / `DEVPULSE_DATA_DIR` 优先）；
+//! - 从旧版 DevPulse（`dev.devpulse.workbench`）升级到 Miaomo（`dev.miaomo.workbench`）时，自动承接旧配置与数据目录（零拷贝、不破坏 worktree），并兼容读取 `miaomo.db` 与 `devpulse.db`；
+//! - Windows 默认数据目录若位于 C 盘时主动提示迁移到非 C 盘（如 `D:\MiaomoData`）；
 //! - 迁移时通过 SQLite `VACUUM INTO` 生成一致副本，拷贝附件 / 工作区 / 加密保险箱（Unix 保持 0600 权限），
-//!   执行完整性校验、库内路径改写与 `git worktree repair`，确认无误后再切换；可选在切换后仅清理旧目录的 DevPulse 产物。
+//!   执行完整性校验、库内路径改写与 `git worktree repair`，确认无误后再切换；可选在切换后仅清理旧目录的 Miaomo / DevPulse 产物。
 
 use std::path::{Path, PathBuf};
 
@@ -12,15 +13,73 @@ use serde::{Deserialize, Serialize};
 use crate::git;
 
 const CONFIG_FILE: &str = "storage.json";
+pub const CURRENT_APP_ID: &str = "dev.miaomo.workbench";
+pub const LEGACY_APP_ID: &str = "dev.devpulse.workbench";
+pub const PRIMARY_DB_FILE: &str = "miaomo.db";
+pub const LEGACY_DB_FILE: &str = "devpulse.db";
 
-/// 已知的 DevPulse 数据目录子项（迁移与可选清理均只针对此白名单，绝不误删目录内其他无关文件）。
-const KNOWN_DIRS: &[&str] = &["attachments", "scratch", "tasks", "workspaces", "worktrees", "sync", "hub-kb", "project-kb", "team-replicas"];
+/// 已知的 Miaomo / DevPulse 数据目录子项（迁移与可选清理均只针对此白名单，绝不误删目录内其他无关文件）。
+const KNOWN_DIRS: &[&str] = &["attachments", "scratch", "tasks", "workspaces", "worktrees", "sync", "hub-kb", "project-kb", "team-replicas", "plugin-data", "plugins"];
 /// 执行区子目录：任务真正干活的地方，可与数据目录分开放置。
 const EXEC_DIRS: &[&str] = &["worktrees", "workspaces", "scratch", "tasks"];
 /// 执行区归属标记：记录由哪个本地库管理，避免多个库共用目录时把对方的工作区当成遗留目录清理。
-const EXEC_MARKER: &str = ".devpulse-exec.json";
+const EXEC_MARKER: &str = ".miaomo-exec.json";
+const LEGACY_EXEC_MARKER: &str = ".devpulse-exec.json";
 const KNOWN_VAULT_FILES: &[&str] = &[".feishu-vault.enc", ".feishu-vault.key"];
-const KNOWN_DB_FILES: &[&str] = &["devpulse.db", "devpulse.db-wal", "devpulse.db-shm"];
+const KNOWN_DB_FILES: &[&str] = &[
+    "miaomo.db",
+    "miaomo.db-wal",
+    "miaomo.db-shm",
+    "devpulse.db",
+    "devpulse.db-wal",
+    "devpulse.db-shm",
+];
+
+/// 解析数据目录下的数据库文件路径：
+/// - 优先已存在的 `miaomo.db`；
+/// - 其次兼容旧版已存在的 `devpulse.db`（原地升级零迁移风险）；
+/// - 全新目录默认创建 `miaomo.db`。
+pub fn resolve_db_path(data_dir: &Path) -> PathBuf {
+    let primary = data_dir.join(PRIMARY_DB_FILE);
+    if primary.is_file() {
+        return primary;
+    }
+    let legacy = data_dir.join(LEGACY_DB_FILE);
+    if legacy.is_file() {
+        return legacy;
+    }
+    primary
+}
+
+/// 判断目录内是否已有任意有效主库（`miaomo.db` 或旧版 `devpulse.db`）。
+pub fn has_any_db(data_dir: &Path) -> bool {
+    data_dir.join(PRIMARY_DB_FILE).is_file() || data_dir.join(LEGACY_DB_FILE).is_file()
+}
+
+/// 双读数据目录环境变量：`MIAOMO_DATA_DIR` 优先，兼容旧版 `DEVPULSE_DATA_DIR`。
+pub fn data_dir_from_env() -> Option<PathBuf> {
+    std::env::var_os("MIAOMO_DATA_DIR")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("DEVPULSE_DATA_DIR").filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+}
+
+/// 当路径末尾为 `dev.miaomo.workbench` 时，推导旧版 `dev.devpulse.workbench` 同级目录。
+pub fn legacy_sibling_dir(new_dir: &Path) -> Option<PathBuf> {
+    let name = new_dir.file_name()?.to_str()?;
+    if name.eq_ignore_ascii_case(CURRENT_APP_ID) {
+        Some(new_dir.with_file_name(LEGACY_APP_ID))
+    } else {
+        None
+    }
+}
+
+/// 判断路径是否位于旧版 `dev.devpulse.workbench` 目录内。
+pub fn is_legacy_app_dir(dir: &Path) -> bool {
+    dir.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case(LEGACY_APP_ID))
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StorageConfig {
@@ -59,6 +118,8 @@ pub struct ResolvedDataDir {
     pub default_dir: PathBuf,
     pub configured_dir: Option<PathBuf>,
     pub from_env: bool,
+    /// 首次从旧版 DevPulse（`dev.devpulse.workbench`）升级并自动承接旧配置/旧目录时为 true。
+    pub migrated_from_legacy: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -91,6 +152,8 @@ pub struct StorageInfo {
     pub suggested_exec_dir: Option<String>,
     /// 当前执行区排第一，其后为仍有存量文件的旧位置。
     pub exec_roots: Vec<ExecRootUsage>,
+    /// 当前是否仍在沿用旧版 DevPulse 默认目录（可在设置页随时迁移至 Miaomo 目录或非 C 盘）。
+    pub legacy_data_dir: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -189,14 +252,14 @@ fn non_system_drive() -> Option<String> {
     }
 }
 
-/// 推荐的数据目录（如 `D:\DevPulseData`）。
+/// 推荐的数据目录（如 `D:\MiaomoData`）。
 pub fn suggested_non_c_dir() -> Option<String> {
-    non_system_drive().map(|root| format!("{root}DevPulseData"))
+    non_system_drive().map(|root| format!("{root}MiaomoData"))
 }
 
-/// 推荐的执行区目录（如 `D:\DevPulseWork`）。
+/// 推荐的执行区目录（如 `D:\MiaomoWork`）。
 pub fn suggested_exec_dir() -> Option<String> {
-    non_system_drive().map(|root| format!("{root}DevPulseWork"))
+    non_system_drive().map(|root| format!("{root}MiaomoWork"))
 }
 
 pub fn config_path(config_dir: &Path) -> PathBuf {
@@ -226,15 +289,15 @@ pub fn startup_problem(config_dir: &Path, resolved: &ResolvedDataDir) -> Option<
     let cfg_file = display_path(&config_path(config_dir));
     if let Err(e) = read_config(config_dir) {
         return Some(format!(
-            "数据目录配置文件已损坏，为避免误用空数据，DevPulse 没有继续启动。\n\n配置文件：{cfg_file}\n原因：{e}\n\n你的数据没有被改动。请修正该文件；如果从未更改过数据目录，可删除它后重新打开。"
+            "数据目录配置文件已损坏，为避免误用空数据，Miaomo 没有继续启动。\n\n配置文件：{cfg_file}\n原因：{e}\n\n你的数据没有被改动。请修正该文件；如果从未更改过数据目录，可删除它后重新打开。"
         ));
     }
     let dir = resolved.configured_dir.as_deref()?;
-    if dir.join("devpulse.db").is_file() {
+    if has_any_db(dir) {
         return None;
     }
     Some(format!(
-        "在设置的数据目录中找不到数据库，为避免生成空数据，DevPulse 没有继续启动。\n\n数据目录：{}\n\n如果它在移动硬盘或网络盘上，请先连接再打开。如需改回默认目录，可删除配置文件：{cfg_file}",
+        "在设置的数据目录中找不到数据库，为避免生成空数据，Miaomo 没有继续启动。\n\n数据目录：{}\n\n如果它在移动硬盘或网络盘上，请先连接再打开。如需改回默认目录，可删除配置文件：{cfg_file}",
         display_path(dir)
     ))
 }
@@ -254,30 +317,95 @@ pub fn save_config(config_dir: &Path, cfg: &StorageConfig) -> Result<(), String>
     })
 }
 
-/// 解析启动时生效的数据目录：环境变量 `DEVPULSE_DATA_DIR` > `storage.json` > 应用默认目录。
+/// 解析启动时生效的数据目录：环境变量 `MIAOMO_DATA_DIR` / `DEVPULSE_DATA_DIR` > `storage.json` >
+/// 旧版 DevPulse 配置/数据目录自动承接 > 应用默认目录。
 pub fn resolve_data_dir(config_dir: &Path, default_dir: &Path) -> ResolvedDataDir {
-    let cfg = load_config(config_dir);
+    let legacy_cfg = legacy_sibling_dir(config_dir);
+    let legacy_def = legacy_sibling_dir(default_dir);
+    resolve_data_dir_with_legacy(
+        config_dir,
+        default_dir,
+        legacy_cfg.as_deref(),
+        legacy_def.as_deref(),
+    )
+}
+
+/// 可显式传入旧版 DevPulse 配置与默认目录的数据目录解析（便于单测完整验证升级承接路径）。
+pub fn resolve_data_dir_with_legacy(
+    config_dir: &Path,
+    default_dir: &Path,
+    legacy_config_dir: Option<&Path>,
+    legacy_default_dir: Option<&Path>,
+) -> ResolvedDataDir {
     let default_clean = clean_path(default_dir);
+    if let Some(env_val) = data_dir_from_env() {
+        let cfg = load_config(config_dir);
+        let configured_dir = cfg
+            .data_dir
+            .as_deref()
+            .map(strip_verbatim_prefix)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        return ResolvedDataDir {
+            active_dir: clean_path(&env_val),
+            default_dir: default_clean,
+            configured_dir,
+            from_env: true,
+            migrated_from_legacy: false,
+        };
+    }
+
+    let mut migrated_from_legacy = false;
+    // 首次从 DevPulse 升级到 Miaomo：新目录尚未初始化且无新 storage.json 时，无损承接旧配置与旧数据目录
+    if !config_path(config_dir).exists() && !has_any_db(&default_clean) {
+        let legacy_cfg_file = legacy_config_dir.map(config_path);
+        let legacy_default_clean = legacy_default_dir.map(clean_path);
+        let has_legacy_cfg = legacy_cfg_file.as_ref().is_some_and(|p| p.is_file());
+        let has_legacy_db = legacy_default_clean.as_deref().is_some_and(has_any_db);
+        if has_legacy_cfg {
+            if let Some(lcfg_dir) = legacy_config_dir
+                && let Ok(mut inherited) = read_config(lcfg_dir)
+            {
+                if inherited.data_dir.as_deref().map(str::trim).unwrap_or("").is_empty()
+                    && has_legacy_db
+                    && let Some(ref ldef) = legacy_default_clean
+                {
+                    inherited.data_dir = Some(ldef.to_string_lossy().into_owned());
+                }
+                if inherited.data_dir.is_some()
+                    || inherited.exec_dir.is_some()
+                    || !inherited.exec_history.is_empty()
+                {
+                    let _ = save_config(config_dir, &inherited);
+                    migrated_from_legacy = true;
+                }
+            }
+        } else if has_legacy_db
+            && let Some(ref ldef) = legacy_default_clean
+        {
+            let inherited = StorageConfig {
+                data_dir: Some(ldef.to_string_lossy().into_owned()),
+                ..StorageConfig::default()
+            };
+            let _ = save_config(config_dir, &inherited);
+            migrated_from_legacy = true;
+        }
+    }
+
+    let cfg = load_config(config_dir);
     let configured_dir = cfg
         .data_dir
         .as_deref()
         .map(strip_verbatim_prefix)
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
-    if let Some(env_val) = std::env::var_os("DEVPULSE_DATA_DIR").filter(|v| !v.is_empty()) {
-        return ResolvedDataDir {
-            active_dir: clean_path(&PathBuf::from(env_val)),
-            default_dir: default_clean,
-            configured_dir,
-            from_env: true,
-        };
-    }
     let active_dir = configured_dir.clone().unwrap_or_else(|| default_clean.clone());
     ResolvedDataDir {
         active_dir,
         default_dir: default_clean,
         configured_dir,
         from_env: false,
+        migrated_from_legacy,
     }
 }
 
@@ -300,7 +428,9 @@ pub fn exec_dir_owned_by(dir: &Path, device_id: &str) -> bool {
 }
 
 fn exec_dir_owner(dir: &Path) -> Option<String> {
-    let raw = std::fs::read_to_string(dir.join(EXEC_MARKER)).ok()?;
+    let raw = std::fs::read_to_string(dir.join(EXEC_MARKER))
+        .or_else(|_| std::fs::read_to_string(dir.join(LEGACY_EXEC_MARKER)))
+        .ok()?;
     let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
     Some(v.get("owner")?.as_str()?.to_string())
 }
@@ -322,7 +452,7 @@ pub fn set_exec_dir(
     target: Option<&Path>,
 ) -> Result<ExecDirs, String> {
     if from_env {
-        return Err("当前通过环境变量 DEVPULSE_DATA_DIR 指定数据目录，请先取消该环境变量后再修改执行区目录".into());
+        return Err("当前通过环境变量 MIAOMO_DATA_DIR / DEVPULSE_DATA_DIR 指定数据目录，请先取消该环境变量后再修改执行区目录".into());
     }
     let data_canon = canon_or_self(data_dir);
     let next = match target {
@@ -347,7 +477,7 @@ pub fn set_exec_dir(
                 let dir = canon_or_self(t);
                 match exec_dir_owner(&dir) {
                     Some(owner) if owner != device_id => {
-                        return Err("该目录正被另一份 DevPulse 数据使用，请换一个目录".into());
+                        return Err("该目录正被另一份 Miaomo 数据使用，请换一个目录".into());
                     }
                     Some(_) => {}
                     None => std::fs::write(dir.join(EXEC_MARKER), serde_json::json!({ "owner": device_id }).to_string())
@@ -372,7 +502,7 @@ pub fn set_exec_dir(
 
 /// 是否全新安装：没有配置文件，默认目录里也没有数据库。须在打开数据库之前判断。
 pub fn is_fresh_install(config_dir: &Path, data_dir: &Path, from_env: bool) -> bool {
-    !from_env && !config_path(config_dir).exists() && !data_dir.join("devpulse.db").exists()
+    !from_env && !config_path(config_dir).exists() && !has_any_db(data_dir)
 }
 
 fn exec_usage(dir: &Path) -> ExecRootUsage {
@@ -482,13 +612,14 @@ pub fn storage_info(config_dir: &Path, default_dir: &Path, active_dir: &Path, fr
         exec_dir: display_path(&exec_dir),
         exec_configured: exec.current.is_some(),
         exec_roots,
+        legacy_data_dir: is_legacy_app_dir(active_dir),
     }
 }
 
 fn ensure_writable(dir: &Path) -> Result<(), String> {
     let prepared = devpulse_core::store::prepare_long_fs_path(dir);
     std::fs::create_dir_all(&prepared).map_err(|e| format!("无法创建目标目录 {}：{e}", dir.display()))?;
-    let probe = prepared.join(format!(".devpulse-probe-{}", devpulse_core::ids::new_id()));
+    let probe = prepared.join(format!(".miaomo-probe-{}", devpulse_core::ids::new_id()));
     std::fs::write(&probe, b"ok").map_err(|e| format!("目标目录不可写 {}：{e}", dir.display()))?;
     let _ = std::fs::remove_file(&probe);
     Ok(())
@@ -630,12 +761,12 @@ fn count_tree_strict(dir: &Path, skip_inbox: bool) -> Result<(usize, usize), Str
     Ok((files, symlinks))
 }
 
-/// 清理中途失败时本次新建的半成品 `devpulse.db`（及 wal/shm），保障用户可原地重试。
+/// 清理中途失败时本次新建的半成品数据库（及 wal/shm），保障用户可原地重试。
 fn rollback_dst_db(dst_db: &Path) {
     let _ = std::fs::remove_file(dst_db);
-    if let Some(parent) = dst_db.parent() {
-        let _ = std::fs::remove_file(parent.join("devpulse.db-wal"));
-        let _ = std::fs::remove_file(parent.join("devpulse.db-shm"));
+    if let (Some(parent), Some(stem)) = (dst_db.parent(), dst_db.file_name().and_then(|n| n.to_str())) {
+        let _ = std::fs::remove_file(parent.join(format!("{stem}-wal")));
+        let _ = std::fs::remove_file(parent.join(format!("{stem}-shm")));
     }
 }
 
@@ -679,7 +810,7 @@ pub fn plan_migration(
     migrate_existing: bool,
 ) -> Result<MigrationPlan, String> {
     if from_env {
-        return Err("当前通过环境变量 DEVPULSE_DATA_DIR 指定数据目录，请先取消该环境变量后再在设置页修改".into());
+        return Err("当前通过环境变量 MIAOMO_DATA_DIR / DEVPULSE_DATA_DIR 指定数据目录，请先取消该环境变量后再在设置页修改".into());
     }
     let target_raw = target_dir.to_string_lossy();
     if target_raw.trim().is_empty() {
@@ -706,9 +837,13 @@ pub fn plan_migration(
         return Err("新数据目录不能与执行区目录（含用过的旧位置）相同或互相包含".into());
     }
 
-    let dst_db = new_canon.join("devpulse.db");
-    if migrate_existing && dst_db.exists() {
-        return Err("目标目录已存在 devpulse.db，请更换空目录，或取消勾选「迁移现有数据」以直接切换到该目录".into());
+    let dst_db = if migrate_existing {
+        new_canon.join(PRIMARY_DB_FILE)
+    } else {
+        resolve_db_path(&new_canon)
+    };
+    if migrate_existing && has_any_db(&new_canon) {
+        return Err("目标目录已存在 miaomo.db 或 devpulse.db，请更换空目录，或取消勾选「迁移现有数据」以直接切换到该目录".into());
     }
 
     Ok(MigrationPlan {
@@ -1199,7 +1334,7 @@ mod tests {
 
         let err = prepare_migration(&store, &cfg_dir, &old_canon, &old_canon, &new_dir, false, true);
         assert!(err.is_err(), "不可读子目录必须中断迁移");
-        assert!(!new_dir.join("devpulse.db").exists(), "失败后必须回滚半成品 devpulse.db");
+        assert!(!new_dir.join("miaomo.db").exists() && !new_dir.join("devpulse.db").exists(), "失败后必须回滚半成品数据库");
 
         // 恢复权限后原地重试成功，且符号链接原样保留
         std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1220,5 +1355,72 @@ mod tests {
         assert_eq!(strip_verbatim_prefix("//?/E:/项目"), "E:/项目");
         assert_eq!(strip_verbatim_prefix(r"\\?\UNC\srv\共享\目录"), r"\\srv\共享\目录");
         assert_eq!(strip_verbatim_prefix(r"\\?\C:\a"), r"C:\a");
+    }
+
+    #[test]
+    fn resolve_db_path_prefers_miaomo_and_falls_back_to_legacy_devpulse() {
+        let base = std::env::temp_dir().join(format!("mm-db-dual-{}", devpulse_core::ids::new_id()));
+        std::fs::create_dir_all(&base).unwrap();
+        // 空目录默认 miaomo.db
+        assert_eq!(resolve_db_path(&base), base.join(PRIMARY_DB_FILE));
+        assert!(!has_any_db(&base));
+
+        // 仅存量 devpulse.db 时继续读取 devpulse.db
+        std::fs::write(base.join(LEGACY_DB_FILE), b"legacy").unwrap();
+        assert_eq!(resolve_db_path(&base), base.join(LEGACY_DB_FILE));
+        assert!(has_any_db(&base));
+
+        // 同时存在时优先 miaomo.db
+        std::fs::write(base.join(PRIMARY_DB_FILE), b"new").unwrap();
+        assert_eq!(resolve_db_path(&base), base.join(PRIMARY_DB_FILE));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn legacy_devpulse_default_dir_and_custom_config_are_auto_adopted_on_upgrade() {
+        let base = std::env::temp_dir().join(format!("mm-legacy-adopt-{}", devpulse_core::ids::new_id()));
+        let legacy_dir = base.join(LEGACY_APP_ID);
+        let new_dir = base.join(CURRENT_APP_ID);
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        std::fs::write(legacy_dir.join(LEGACY_DB_FILE), b"db").unwrap();
+        std::fs::write(legacy_dir.join(LEGACY_EXEC_MARKER), r#"{"owner":"dev-legacy"}"#).unwrap();
+
+        // 1. 旧默认目录有 devpulse.db 且无 storage.json -> 自动承接旧目录，零拷贝不丢失
+        assert_eq!(legacy_sibling_dir(&new_dir), Some(legacy_dir.clone()));
+        assert!(exec_dir_owned_by(&legacy_dir, "dev-legacy"));
+        let res = resolve_data_dir_with_legacy(&new_dir, &new_dir, Some(&legacy_dir), Some(&legacy_dir));
+        assert!(res.migrated_from_legacy);
+        assert_eq!(res.active_dir, clean_path(&legacy_dir));
+        assert!(config_path(&new_dir).is_file());
+        assert!(startup_problem(&new_dir, &res).is_none());
+        let info = storage_info(&new_dir, &new_dir, &res.active_dir, false);
+        assert!(info.legacy_data_dir);
+
+        // 2. 旧配置指定了自定义目录（如 D:\DevPulseData）与执行区 -> 直接继承，绝不重复搬迁
+        let base2 = std::env::temp_dir().join(format!("mm-legacy-custom-{}", devpulse_core::ids::new_id()));
+        let lcfg = base2.join(LEGACY_APP_ID);
+        let ncfg = base2.join(CURRENT_APP_ID);
+        let custom_data = base2.join("CustomDevPulseData");
+        let custom_exec = base2.join("CustomDevPulseWork");
+        std::fs::create_dir_all(&custom_data).unwrap();
+        std::fs::write(custom_data.join(LEGACY_DB_FILE), b"db").unwrap();
+        save_config(
+            &lcfg,
+            &StorageConfig {
+                data_dir: Some(custom_data.to_string_lossy().into_owned()),
+                exec_dir: Some(custom_exec.to_string_lossy().into_owned()),
+                exec_history: vec![],
+            },
+        )
+        .unwrap();
+
+        let res2 = resolve_data_dir_with_legacy(&ncfg, &ncfg, Some(&lcfg), Some(&lcfg));
+        assert!(res2.migrated_from_legacy);
+        assert_eq!(res2.active_dir, clean_path(&custom_data));
+        let exec2 = resolve_exec_dirs(&ncfg, false);
+        assert_eq!(exec2.current, Some(clean_path(&custom_exec)));
+
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&base2);
     }
 }

@@ -9,12 +9,21 @@ pub struct HubCredentials {
     entries: std::sync::Mutex<std::collections::HashMap<String, Arc<Entry>>>,
 }
 
+const SERVICE_CURRENT: &str = "dev.miaomo.workbench.hub";
+const SERVICE_LEGACY: &str = "dev.devpulse.workbench.hub";
 const UNAVAILABLE: &str = "无法访问系统凭据库，请检查权限或解锁凭据库";
 
 impl HubCredentials {
     #[cfg(not(test))]
     fn entry(&self, id: &str) -> Result<Arc<Entry>, String> {
-        Entry::new("dev.devpulse.workbench.hub", id)
+        Entry::new(SERVICE_CURRENT, id)
+            .map(Arc::new)
+            .map_err(|_| UNAVAILABLE.into())
+    }
+
+    #[cfg(not(test))]
+    fn legacy_entry(&self, id: &str) -> Result<Arc<Entry>, String> {
+        Entry::new(SERVICE_LEGACY, id)
             .map(Arc::new)
             .map_err(|_| UNAVAILABLE.into())
     }
@@ -32,13 +41,29 @@ impl HubCredentials {
             .clone())
     }
 
-    pub fn read(&self, id: &str) -> Result<Option<HubSessionSecret>, String> {
+    #[cfg(test)]
+    fn legacy_entry(&self, id: &str) -> Result<Arc<Entry>, String> {
+        self.entry(&format!("legacy:{id}"))
+    }
+
+    fn get_password_compat(&self, id: &str) -> Result<Option<String>, String> {
         match self.entry(id)?.get_password() {
-            Ok(raw) => serde_json::from_str(&raw)
+            Ok(raw) => Ok(Some(raw)),
+            Err(Error::NoEntry) => match self.legacy_entry(id)?.get_password() {
+                Ok(raw) => Ok(Some(raw)),
+                Err(Error::NoEntry) => Ok(None),
+                Err(_) => Err(UNAVAILABLE.into()),
+            },
+            Err(_) => Err(UNAVAILABLE.into()),
+        }
+    }
+
+    pub fn read(&self, id: &str) -> Result<Option<HubSessionSecret>, String> {
+        match self.get_password_compat(id)? {
+            Some(raw) => serde_json::from_str(&raw)
                 .map(Some)
                 .map_err(|_| "团队凭据格式错误".into()),
-            Err(Error::NoEntry) => Ok(None),
-            Err(_) => Err(UNAVAILABLE.into()),
+            None => Ok(None),
         }
     }
 
@@ -65,10 +90,15 @@ impl HubCredentials {
     }
 
     pub fn delete(&self, id: &str) -> Result<(), String> {
-        match self.entry(id)?.delete_credential() {
-            Ok(()) | Err(Error::NoEntry) => Ok(()),
-            Err(_) => Err(UNAVAILABLE.into()),
+        let r1 = self.entry(id)?.delete_credential();
+        let r2 = self.legacy_entry(id)?.delete_credential();
+        for r in [r1, r2] {
+            match r {
+                Ok(()) | Err(Error::NoEntry) => {}
+                Err(_) => return Err(UNAVAILABLE.into()),
+            }
         }
+        Ok(())
     }
 
     /// 读取指定团队空间锁定在 OS Keychain 中的设备副本双密钥（Ed25519 + X25519）。
@@ -78,12 +108,11 @@ impl HubCredentials {
         team_id: &str,
     ) -> Result<Option<devpulse_core::crypto::StoredDeviceKeyPair>, String> {
         let key = format!("replica_device:{team_id}");
-        match self.entry(&key)?.get_password() {
-            Ok(raw) => serde_json::from_str(&raw)
+        match self.get_password_compat(&key)? {
+            Some(raw) => serde_json::from_str(&raw)
                 .map(Some)
                 .map_err(|_| "副本设备密钥格式错误".into()),
-            Err(Error::NoEntry) => Ok(None),
-            Err(_) => Err(UNAVAILABLE.into()),
+            None => Ok(None),
         }
     }
 
@@ -108,12 +137,11 @@ impl HubCredentials {
         team_id: &str,
     ) -> Result<Option<devpulse_core::replica::WrappedCustodianShare>, String> {
         let key = format!("replica_share:{team_id}");
-        match self.entry(&key)?.get_password() {
-            Ok(raw) => serde_json::from_str(&raw)
+        match self.get_password_compat(&key)? {
+            Some(raw) => serde_json::from_str(&raw)
                 .map(Some)
                 .map_err(|_| "托管恢复分片格式错误".into()),
-            Err(Error::NoEntry) => Ok(None),
-            Err(_) => Err(UNAVAILABLE.into()),
+            None => Ok(None),
         }
     }
 

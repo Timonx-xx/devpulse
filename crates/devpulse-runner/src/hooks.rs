@@ -115,9 +115,9 @@ fn set_executable(path: &Path) -> Result<(), String> {
 /// 最后回退到传入的桌面端可执行文件（配合 `--git-hook pre-commit`）。
 pub fn resolve_hook_binary(binary_hint: Option<&Path>) -> Option<String> {
     let hook_names: &[&str] = if cfg!(windows) {
-        &["devpulse-hook.exe", "devpulse-hook"]
+        &["miaomo-hook.exe", "miaomo-hook", "devpulse-hook.exe", "devpulse-hook"]
     } else {
-        &["devpulse-hook"]
+        &["miaomo-hook", "devpulse-hook"]
     };
 
     if let Some(hint) = binary_hint {
@@ -140,7 +140,7 @@ pub fn resolve_hook_binary(binary_hint: Option<&Path>) -> Option<String> {
             }
         }
     }
-    if let Some(found) = crate::env::find_tool("devpulse-hook") {
+    if let Some(found) = crate::env::find_tool("miaomo-hook").or_else(|| crate::env::find_tool("devpulse-hook")) {
         return Some(to_posix_path(&found));
     }
     if let Some(hint) = binary_hint
@@ -208,8 +208,8 @@ elif [ -f \"$GIT_COMMON_DIR/hooks/pre-commit\" ]; then\n\
   run_chained_hook \"$GIT_COMMON_DIR/hooks/pre-commit\" \"$@\"\n\
 fi\n\
 \n\
-# 2. DevPulse 双轨自动变更记录（与一键提交共用逻辑；失败只报警、绝不阻断提交）\n\
-if [ \"${{DEVPULSE_CHANGELOG_WRITTEN:-}}\" = \"1\" ] || [ \"${{DEVPULSE_ONE_CLICK_COMMIT:-}}\" = \"1\" ]; then\n\
+# 2. Miaomo（兼容 DevPulse）双轨自动变更记录（与一键提交共用逻辑；失败只报警、绝不阻断提交）\n\
+if [ \"${{MIAOMO_CHANGELOG_WRITTEN:-${{DEVPULSE_CHANGELOG_WRITTEN:-}}}}\" = \"1\" ] || [ \"${{MIAOMO_ONE_CLICK_COMMIT:-${{DEVPULSE_ONE_CLICK_COMMIT:-}}}}\" = \"1\" ]; then\n\
   exit 0\n\
 fi\n\
 \n\
@@ -218,7 +218,7 @@ if [ \"$HOOK_ENABLED\" = \"false\" ]; then\n\
   exit 0\n\
 fi\n\
 \n\
-HOOK_BIN=\"${{DEVPULSE_HOOK_BIN:-}}\"\n\
+HOOK_BIN=\"${{MIAOMO_HOOK_BIN:-${{DEVPULSE_HOOK_BIN:-}}}}\"\n\
 if [ -z \"$HOOK_BIN\" ]; then\n\
   HOOK_BIN=\"$(git config --local --get {CFG_BIN} 2>/dev/null || true)\"\n\
 fi\n\
@@ -226,7 +226,11 @@ if [ -n \"$HOOK_BIN\" ] && [ ! -f \"$HOOK_BIN\" ] && [ -f \"${{HOOK_BIN}}.exe\" 
   HOOK_BIN=\"${{HOOK_BIN}}.exe\"\n\
 fi\n\
 if [ -z \"$HOOK_BIN\" ] || [ ! -f \"$HOOK_BIN\" ]; then\n\
-  if command -v devpulse-hook >/dev/null 2>&1; then\n\
+  if command -v miaomo-hook >/dev/null 2>&1; then\n\
+    HOOK_BIN=\"$(command -v miaomo-hook)\"\n\
+  elif command -v miaomo-hook.exe >/dev/null 2>&1; then\n\
+    HOOK_BIN=\"$(command -v miaomo-hook.exe)\"\n\
+  elif command -v devpulse-hook >/dev/null 2>&1; then\n\
     HOOK_BIN=\"$(command -v devpulse-hook)\"\n\
   elif command -v devpulse-hook.exe >/dev/null 2>&1; then\n\
     HOOK_BIN=\"$(command -v devpulse-hook.exe)\"\n\
@@ -236,17 +240,17 @@ if [ -z \"$HOOK_BIN\" ] || [ ! -f \"$HOOK_BIN\" ]; then\n\
 fi\n\
 \n\
 if [ -z \"$HOOK_BIN\" ]; then\n\
-  echo \"[devpulse] 警告：未找到 devpulse-hook 可执行文件，已跳过自动变更记录生成（不阻断提交）。\" >&2\n\
+  echo \"[miaomo] 警告：未找到 miaomo-hook / devpulse-hook 可执行文件，已跳过自动变更记录生成（不阻断提交）。\" >&2\n\
   exit 0\n\
 fi\n\
 \n\
 _base=\"$(basename \"$HOOK_BIN\")\"\n\
 case \"$_base\" in\n\
-  devpulse-hook|devpulse-hook.exe)\n\
-    \"$HOOK_BIN\" pre-commit --repo \"$REPO_ROOT\" || echo \"[devpulse] 警告：变更记录生成失败，已跳过（不阻断提交）。\" >&2\n\
+  miaomo-hook|miaomo-hook.exe|devpulse-hook|devpulse-hook.exe)\n\
+    \"$HOOK_BIN\" pre-commit --repo \"$REPO_ROOT\" || echo \"[miaomo] 警告：变更记录生成失败，已跳过（不阻断提交）。\" >&2\n\
     ;;\n\
   *)\n\
-    \"$HOOK_BIN\" --git-hook pre-commit --repo \"$REPO_ROOT\" || echo \"[devpulse] 警告：变更记录生成失败，已跳过（不阻断提交）。\" >&2\n\
+    \"$HOOK_BIN\" --git-hook pre-commit --repo \"$REPO_ROOT\" || echo \"[miaomo] 警告：变更记录生成失败，已跳过（不阻断提交）。\" >&2\n\
     ;;\n\
 esac\n\
 exit 0\n"
@@ -301,13 +305,13 @@ elif [ -f \"$GIT_COMMON_DIR/hooks/commit-msg\" ]; then\n\
   run_chained_hook \"$GIT_COMMON_DIR/hooks/commit-msg\" \"$@\"\n\
 fi\n\
 \n\
-# 2. DevPulse 缺署名检测（仅提醒、绝不阻断提交）\n\
+# 2. Miaomo（兼容 DevPulse）缺署名检测（仅提醒、绝不阻断提交）\n\
 HOOK_ENABLED=\"$(git config --local --get {CFG_ENABLED} 2>/dev/null || echo \"true\")\"\n\
 if [ \"$HOOK_ENABLED\" = \"false\" ] || [ -z \"$MSG_FILE\" ] || [ ! -f \"$MSG_FILE\" ]; then\n\
   exit 0\n\
 fi\n\
 \n\
-HOOK_BIN=\"${{DEVPULSE_HOOK_BIN:-}}\"\n\
+HOOK_BIN=\"${{MIAOMO_HOOK_BIN:-${{DEVPULSE_HOOK_BIN:-}}}}\"\n\
 if [ -z \"$HOOK_BIN\" ]; then\n\
   HOOK_BIN=\"$(git config --local --get {CFG_BIN} 2>/dev/null || true)\"\n\
 fi\n\
@@ -315,7 +319,11 @@ if [ -n \"$HOOK_BIN\" ] && [ ! -f \"$HOOK_BIN\" ] && [ -f \"${{HOOK_BIN}}.exe\" 
   HOOK_BIN=\"${{HOOK_BIN}}.exe\"\n\
 fi\n\
 if [ -z \"$HOOK_BIN\" ] || [ ! -f \"$HOOK_BIN\" ]; then\n\
-  if command -v devpulse-hook >/dev/null 2>&1; then\n\
+  if command -v miaomo-hook >/dev/null 2>&1; then\n\
+    HOOK_BIN=\"$(command -v miaomo-hook)\"\n\
+  elif command -v miaomo-hook.exe >/dev/null 2>&1; then\n\
+    HOOK_BIN=\"$(command -v miaomo-hook.exe)\"\n\
+  elif command -v devpulse-hook >/dev/null 2>&1; then\n\
     HOOK_BIN=\"$(command -v devpulse-hook)\"\n\
   elif command -v devpulse-hook.exe >/dev/null 2>&1; then\n\
     HOOK_BIN=\"$(command -v devpulse-hook.exe)\"\n\
@@ -327,7 +335,7 @@ fi\n\
 if [ -n \"$HOOK_BIN\" ]; then\n\
   _base=\"$(basename \"$HOOK_BIN\")\"\n\
   case \"$_base\" in\n\
-    devpulse-hook|devpulse-hook.exe)\n\
+    miaomo-hook|miaomo-hook.exe|devpulse-hook|devpulse-hook.exe)\n\
       \"$HOOK_BIN\" commit-msg --repo \"$REPO_ROOT\" --file \"$MSG_FILE\" || true\n\
       ;;\n\
     *)\n\

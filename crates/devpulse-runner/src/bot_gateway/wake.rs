@@ -25,7 +25,7 @@ pub(super) fn configure(e: &Engine, bot: &str, v: &Value) -> Result<Value> {
 pub async fn send(v: &Value) -> Result<u128> {
     let id = field(v, "bot_id")?;
     let cfg: Value = serde_json::from_str(&Zeroizing::new(
-        entry(&format!("wake-{id}"))?.get_password()?,
+        read_secret_compat(&format!("wake-{id}"))?,
     ))?;
     let url = url::Url::parse(field(&cfg, "url")?)?;
     let domain = url.domain().ok_or("domain")?;
@@ -41,14 +41,13 @@ pub async fn send(v: &Value) -> Result<u128> {
     let bytes = serde_json::to_vec(&body)?;
     let mut mac = Hmac::<Sha256>::new_from_slice(field(&cfg, "secret")?.as_bytes())?;
     mac.update(&bytes);
+    let sig_hex = hex::encode(mac.finalize().into_bytes());
     let start = std::time::Instant::now();
     let r = client
         .post(url)
         .header("content-type", "application/json")
-        .header(
-            "x-devpulse-signature",
-            hex::encode(mac.finalize().into_bytes()),
-        )
+        .header("x-miaomo-signature", &sig_hex)
+        .header("x-devpulse-signature", &sig_hex)
         .body(bytes)
         .send()
         .await?;

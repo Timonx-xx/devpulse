@@ -16,10 +16,13 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
-pub const KEYRING_SERVICE: &str = "devpulse.grafana";
+pub const KEYRING_SERVICE: &str = "miaomo.grafana";
+pub const LEGACY_KEYRING_SERVICE: &str = "devpulse.grafana";
 pub const KEYRING_ACCOUNT: &str = "default";
 #[cfg(windows)]
-const WIN_CRED_TARGET: &str = "devpulse:grafana:default";
+const WIN_CRED_TARGET: &str = "miaomo:grafana:default";
+#[cfg(windows)]
+const LEGACY_WIN_CRED_TARGET: &str = "devpulse:grafana:default";
 const MAX_CREDENTIAL_JSON_BYTES: usize = 2048;
 
 /// 存于系统凭据库中的 Grafana 连接凭据（地址 + 只读令牌），析构时自动清零内存。
@@ -97,12 +100,17 @@ pub fn decode_credentials(encoded: &str) -> Result<GrafanaCredentials, String> {
 /// - Linux：系统密钥环（Secret Service / `secret-tool`）
 pub struct SystemCredentialBackend {
     service: String,
+    legacy_service: Option<String>,
     account: String,
 }
 
 impl Default for SystemCredentialBackend {
     fn default() -> Self {
-        Self::new(KEYRING_SERVICE, KEYRING_ACCOUNT)
+        Self {
+            service: KEYRING_SERVICE.into(),
+            legacy_service: Some(LEGACY_KEYRING_SERVICE.into()),
+            account: KEYRING_ACCOUNT.into(),
+        }
     }
 }
 
@@ -110,6 +118,7 @@ impl SystemCredentialBackend {
     pub fn new(service: impl Into<String>, account: impl Into<String>) -> Self {
         Self {
             service: service.into(),
+            legacy_service: None,
             account: account.into(),
         }
     }
@@ -147,7 +156,14 @@ impl CredentialBackend for SystemCredentialBackend {
     }
 
     fn load(&self) -> Result<Option<GrafanaCredentials>, String> {
-        let Some(encoded) = os_load(&self.service, &self.account)? else {
+        let encoded = match os_load(&self.service, &self.account)? {
+            Some(v) => Some(v),
+            None => match self.legacy_service.as_deref() {
+                Some(legacy) => os_load(legacy, &self.account)?,
+                None => None,
+            },
+        };
+        let Some(encoded) = encoded else {
             return Ok(None);
         };
         let encoded = zeroize::Zeroizing::new(encoded);
@@ -167,7 +183,11 @@ impl CredentialBackend for SystemCredentialBackend {
     }
 
     fn delete(&self) -> Result<(), String> {
-        os_delete(&self.service, &self.account)
+        os_delete(&self.service, &self.account)?;
+        if let Some(legacy) = self.legacy_service.as_deref() {
+            let _ = os_delete(legacy, &self.account);
+        }
+        Ok(())
     }
 }
 
@@ -179,7 +199,7 @@ fn os_save(service: &str, account: &str, encoded_b64: &str) -> Result<(), String
     // 使用 `security -i` 通过 stdin 传递命令，绝不把凭据暴露在进程命令行参数（ps）中。
     // encoded_b64 为纯 ASCII Base64（[A-Za-z0-9+/=]），不存在转义或注入风险。
     let mut script = zeroize::Zeroizing::new(format!(
-        "add-generic-password -U -s {service} -a {account} -l \"DevPulse Grafana\" -w {encoded_b64}\n"
+        "add-generic-password -U -s {service} -a {account} -l \"Miaomo Grafana\" -w {encoded_b64}\n"
     ));
     let mut child = Command::new("/usr/bin/security")
         .arg("-i")
@@ -313,7 +333,7 @@ mod win_cred {
     pub fn save(target: &str, account: &str, encoded_b64: &str) -> Result<(), String> {
         let mut target_w = wide(target);
         let mut user_w = wide(account);
-        let mut comment_w = wide("DevPulse Grafana Read-Only Credentials");
+        let mut comment_w = wide("Miaomo Grafana Read-Only Credentials");
         let mut blob = zeroize::Zeroizing::new(encoded_b64.as_bytes().to_vec());
         let cred = CredentialW {
             flags: 0,
@@ -385,18 +405,27 @@ mod win_cred {
 }
 
 #[cfg(windows)]
-fn os_save(_service: &str, account: &str, encoded_b64: &str) -> Result<(), String> {
-    win_cred::save(WIN_CRED_TARGET, account, encoded_b64)
+fn win_target(service: &str) -> &'static str {
+    if service == LEGACY_KEYRING_SERVICE {
+        LEGACY_WIN_CRED_TARGET
+    } else {
+        WIN_CRED_TARGET
+    }
 }
 
 #[cfg(windows)]
-fn os_load(_service: &str, _account: &str) -> Result<Option<String>, String> {
-    win_cred::load(WIN_CRED_TARGET)
+fn os_save(service: &str, account: &str, encoded_b64: &str) -> Result<(), String> {
+    win_cred::save(win_target(service), account, encoded_b64)
 }
 
 #[cfg(windows)]
-fn os_delete(_service: &str, _account: &str) -> Result<(), String> {
-    win_cred::delete(WIN_CRED_TARGET)
+fn os_load(service: &str, _account: &str) -> Result<Option<String>, String> {
+    win_cred::load(win_target(service))
+}
+
+#[cfg(windows)]
+fn os_delete(service: &str, _account: &str) -> Result<(), String> {
+    win_cred::delete(win_target(service))
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -407,7 +436,7 @@ fn os_save(service: &str, account: &str, encoded_b64: &str) -> Result<(), String
     let mut child = Command::new("secret-tool")
         .args([
             "store",
-            "--label=DevPulse Grafana",
+            "--label=Miaomo Grafana",
             "service",
             service,
             "account",

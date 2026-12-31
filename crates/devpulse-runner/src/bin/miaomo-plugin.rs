@@ -567,7 +567,8 @@ async fn cmd_dev(args: &[String]) -> Result<(), String> {
 
     if let Some(ref ddir) = data_dir {
         std::fs::create_dir_all(ddir).map_err(|e| e.to_string())?;
-        let store = Store::open(ddir.join("devpulse.db")).map_err(|e| e.to_string())?;
+        let store = Store::open(devpulse_runner::storage::resolve_db_path(&ddir))
+            .map_err(|e| e.to_string())?;
         let store_arc = std::sync::Arc::new(std::sync::Mutex::new(store));
         let gw = LoopbackMcpGateway::new_ephemeral();
         let mgr = PluginManager::new(store_arc, ddir.clone(), gw, None);

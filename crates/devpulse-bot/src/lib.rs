@@ -36,11 +36,24 @@ fn arg(name: &str) -> Option<String> {
 fn need(name: &str) -> Result<String> {
     arg(name).ok_or_else(|| format!("缺少 {name}").into())
 }
+const KEYRING_SERVICE: &str = "dev.miaomo.bot.client";
+const LEGACY_KEYRING_SERVICE: &str = "dev.devpulse.bot.client";
+
+fn profile_name() -> String {
+    arg("--profile").unwrap_or_else(|| "default".into())
+}
 fn entry() -> Result<keyring::Entry> {
-    Ok(keyring::Entry::new(
-        "dev.devpulse.bot.client",
-        &arg("--profile").unwrap_or_else(|| "default".into()),
-    )?)
+    Ok(keyring::Entry::new(KEYRING_SERVICE, &profile_name())?)
+}
+fn legacy_entry() -> Result<keyring::Entry> {
+    Ok(keyring::Entry::new(LEGACY_KEYRING_SERVICE, &profile_name())?)
+}
+fn load_profile_raw(vault: &keyring::Entry) -> Result<String> {
+    match vault.get_password() {
+        Ok(raw) => Ok(raw),
+        Err(keyring::Error::NoEntry) => Ok(legacy_entry()?.get_password()?),
+        Err(err) => Err(err.into()),
+    }
 }
 fn wait() -> Result<i64> {
     let s = arg("--wait").unwrap_or_else(|| "0".into());
@@ -75,6 +88,7 @@ impl Profile {
             .build()?;
         let mut response = http
             .post(format!("{}/{op}", self.endpoint))
+            .header("X-Miaomo-Protocol", "1")
             .header("X-DevPulse-Protocol", "1")
             .header("X-Bot-Token-Hash", hash(&self.token))
             .bearer_auth(&token)
@@ -86,6 +100,7 @@ impl Profile {
             tokio::time::sleep(Duration::from_millis(800)).await;
             response = http
                 .post(format!("{}/result", self.endpoint))
+                .header("X-Miaomo-Protocol", "1")
                 .header("X-DevPulse-Protocol", "1")
                 .bearer_auth(&self.token)
                 .json(&json!({"bot":self.bot,"request":f.id}))
@@ -105,6 +120,7 @@ impl Profile {
             // Only retire the pair after authenticating the complete reply.
             let _ = http
                 .post(format!("{}/received", self.endpoint))
+                .header("X-Miaomo-Protocol", "1")
                 .header("X-DevPulse-Protocol", "1")
                 .bearer_auth(&self.token)
                 .json(&json!({"bot":self.bot,"request":f.id}))
@@ -115,7 +131,10 @@ impl Profile {
         Ok(data["result"].take())
     }
     async fn pull(&self, ms: i64) -> Result<Value> {
-        self.call("commands/pull",json!({"wait":ms,"as":arg("--as").or_else(||env::var("DEVPULSE_AS").ok()),"after":arg("--after").map(|s|s.parse::<i64>()).transpose()?.unwrap_or(0)})).await
+        let role = arg("--as")
+            .or_else(|| env::var("MIAOMO_AS").ok().filter(|v| !v.is_empty()))
+            .or_else(|| env::var("DEVPULSE_AS").ok().filter(|v| !v.is_empty()));
+        self.call("commands/pull",json!({"wait":ms,"as":role,"after":arg("--after").map(|s|s.parse::<i64>()).transpose()?.unwrap_or(0)})).await
     }
     async fn daemon(&self) -> Result<Value> {
         let handler = need("--handler")?;
@@ -145,12 +164,11 @@ impl Profile {
         }
     }
 }
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
+pub async fn run() -> Result<()> {
     let cmd = env::args().nth(1).unwrap_or_default();
     if cmd.is_empty() || cmd == "--help" {
         println!(
-            "devpulse-bot pair ENDPOINT --bot ID --peer-key KEY --ticket T [--name Muse] [--roles a,b] [--relay]\npull [--wait 25s] [--as ROLE] | ack --seq N | emit --turn ID --seq N --kind KIND --text TEXT | daemon --handler FILE | rotate | endpoint URL | remote devices|start|watch|steer|answer|stop|archive --json JSON | wake --ticket T --url URL --secret KEY\n使用 --profile NAME 隔离多个绑定"
+            "miaomo-bot (兼容别名 devpulse-bot) pair ENDPOINT --bot ID --peer-key KEY --ticket T [--name Muse] [--roles a,b] [--relay]\npull [--wait 25s] [--as ROLE] | ack --seq N | emit --turn ID --seq N --kind KIND --text TEXT | daemon --handler FILE | rotate | endpoint URL | remote devices|start|watch|steer|answer|stop|archive --json JSON | wake --ticket T --url URL --secret KEY\n使用 --profile NAME 隔离多个绑定（角色环境变量支持 MIAOMO_AS / DEVPULSE_AS）"
         );
         return Ok(());
     }
@@ -188,7 +206,7 @@ async fn main() -> Result<()> {
         println!("{v}");
         return Ok(());
     }
-    let mut p: Profile = serde_json::from_str(&Zeroizing::new(vault.get_password()?))?;
+    let mut p: Profile = serde_json::from_str(&Zeroizing::new(load_profile_raw(&vault)?))?;
     if cmd == "rotate" {
         let token = format!("dpb_{}", hex::encode(random::<32>()?));
         p.call("rotate", json!({"next_hash":hash(&token)})).await?;

@@ -58,7 +58,8 @@ export function runStdioPlugin(handlers = {}) {
 
   async function dispatchRequest(method, params) {
     switch (method) {
-      case "miaomo/initialize": {
+      case "miaomo/initialize":
+      case "devpulse/initialize": {
         initContext = { ...initContext, ...(params ?? {}) };
         if (handlers.onInitialize) {
           await handlers.onInitialize(initContext, host);

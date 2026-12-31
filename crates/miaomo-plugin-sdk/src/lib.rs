@@ -337,7 +337,7 @@ fn dispatch_rpc<H: PluginHandler>(
     params: Value,
 ) -> Result<Value, RpcError> {
     match method {
-        "miaomo/initialize" => {
+        "miaomo/initialize" | "devpulse/initialize" => {
             let p: InitializeParams = serde_json::from_value(params)
                 .map_err(|e| RpcError::invalid_params(e.to_string()))?;
             handler.on_initialize(&p)?;

@@ -4,6 +4,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+default-run = "miaomo-bot"
+
+[[bin]]
+name = "miaomo-bot"
+path = "src/bin/miaomo-bot.rs"
+
+[[bin]]
+name = "devpulse-bot"
+path = "src/bin/devpulse-bot.rs"
 
 [dependencies]
 devpulse-core = { version = "0.1.0", path = "../devpulse-core" }

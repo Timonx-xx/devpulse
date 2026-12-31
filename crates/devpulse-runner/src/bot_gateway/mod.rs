@@ -31,9 +31,16 @@ fn db(e: &Engine) -> MutexGuard<'_, Store> {
 fn field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
     Ok(v[k].as_str().ok_or("missing field")?)
 }
+pub const BOT_KEYRING_SERVICE: &str = "dev.miaomo.bot.v1";
+pub const LEGACY_BOT_KEYRING_SERVICE: &str = "dev.devpulse.bot.v1";
+
 #[cfg(not(test))]
 pub fn entry(id: &str) -> std::result::Result<keyring::Entry, String> {
-    keyring::Entry::new("dev.devpulse.bot.v1", id).map_err(|_| "系统凭据库不可用".into())
+    keyring::Entry::new(BOT_KEYRING_SERVICE, id).map_err(|_| "系统凭据库不可用".into())
+}
+#[cfg(not(test))]
+pub fn legacy_entry(id: &str) -> std::result::Result<keyring::Entry, String> {
+    keyring::Entry::new(LEGACY_BOT_KEYRING_SERVICE, id).map_err(|_| "系统凭据库不可用".into())
 }
 #[cfg(test)]
 fn entry(id: &str) -> std::result::Result<Arc<keyring::Entry>, String> {
@@ -50,15 +57,32 @@ fn entry(id: &str) -> std::result::Result<Arc<keyring::Entry>, String> {
         })
         .clone())
 }
+#[cfg(test)]
+fn legacy_entry(id: &str) -> std::result::Result<Arc<keyring::Entry>, String> {
+    entry(&format!("legacy:{id}"))
+}
+pub(crate) fn read_secret_compat(id: &str) -> Result<String> {
+    match entry(id)?.get_password() {
+        Ok(v) => Ok(v),
+        Err(keyring::Error::NoEntry) => Ok(legacy_entry(id)?.get_password()?),
+        Err(e) => Err(e.into()),
+    }
+}
+pub fn delete_secret_compat(id: &str) {
+    if let Ok(e) = entry(id) {
+        let _ = e.delete_credential();
+    }
+    if let Ok(e) = legacy_entry(id) {
+        let _ = e.delete_credential();
+    }
+}
 pub fn save(id: &str, key: &Identity) -> std::result::Result<(), String> {
     entry(id)?
         .set_password(&Zeroizing::new(serde_json::to_string(key).unwrap()))
         .map_err(|_| "无法保存 Bot 身份".into())
 }
 fn load(id: &str) -> Result<Identity> {
-    Ok(serde_json::from_str(&Zeroizing::new(
-        entry(id)?.get_password()?,
-    ))?)
+    Ok(serde_json::from_str(&Zeroizing::new(read_secret_compat(id)?))?)
 }
 #[derive(Clone)]
 struct Gateway {
@@ -112,7 +136,11 @@ async fn handle(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .unwrap_or("");
-    if op != frame.op || h.get("x-devpulse-protocol").is_none_or(|v| v != "1") {
+    let proto_ok = devpulse_core::protocol::matches_current_header(
+        h.get(devpulse_core::protocol::HEADER_MIAOMO).and_then(|v| v.to_str().ok()),
+        h.get(devpulse_core::protocol::HEADER).and_then(|v| v.to_str().ok()),
+    );
+    if op != frame.op || !proto_ok {
         return Err(StatusCode::BAD_REQUEST);
     }
     if !db(&g.engine)

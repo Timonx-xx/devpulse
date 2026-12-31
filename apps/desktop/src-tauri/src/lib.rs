@@ -3979,7 +3979,7 @@ fn startup_abort(title: &str, message: &str) -> ! {
 
 pub fn run() {
     let mut builder = tauri::Builder::default();
-    let data_dir_env = std::env::var("DEVPULSE_DATA_DIR").ok();
+    let data_dir_env = storage::data_dir_from_env().map(|p| p.to_string_lossy().into_owned());
     if instance_lock::should_enable_process_single_instance(data_dir_env.as_deref()) {
         // 必须作为首个插件注册，确保双开时先唤醒已有主窗口并立即退出，不进入 setup 打开 SQLite
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
@@ -4080,11 +4080,11 @@ pub fn run() {
             {
                 let _ = w.hide();
             }
-            let mut store = Store::open(data_dir.join("devpulse.db")).unwrap_or_else(|e| {
+            let mut store = Store::open(storage::resolve_db_path(&data_dir)).unwrap_or_else(|e| {
                 startup_abort(
-                    "DevPulse 无法打开数据库",
+                    "Miaomo 无法打开数据库",
                     &format!(
-                        "原因：{e}\n\n数据目录：{}\n\n· 如果刚安装过旧版本，请安装最新版 DevPulse\n· 如果磁盘空间不足，请清理后重试\n· 如果提示数据库损坏，请先复制整个数据目录；目录中以 .bak 结尾的文件是升级前的自动备份",
+                        "原因：{e}\n\n数据目录：{}\n\n· 如果刚安装过旧版本，请安装最新版 Miaomo\n· 如果磁盘空间不足，请清理后重试\n· 如果提示数据库损坏，请先复制整个数据目录；目录中以 .bak 结尾的文件是升级前的自动备份",
                         storage::display_path(&data_dir)
                     ),
                 )

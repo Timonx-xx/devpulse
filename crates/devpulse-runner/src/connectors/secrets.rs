@@ -16,9 +16,12 @@ use zeroize::Zeroize;
 
 use crate::pds::secrets::SecretString;
 
-pub const KEYRING_SERVICE: &str = "devpulse.connector";
+pub const KEYRING_SERVICE: &str = "miaomo.connector";
+pub const LEGACY_KEYRING_SERVICE: &str = "devpulse.connector";
 #[cfg(windows)]
-const WIN_CRED_PREFIX: &str = "devpulse:connector:";
+const WIN_CRED_PREFIX: &str = "miaomo:connector:";
+#[cfg(windows)]
+const LEGACY_WIN_CRED_PREFIX: &str = "devpulse:connector:";
 const MAX_TOKEN_BYTES: usize = 4096;
 
 /// 系统凭据库抽象（按连接器 ID 隔离存储令牌）。
@@ -61,15 +64,17 @@ fn decode_token(encoded: &str) -> Result<SecretString, String> {
     Ok(SecretString::new(s))
 }
 
-/// 生产环境操作系统原生凭据库实现。
+/// 生产环境操作系统原生凭据库实现（优先读 `miaomo.connector`，兼容回退旧 `devpulse.connector`）。
 pub struct SystemConnectorKeyring {
     service: String,
+    legacy_service: Option<String>,
 }
 
 impl Default for SystemConnectorKeyring {
     fn default() -> Self {
         Self {
             service: KEYRING_SERVICE.to_string(),
+            legacy_service: Some(LEGACY_KEYRING_SERVICE.to_string()),
         }
     }
 }
@@ -109,7 +114,14 @@ impl ConnectorCredentialBackend for SystemConnectorKeyring {
         if !is_valid_account_id(connector_id) {
             return Err("连接器 ID 不合法，无法读取系统凭据库".into());
         }
-        let Some(encoded) = os_load(&self.service, connector_id)? else {
+        let encoded = match os_load(&self.service, connector_id)? {
+            Some(v) => Some(v),
+            None => match self.legacy_service.as_deref() {
+                Some(legacy) => os_load(legacy, connector_id)?,
+                None => None,
+            },
+        };
+        let Some(encoded) = encoded else {
             return Ok(None);
         };
         let encoded = zeroize::Zeroizing::new(encoded);
@@ -136,7 +148,11 @@ impl ConnectorCredentialBackend for SystemConnectorKeyring {
         if !is_valid_account_id(connector_id) {
             return Ok(());
         }
-        os_delete(&self.service, connector_id)
+        os_delete(&self.service, connector_id)?;
+        if let Some(legacy) = self.legacy_service.as_deref() {
+            let _ = os_delete(legacy, connector_id);
+        }
+        Ok(())
     }
 }
 
@@ -146,7 +162,7 @@ fn os_save(service: &str, account: &str, encoded_b64: &str) -> Result<(), String
     use std::process::{Command, Stdio};
 
     let mut script = zeroize::Zeroizing::new(format!(
-        "add-generic-password -U -s {service} -a {account} -l \"DevPulse Connector\" -w {encoded_b64}\n"
+        "add-generic-password -U -s {service} -a {account} -l \"Miaomo Connector\" -w {encoded_b64}\n"
     ));
     let mut child = Command::new("/usr/bin/security")
         .arg("-i")
@@ -284,7 +300,7 @@ mod win_cred {
     pub fn save(target: &str, account: &str, encoded_b64: &str) -> Result<(), String> {
         let mut target_w = wide(target);
         let mut user_w = wide(account);
-        let mut comment_w = wide("DevPulse Custom Connector Token");
+        let mut comment_w = wide("Miaomo Custom Connector Token");
         let mut blob = zeroize::Zeroizing::new(encoded_b64.as_bytes().to_vec());
         let cred = CredentialW {
             flags: 0,
@@ -360,18 +376,28 @@ mod win_cred {
 }
 
 #[cfg(windows)]
-fn os_save(_service: &str, account: &str, encoded_b64: &str) -> Result<(), String> {
-    win_cred::save(&format!("{WIN_CRED_PREFIX}{account}"), account, encoded_b64)
+fn win_target(service: &str, account: &str) -> String {
+    let prefix = if service == LEGACY_KEYRING_SERVICE {
+        LEGACY_WIN_CRED_PREFIX
+    } else {
+        WIN_CRED_PREFIX
+    };
+    format!("{prefix}{account}")
 }
 
 #[cfg(windows)]
-fn os_load(_service: &str, account: &str) -> Result<Option<String>, String> {
-    win_cred::load(&format!("{WIN_CRED_PREFIX}{account}"))
+fn os_save(service: &str, account: &str, encoded_b64: &str) -> Result<(), String> {
+    win_cred::save(&win_target(service, account), account, encoded_b64)
 }
 
 #[cfg(windows)]
-fn os_delete(_service: &str, account: &str) -> Result<(), String> {
-    win_cred::delete(&format!("{WIN_CRED_PREFIX}{account}"))
+fn os_load(service: &str, account: &str) -> Result<Option<String>, String> {
+    win_cred::load(&win_target(service, account))
+}
+
+#[cfg(windows)]
+fn os_delete(service: &str, account: &str) -> Result<(), String> {
+    win_cred::delete(&win_target(service, account))
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
