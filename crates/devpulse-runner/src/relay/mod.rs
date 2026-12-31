@@ -8,9 +8,9 @@
 mod packet;
 mod verify;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use devpulse_core::ids::now_ms;
 use devpulse_core::model::{ItemKind, NewTask, Task, TaskDetail, TaskStatus, TitleSource, TurnItem, TurnStatus, WorkspaceMode};
@@ -22,7 +22,7 @@ use tokio::sync::watch;
 use crate::agents::{self, DriverKind};
 use devpulse_core::capsule::is_sensitive_path;
 use crate::drift::path_matches_rule;
-use crate::engine::{DispatchInput, Engine, EngineError, EngineEvent, Result, auto_title};
+use crate::engine::{RuntimeMode, DispatchInput, Engine, EngineError, EngineEvent, Result, auto_title};
 use crate::{git, snapshot};
 
 pub use packet::{READ_ONLY_PHASE, RELAY_TAG, WRAP_UP_STEER};
@@ -35,6 +35,10 @@ const BACKGROUND_ANSWER_CHARS: usize = 6_000;
 #[derive(Default)]
 pub(crate) struct RelayRuns {
     busy: Mutex<HashMap<String, Busy>>,
+    /// 回合收尾处只有 `&self`，后台补问需要持有引擎
+    engine: Mutex<Weak<Engine>>,
+    /// 正等着自动补问的任务
+    nudging: Mutex<HashSet<String>>,
 }
 
 struct Busy {
@@ -45,6 +49,18 @@ struct Busy {
 struct BusyGuard {
     engine: Arc<Engine>,
     task_id: String,
+}
+
+struct NudgeGuard {
+    engine: Arc<Engine>,
+    task_id: String,
+}
+
+impl Drop for NudgeGuard {
+    fn drop(&mut self) {
+        lock(&self.engine.relay_runs.nudging).remove(&self.task_id);
+        self.engine.emit_relay(&self.task_id);
+    }
 }
 
 impl Drop for BusyGuard {
@@ -270,6 +286,7 @@ impl Engine {
     }
 
     fn relay_hold(self: &Arc<Self>, task_id: &str) -> Result<BusyGuard> {
+        *lock(&self.relay_runs.engine) = Arc::downgrade(self);
         let mut busy = lock(&self.relay_runs.busy);
         if busy.contains_key(task_id) {
             return Err(invalid("接力正在处理上一个操作，请稍候"));
@@ -477,9 +494,12 @@ impl Engine {
         let cwd = self.relay_cwd(task_id)?;
         let cfg = agents::resolve_config(&self.relay_db(), &leg.engine).ok_or_else(|| invalid(format!("未找到 Agent 配置：{}", leg.engine)))?;
         leg.state.attempt += 1;
+        (leg.state.nudged, leg.state.draft) = (false, String::new());
 
         let (c, l) = (chain.clone(), leg.clone());
         let diff_tool = cfg.driver != DriverKind::GrokStream;
+        // Grok 在后台不能请求审批，被拒一次就整轮结束
+        let shell = cfg.driver != DriverKind::GrokStream || (self.settings().mode == RuntimeMode::FullAccess && !leg.role.read_only());
         let (now, between, context) = blocking(move || {
             let now = snapshot::take(&cwd, &format!("{}/{}-{}-before", c.id, l.ordinal, l.state.attempt))?;
             let prev = if resuming { l.state.after.clone() } else { c.leg(l.ordinal - 1).and_then(|p| p.state.after.clone()) };
@@ -494,7 +514,7 @@ impl Engine {
                 None => None,
             };
             let verify = c.verify.as_ref().map(|v| (v, v.tree == now.tree));
-            let context = packet::render(&packet::RenderInput { cwd: &cwd, chain: &c, leg: &l, before: &now, between: &between, diff, verify, resuming, diff_tool });
+            let context = packet::render(&packet::RenderInput { cwd: &cwd, chain: &c, leg: &l, before: &now, between: &between, diff, verify, resuming, diff_tool, shell });
             Ok((now, between, context))
         })
         .await?;
@@ -569,6 +589,7 @@ impl Engine {
     /// 用户直接在输入框追问：接力停在某一棒时，视为对该棒的补充。没有进行中的接力则原样放行。
     pub(crate) async fn relay_admit(self: &Arc<Self>, task_id: &str, input: &mut DispatchInput) -> Result<Option<(RelayChain, RelayLeg)>> {
         let Some(c) = self.relay_db().open_relay(task_id)? else { return Ok(None) };
+        *lock(&self.relay_runs.engine) = Arc::downgrade(self);
         let leg = c.current_leg().cloned().ok_or_else(|| invalid("接力状态异常，请结束接力后继续"))?;
         if leg.status == "running" {
             return Ok(None);
@@ -646,6 +667,10 @@ impl Engine {
         }
         let answer = final_answer(&items);
         leg.state.output = packet::strip_block(&answer);
+        // 补交失败时保留原来的答复
+        if leg.state.output.is_empty() {
+            leg.state.output = std::mem::take(&mut leg.state.draft);
+        }
         match packet::parse(&answer) {
             Ok(p) => leg.state.packet = Some(p),
             Err(e) => leg.state.packet_error = Some(e),
@@ -659,6 +684,11 @@ impl Engine {
             leg.state.failure_kind = Some(k.into());
             leg.state.failure = Some(m.into());
         }
+        let clean = leg.state.checks.as_ref().is_some_and(|c| c.violations.is_empty() && c.snapshot_error.is_none());
+        let nudge = done && clean && leg.state.packet.is_none() && !leg.state.nudged;
+        if nudge {
+            self.relay_nudge(task_id, &chain.id, leg.ordinal);
+        }
         {
             let mut s = self.relay_db();
             let _ = s.save_relay_leg(&chain.id, &leg);
@@ -668,12 +698,44 @@ impl Engine {
         let at = format!("第 {}/{} 棒 · {}", leg.ordinal, chain.legs.len(), leg.role.label());
         let bad = leg.state.checks.as_ref().is_some_and(|c| !c.violations.is_empty() || c.snapshot_error.is_some());
         Some(match (&leg.state, done) {
+            _ if nudge => (format!("{at}正在补交接内容"), "info"),
             (_, true) if bad => (format!("{at}改动越界 · 待你处理"), "warn"),
             (s, true) if s.packet.as_ref().is_some_and(|p| p.blocked.is_some()) => (format!("{at}已停下 · 方案与源码不符"), "warn"),
             (_, true) => (format!("{at}已完成 · 待你确认"), "success"),
             (s, false) if s.failure_kind.as_deref() == Some("quota_exhausted") => (format!("{at}额度耗尽 · 现场已保留"), "warn"),
             _ => (format!("{at}已中断 · 现场已保留"), "warn"),
         })
+    }
+
+    /// 有的 Agent 遇到被拦截的操作会不留结论就结束。自动请它收尾一次，仍没有才交给用户处理。
+    fn relay_nudge(&self, task_id: &str, relay_id: &str, ordinal: i64) {
+        let (Some(me), Ok(rt)) = (lock(&self.relay_runs.engine).upgrade(), tokio::runtime::Handle::try_current()) else { return };
+        let (task_id, relay_id) = (task_id.to_string(), relay_id.to_string());
+        lock(&self.relay_runs.nudging).insert(task_id.clone());
+        let guard = NudgeGuard { engine: me.clone(), task_id: task_id.clone() };
+        rt.spawn(async move {
+            let _guard = guard;
+            // 等上一回合收尾；用户在此期间自己操作了就不再打扰
+            for _ in 0..100 {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                let ready = {
+                    let mut s = me.relay_db();
+                    let Ok(Some(c)) = s.open_relay(&task_id) else { return };
+                    let Some(mut l) = c.current_leg().filter(|l| c.id == relay_id && l.ordinal == ordinal && l.status == "awaiting" && !l.state.nudged).cloned() else { return };
+                    let idle = !s.is_task_busy(&task_id).unwrap_or(true) && !me.is_task_runtime_busy(&task_id) && !me.relay_busy(&task_id);
+                    if idle {
+                        l.state.nudged = true;
+                        l.state.draft = l.state.output.clone();
+                        let _ = s.save_relay_leg(&c.id, &l);
+                    }
+                    idle
+                };
+                if ready {
+                    let _ = me.dispatch(&task_id, DispatchInput { text: packet::NUDGE.into(), ..Default::default() }).await;
+                    return;
+                }
+            }
+        });
     }
 
     /// 拍棒后快照并核对改动。快照失败时如实记录，确认时会要求用户明确放行。
@@ -749,6 +811,7 @@ impl Engine {
                 chain = me.relay_db().get_relay(&chain.id)?;
             }
             let (busy, verifying) = lock(&me.relay_runs.busy).get(&id).map_or((false, false), |b| (true, b.verifying));
+            let busy = busy || lock(&me.relay_runs.nudging).contains(&id);
             let session = me.relay_db().current_session(&id)?;
             let mut view = RelayView { busy, verifying, verify_fresh: false, drifted: vec![], in_place: session.workspace_mode == WorkspaceMode::InPlace, chain };
             if view.chain.status != "running"
@@ -782,6 +845,11 @@ impl Engine {
         let checks = leg.state.checks.clone().unwrap_or_default();
         if (!checks.violations.is_empty() || checks.snapshot_error.is_some()) && !d.accept_violations {
             return Err(invalid("本棒有越界改动或未能核对，请先还原，或勾选接受后再继续"));
+        }
+        // 没有任何产出就往下传，等于让下一棒从零猜
+        let given = d.packet.as_ref().or(leg.state.packet.as_ref()).is_some_and(|p| !p.summary.trim().is_empty());
+        if !given && leg.state.output.trim().is_empty() && d.note.trim().is_empty() {
+            return Err(invalid("本棒没有任何产出。请重做、换 Agent，或写明补充说明后再继续"));
         }
         let mut append: Vec<NewRelayLeg> = d.append.iter().map(clean_leg).collect();
         for l in append.iter().chain(&d.next) {

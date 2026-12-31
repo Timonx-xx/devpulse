@@ -227,6 +227,10 @@ pub struct LegState {
     pub output: String,
     pub packet: Option<HandoffPacket>,
     pub packet_error: Option<String>,
+    /// 没给交接块时已自动请它补过一次
+    pub nudged: bool,
+    /// 补交接块之前的答复，补交失败时仍可用
+    pub draft: String,
     pub checks: Option<LegChecks>,
     /// 用户确认时附加的说明
     pub note: String,

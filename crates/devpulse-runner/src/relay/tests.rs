@@ -104,7 +104,7 @@ impl Rig {
         (d.task.id, cwd)
     }
 
-    /// 等到不再运行、也没有后台处理。
+    /// 等到不再运行、没有后台处理，自动补问也已结束。
     async fn settle(&self, id: &str) -> RelayView {
         for _ in 0..400 {
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -136,6 +136,29 @@ impl Rig {
 
 fn read(cwd: &Path, f: &str) -> String {
     std::fs::read_to_string(cwd.join(f)).unwrap()
+}
+
+#[tokio::test]
+async fn silent_leg_is_nudged_once_and_cannot_be_confirmed_empty() {
+    // 第一次什么都不说，补问后给出交接块
+    let rig = Rig::new("body = '' if '还没有交接内容' not in text else '补上的定稿'\nblock = {'summary':'改一行'} if body else None\n");
+    let (id, _) = rig.create().await;
+    let v = rig.settle(&id).await;
+    let l = v.chain.current_leg().unwrap();
+    assert_eq!((l.status.as_str(), l.state.output.as_str(), rig.sent().len()), ("awaiting", "补上的定稿", 2));
+    assert!(l.state.packet.is_some());
+
+    // 一直不说：只补问一次，停在卡片上，不允许空手交棒
+    let rig = Rig::new("body = ''\nblock = None\n");
+    let (id, _) = rig.create().await;
+    let v = rig.settle(&id).await;
+    assert_eq!((v.chain.current_leg().unwrap().status.as_str(), rig.sent().len()), ("awaiting", 2));
+    let empty = rig.engine.relay_confirm(&id, RelayDecision { ordinal: 1, ..Default::default() }).await;
+    assert!(empty.unwrap_err().to_string().contains("没有任何产出"));
+    rig.act(HAPPY);
+    rig.engine.relay_confirm(&id, RelayDecision { ordinal: 1, note: "直接改第一行".into(), ..Default::default() }).await.unwrap();
+    assert_eq!(rig.settle(&id).await.chain.current, 2);
+    rig.engine.shutdown().await;
 }
 
 const HAPPY: &str = r#"

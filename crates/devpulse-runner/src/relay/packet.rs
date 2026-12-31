@@ -43,7 +43,7 @@ pub fn contract(role: RelayRole, criteria: &[Criterion]) -> String {
 - 证据可以引用没有改动过的代码（例如本来就满足的条目）。\n\
 - `verdict` 填 `pass` 或 `rework`；需要返工时在 `steps` 里逐条写明要改什么。",
     };
-    let ids = if criteria.is_empty() {
+    let ids = if criteria.is_empty() || role == RelayRole::Plan {
         String::new()
     } else {
         format!("\n- `acceptance` 须覆盖全部编号：{}。", criteria.iter().map(|c| c.id.as_str()).collect::<Vec<_>>().join("、"))
@@ -96,7 +96,11 @@ pub fn follow_up_reminder(role: RelayRole, criteria: &[Criterion]) -> String {
 
 pub const READ_ONLY_PHASE: &str = "\n\n## 当前阶段：接力只读棒（严禁修改任何文件）\n\
 - 严禁修改、新建、删除文件，严禁执行写操作命令或 git commit/checkout/reset/stash。\n\
-- 按上方「本棒职责」完成分析，并以约定的 relay-handoff 代码块结尾；是否进入下一棒由用户在确认卡上决定，正文里不必询问。";
+- 按上方「本棒职责」完成分析，并以约定的 relay-handoff 代码块结尾；是否进入下一棒由用户在确认卡上决定，正文里不必询问。\n\
+- 终端命令可能被拦截。被拦截时改用读文件、搜索工具，仍要给出完整结论，不要就此结束。";
+
+/// 回合正常结束却没有交接块时，Runner 自动补问一次的内容。
+pub const NUDGE: &str = "【接力】本棒还没有交接内容。请基于已经掌握的信息直接收尾：给出完整正文，并以约定的 relay-handoff 代码块结尾，不要再运行命令。";
 
 pub const WRAP_UP_STEER: &str = "【系统提示】本棒已调用大量只读工具。请停止继续查阅，基于已掌握的线索收尾：给出完整正文，并以约定的 relay-handoff 代码块结尾；没核实的内容放进 inferences。";
 
@@ -352,6 +356,8 @@ pub struct RenderInput<'a> {
     pub resuming: bool,
     /// 目标 Agent 能否使用 `read_incremental_diff`
     pub diff_tool: bool,
+    /// 目标 Agent 在当前运行模式下能否执行终端命令
+    pub shell: bool,
 }
 
 pub fn verify_facts(run: &VerifyRun, fresh: bool) -> String {
@@ -540,7 +546,11 @@ pub fn render(i: &RenderInput) -> String {
             }
         }
     }
-    out.push_str(&format!("\n{}\n</devpulse-relay>", contract(i.leg.role, &spec.criteria)));
+    out.push_str(&format!("\n{}\n", contract(i.leg.role, &spec.criteria)));
+    if !i.shell {
+        out.push_str("- 不要运行终端命令（包括测试与 git）：当前运行模式下会被拒绝，并直接中断本棒。\n");
+    }
+    out.push_str("</devpulse-relay>");
     out
 }
 
@@ -611,7 +621,7 @@ mod tests {
             results: vec![VerifyResult { command: "make test".into(), exit_code: Some(2), output: "boom".into(), ..Default::default() }],
             ..Default::default()
         };
-        let mut input = RenderInput { cwd: &cwd, chain: &chain, leg: &chain.legs[1], before: &before, between: &[], diff: None, verify: Some((&run, true)), resuming: false, diff_tool: true };
+        let mut input = RenderInput { cwd: &cwd, chain: &chain, leg: &chain.legs[1], before: &before, between: &[], diff: None, verify: Some((&run, true)), resuming: false, diff_tool: true, shell: true };
         let t = render(&input);
         for want in [
             "标题带前缀；禁止强推", "[AC-1] 预览一致", "禁止：`hub/`", "定稿正文", "别动接口", "line 10\nline 11\nline 12\n",
@@ -629,6 +639,9 @@ mod tests {
         assert!(t.contains("read_incremental_diff(base_ref=\"bbbbbbbbbbbb\"") && t.contains("误删") && !t.contains("-x\n-x"));
         let small = ChainDiff { base: "b".into(), head: "c".into(), files: vec![], patch: Some("-gone ``` x\n".into()), total_lines: 1, sensitive: vec![] };
         input.diff = Some(small.fit(INLINE_DIFF_LINES));
+        assert!(!render(&input).contains("不要运行终端命令"));
+        input.shell = false;
+        assert!(render(&input).contains("不要运行终端命令"));
         assert!(render(&input).contains("````diff\n-gone ``` x\n````"), "围栏须比内容更长");
     }
 }
