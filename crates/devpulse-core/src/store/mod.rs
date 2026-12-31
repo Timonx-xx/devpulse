@@ -12,6 +12,7 @@ pub mod highlights;
 pub mod hub_dispatch;
 pub mod jobs;
 pub mod migrations;
+pub mod plugins;
 mod project_merge;
 pub mod race;
 mod requirements;

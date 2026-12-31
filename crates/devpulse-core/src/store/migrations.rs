@@ -404,4 +404,6 @@ ALTER TABLE project_checkouts ADD COLUMN worktree_preflight_json TEXT;
     super::usage::SCHEMA,
     // 0022 —— 私人 Bot 绑定、授权与信箱
     super::bots::SCHEMA,
+    // 0023 —— 标准插件本机安装登记、权限确认与熔断状态，仅本机使用（不写 change_log）
+    super::plugins::SCHEMA,
 ];

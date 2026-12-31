@@ -16,6 +16,7 @@ pub mod feishu;
 pub mod ids;
 pub mod migration;
 pub mod model;
+pub mod plugin_pkg;
 pub mod protocol;
 pub mod remote;
 pub mod replica;

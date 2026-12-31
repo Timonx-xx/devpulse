@@ -31,6 +31,7 @@ pub const MAX_ACCEPTANCE_ITEMS: usize = 5;
 pub const MAX_ACCEPTANCE_ITEM_CHARS: usize = 200;
 pub const MAX_ENV_EVIDENCES: usize = 8;
 pub const MAX_CODE_POINTERS: usize = 6;
+pub const MAX_PLUGIN_REFS: usize = 8;
 /// 常规单仓 v2 精简现场目标体积上限（2 KiB）。
 pub const MAX_SLIM_CONTEXT_BYTES: usize = 2 * 1024;
 /// 多仓或含必需验收要点与结构化交接字段时的硬上限（超过拒绝写入，避免静默丢失信息）。
@@ -76,6 +77,9 @@ pub struct CapsuleContext {
     /// v2 第三层：Hub 加密存储附件元数据引用（不含正文或凭据，按需下载到本地缓存）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<CapsuleAttachmentRef>,
+    /// v2 插件轻量外部单据关联指针（`{ slug, ref_id, title, url }`，纳入单仓 ≤2 KiB 配额压缩与脱敏，严禁塞大段日志或本地路径）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugin_refs: Vec<CapsulePluginRef>,
     /// v2 P4：任务结果指针（短结论 + 验证状态 + run_id；原文仅所有者按需读取）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_ref: Option<CapsuleResultRef>,
@@ -288,6 +292,16 @@ pub struct CapsuleAttachmentRef {
     pub created_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct CapsulePluginRef {
+    pub slug: String,
+    pub ref_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -1061,6 +1075,45 @@ impl CapsuleContext {
             self.attachments = clean;
         }
 
+        if !self.plugin_refs.is_empty() {
+            let mut clean_refs = Vec::new();
+            for pr in self.plugin_refs.iter().take(MAX_PLUGIN_REFS) {
+                let slug = pr.slug.trim().to_ascii_lowercase();
+                let ref_id = crate::sanitize::scan_and_redact_text(pr.ref_id.trim()).redacted;
+                if !crate::plugin_pkg::is_valid_plugin_slug(&slug)
+                    || ref_id.trim().is_empty()
+                    || ref_id.contains('/')
+                    || ref_id.contains('\\')
+                {
+                    continue;
+                }
+                let title = pr
+                    .title
+                    .as_deref()
+                    .map(|t| build_short_result_summary(t, 100))
+                    .filter(|s| !s.is_empty());
+                let url = pr.url.as_deref().and_then(|u| {
+                    let t = u.trim();
+                    if !(t.starts_with("https://") || t.starts_with("http://")) || t.contains('@') {
+                        return None;
+                    }
+                    let clean = crate::sanitize::scan_and_redact_text(t).redacted;
+                    if clean.contains("[REDACTED") {
+                        None
+                    } else {
+                        Some(truncate_chars(&clean, 240).0)
+                    }
+                });
+                clean_refs.push(CapsulePluginRef {
+                    slug,
+                    ref_id: truncate_chars(ref_id.trim(), 64).0,
+                    title,
+                    url,
+                });
+            }
+            self.plugin_refs = clean_refs;
+        }
+
         if let Some(rr) = self.result_ref.as_mut() {
             rr.run_id = truncate_chars(rr.run_id.trim(), 80).0;
             rr.summary = build_short_result_summary(&rr.summary, MAX_CONCLUSION_CHARS);
@@ -1531,6 +1584,15 @@ impl CapsuleContext {
             }
             if !self.code_pointers.is_empty() {
                 self.diff = None;
+            }
+            if serialized_len(self) > MAX_SLIM_CONTEXT_BYTES && self.plugin_refs.len() > 2 {
+                self.plugin_refs.truncate(2);
+                notices.push("已将外部插件单据指针收缩至前 2 条以符合 2 KiB 精简配额".into());
+            }
+            if serialized_len(self) > MAX_SLIM_CONTEXT_BYTES {
+                for pr in &mut self.plugin_refs {
+                    pr.title = None;
+                }
             }
         }
 

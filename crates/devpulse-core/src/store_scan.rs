@@ -116,7 +116,7 @@ static SCRIPT_BLOCK: LazyLock<regex::RegexSet> = LazyLock::new(|| {
     r":\s*\(\s*\)\s*\{\s*:\s*\|\s*:\s*&",
     r"(?i)/dev/(tcp|udp)/|\b(nc|ncat|netcat)\b.*\s-\w*[ec]\b",
     r"(?i)\bbase64\s+(-d|-D|--decode)\b.*\|\s*(sudo\s+)?(ba|z|da)?sh\b|\bpowershell(\.exe)?\b.*\s-e(nc|ncodedcommand)?\s|\bfrombase64string\b.*\b(iex|invoke-expression)\b|\b(iex|invoke-expression)\b.*\bfrombase64string\b",
-    r"(?i)(~|\$\{?HOME\}?)/\.(ssh/id_|aws/credentials|netrc\b|codex/auth\.json|claude/\.credentials)|\bsecurity\s+find-(generic|internet)-password\b",
+    r"(?i)(~|\$\{?HOME\}?)/\.(ssh/id_|aws/credentials|netrc\b|codex/auth\.json|claude/\.credentials|gemini/)|\.feishu-vault\b|\b(devpulse|miaomo)\.db\b|\bsecurity\s+find-(generic|internet)-password\b",
 ]).unwrap()
 });
 static SCRIPT_WARN: LazyLock<regex::RegexSet> = LazyLock::new(|| {
@@ -355,6 +355,40 @@ pub fn scan(metadata: &Metadata, package: Option<(&Manifest, &[Vec<u8>])>) -> Sc
                     &format!("{}\n{}", var.key, var.note),
                     false,
                 );
+            }
+        }
+        if let Some(plugin) = &manifest.plugin {
+            for (i, net) in plugin.permissions.net.iter().enumerate() {
+                let location = format!("插件网络权限 {}", i + 1);
+                scan_text(&mut report.findings, &location, "", net, false);
+            }
+            if let Some(proc) = &plugin.permissions.process {
+                let cmd = std::iter::once(proc.runtime.as_str())
+                    .chain(std::iter::once(proc.entrypoint.as_str()))
+                    .chain(proc.args.iter().map(String::as_str))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                scan_text(&mut report.findings, "插件进程启动参数", "", &cmd, true);
+            }
+            if !plugin.has_process {
+                for (i, (file, bytes)) in manifest.files.iter().zip(blobs).enumerate() {
+                    if matches!(
+                        file.path.as_str(),
+                        crate::plugin_pkg::PLUGIN_MANIFEST_FILE
+                            | crate::plugin_pkg::PLUGIN_SIGNATURE_FILE
+                    ) {
+                        continue;
+                    }
+                    let is_binary = std::str::from_utf8(bytes).is_err() || bytes.contains(&0);
+                    if file.script || is_binary {
+                        report.findings.push(Finding {
+                            severity: Severity::Block,
+                            code: "undeclared_process",
+                            location: format!("文件 {}", i + 1),
+                            message: "未声明 process 权限的插件包不得包含脚本或二进制文件",
+                        });
+                    }
+                }
             }
         }
         for (i, (file, bytes)) in manifest.files.iter().zip(blobs).enumerate() {

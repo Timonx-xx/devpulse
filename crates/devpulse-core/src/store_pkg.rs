@@ -12,9 +12,12 @@ pub const RULE_FILE: &str = "RULE.md";
 pub const SKILL_FILE: &str = "SKILL.md";
 /// 安装到共享文件时圈定范围的标记前缀，正文不得出现。
 pub const MARKER: &str = "devpulse-store:";
+pub const MARKER_MIAOMO: &str = "miaomo-store:";
 pub const MAX_RULE: usize = 64 * 1024;
 pub const MAX_FILE: usize = 1024 * 1024;
 pub const MAX_TOTAL: usize = 5 * 1024 * 1024;
+pub const MAX_PLUGIN_FILE: usize = crate::plugin_pkg::MAX_PLUGIN_FILE_BYTES;
+pub const MAX_PLUGIN_TOTAL: usize = crate::plugin_pkg::MAX_PLUGIN_TOTAL_BYTES;
 pub const MAX_FILES: usize = 200;
 
 /// 传输用文件；`exec` 为上传时的可执行位，仅用于识别脚本。
@@ -54,6 +57,9 @@ pub struct Manifest {
     /// 仅 MCP 条目有；其他条目不写出，摘要与旧版一致
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp: Option<McpTemplate>,
+    /// 仅标准插件（`kind = "plugin"`）有；其他条目不写出，确保历史条目 digest 100% 不变
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<crate::plugin_pkg::PluginSummaryMeta>,
 }
 
 impl Manifest {
@@ -80,9 +86,14 @@ pub(crate) fn assemble(kind: &str, agents: &[String], files: &[PkgFile], mcp: Op
         "rule" => RULE_FILE,
         "skill" => SKILL_FILE,
         "mcp" => "",
+        "plugin" => crate::plugin_pkg::PLUGIN_MANIFEST_FILE,
         _ => return Err("未知条目类型".into()),
     };
-    let mut agents: Vec<String> = agents.to_vec();
+    let mut agents: Vec<String> = if kind == "plugin" && agents.is_empty() {
+        vec!["all".into()]
+    } else {
+        agents.to_vec()
+    };
     agents.sort();
     agents.dedup();
     if agents.is_empty() || agents.iter().any(|a| a != "all" && crate::agent_layouts::layout(a).is_none()) {
@@ -94,7 +105,7 @@ pub(crate) fn assemble(kind: &str, agents: &[String], files: &[PkgFile], mcp: Op
         }
         let mcp = mcp.ok_or("缺少 MCP 模板")?;
         store_mcp::validate(mcp)?;
-        return Ok((Manifest { agents, files: Vec::new(), format: 1, kind: kind.into(), mcp: Some(mcp.clone()) }, Vec::new()));
+        return Ok((Manifest { agents, files: Vec::new(), format: 1, kind: kind.into(), mcp: Some(mcp.clone()), plugin: None }, Vec::new()));
     }
     if mcp.is_some() {
         return Err("只有 MCP 条目可以包含 MCP 模板".into());
@@ -102,21 +113,26 @@ pub(crate) fn assemble(kind: &str, agents: &[String], files: &[PkgFile], mcp: Op
     if files.len() > MAX_FILES {
         return Err(format!("文件过多，最多 {MAX_FILES} 个"));
     }
+    let (max_single, max_total, max_single_label, max_total_label) = if kind == "plugin" {
+        (MAX_PLUGIN_FILE, MAX_PLUGIN_TOTAL, "8 MiB", "15 MiB")
+    } else {
+        (MAX_FILE, MAX_TOTAL, "1 MiB", "5 MiB")
+    };
     let mut decoded = BTreeMap::new();
     let mut total = 0;
     for (i, f) in files.iter().enumerate() {
         check_path(&f.path).map_err(|e| format!("第 {} 个文件：{e}", i + 1))?;
         // Base64 膨胀三分之一，解码前先挡住超大内容
-        if f.content.len() > MAX_FILE / 3 * 4 + 8 {
-            return Err(format!("第 {} 个文件超过 1 MiB", i + 1));
+        if f.content.len() > max_single / 3 * 4 + 16 {
+            return Err(format!("第 {} 个文件超过 {max_single_label}", i + 1));
         }
         let bytes = STANDARD.decode(&f.content).map_err(|_| format!("第 {} 个文件内容编码无效", i + 1))?;
-        if bytes.len() > MAX_FILE {
-            return Err(format!("第 {} 个文件超过 1 MiB", i + 1));
+        if bytes.len() > max_single {
+            return Err(format!("第 {} 个文件超过 {max_single_label}", i + 1));
         }
         total += bytes.len();
-        if total > MAX_TOTAL {
-            return Err("合计超过 5 MiB".into());
+        if total > max_total {
+            return Err(format!("合计超过 {max_total_label}"));
         }
         if decoded.insert(f.path.clone(), (bytes, f.exec)).is_some() {
             return Err(format!("第 {} 个文件与其他文件重名", i + 1));
@@ -135,16 +151,22 @@ pub(crate) fn assemble(kind: &str, agents: &[String], files: &[PkgFile], mcp: Op
         if text.len() > MAX_RULE {
             return Err("规则超过 64 KiB".into());
         }
-        if text.contains(MARKER) {
-            return Err(format!("规则正文不能包含「{MARKER}」标记"));
+        if text.contains(MARKER) || text.contains(MARKER_MIAOMO) {
+            return Err(format!("规则正文不能包含「{MARKER}」或「{MARKER_MIAOMO}」标记"));
         }
     }
+    let plugin_meta = if kind == "plugin" {
+        let verified = crate::plugin_pkg::verify_plugin_decoded(&decoded, None, false)?;
+        Some(verified.summary_meta())
+    } else {
+        None
+    };
     let (mut metas, mut contents) = (Vec::new(), Vec::new());
     for (path, (bytes, exec)) in decoded {
         metas.push(FileMeta { script: is_script(&path, &bytes, exec), sha256: hex(&bytes), size: bytes.len(), path });
         contents.push(bytes);
     }
-    Ok((Manifest { agents, files: metas, format: 1, kind: kind.into(), mcp: None }, contents))
+    Ok((Manifest { agents, files: metas, format: 1, kind: kind.into(), mcp: None, plugin: plugin_meta }, contents))
 }
 
 /// 仅作提醒，不代表安全检测。
