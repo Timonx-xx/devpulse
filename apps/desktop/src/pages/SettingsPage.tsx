@@ -16,7 +16,7 @@ import { isMacUi, trayName } from "../macos";
 import { openUrl } from "@tauri-apps/plugin-opener";
 
 export const BEGINNER_MANUAL_URL = "https://timonx-xx.github.io/miaomo/";
-import { api, errText, formatBytes, timeAgo, type AppInfo, type AutoArchiveCandidate, type AutoArchivePreview, type AutostartState, type CloseBehavior, type DesktopCapabilities, type EngineSettings, type MigrationReport, type ProjectHookStatus, type StorageInfo, type UpdateConfig, type WorktreeQuotaStatus } from "../api";
+import { api, errText, formatBytes, timeAgo, type AppInfo, type AutoArchiveCandidate, type AutoArchivePreview, type AutostartState, type CloseBehavior, type DesktopCapabilities, type EngineSettings, type MigrationReport, type ProjectHookStatus, type StorageInfo, type TelemetryConfig, type UpdateConfig, type WorktreeQuotaStatus } from "../api";
 import type { WidgetConfig, WidgetConfigPatch, WidgetPopoverStyle, WidgetSize, WidgetStatePayload } from "../widget/widgetModel";
 import { displayVersion } from "../version";
 import { actions, toast, toastError, useStore } from "../store";
@@ -1792,6 +1792,9 @@ function Storage({ s, save, onOpenAutoArchive }: { s: EngineSettings | null; sav
 export function About({ onOpenStorage }: { onOpenStorage: () => void }) {
   const [info, setInfo] = useState<AppInfo | null>(null);
   const [cfg, setCfg] = useState<UpdateConfig | null>(null);
+  const [telemetry, setTelemetry] = useState<TelemetryConfig | null>(null);
+  const [telemetrySaving, setTelemetrySaving] = useState(false);
+  const [showTelemetryPreview, setShowTelemetryPreview] = useState(false);
   const [saving, setSaving] = useState(false);
   const [showNotes, setShowNotes] = useState(false);
   const [diagBusy, setDiagBusy] = useState(false);
@@ -1811,7 +1814,28 @@ export function About({ onOpenStorage }: { onOpenStorage: () => void }) {
   useEffect(() => {
     api.appInfo().then(setInfo).catch(toastError);
     api.updateConfig().then(setCfg).catch(toastError);
+    api.telemetryGetConfig?.().then(setTelemetry).catch(() => {});
   }, []);
+
+  const toggleTelemetry = async (nextEnabled: boolean) => {
+    if (!api.telemetrySetEnabled) return;
+    setTelemetrySaving(true);
+    try {
+      const updated = await api.telemetrySetEnabled(nextEnabled);
+      setTelemetry(updated);
+      toast(
+        "匿名统计设置已保存",
+        nextEnabled
+          ? "已开启匿名基础统计（仅上报机型、系统版本、应用版本与匿名安装 ID）"
+          : "已关闭匿名基础统计，后续不再发送任何统计请求",
+        "success",
+      );
+    } catch (e) {
+      toastError(e, "保存匿名统计设置失败");
+    } finally {
+      setTelemetrySaving(false);
+    }
+  };
 
   const saveUpdateCfg = async (req: { include_prerelease?: boolean; auto_check?: boolean }) => {
     if (actions.saveUpdateConfig) {
@@ -2128,6 +2152,61 @@ export function About({ onOpenStorage }: { onOpenStorage: () => void }) {
             重新检查首装环境
           </button>
         </Row>
+      </Group>
+
+      <Group
+        title="匿名使用统计"
+        note="默认开启、可随时手动关闭。仅用于了解整体安装、在线与机型/系统分布，方便安排后续各平台适配与优化优先级；绝不收集代码、对话、项目、路径或个人数据，服务端不存 IP 明细。"
+      >
+        <label className="fr">
+          <div className="fr-t">
+            发送匿名基础统计
+            <small>
+              {telemetry?.env_disabled
+                ? "已由环境变量 MIAOMO_TELEMETRY_DISABLED 禁用，本机不会发送任何统计请求"
+                : "仅上报机型、系统版本、应用版本与随机匿名安装 ID（共 4 项）"}
+            </small>
+          </div>
+          <input
+            type="checkbox"
+            className="switch"
+            aria-label="发送匿名基础统计"
+            disabled={telemetrySaving || !telemetry || telemetry.env_disabled}
+            checked={telemetry ? telemetry.enabled && !telemetry.env_disabled : true}
+            onChange={(e) => toggleTelemetry(e.target.checked)}
+          />
+        </label>
+        {telemetry && (
+          <Row
+            stack={showTelemetryPreview}
+            label="本机上报字段预览"
+            desc="透明展示当前设备实际会上报的全部 4 项内容（不含主机名、用户名或设备 ID）"
+          >
+            <div className="about-diag-actions">
+              <button
+                type="button"
+                className="btn small"
+                onClick={() => setShowTelemetryPreview((v) => !v)}
+              >
+                {showTelemetryPreview ? "收起上报内容" : "查看上报内容"}
+              </button>
+            </div>
+            {showTelemetryPreview && (
+              <pre className="out fr-pre">
+                {JSON.stringify(
+                  {
+                    device_model: telemetry.preview.device_model,
+                    os_version: telemetry.preview.os_version,
+                    app_version: telemetry.preview.app_version,
+                    install_id: telemetry.preview.install_id,
+                  },
+                  null,
+                  2,
+                )}
+              </pre>
+            )}
+          </Row>
+        )}
       </Group>
 
       <Group title="本机信息" note="仅同步任务状态摘要，代码和会话内容保留在执行设备上。">

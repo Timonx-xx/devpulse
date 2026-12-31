@@ -2336,6 +2336,20 @@ export interface MigrationReport {
   warnings: string[];
 }
 
+export interface TelemetryPayload {
+  install_id: string;
+  device_model: string;
+  os_version: string;
+  app_version: string;
+}
+
+export interface TelemetryConfig {
+  enabled: boolean;
+  env_disabled: boolean;
+  endpoint: string;
+  preview: TelemetryPayload;
+}
+
 export interface UpdateConfig {
   repo: string;
   default_repo: string;
@@ -3862,6 +3876,9 @@ export const api = {
     }),
   pluginsSyncHubUpdates: (spaceId: string, updates: HubPluginStatusEntry[]) =>
     invoke<PluginView[]>("plugins_sync_hub_updates", { spaceId, updates }),
+  telemetryGetConfig: () => invoke<TelemetryConfig>("telemetry_get_config"),
+  telemetrySetEnabled: (enabled: boolean) =>
+    invoke<TelemetryConfig>("telemetry_set_enabled", { enabled }),
   updateConfig: () => invoke<UpdateConfig>("update_config"),
   updateSaveConfig: (req: { include_prerelease?: boolean; auto_check?: boolean }) =>
     invoke<UpdateConfig>("update_save_config", { req }),

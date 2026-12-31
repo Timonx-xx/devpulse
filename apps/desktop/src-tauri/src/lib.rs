@@ -23,6 +23,7 @@ mod requirements;
 mod store_mcp_import;
 mod store_pkg;
 mod sync;
+mod telemetry;
 mod updater;
 mod usage;
 mod widget;
@@ -4279,6 +4280,9 @@ pub fn run() {
             let qa_svc = Arc::new(kb_qa::KbQaService::new(engine.clone()));
             app.manage(qa_svc);
             app.manage(updater::UpdaterState::new());
+            let telemetry_handle = telemetry::TelemetryHandle::new();
+            telemetry::spawn(engine.clone(), telemetry_handle.clone());
+            app.manage(telemetry_handle);
             let engine_for_widget = engine.clone();
             app.manage(AppState {
                 engine,
@@ -4362,6 +4366,8 @@ pub fn run() {
             diagnostics::export_diagnostics,
             diagnostics::env_self_check,
             diagnostics::agent_connectivity_test,
+            telemetry::telemetry_get_config,
+            telemetry::telemetry_set_enabled,
             pilot_env_check,
             git_enable_longpaths,
             desktop_frontend_ready,
