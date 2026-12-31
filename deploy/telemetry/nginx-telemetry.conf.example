@@ -1,0 +1,32 @@
+# Nginx HTTPS 反向代理片段（最小匿名统计接口 · 限流 · 不记录客户端 IP 访问日志）
+#
+# 1. 在 http 作用域（或站点配置顶部）声明共享内存限流区（仅内存计数，不落盘）：
+limit_req_zone $binary_remote_addr zone=miaomo_telemetry_ping:10m rate=10r/m;
+limit_req_zone $binary_remote_addr zone=miaomo_telemetry_admin:5m rate=30r/m;
+
+# 2. 在 443 ssl server 块内添加如下 location：
+#    - access_log off; 确保磁盘访问日志不保存客户端 IP 明细
+#    - client_max_body_size 4k; 拒绝超大请求体
+location = /telemetry/v1/ping {
+    access_log off;
+    limit_req zone=miaomo_telemetry_ping burst=15 nodelay;
+    limit_req_status 429;
+    client_max_body_size 4k;
+    proxy_pass http://127.0.0.1:7879/v1/ping;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-Proto $scheme;
+}
+
+location ^~ /telemetry/ {
+    access_log off;
+    limit_req zone=miaomo_telemetry_admin burst=30 nodelay;
+    limit_req_status 429;
+    client_max_body_size 8k;
+    proxy_pass http://127.0.0.1:7879/;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-Proto $scheme;
+}

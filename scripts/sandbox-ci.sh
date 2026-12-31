@@ -150,7 +150,7 @@ while [ $# -gt 0 ]; do
 done
 
 if [ ${#CRATES[@]} -eq 0 ]; then
-  CRATES=(devpulse-core devpulse-feishu devpulse-hub devpulse-runner devpulse-bot miaomo-plugin-sdk)
+  CRATES=(devpulse-core devpulse-feishu devpulse-hub devpulse-runner devpulse-bot miaomo-plugin-sdk miaomo-telemetry)
 fi
 
 BRANCH="$(git -C "$REPO_ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo detached)"

@@ -1,0 +1,20 @@
+[Unit]
+Description=Miaomo Anonymous Telemetry Service
+After=network.target
+
+[Service]
+Type=simple
+User=devpulse
+Group=devpulse
+EnvironmentFile=/etc/miaomo-telemetry/env
+ExecStart=/opt/miaomo-telemetry/miaomo-telemetry --listen 127.0.0.1:7879 --data /var/lib/miaomo-telemetry
+Restart=always
+RestartSec=3
+MemoryLimit=256M
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/miaomo-telemetry
+
+[Install]
+WantedBy=multi-user.target
