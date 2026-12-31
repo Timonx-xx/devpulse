@@ -105,7 +105,16 @@ pub async fn route(
         }
     } else {
         let (uid,key,peer,ticket,expires,digest):(String,String,Option<String>,Option<String>,i64,Option<String>)=tx.query_row("SELECT owner_user_id,owner_key,peer,ticket_hash,expires,token_hash FROM hub_private_bots WHERE id=? AND owner_user_id NOT IN (SELECT user_id FROM disabled_users)",[bot],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).map_err(|_|hidden())?;
-        if action == "result" {
+        if action == "received" {
+            check(digest == Some(sha(token)))?;
+            let request = field(&v, "request")?;
+            check(tx.execute("DELETE FROM hub_bot_envelopes WHERE bot_id=? AND request=? AND direction='to_bot'",params![bot, request])? == 1)?;
+            tx.execute(
+                "DELETE FROM hub_bot_envelopes WHERE bot_id=? AND request=?",
+                params![bot, request],
+            )?;
+            json!({})
+        } else if action == "result" {
             check(digest == Some(sha(token)))?;
             let request = field(&v, "request")?;
             let raw:Option<Vec<u8>>=tx.query_row("SELECT e2ee_sealed FROM hub_bot_envelopes WHERE bot_id=? AND request=? AND direction='to_bot' AND expires>?",params![bot,request,now],|r|r.get(0)).optional().map_err(|_|hidden())?;
@@ -278,6 +287,16 @@ async fn private_mailbox() {
     );
     assert_eq!(
         call("result", "bot", json!({"bot":id,"request":f.id}))
+            .await
+            .unwrap_err()
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    call("received", "rotated", json!({"bot":id,"request":f.id}))
+        .await
+        .unwrap();
+    assert_eq!(
+        call("result", "rotated", json!({"bot":id,"request":f.id}))
             .await
             .unwrap_err()
             .0,

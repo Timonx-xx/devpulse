@@ -101,6 +101,17 @@ impl Profile {
         if data["request"] != f.id || data["result"]["error"].is_string() {
             return Err("请求未获授权或响应不匹配".into());
         }
+        if self.relay {
+            // Only retire the pair after authenticating the complete reply.
+            let _ = http
+                .post(format!("{}/received", self.endpoint))
+                .header("X-DevPulse-Protocol", "1")
+                .bearer_auth(&self.token)
+                .json(&json!({"bot":self.bot,"request":f.id}))
+                .timeout(Duration::from_secs(3))
+                .send()
+                .await;
+        }
         Ok(data["result"].take())
     }
     async fn pull(&self, ms: i64) -> Result<Value> {
