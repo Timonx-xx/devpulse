@@ -99,7 +99,7 @@ It does not provide models or resell quota. Solo use needs no server. Teams can 
 ### Split view, race mode and side chat
 
 - **Split view**: show up to 4 sessions side by side. Press `⌘\` / `Ctrl+\`, `Alt`-click a task in the sidebar, or drag it to an edge of the main area. Closing a pane only hides the view; the task keeps running.
-- **Race mode** (「对比」 on the new task page): give the same task to 2–4 agents or models. Every lane starts from the same commit in its own worktree. Compare changes file by file, pick one to merge, and clean up the rest; a merge can be undone and re-picked. DevPulse does not score or recommend. Each lane uses its own quota.
+- **Race mode** (「同题赛马」 on the new task page): give the same task to 2–4 agents or models. Every lane starts from the same commit in its own worktree. Three lanes sit side by side; four become a 2×2 grid. Compare changes file by file, pick one to merge, and clean up the rest; a merge can be undone and re-picked. DevPulse does not score or recommend. Each lane uses its own quota.
 - **Side chat** (「边聊」): press `⌘⇧;` / `Ctrl+Shift+;` to ask about the code while a task runs. It is read-only and never interrupts the task. Bring an answer back to the main chat or turn it into a separate task.
 - **Open folder and terminal**: from the task page, open the project folder or worktree in Finder / File Explorer, or start a terminal in the project root.
 
