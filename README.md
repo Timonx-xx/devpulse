@@ -3,19 +3,19 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="apps/desktop/src/brand/dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="apps/desktop/src/brand/light.svg">
-  <img alt="Miaomo（喵蘑）" src="apps/desktop/src/brand/light.svg" width="76" height="76">
+  <img alt="Miaomo" src="apps/desktop/src/brand/light.svg" width="76" height="76">
 </picture>
 
-# Miaomo（喵蘑）
+# Miaomo
 
-> 原 **DevPulse**，v0.2.144 起正式更名为 **Miaomo（喵蘑）**。旧版 DevPulse 用户可直接通过应用内更新或覆盖安装无缝升级，原有数据目录、系统凭据与团队连接自动承接，无需重新配置。
+> 原 **DevPulse**，现正式更名为 **Miaomo**（仓库同步更名为 `Timonx-xx/miaomo`，旧地址 `Timonx-xx/devpulse` 保留 GitHub 301 重定向）。旧版 DevPulse 用户可直接通过应用内更新或覆盖安装无缝升级，原有数据目录、系统凭据与团队连接自动承接，无需重新配置。
 
 本地优先的桌面研发工作台：给编码 Agent 派活、认领提单、拆解需求、交接工作。
 
-**简体中文** · [English](README.en.md) · [新手图文入门手册](https://timonx-xx.github.io/devpulse/) · [下载最新版本](https://github.com/Timonx-xx/devpulse/releases/latest) · [变更记录](CHANGELOG.md)
+**简体中文** · [English](README.en.md) · [新手图文入门手册](https://timonx-xx.github.io/miaomo/) · [下载最新版本](https://github.com/Timonx-xx/miaomo/releases/latest) · [变更记录](CHANGELOG.md)
 
-[![CI](https://github.com/Timonx-xx/devpulse/actions/workflows/ci.yml/badge.svg)](https://github.com/Timonx-xx/devpulse/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/Timonx-xx/devpulse?label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC)](https://github.com/Timonx-xx/devpulse/releases/latest)
+[![CI](https://github.com/Timonx-xx/miaomo/actions/workflows/ci.yml/badge.svg)](https://github.com/Timonx-xx/miaomo/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Timonx-xx/miaomo?label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC)](https://github.com/Timonx-xx/miaomo/releases/latest)
 
 </div>
 
@@ -28,10 +28,10 @@
 
 | 你需要什么 | 直达入口 | 说明 |
 | --- | --- | --- |
-| **Windows 桌面安装包** | [前往 Releases 下载最新 x64 安装包](https://github.com/Timonx-xx/devpulse/releases/latest) | 下载 `Miaomo_<版本>_x64-setup.exe`，无需管理员权限 |
-| **macOS 桌面安装包** | [前往 Releases 下载 Apple Silicon 安装包](https://github.com/Timonx-xx/devpulse/releases/latest) | 下载 `Miaomo_<版本>_aarch64.dmg`，需要 M 系列芯片与 macOS 13 以上；首次打开需[手动放行一次](#在-macos-上安装) |
-| **新手图文入门手册** | [在线阅读图文手册（含真实截图）](https://timonx-xx.github.io/devpulse/) | 面向零门槛同事：安装向导、连 Agent、飞书个人/成员/管理员三路径绑定、胶囊协作、需求拆解与偏离检测；桌面端「设置 → 关于」也可一键打开 |
-| **团队中心（Hub，可选）** | [Releases 原生二进制](https://github.com/Timonx-xx/devpulse/releases/latest) · [部署指南](docs/hub-deploy.md) | 个人使用无需部署；团队支持免 Docker 静态二进制（`x86_64` / `aarch64`）与 Docker / GHCR 镜像 |
+| **Windows 桌面安装包** | [前往 Releases 下载最新 x64 安装包](https://github.com/Timonx-xx/miaomo/releases/latest) | 下载 `Miaomo_<版本>_x64-setup.exe`，无需管理员权限 |
+| **macOS 桌面安装包** | [前往 Releases 下载 Apple Silicon 安装包](https://github.com/Timonx-xx/miaomo/releases/latest) | 下载 `Miaomo_<版本>_aarch64.dmg`，需要 M 系列芯片与 macOS 13 以上；首次打开需[手动放行一次](#在-macos-上安装) |
+| **新手图文入门手册** | [在线阅读图文手册（含真实截图）](https://timonx-xx.github.io/miaomo/) | 面向零门槛同事：安装向导、连 Agent、飞书个人/成员/管理员三路径绑定、胶囊协作、需求拆解与偏离检测；桌面端「设置 → 关于」也可一键打开 |
+| **团队中心（Hub，可选）** | [Releases 原生二进制](https://github.com/Timonx-xx/miaomo/releases/latest) · [部署指南](docs/hub-deploy.md) | 个人使用无需部署；团队支持免 Docker 静态二进制（`x86_64` / `aarch64`）与 Docker / GHCR 镜像 |
 | **版本更新记录** | [近期版本速览](CHANGELOG.md) · [完整变更明细](docs/CHANGELOG.md) | 团队升级请留意每版是否标注「先升 Hub 再升桌面端」 |
 
 ## 界面预览
@@ -115,7 +115,7 @@
 
 ## 这是什么
 
-Miaomo（喵蘑，原 DevPulse）调用你电脑上已安装并登录的编码 Agent 命令行工具（Codex、Claude Code、Gemini CLI、Grok、OpenCode 等），让它们在本地仓库里干活，并补上周边环节：任务隔离、改动审阅、项目知识库、需求拆解与偏离检测、飞书提单和同事间的交接。
+Miaomo（原 DevPulse）调用你电脑上已安装并登录的编码 Agent 命令行工具（Codex、Claude Code、Gemini CLI、Grok、OpenCode 等），让它们在本地仓库里干活，并补上周边环节：任务隔离、改动审阅、项目知识库、需求拆解与偏离检测、飞书提单和同事间的交接。
 
 它不提供模型，也不转售额度。个人使用不需要服务器；团队可以自托管一个轻量的团队中心，用来管理账号、提单、交接、共享知识与共享中心。
 
@@ -257,16 +257,16 @@ Miaomo（喵蘑，原 DevPulse）调用你电脑上已安装并登录的编码 A
    npm install -g @openai/codex
    codex login
    ```
-2. 从 [Releases](https://github.com/Timonx-xx/devpulse/releases/latest) 下载 `Miaomo_…_x64-setup.exe`，不需要管理员权限。
+2. 从 [Releases](https://github.com/Timonx-xx/miaomo/releases/latest) 下载 `Miaomo_…_x64-setup.exe`，不需要管理员权限。
 3. 安装包暂无 Windows 代码签名证书，SmartScreen 可能弹出提醒。确认文件来自上述页面后，点 **更多信息 → 仍要运行**。
-4. 打开 Miaomo，按全屏引导第 1 步直接从本机扫描结果点选已安装的 Agent（选中即自动启用），选好或扫描添加本机 Git 仓库，再跑一条只读示例任务（可跳过，之后能在设置里重新打开）；详细图文步骤见 **[新手图文入门手册](https://timonx-xx.github.io/devpulse/)** 或 [首装引导](docs/getting-started.md)。
+4. 打开 Miaomo，按全屏引导第 1 步直接从本机扫描结果点选已安装的 Agent（选中即自动启用），选好或扫描添加本机 Git 仓库，再跑一条只读示例任务（可跳过，之后能在设置里重新打开）；详细图文步骤见 **[新手图文入门手册](https://timonx-xx.github.io/miaomo/)** 或 [首装引导](docs/getting-started.md)。
 
 ### 在 macOS 上安装
 
 适用于 Apple Silicon（M 系列芯片）与 macOS 13 以上。Intel 机型暂无预编译包，可[从源码运行](#从源码运行)。
 
 1. 安装 Git（终端运行 `xcode-select --install`）和至少一个 Agent 命令行工具，并完成登录。
-2. 从 [Releases](https://github.com/Timonx-xx/devpulse/releases/latest) 下载 `Miaomo_…_aarch64.dmg`，打开后把 Miaomo 拖入「应用程序」。
+2. 从 [Releases](https://github.com/Timonx-xx/miaomo/releases/latest) 下载 `Miaomo_…_aarch64.dmg`，打开后把 Miaomo 拖入「应用程序」。
 3. 安装包没有 Apple 开发者签名与公证，首次打开会被拦截。确认文件来自上述页面后放行一次：
    - **macOS 15 及以上**：先双击打开一次并关闭提示，再到 **系统设置 → 隐私与安全性**，向下滚动点 **仍要打开**。
    - **macOS 13 / 14**：在「应用程序」里按住 Control 点按（或右键）Miaomo，选 **打开**，再点 **打开**。
@@ -278,8 +278,8 @@ Miaomo（喵蘑，原 DevPulse）调用你电脑上已安装并登录的编码 A
 需要 Rust 1.95+、Node.js 22、pnpm 10 和 [Tauri 2 系统依赖](https://v2.tauri.app/start/prerequisites/)。Intel Mac 与 Linux 桌面用这种方式运行。
 
 ```bash
-git clone https://github.com/Timonx-xx/devpulse.git
-cd devpulse/apps/desktop
+git clone https://github.com/Timonx-xx/miaomo.git
+cd miaomo/apps/desktop
 pnpm install
 pnpm tauri dev
 ```
@@ -298,7 +298,7 @@ docker compose up -d --build
 curl http://127.0.0.1:7878/api/health
 ```
 
-也支持直接从 [Releases](https://github.com/Timonx-xx/devpulse/releases/latest) 下载免 Docker 的 Linux 静态二进制运行。`MIAOMO_HUB_SETUP_TOKEN`（兼容旧 `DEVPULSE_HUB_SETUP_TOKEN`，初始化口令）为可选项：**团队内网部署可不设**，**公网部署或换机迁移前建议设置**；在可信内网之外使用时请配置 HTTPS，详见 [团队中心部署](docs/hub-deploy.md)。
+也支持直接从 [Releases](https://github.com/Timonx-xx/miaomo/releases/latest) 下载免 Docker 的 Linux 静态二进制运行。`MIAOMO_HUB_SETUP_TOKEN`（兼容旧 `DEVPULSE_HUB_SETUP_TOKEN`，初始化口令）为可选项：**团队内网部署可不设**，**公网部署或换机迁移前建议设置**；在可信内网之外使用时请配置 HTTPS，详见 [团队中心部署](docs/hub-deploy.md)。
 
 ## 当前限制
 
@@ -309,7 +309,7 @@ curl http://127.0.0.1:7878/api/health
 
 ## 文档与社区
 
-- [新手图文入门手册（在线版）](https://timonx-xx.github.io/devpulse/)
+- [新手图文入门手册（在线版）](https://timonx-xx.github.io/miaomo/)
 - [变更记录速览](CHANGELOG.md) · [完整变更明细](docs/CHANGELOG.md)
 - [参与贡献指南](CONTRIBUTING.md) · [安全策略](SECURITY.md)
 - [项目速览](docs/overview.md)

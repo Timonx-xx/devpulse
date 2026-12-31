@@ -1,6 +1,6 @@
-# Miaomo（喵蘑）项目速览
+# Miaomo 项目速览
 
-Miaomo（喵蘑，原 DevPulse）在本机 Git 仓库中调用已安装的 Agent CLI。个人使用无需 Hub，任务、会话和审阅记录保存在本机。团队可自托管 Hub 管理提单、项目权限、知识库、胶囊、共享中心和加密备份。
+Miaomo（原 DevPulse）在本机 Git 仓库中调用已安装的 Agent CLI。个人使用无需 Hub，任务、会话和审阅记录保存在本机。团队可自托管 Hub 管理提单、项目权限、知识库、胶囊、共享中心和加密备份。
 
 ## 架构
 | 模块 | 路径 | 职责 |
@@ -41,7 +41,7 @@ Miaomo（喵蘑，原 DevPulse）在本机 Git 仓库中调用已安装的 Agent
 - 外观：深浅双主题，默认跟随系统。所有页面共用一套令牌与组件，见 [design-system.md](design-system.md)。
 - 桌面平台：Windows x64 与 macOS Apple Silicon（macOS 13 以上）提供安装包与应用内更新。两个平台共用同一套精简布局（「工作区」分组、设置导航并入侧栏、需求状态在标题栏）；macOS 另有系统材质侧栏、中文菜单栏、⌘ 系快捷键与单独配色；安装包未公证，首次打开需[手动放行](getting-started.md#macos-首次打开放行)。
 - 首次引导：首次打开时全屏显示 3 步引导（选 Agent → 选项目 → 只读示例任务），完成或跳过后才进入主界面，期间快捷键与菜单不能切换页面；「设置 → 外观与常规」、环境自检与侧栏菜单可重新打开，关闭后回到原页面。
-- App 内更新：基于 `tauri-plugin-updater` 检查官方仓库 `Timonx-xx/devpulse`（内置备用端点 `Timonx-xx/miaomo`，确保仓库更名前后无缝升级）的 GitHub Release `latest.json`（更新源固定不可改；默认开启启动时及每 6 小时后台自动检查，休眠唤醒/前台恢复满周期自动补检，可在「设置 → 关于」随时关闭；默认关闭「接收预发布版本」，仅检查正式版 Release，可按需手动开启），发现新版时弹窗展示版本号与更新内容，可「安装并重启」「稍后」或「忽略此版本」；手动检查时，检查中、已是最新、检查失败也都在同一弹窗内反馈。安装时校验自生成 Ed25519 数字签名、静默安装并自动重启（数据目录保持不动，并自动清理旧版 `dev.devpulse.workbench` 更新事务备份）；更新失败时给出可读中文提示并回退到 GitHub Release 手动下载链接。
+- App 内更新：基于 `tauri-plugin-updater` 检查官方仓库 `Timonx-xx/miaomo`（保留 `Timonx-xx/devpulse` 备用端点与 GitHub 301 重定向，确保旧版 DevPulse 与新版 Miaomo 均可无缝升级）的 GitHub Release `latest.json`（更新源固定不可改；默认开启启动时及每 6 小时后台自动检查，休眠唤醒/前台恢复满周期自动补检，可在「设置 → 关于」随时关闭；默认关闭「接收预发布版本」，仅检查正式版 Release，可按需手动开启），发现新版时弹窗展示版本号与更新内容，可「安装并重启」「稍后」或「忽略此版本」；手动检查时，检查中、已是最新、检查失败也都在同一弹窗内反馈。安装时校验自生成 Ed25519 数字签名、静默安装并自动重启（数据目录保持不动，并自动清理旧版 `dev.devpulse.workbench` 更新事务备份）；更新失败时给出可读中文提示并回退到 GitHub Release 手动下载链接。
 - App 内诊断与反馈：侧栏菜单、任务页更多操作/卡死横幅/失败错误卡、系统托盘与「设置 → 关于」均提供「反馈与环境诊断」入口；填写「现象 / 期望结果 / 复现步骤」后自动采集 App 版本与提交号、OS、Agent 与模型、任务/会话 ID、原始报错、有界滚动脱敏日志尾部、Hub 健康与版本、飞书连接状态、配置自检结果与最近状态流转；支持复制前直接预览编辑、前后端自动脱敏（密钥/令牌/路径用户名/内网地址打码）、一键复制结构化 Markdown 贴飞书/私聊，以及导出 `.json` / `.md` 诊断包文件；崩溃兜底页亦输出脱敏诊断信息。
 - Agent 版本与一键升级：「设置 → Agent」自动扫描本机已安装 Agent 的当前版本、并发查询上游最新版本与更新状态，并按本机实际安装方式（npm / pnpm / bun / Homebrew / uv / pip / CLI 自更新）支持一键升级与升级日志查看。
 - 内置提示词：git 规范 + 文档规范 + 工作方式，派活时注入（可在设置追加团队规范）。
@@ -58,7 +58,7 @@ cd apps/desktop && pnpm install && pnpm tauri dev
 
 ## 发布验证范围
 
-[v0.2.62](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.62-v2-rust.74801253) 提供 Windows x64 安装包。[CI](https://github.com/Timonx-xx/devpulse/actions/runs/51786553746) 覆盖 Rust、Tauri、前端与升级脚本。备份测试用临时 Hub 和本地目录验证回执、验签、错误恢复材料和解密。生产多机分发、服务器整机恢复、WorkBuddy Code 真实派活和全部产品配置的真机兼容性未逐项验收。
+[v0.2.62](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.62-v2-rust.74801253) 提供 Windows x64 安装包。[CI](https://github.com/Timonx-xx/miaomo/actions/runs/51786553746) 覆盖 Rust、Tauri、前端与升级脚本。备份测试用临时 Hub 和本地目录验证回执、验签、错误恢复材料和解密。生产多机分发、服务器整机恢复、WorkBuddy Code 真实派活和全部产品配置的真机兼容性未逐项验收。
 
 ## 团队使用
 

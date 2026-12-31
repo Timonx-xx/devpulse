@@ -8,14 +8,14 @@
 
 # Miaomo
 
-> Formerly **DevPulse**, officially renamed to **Miaomo（喵蘑）** in v0.2.144. Existing DevPulse users can upgrade seamlessly in-app or via the new installer—existing data directories, OS keychain credentials, and Hub sessions are adopted automatically.
+> Formerly **DevPulse**, officially renamed to **Miaomo** (repository renamed to `Timonx-xx/miaomo`, with permanent GitHub 301 redirect from `Timonx-xx/devpulse`). Existing DevPulse users can upgrade seamlessly in-app or via the new installer—existing data directories, OS keychain credentials, and Hub sessions are adopted automatically.
 
 A local-first desktop workbench for dispatching coding agents, picking up tickets, splitting requirements, and handing work over.
 
-[简体中文](README.md) · **English** · [Beginner's Visual Guide (中文)](https://timonx-xx.github.io/devpulse/) · [Latest Release](https://github.com/Timonx-xx/devpulse/releases/latest) · [Changelog](CHANGELOG.md)
+[简体中文](README.md) · **English** · [Beginner's Visual Guide (中文)](https://timonx-xx.github.io/miaomo/) · [Latest Release](https://github.com/Timonx-xx/miaomo/releases/latest) · [Changelog](CHANGELOG.md)
 
-[![CI](https://github.com/Timonx-xx/devpulse/actions/workflows/ci.yml/badge.svg)](https://github.com/Timonx-xx/devpulse/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/Timonx-xx/devpulse?label=latest)](https://github.com/Timonx-xx/devpulse/releases/latest)
+[![CI](https://github.com/Timonx-xx/miaomo/actions/workflows/ci.yml/badge.svg)](https://github.com/Timonx-xx/miaomo/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Timonx-xx/miaomo?label=latest)](https://github.com/Timonx-xx/miaomo/releases/latest)
 
 </div>
 
@@ -28,10 +28,10 @@ A local-first desktop workbench for dispatching coding agents, picking up ticket
 
 | What you need | Link | Notes |
 | --- | --- | --- |
-| **Windows Desktop Installer** | [Download latest x64 setup from Releases](https://github.com/Timonx-xx/devpulse/releases/latest) | Grab `Miaomo_<ver>_x64-setup.exe` (no admin rights needed) |
-| **macOS Desktop Installer** | [Download the Apple Silicon dmg from Releases](https://github.com/Timonx-xx/devpulse/releases/latest) | Grab `Miaomo_<ver>_aarch64.dmg` (M-series chip, macOS 13+); needs a [one-time approval](#install-on-macos) on first launch |
-| **Beginner's Visual Guide** | [Read online guide (Chinese, with screenshots)](https://timonx-xx.github.io/devpulse/) | Step-by-step walkthrough for setup, agents, Feishu 3-path onboarding (personal / member / admin), capsules, requirement splitting & drift detection; also one-click accessible via **Settings → About** |
-| **Team Hub (Optional)** | [Native Linux binaries on Releases](https://github.com/Timonx-xx/devpulse/releases/latest) · [Deploy guide](docs/hub-deploy.md) | Solo use needs no server; teams can run static binaries (`x86_64` / `aarch64`) or Docker / GHCR images |
+| **Windows Desktop Installer** | [Download latest x64 setup from Releases](https://github.com/Timonx-xx/miaomo/releases/latest) | Grab `Miaomo_<ver>_x64-setup.exe` (no admin rights needed) |
+| **macOS Desktop Installer** | [Download the Apple Silicon dmg from Releases](https://github.com/Timonx-xx/miaomo/releases/latest) | Grab `Miaomo_<ver>_aarch64.dmg` (M-series chip, macOS 13+); needs a [one-time approval](#install-on-macos) on first launch |
+| **Beginner's Visual Guide** | [Read online guide (Chinese, with screenshots)](https://timonx-xx.github.io/miaomo/) | Step-by-step walkthrough for setup, agents, Feishu 3-path onboarding (personal / member / admin), capsules, requirement splitting & drift detection; also one-click accessible via **Settings → About** |
+| **Team Hub (Optional)** | [Native Linux binaries on Releases](https://github.com/Timonx-xx/miaomo/releases/latest) · [Deploy guide](docs/hub-deploy.md) | Solo use needs no server; teams can run static binaries (`x86_64` / `aarch64`) or Docker / GHCR images |
 | **Changelog** | [Release highlights](CHANGELOG.md) · [Full changelog](docs/CHANGELOG.md) | Check whether a release requires upgrading the Hub before desktop clients |
 
 ## Screenshots
@@ -189,16 +189,16 @@ It does not provide models or resell quota. Solo use needs no server. Teams can 
 ### Install on Windows
 
 1. Install Git and at least one agent CLI, then sign in (e.g. `npm install -g @openai/codex && codex login`).
-2. Download `Miaomo_…_x64-setup.exe` from [Releases](https://github.com/Timonx-xx/devpulse/releases/latest).
+2. Download `Miaomo_…_x64-setup.exe` from [Releases](https://github.com/Timonx-xx/miaomo/releases/latest).
 3. Because the installer is not yet code-signed, click **More info → Run anyway** if SmartScreen prompts.
-4. Follow the full-screen first-run guide: pick any detected local agent on Step 1 (selecting an installed agent enables it automatically; macOS ignores the Claude Desktop app binary so only Claude Code CLI is detected), pick or scan local Git repos, then run a read-only sample task (skippable and reopenable from Settings). See the [online visual guide](https://timonx-xx.github.io/devpulse/) or [setup guide](docs/getting-started.md).
+4. Follow the full-screen first-run guide: pick any detected local agent on Step 1 (selecting an installed agent enables it automatically; macOS ignores the Claude Desktop app binary so only Claude Code CLI is detected), pick or scan local Git repos, then run a read-only sample task (skippable and reopenable from Settings). See the [online visual guide](https://timonx-xx.github.io/miaomo/) or [setup guide](docs/getting-started.md).
 
 ### Install on macOS
 
 For Apple Silicon (M-series) on macOS 13 or later. There is no prebuilt package for Intel Macs; [run from source](#run-from-source) instead.
 
 1. Install Git (`xcode-select --install`) and at least one agent CLI, then sign in.
-2. Download `Miaomo_…_aarch64.dmg` from [Releases](https://github.com/Timonx-xx/devpulse/releases/latest), open it and drag Miaomo into Applications.
+2. Download `Miaomo_…_aarch64.dmg` from [Releases](https://github.com/Timonx-xx/miaomo/releases/latest), open it and drag Miaomo into Applications.
 3. The app is not signed with an Apple Developer ID or notarized, so macOS blocks the first launch. Once you have confirmed the file came from the page above, approve it once:
    - **macOS 15 or later**: try to open the app, dismiss the alert, then go to **System Settings → Privacy & Security**, scroll down and click **Open Anyway**.
    - **macOS 13 / 14**: Control-click Miaomo in Applications, choose **Open**, then click **Open**.
@@ -210,8 +210,8 @@ For Apple Silicon (M-series) on macOS 13 or later. There is no prebuilt package 
 Requires Rust 1.95+, Node.js 22, pnpm 10 and the [Tauri 2 prerequisites](https://v2.tauri.app/start/prerequisites/).
 
 ```bash
-git clone https://github.com/Timonx-xx/devpulse.git
-cd devpulse/apps/desktop
+git clone https://github.com/Timonx-xx/miaomo.git
+cd miaomo/apps/desktop
 pnpm install
 pnpm tauri dev
 ```
@@ -230,13 +230,13 @@ docker compose up -d --build
 curl http://127.0.0.1:7878/api/health
 ```
 
-Native static binaries are also published on [Releases](https://github.com/Timonx-xx/devpulse/releases/latest). `MIAOMO_HUB_SETUP_TOKEN` (legacy alias `DEVPULSE_HUB_SETUP_TOKEN`) is optional: **you may leave it unset for trusted intranet deployments**, and **setting a strong random token is recommended for public-facing deployments or before server migration**. See [Hub deployment](docs/hub-deploy.md).
+Native static binaries are also published on [Releases](https://github.com/Timonx-xx/miaomo/releases/latest). `MIAOMO_HUB_SETUP_TOKEN` (legacy alias `DEVPULSE_HUB_SETUP_TOKEN`) is optional: **you may leave it unset for trusted intranet deployments**, and **setting a strong random token is recommended for public-facing deployments or before server migration**. See [Hub deployment](docs/hub-deploy.md).
 
 ## Documentation & Community
 
 Most detailed docs are in Chinese.
 
-- [Beginner's visual guide (online, Chinese)](https://timonx-xx.github.io/devpulse/)
+- [Beginner's visual guide (online, Chinese)](https://timonx-xx.github.io/miaomo/)
 - [Changelog highlights](CHANGELOG.md) · [Full changelog](docs/CHANGELOG.md)
 - [Contributing](CONTRIBUTING.md) · [Security policy](SECURITY.md)
 - [Project overview](docs/overview.md)

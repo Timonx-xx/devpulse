@@ -1,6 +1,6 @@
 # 构建与发布
 
-桌面端已接入 **Tauri v2 Updater（`tauri-plugin-updater`）**：客户端检查 GitHub Release 上的 `latest.json`（主端点 `Timonx-xx/devpulse`、备用端点 `Timonx-xx/miaomo`，保证仓库更名前后无缝升级），校验更新包 Ed25519 数字签名后一键下载、静默安装并自动重启；**整个过程仅替换应用程序本身，不改动本地数据目录（`miaomo.db` / 旧版 `devpulse.db`、隔离工作区、附件与加密凭据库均原样保留）**。检查、验签或安装失败时，会给出可读中文提示并回退到 GitHub Release 手动下载链接。
+桌面端已接入 **Tauri v2 Updater（`tauri-plugin-updater`）**：客户端检查 GitHub Release 上的 `latest.json`（主端点 `Timonx-xx/miaomo`、备用端点 `Timonx-xx/devpulse`，配合 GitHub 301 重定向保证旧版 DevPulse 与新版 Miaomo 均可无缝升级），校验更新包 Ed25519 数字签名后一键下载、静默安装并自动重启；**整个过程仅替换应用程序本身，不改动本地数据目录（`miaomo.db` / 旧版 `devpulse.db`、隔离工作区、附件与加密凭据库均原样保留）**。检查、验签或安装失败时，会给出可读中文提示并回退到 GitHub Release 手动下载链接。
 
 发版前在构建环境设置 `MIAOMO_RELEASE_TAG`（兼容旧 `DEVPULSE_RELEASE_TAG`）为完整 Release 标签（例如 `v0.2.144`）。关于页显示完整标签，更新检查与 `latest.json` 使用去掉前导 `v` 的 SemVer 版本。未指定时读取 HEAD 精确匹配的标签，无有效版本时回退桌面 Cargo/Tauri 配置版本。
 
@@ -115,10 +115,10 @@ RUSTFLAGS="--remap-path-prefix=$HOME=/build" CFLAGS="-ffile-prefix-map=$HOME=/bu
 将 `apps/desktop/dist-release/<tag>/` 下全部文件（含 `latest.json`、更新包、`.sig` 与 `.dmg`）上传至对应 Release：
 ```bash
 gh release create "$MIAOMO_RELEASE_TAG" apps/desktop/dist-release/"$MIAOMO_RELEASE_TAG"/* \
-  --repo Timonx-xx/devpulse \
+  --repo Timonx-xx/miaomo \
   --title "Miaomo $MIAOMO_RELEASE_TAG"
 ```
-> 客户端更新源固定为 `Timonx-xx/devpulse` 且默认仅检查正式版 Release（去掉 `--prerelease` 即可被默认自动检查到）；若需发布预发布测试包可附加 `--prerelease`，用户需在「设置 → 关于」手动开启「接收预发布版本」后才会接收。
+> 客户端更新源固定为 `Timonx-xx/miaomo`（保留 `Timonx-xx/devpulse` 备用端点兼容旧版重定向）且默认仅检查正式版 Release（去掉 `--prerelease` 即可被默认自动检查到）；若需发布预发布测试包可附加 `--prerelease`，用户需在「设置 → 关于」手动开启「接收预发布版本」后才会接收。
 
 ### 手动调用底层命令（备选）
 若不通过 `pnpm release:win` / `pnpm release:mac`，直接调用 `pnpm tauri build` 时必须传入私钥与版本号，并在构建后单独生成清单：

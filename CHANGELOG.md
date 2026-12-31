@@ -1,40 +1,45 @@
 # Changelog / 变更记录
 
-> 完整逐版技术变更明细维护在 **[docs/CHANGELOG.md](docs/CHANGELOG.md)**，预编译安装包与 Hub 产物见 **[GitHub Releases](https://github.com/Timonx-xx/devpulse/releases)**。
+> 完整逐版技术变更明细维护在 **[docs/CHANGELOG.md](docs/CHANGELOG.md)**，预编译安装包与 Hub 产物见 **[GitHub Releases](https://github.com/Timonx-xx/miaomo/releases)**。
 
 ## 近期重点版本速览
 
-### [v0.2.144](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.144)（正式更名为 Miaomo（喵蘑）与全链路向后兼容 · 无需强制同步 Hub，推荐择机同步 · Schema 仍为 v12）
-- **品牌更名与全套视觉资产**：产品正式由 **DevPulse** 更名为 **Miaomo（喵蘑）**；基于 neon 蜷云精修版重绘并生成全套桌面与文档品牌图标（SVG、Windows `.ico`、macOS HIG 留白 `.icns`、macOS 菜单栏单色模板图标 `tray-template.png` 及新任务首页蜷猫主视觉），应用名、Bundle ID（`dev.miaomo.workbench`）、窗口标题、系统菜单、托盘提示与全端文案统一切换为 Miaomo。
+### [v0.2.145](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.145)（统一纯英文品牌名 Miaomo、仓库更名 Timonx-xx/miaomo 与旧版重定向升级验证 · 无需强制同步 Hub · Schema 仍为 v12）
+- **品牌名精简**：全量移除代码、界面、README、工程文档与在线手册中的中文别名，全端统一使用 **Miaomo**。
+- **GitHub 仓库与 Updater 主端点切换**：官方仓库正式更名为 `Timonx-xx/miaomo`（在线手册地址同步为 `https://timonx-xx.github.io/miaomo/`）；桌面端 Updater 主端点切至 `Timonx-xx/miaomo`，同时保留 `Timonx-xx/devpulse` 备用端点与 GitHub 301 重定向，实测旧版 DevPulse 与新版 Miaomo 均可顺畅获取 `latest.json` 并完成签名升级；Hub 原生与镜像升级脚本同步切换至 `Timonx-xx/miaomo` / `ghcr.io/timonx-xx/miaomo-hub`。
+- **Hub 同步说明**：**无需强制同步 Hub，推荐择机同步；Schema 仍为 v12**（无数据库变更，旧版 Hub 与新版 Miaomo 客户端双向兼容）。
+
+### [v0.2.144](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.144)（正式更名为 Miaomo 与全链路向后兼容 · 无需强制同步 Hub，推荐择机同步 · Schema 仍为 v12）
+- **品牌更名与全套视觉资产**：产品正式由 **DevPulse** 更名为 **Miaomo**；基于 neon 蜷云精修版重绘并生成全套桌面与文档品牌图标（SVG、Windows `.ico`、macOS HIG 留白 `.icns`、macOS 菜单栏单色模板图标 `tray-template.png` 及新任务首页蜷猫主视觉），应用名、Bundle ID（`dev.miaomo.workbench`）、窗口标题、系统菜单、托盘提示与全端文案统一切换为 Miaomo。
 - **旧版 DevPulse 无缝升级与数据零丢失**：保持原 Ed25519 更新签名密钥不变，客户端保留 `Timonx-xx/devpulse` 主更新源并内置 `Timonx-xx/miaomo` 备用更新源，老用户可直接在应用内升级；首次启动自动承接既有 `dev.devpulse.workbench` 数据目录与 `devpulse.db`（支持 `MIAOMO_DATA_DIR` / `DEVPULSE_DATA_DIR` 双读），自动核验并清理旧更新事务备份、自动迁移开机自启项避免重复拉起，系统凭据库（Hub、连接器、Grafana、私人 Bot）全面双读兼容。
 - **插件与私人 Bot 命名双读兼容**：进程外插件同时兼容 `miaomo/initialize` 与 `devpulse/initialize` 及 `MIAOMO_PLUGIN_*` / `DEVPULSE_PLUGIN_*` 环境变量；私人 Bot 随版双发 `miaomo-bot` 与 `devpulse-bot`（兼容 `MIAOMO_AS` / `DEVPULSE_AS`、`X-Miaomo-Signature` / `X-DevPulse-Signature` 与系统凭据双读）。
 - **Hub 域名迁移模板与双协议兼容**：Hub 新增 `MIAOMO_HUB_*` 环境变量与 `X-Miaomo-Protocol` 协议头支持，`/api/health` 保持 `service: "devpulse-hub"` 并新增 `product: "miaomo-hub"`；`deploy/hub/` 补充双域名零停机切换 Caddy 模板与配置双读脚本。
 - **Hub 同步说明**：**无需强制同步 Hub，推荐择机同步；Schema 仍为 v12**（无数据库变更，旧版 Hub 与新版 Miaomo 客户端双向兼容；升级 Hub 可启用 `MIAOMO_HUB_*` 变量与新品牌健康标识）。
 
-### [v0.2.143](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.143)（轻量标准插件基座 Phase 1-2 · 本机插件无需 Hub · 团队共享插件与渠道托管需升级至 Schema v12）
+### [v0.2.143](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.143)（轻量标准插件基座 Phase 1-2 · 本机插件无需 Hub · 团队共享插件与渠道托管需升级至 Schema v12）
 - **进程外标准插件（`.mpkg`）**：在「设置 → 插件」导入本地 `.mpkg`、通过 HTTPS 地址安装，或开启开发者模式直接挂载本地开发目录免打包热重载；统一承载 Agent 驱动、消息渠道、MCP 工具、外部知识库叠加层（`@plugin/<slug>/*.md`）与任务钩子五类扩展能力。
 - **签名验签、权限沙箱与预算护栏**：强制校验 `plugin.toml` 最小权限清单、RFC 8785 摘要与 Ed25519 数字签名（首次安装钉扎作者公钥，公钥变更阻断升级）；子进程纯净环境隔离，密钥仅存系统凭据库，HTTP MCP 支持宿主网关代注入请求头；单轮全部插件动态注入硬封顶 **≤ 1,200 Token**，协作胶囊仅带无密钥插件指针（整体瘦身预算 ≤ 2 KiB）。
 - **团队共享中心上架与风险联动停用**：在「团队 → 共享中心 → 上架 → 插件」发布 `.mpkg`（≤ 15 MiB，双端验签与静态扫描，预览权限与版本差异）；管理员标记风险插件后，成员桌面端同步时自动停止进程并禁用；Hub 支持进程外托管团队消息渠道插件。
 - **零依赖 SDK 与 CLI 脚手架**：提供 `@miaomo/plugin-sdk`（Node/TS，附钉钉群 Webhook 渠道示例）、`miaomo-plugin-sdk`（Rust）与 `miaomo-plugin` CLI（`keygen` / `init` / `dev` / `scan` / `pack`），配套 [10 分钟开发指南](docs/plugin-api.md)。
 - **Hub 同步说明**：**单人本机使用插件无需部署或升级 Hub**；团队若使用共享中心插件上架、风险插件联动停用或团队渠道插件托管，请**先升级 Hub 至 v0.2.143（自动备份并迁移至 Schema v12，通信协议仍为 1），再升级桌面端**。
 
-### [v0.2.142](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.142)（私人绑定 Bot · 直连无需 Hub · 中继需升级至 Schema v11）
+### [v0.2.142](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.142)（私人绑定 Bot · 直连无需 Hub · 中继需升级至 Schema v11）
 - [私人 Bot](docs/private-bots.md) 支持单机直连、按项目授权、实时补充与问答、独立 CLI 和反向派活。跨网可选端到端加密中继。
 
-### [v0.2.141](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.141)（用量统计与 Miaomo 用量纪念卡 · 无需升级 Hub · Schema 仍为 v10）
+### [v0.2.141](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.141)（用量统计与 Miaomo 用量纪念卡 · 无需升级 Hub · Schema 仍为 v10）
 - **用量页重做**：在「概览 → 用量」查看今天、7 / 30 / 90 / 180 / 365 天或自定义日期的 Token，按模型厂家、模型、思考强度列出，也可按项目查看，并统计任务、本人提交与请求次数。只统计 Token，不换算费用。
 - **用量纪念卡**：一张可分享的 Miaomo 卡片，带每日趋势、缓存命中率和连续使用天数。可复制或保存为长图，图里列出全部模型与项目，不分页。
 - **项目名默认脱敏**：只留首尾字，中间用猫爪遮住；打开「显示完整项目名」后才会显示全名，导出的图片同样遵守。
 - **统计更完整**：补上缓存写入、ACP Agent 的思考强度，以及知识库问答、任务边聊和需求偏离检测的用量。删除任务后，去掉标识的用量数字仍会保留。
 - **Hub 同步说明**：**无需升级 Hub**。从 v0.2.130 及更早版本升级的团队，仍需按 v0.2.131 的要求先升 Hub。
 
-### [v0.2.140](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.140)（新任务首页方案 D 改版 · 无需升级 Hub · Schema 仍为 v10）
+### [v0.2.140](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.140)（新任务首页方案 D 改版 · 无需升级 Hub · Schema 仍为 v10）
 - **新任务首页重做（去可继续列表 · 蜷猫主视觉 · 单层沉底输入舱）**：移除「可继续的任务」列表及后台 `taskGlance` 轮询；上半区改为同心细线与蜷猫勋章主视觉，展示目标仓库路径与工作区方式，顶栏右侧安静呈现本机与所选 Agent 就绪状态。
 - **单层沉底输入舱**：项目、实时分支、工作区模式与 Agent/模型（赛马时切为并行路数状态）收进输入舱一体式顶栏槽；同题赛马参赛名单与高级执行选项（工作方式、先看方案、临时会话、关联需求、项目参考资料与冲突整理）内嵌展开于输入舱内部，底栏保留附件、同题赛马、高级、参考资料摘要与单色发送按钮。
 - **全功能无损**：完整保留项目添加/扫描、未绑仓团队项目内联绑定、工作区预检降级与重检、飞书/胶囊来源联动、未就绪 Agent 守卫与跳过新手引导后的安全示例任务。
 - **Hub 同步说明**：**无需升级 Hub**。从 v0.2.130 及更早版本升级的团队，仍需按 v0.2.131 的要求先升 Hub。
 
-### [v0.2.139](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.139)（全端界面改版 · 无需升级 Hub · Schema 仍为 v10）
+### [v0.2.139](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.139)（全端界面改版 · 无需升级 Hub · Schema 仍为 v10）
 - **统一外观**：浅色和深色都改用中性灰背景，侧栏、按钮、字号与间距全端一致，Windows 与 macOS 布局相同。
 - **任务页**：右侧信息区改为分组卡片，依次显示改动与分支、环境、上下文与运行；改动卡按当前状态只给一个下一步操作。
 - **同题赛马与分屏**：三路赛马同屏三列，四路自动排成 2×2，不用再切换；分屏最多四格，空窗格可直接选择任务。
@@ -42,7 +47,7 @@
 - **其他页面**：代码与分支改为分支、提交图、提交详情三栏；团队管理的低频操作收进「团队菜单」；胶囊与快照改为双列卡片，本机快照有了独立详情页；知识库打开问答时会先收起条目列表，保证正文够宽；新任务的高级选项收进输入卡。
 - **Hub 同步说明**：**无需升级 Hub**。从 v0.2.130 及更早版本升级的团队，仍需按 v0.2.131 的要求先升 Hub。
 
-### [v0.2.138](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.138)（分屏、同题赛马与边聊 · 无需升级 Hub · Schema 仍为 v10）
+### [v0.2.138](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.138)（分屏、同题赛马与边聊 · 无需升级 Hub · Schema 仍为 v10）
 - **分屏**：主窗口最多并排 4 个会话。按 `⌘\` / `Ctrl+\`，按住 `Alt` 点左栏任务，或把任务拖到主区边缘即可打开；关闭窗格不会停止任务，只开一格时界面与之前相同。
 - **同题赛马**：同一个需求交给 2–4 个 Agent 或模型同时做。各路从同一个提交出发，各用独立工作区；并排看进度、逐文件对比改动，由你选定一个方案合并，其余可一键清理。DevPulse 不打分，也不替你选。额度按路数消耗。
 - **边聊**：任务运行时在右侧随时提问，只读取代码，不改文件，也不打断主任务。回答可以带回主对话，或转成独立任务。
@@ -50,7 +55,7 @@
 - **修复**：macOS 上 Claude Code 2.1.355 及更新版本被误认成桌面应用、显示「未安装」。
 - **Hub 同步说明**：**无需升级 Hub**。从 v0.2.130 及更早版本升级的团队，仍需按 v0.2.131 的要求先升 Hub。
 
-### [v0.2.137](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.137)（界面改版第一步与个人版首用审计修复 · 无需升级 Hub · Schema 仍为 v10）
+### [v0.2.137](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.137)（界面改版第一步与个人版首用审计修复 · 无需升级 Hub · Schema 仍为 v10）
 - **个人版首用体验修复**：
   - **引导第 1 步选中即启用**：新装未启用任何 Agent 时，列表按本机扫描结果展示（已安装的排前面），点选已安装的即自动启用并可跑通示例；未选或未就绪时明确提示并可一键回第 1 步。
   - **个人空间合并去偏离拦截**：个人空间未关联需求的任务，从「代码与分支」、改动面板或回合末尾合并均只需普通确认，且不再自动向用户仓库写入 `docs/guides/evolution-drift.md`（团队空间规则不变）。
@@ -62,34 +67,34 @@
   - **概览与工具增强**：概览链路图新增执行设备列并可收起记住，进行中任务改为运行卡；支持扫描本机 Git 仓库一键添加、会话导出为脱敏 Markdown；个人多设备同步移出专家模式常驻设置。
 - **Hub 同步说明**：**无需升级 Hub**。从 v0.2.130 及更早版本升级的团队，仍需按 v0.2.131 的要求先升 Hub。
 
-### [v0.2.136](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.136)（全屏新手引导与更新弹窗 · 无需升级 Hub · Schema 仍为 v10）
+### [v0.2.136](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.136)（全屏新手引导与更新弹窗 · 无需升级 Hub · Schema 仍为 v10）
 - **新手引导改为全屏**：首次打开先走完三步引导（选 Agent、选项目、示例任务）再进入主界面，可以跳过；设置里能重新打开，关闭后回到原页面。
 - **更新弹窗**：发现新版时弹窗展示版本号和更新内容，可选「安装并重启」「稍后」或「忽略此版本」，下载进度也在弹窗里显示。
 - **手动检查有明确结果**：已是最新时弹窗写明当前版本；检查失败时说明原因，可重试或手动下载。
 - **Windows 与 macOS** 表现一致。
 - **Hub 同步说明**：**无需升级 Hub**。从 v0.2.130 及更早版本升级的团队，仍需按 v0.2.131 的要求先升 Hub。
 
-### [v0.2.135](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.135)（全局 Toast 通知统一至顶栏下方右上角 · 无需升级 Hub · Schema 仍为 v10）
+### [v0.2.135](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.135)（全局 Toast 通知统一至顶栏下方右上角 · 无需升级 Hub · Schema 仍为 v10）
 - **修复通知压住右下角内容**：全局应用内 Toast（含「检查更新」「已是最新版本」「发现新版本」、诊断复制与任务完成提醒等）统一由右下角移至**右上角顶栏下方**（`top: calc(var(--bar-h) + 12px); right: 16px`），遵循 macOS / Hermesh 桌面通知惯例，不再遮挡设置页底部的「反馈与诊断」按钮、表单卡片或任务输入舱。
 - **顶部横幅与多条堆叠自适应**：顶部出现更新/告警横幅时自动下移让出空间；多条通知自上而下按最新优先排列（`column-reverse` + 顶部轻落入场），容器空白区透传点击（`pointer-events: none`），窄屏自动限宽不溢出。
 - **全平台统一且不影响 Windows 功能**：macOS 与 Windows/Linux 共用同一套右上角定位，移除旧版针对底部输入框的 `bottom: 156px` 临时补丁；Windows 系统通知、侧栏、外观与所有业务功能保持不变。
 - **Hub 同步说明**：**无需升级 Hub**。从 v0.2.130 及更早版本升级的团队，仍需按 v0.2.131 的要求先升 Hub。
 
-### [v0.2.134](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.134)（macOS 界面第二轮打磨 · 无需升级 Hub · Schema 仍为 v10）
+### [v0.2.134](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.134)（macOS 界面第二轮打磨 · 无需升级 Hub · Schema 仍为 v10）
 - **侧栏恢复文字**：每个入口都有图标和名称，归在可收起的「工作区」分组下；没有任务时只留一句引导。
 - **文字更清楚**：加重笔画、去掉灰字里的蓝调，最小字号从 11px 提到 12px，侧栏底色调亮。
 - **逐页统一**：设置、团队、胶囊、飞书、概览与任务信息栏改用同一种卡片、标签和筛选样式。
 - **Windows**：外观与功能不变。
 - **Hub 同步说明**：**无需升级 Hub**。从 v0.2.130 及更早版本升级的团队，仍需按 v0.2.131 的要求先升 Hub。
 
-### [v0.2.133](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.133)（macOS 界面打磨 · 无需升级 Hub · Schema 仍为 v10）
+### [v0.2.133](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.133)（macOS 界面打磨 · 无需升级 Hub · Schema 仍为 v10）
 - **更干净的外观**：重新调整深浅两套配色、描边与控件；菜单、搜索与标题栏改为实底，文字不再发虚。
 - **任务列表更靠前**：侧栏的次要入口收成一行图标，设置导航并入侧栏。
 - **任务详情更聚焦**：需求状态移到标题栏，任务进度与会话汇总默认收成一行，等待审批时不再重复提示。
 - **Windows**：外观与功能不变。
 - **Hub 同步说明**：**无需升级 Hub**。从 v0.2.130 及更早版本升级的团队，仍需按 v0.2.131 的要求先升 Hub。
 
-### [v0.2.132](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.132)（macOS 桌面版 · 无需升级 Hub · Schema 仍为 v10）
+### [v0.2.132](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.132)（macOS 桌面版 · 无需升级 Hub · Schema 仍为 v10）
 - **macOS 安装包**：提供 Apple Silicon 的 dmg（macOS 13 以上），支持应用内更新。安装包未公证，首次打开需[手动放行一次](docs/getting-started.md#macos-首次打开放行)；Intel 机型暂需从源码运行。
 - **原生外观**：毛玻璃侧栏、红绿灯与标题栏融合、系统滚动条、半透明浮层，深浅色跟随系统。
 - **中文菜单栏与 ⌘ 快捷键**：右键菜单只在可编辑或可复制的内容上出现。
@@ -97,47 +102,47 @@
 - **Windows**：外观与行为不变。
 - **Hub 同步说明**：**无需升级 Hub**。从 v0.2.130 及更早版本升级的团队，仍需按 v0.2.131 的要求先升 Hub。
 
-### [v0.2.131](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.131)（管理员重置密码与本人改密、飞书派活回复双重凭据脱敏与隐私/口令文档修正 · 必须同步升级 Hub，先升 Hub 再升桌面端 · Schema 仍为 v10）
+### [v0.2.131](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.131)（管理员重置密码与本人改密、飞书派活回复双重凭据脱敏与隐私/口令文档修正 · 必须同步升级 Hub，先升 Hub 再升桌面端 · Schema 仍为 v10）
 - **管理员重置密码与本人改密（消除假入口）**：团队管理员可在「团队 → 通讯录」为普通成员重置密码（超级管理员可重置其他管理员），自动生成一次性强临时密码、踢下线全部旧设备、解除登录锁定并记录审计（绝不记明文密码）；成员可在通讯录本人行随时「改密码」；全部管理员忘记密码时支持运维停服执行 `devpulse-hub password reset <用户名>` 应急重置。登录失败提示同步更新为真实可走路径。
 - **飞书派活双重凭据脱敏**：桌面端出站前与 Hub 入库/发卡前双重对飞书派活的 Agent 本轮最终回复与审批描述执行凭据脱敏（PEM 私钥块、URI/DSN 密码、主流 API Key / Token / JWT / Bearer 及硬编码 KV 密钥赋值）。
 - **隐私边界与初始化口令文档如实修正**：全面更新中英文 README、安全策略、飞书文档、Hub 部署指南、首装引导与在线新手手册，如实写清普通本地对话与团队飞书派活分别上传什么、脱敏什么、存在哪与谁可见；明确 `DEVPULSE_HUB_SETUP_TOKEN`（初始化口令）保持可选，内网部署可不设、公网部署或换机迁移前建议设。
 - **Hub 同步说明**：**必须同步升级 Hub，先升 Hub 再升桌面端**（Schema 仍为 v10，无需改库迁移；旧版 Hub 下桌面端访问重置/改密接口会给出明确升级提示）。
 
-### [v0.2.130](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.130)（飞书群 @多人拆成父子协作单 · 必须升级 Hub，先升 Hub 再升桌面端 · Schema v9 → v10）
+### [v0.2.130](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.130)（飞书群 @多人拆成父子协作单 · 必须升级 Hub，先升 Hub 再升桌面端 · Schema v9 → v10）
 - **一条消息分给多人**：群里 `@机器人` 再 @ 2–8 位成员，自动建 1 个需求和每人 1 个子任务。各自接手，全部完成后需求自动完成；多维表只占一行，负责人列写入全部成员。
 - **默认开启，只处理新消息**：可在桌面端「团队管理」页按项目关闭。超过 8 人不建单并提示。
 - **行为变化**：项目未绑定多维表时，@多人会提示先绑定，不再直接派给第一位。
 - **缺陷修复**：一条消息 @ 达到 10 人时正文人名错乱；副本备份与恢复丢失提单人和预留人标识。
 - **Hub 同步说明**：**必须升级 Hub，先升 Hub 再升桌面端**。首次启动自动升级数据库并留存 `hub.db.pre-v10-<毫秒>.bak`；回退旧版须连同该备份一起恢复。
 
-### [v0.2.129](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.129)（飞书群引用回复提单自动拉原文 · 必须同步升级 Hub · Schema 仍为 v9）
+### [v0.2.129](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.129)（飞书群引用回复提单自动拉原文 · 必须同步升级 Hub · Schema 仍为 v9）
 - **按 `parent_id` 自动拉取被引用原文**：在飞书群引用回复同事消息后再 `@机器人` 提单（入待认领池或 `@某成员` 定向指派均适用）时，Hub 自动拉取被引用消息的文本、富文本图文/图片说明、文件/卡片与发送人显示名，以标准引用块格式（`> 发送人：原文\n\n提单正文`，与文档评论 `quote` 一致）拼入胶囊正文与多维表「描述」列；飞书卡片预览同步保留换行与引用块。
 - **标题优先取提单正文、太短时回退取引用**：提单正文有效字符 ≥ 6 字时优先取提单正文作标题；正文为空或太短（如仅发 `@机器人 #项目 看下` / `修一下` / `#项目`）时自动取被引用原文作标题（引用为纯图片且有简短正文时保留简短正文）。引用不同原消息发相同短文案时 60 秒去重不再误合并。
 - **拉取失败不阻塞提单**：遇缺权限（`im:message:readonly`）、原消息已撤回或读取超时等情况，照常写入多维表与胶囊，并在飞书卡片橙色提示行注明未拉到原因（卡片刷新后仍保留）；引用机器人已有提单卡/分析卡仍走原有补充与鉴权流程，不受影响。
 - **Hub 同步说明**：**必须同步升级 Hub**（升级顺序不限，建议先升 Hub；Schema 仍为 v9，无需改库迁移；旧版桌面端可直接展示新拉入的引用块正文）。
 
-### [v0.2.128](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.128)（纯桌面端概览实时页与任务悬浮卡改版 · 无需升级 Hub）
+### [v0.2.128](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.128)（纯桌面端概览实时页与任务悬浮卡改版 · 无需升级 Hub）
 - **概览跨空间汇总**：待处理与进行中覆盖个人空间和全部团队，其他空间的审批可直接答复；侧栏空间切换器会提示其他空间的待确认与运行中任务。
 - **任务链路图重做**：改为「发起方 → 本机 → 空间 → 项目」连线图，四边留白一致，节点不再重叠或溢出；图中不再显示成员设备与同步入口。
 - **团队协作动态**：范围用分段、类型用下划线页签、项目用下拉；加载、失败、离线与空状态分别说明，快速切换不再串数据。
 - **任务悬浮卡**：运行中也能看到代码交付状态，可移入卡片复制分支、提交号或在浏览器打开仓库。
 
-### [v0.2.127](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.127)（纯桌面端浏览列表选中态去描边 · 无需升级 Hub）
+### [v0.2.127](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.127)（纯桌面端浏览列表选中态去描边 · 无需升级 Hub）
 - **所有浏览/导航列表选中项去描边（含深浅主题）**：依据 A/B 对比选 B 定案，移除全站 13 类浏览与导航列表选中态（侧栏导航 `.side .nav.sel`、侧栏任务行 `.row.sel`、空间切换展开态 `.space-sw[aria-expanded=true]`、通用导航 `.nav.sel`、设置左栏 `.set-nav .nav.sel`、知识库树 `.kb-row.sel`、Git 全部/分支/提交行 `.gb-all.on`/`.br.on`/`.git-row.on`、改动面板与一键提交文件行 `.sp-file.sel`/`.commit-file-row.sel`、共享中心文件行 `.store-files button.on` 与全局搜索当前行 `.sp-row[aria-selected=true]`）的 `--border-selected` 内描边，只保留阶梯中性底色与字重/图标提亮；描边仅留给键盘焦点环、分段滑块、筛选胶囊与可选方案卡。
 - **设计规范与门禁同步**：更新 `docs/design-system.md`（§1/§3.3/§3.5/§5/§6/§7.2）与 `docs/plan-ui-polish-opus.md`（完成 2.3 项）；升级 `filter_chip_style.test.ts`、`design_system_gate.test.ts` 与 `tests/visual/run.mjs` 静态/运行时计算样式门禁断言，重拍双尺寸双主题视觉证据包、README 配图与在线新手手册 57 张界面截图。
 
-### [v0.2.126](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.126)（纯桌面端 UI 复审剩余项收口 · 无需升级 Hub）
+### [v0.2.126](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.126)（纯桌面端 UI 复审剩余项收口 · 无需升级 Hub）
 - **提单弹窗预览区 16px 统一间距**：`.cap-preview-box` 纵向间距由 8px 调整为 16px 并清零直接子元素（`.banner` / `.row-flex` / `.cap-sec` / `.cap-ctx`）外边距，移除 `CapsulesPage.tsx` 警示条内联 `marginBottom: 8` 与未推送改动区块内联 `marginTop: 8`，消除「发送到团队」与「仅存本机」模式下预览区 28px 叠加间距，全弹窗各表单组及底部预览区严格统一为 16px。
 - **深色菜单与快捷键分隔线对比度提升**：深色主题下 `.menu hr` 与 `.shortcut-row` 分隔线由 `--border-subtle`（`#2b2e36`）升级为 `--border-default`（`#343843`，对比度 1.21–1.24），解决列表与菜单底色调亮后分隔线近乎不可见的问题，同步更新设计系统静态门禁断言。
 - **方案文档勘误与巡检补全**：更正 `docs/plan-ui-polish-opus.md` 中 `Tag` 迁移范围（将仍用 `.cap-pill` 的 `CapsuleCard` 移入未迁移范围）与 `v0.2.125` 变更日志中的 16px 范围描述；`pnpm test:visual` 新增展开菜单（`menu-open`）与提单弹窗滚底（`capsule-new-bottom`）双主题双尺寸场景并重拍全量 88 张证据包与在线新手手册截图。
 
-### [v0.2.125](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.125)（纯桌面端 UI 复审小修与巡检门禁加固 · 无需升级 Hub）
+### [v0.2.125](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.125)（纯桌面端 UI 复审小修与巡检门禁加固 · 无需升级 Hub）
 - **弹窗层级与表单间距收口**：深色弹窗内「交接说明」（`.capsule-body`）与快捷键列表卡（`.shortcuts-list`）统一升级为 `--bg-raised` + `--border-default` 清晰分层；清零提单弹窗网格容器（`.cap-form-row` / `.cap-title-row`）内字段外边距，上半部分表单组间距统一为 16px（底部预览区 `.cap-preview-box` 残留 28px 间距已于 v0.2.126 收口）。
 - **分隔线与飞书左栏对齐修复**：菜单分隔线（`.menu hr`）与快捷键行分隔线（`.shortcut-row`）由 `--bg-control` 改用 `--border-subtle`，消除深色近黑线条；恢复飞书页左栏顶部容器底部内边距（`.feishu-nav .kb-top`）与列表上留白，消除蓝边贴线并与右栏分隔线精确齐平。
 - **环境自检与控件高度规范**：环境自检存在「需注意」告警项时顶部状态灯改亮警示色并提示项数；新任务页内嵌下拉高度收敛至 32px，全站标准控件高度严格落入 24/28/32px 阶梯。
 - **巡检门禁与文档同步**：`pnpm test:visual` 改为深浅主题分批隔离、禁用无头 GPU 拼接伪影，并在截图前实测校验 `dataset.theme` 与页面亮度、收紧控件高度门禁至 24/28/32px；`docs/plan-ui-polish-opus.md` 补全 `Button`、`Tag`、骨架屏与多设备链路图未完范围；同步重拍 80 张双尺寸证据包、README 配图与在线新手手册 57 张界面截图。
 
-### [v0.2.124](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.124)（纯桌面端 UI 质感二三期补齐与审核瑕疵修复 · 无需升级 Hub）
+### [v0.2.124](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.124)（纯桌面端 UI 质感二三期补齐与审核瑕疵修复 · 无需升级 Hub）
 - **组件与表单一致性**：新增统一 `Tag`（20px 等高五档语义色）、`Button`（24/28/32px）、`SkeletonList`（200ms 延迟显影）与 `EmptyState` 组件；全仓 11 处原生 `<select>` 全部替换为自定义双主题 `Select`，静态门禁强制原生 `<select>` 清零。
 - **深色层级、分隔线与文案修复**：修复深色弹窗内卡片与底色融合的问题；消除知识库与飞书页顶栏双线、修正深色设置表单分隔线；胶囊表单与详情去掉「第二层/第三层」内部术语并统一弹窗表单间距为 16px；修正新任务页「未选择 Agent」文案。
 - **概览与环境自检去噪**：概览移除重复待确认横幅，链路图移至「进行中」之后并压至 220px 以内，运行行改用蓝色三点并将项目色块移至项目名前；环境自检正常项不再堆砌绿色标签，整页仅保留「重新全面检测」一个主按钮。
@@ -150,86 +155,86 @@
   - **团队管理**：合并团队名称与中心地址为单卡，项目仅留次级「新建任务」与更多菜单、本地目录合为单行直达更换/解绑；通讯录管理操作收进更多菜单防误点。
 - **巡检门禁与文档同步**：`pnpm test:visual` 门禁升级为浅色/深色双主题同时校验整数字号与标准控件高度，补齐审批卡、胶囊详情、通讯录及 1920×1040 校验；README 4 张配图与在线新手手册 57 张界面截图已同步重拍。
 
-### [v0.2.123](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.123)（纯桌面端界面质感优化 · 无需升级 Hub）
+### [v0.2.123](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.123)（纯桌面端界面质感优化 · 无需升级 Hub）
 - **字更稳、更整齐**：全部界面收敛为 9 档整数字号与 4 档字重，同屏字号从最多 16 种降到 3～5 种；新任务页不再整页缩放，文字不发虚。
 - **同屏看得更多**：侧栏与页面收紧留白，1240×800 默认窗口的可见任务从 4 条增至 7 条；概览标题并入顶栏。
 - **状态颜色统一**：运行中一律为蓝色三点，绿色只表示在线与成功；项目标识改为小方块，不再和状态灯混淆。
 - **控件与动效一致**：圆角、间距、控件高度、描边与下拉框统一；禁用的按钮不再响应悬停和按压，动画统一时长与曲线。
 - **只改样式，不动功能**：业务逻辑与数据流不变。README 与在线新手手册的界面截图已同步重拍。
 
-### [v0.2.122](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.122)（纯桌面端与在线手册更新 · 无需升级 Hub）
+### [v0.2.122](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.122)（纯桌面端与在线手册更新 · 无需升级 Hub）
 - **应用内一键打开新手入门手册**：「设置 → 关于」新增「使用帮助 → 打开新手入门手册」入口，一键调用系统默认浏览器打开最新版在线图文入门手册。
 - **在线新手入门手册全量重拍旧图并扩写飞书三路径绑定指南**：基于 `v0.2.120` 飞书设置排版修复与 `v0.2.121` 去默认 Agent 合并后的最新界面，全量替换概览、快速上手向导、Agent、任务详情、全部设置子页、关于页、反馈诊断弹窗、项目飞书源即刻验权弹窗与异常自检态等旧版截图，并着重扩写「绑定/连接飞书」为个人（2 步）/ 团队成员（2 步）/ 团队管理员（3 步）手把手逐步图文版。
 
-### [v0.2.121](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.121)（需同步升级 Hub · 升级顺序不限 · Schema 仍为 v9）
+### [v0.2.121](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.121)（需同步升级 Hub · 升级顺序不限 · Schema 仍为 v9）
 - **去掉默认 Agent（不再强制回退 Codex）**：首次启动不再默认启用 `codex`，移除「默认 Agent / 设为默认」及前后端默认回退；新任务、续聊、知识库问答、需求拆解与历史总结在未选择或所选 Agent 未启用/未安装/未登录时，先明确提示并引导一键切换已就绪 Agent 或直达「设置 → Agent」绑定登录，不直接报错失败。
 - **飞书发起与胶囊/待认领池认领前置绑定引导**：个人/团队飞书发起任务、卡片认领或桌面端认领/恢复胶囊并开工时，复用现有发现与登录检测判定本机就绪 Agent；若本机暂无已就绪 Agent，飞书卡片与桌面端先提示绑定 Agent 并给直达入口（保留认领态，支持绑定后点击「已就绪，开始分析」或桌面端选择「仅认领，暂不开工」），不启动后报错。
 - **Hub 同步说明**：团队部署需同步升级 Hub 以启用飞书卡片 `need_agent` 橙色引导态、`agent_ready` 在线就绪前置拦截与 `feishu_need_agent` 桌面端事件推送（不改库表，Schema 保持 v9，升级顺序不限；旧版 Hub 亦自动降级送达友好提示）。
 
-### [v0.2.120](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.120)（纯桌面端 UI 修复 · 无需升级 Hub）
+### [v0.2.120](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.120)（纯桌面端 UI 修复 · 无需升级 Hub）
 - **团队机器人配置摘要改为左对齐两列网格**：「设置 → 飞书 → 高级与运维设置」中的 App ID / App Secret / Verification Token / Encrypt Key 徽标改为等宽左对齐 2×2 网格（窄屏自动单列），消除对齐参差与第二行悬空。
 - **飞书向导按钮旁提示去按钮化**：将「点一下，用手机扫」等按钮旁提示改为无边框透明纯文本，不再被误认为可点击按钮。
 - **「飞书（国内版）」下拉框补齐控件外观**：补足输入框同款 1px 边框、背景与明显下拉箭头（展开态翻转），并与机器人名称输入框 32px 等高对齐。
 
-### [v0.2.119](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.119)（需同步升级 Hub · 升级顺序不限）
+### [v0.2.119](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.119)（需同步升级 Hub · 升级顺序不限）
 - **飞书设置合并成一个入口**：「设置 → 飞书」按自己用、团队成员、团队管理员分流，页顶可切换团队与个人；原「飞书文档」设置并入其中。
 - **绑定改为一步一事的向导**：个人 2 步、成员 2 步、管理员 3 步，在飞书里完成后自动变绿进入下一步；25 秒没有进展就地给出排查办法，可稍后再说并从断点继续。绑完收为健康总览与 3 句用法。
 - **关联表格粘贴链接即刻检查**：显示标题、子表数和读写权限，没加机器人或缺权限时直接给处理按钮。
 - **个人版一个机器人同时聊天和读文档**：旧配置照常工作，两个不同应用绝不自动覆盖，检查全部通过后才可合并，并支持回退。
 
-### [v0.2.118](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.118)（需同步升级 Hub · 升级顺序不限）
+### [v0.2.118](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.118)（需同步升级 Hub · 升级顺序不限）
 - **修复已绑定用户「飞书未返回昵称」回归**：`devpulse-feishu` 新增已入群成员扫描兜底与占位名缓存拦截（单聊绑定无需额外通讯录权限即可拿到真实昵称）；Hub 与个人版在绑定、启动连接、入群及查询绑定状态时自动补拉并回填昵称，重绑同一 `open_id` 时保留已有真实昵称不再被覆写清空；拿不到时桌面端回退显示已有名字、绑定卡片不再出现「未返回昵称」吓人文案。
 - **团队飞书接入进度与检查结果默认折叠已完成项**：接入进度条默认折叠已完成步骤，仅突出显示未完成项（如收发测试），支持一键展开查看全部 5 步；检查结果列表与已关联表格同样默认折叠已通过项并展示通过摘要，可随时展开核对。
 
-### [v0.2.117](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.117)（需同步升级 Hub · 升级顺序不限）
+### [v0.2.117](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.117)（需同步升级 Hub · 升级顺序不限）
 - **Hub 飞书回复文案全链路统一为「绑定口令」**：`devpulse-hub` 机器人 `/help` 指南、未绑定提示、群聊拦截、尝试次数过多、口令无效/过期卡片与生成口令接口报错全部由「绑定码」统一改为「绑定口令」，菜单指引同步对齐「设置 → 飞书」，与桌面端完全一致。
 - **全仓清理「绑定码 / 认领码」残留**：同步统一本机个人版飞书机器人（`devpulse-runner`）、桌面端授权报错（`src-tauri`）、迁移清单（`devpulse-core`）及部署/接入文档文案为「绑定口令」（桌面端前端旧词兜底替换规则保留，兼容未升级的旧版 Hub）。
 
-### [v0.2.116](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.116)（纯桌面端与本机引擎升级 · 无需升级 Hub）
+### [v0.2.116](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.116)（纯桌面端与本机引擎升级 · 无需升级 Hub）
 - **绑定目录即预检独立工作区可用性**：添加项目或绑定本地目录时立即检查 Git/worktree 支持、残留锁文件、目录读写权限与磁盘余量，不可用时自动将该项目默认模式设为「直接改原项目目录」并明确告知原因，不再等到发任务时直接失败。
 - **建任务兜底复检与无感降级（绝不静默）**：创建任务或派活前再次复检，并在 `git worktree add` 运行期异常时自动清理残留并降级为直接修改原目录；同步在通知、新任务页、任务顶栏、步骤流与会话信息中明示当前模式与原始原因，并支持一键重新检测恢复独立工作区。
 - **降级后全程保留分支保护提示**：无论位于普通开发分支还是受保护主干/发布分支，界面与 Agent 上下文均持续明示当前分支与分支保护约束，严禁擅自切/合/删分支或 `git push`。
 
-### [v0.2.115](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.115)（纯桌面端升级 · 无需升级 Hub）
+### [v0.2.115](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.115)（纯桌面端升级 · 无需升级 Hub）
 - **团队成员绑飞书更简单**：普通成员只看到自己的绑定口令与收发测试，管理员配置不再出现；机器人没准备好时显示等待卡并自动解锁。
 - **个人版单聊扫码即用**：绑定后收起扫码框，不再要求先去飞书后台；想拉进群时再按提示开放。
 - **接通后自动检查，关联表格前先提示加机器人**：飞书页面文案全面改为人话，原始报错收进「查看原因」。
 
-### [v0.2.114](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.114)（纯桌面端升级 · 无需升级 Hub）
+### [v0.2.114](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.114)（纯桌面端升级 · 无需升级 Hub）
 - **修复新任务页示例任务对老用户误显示**：原逻辑仅检查当前空间是否有未归档任务，导致老用户任务归档、切换空空间或冷启动首帧时误展示示例任务卡片；现收敛为仅首次使用且无任何历史任务（跨空间含已归档）的新用户显示，并提供「不再显示」永久关闭并持久化记住。
 - **统一示例任务卡片排版与双主题样式**：重构新任务页与首次向导示例任务卡片为「单行标题 + 弹性描述 + 固定底槽标签」三段纵向结构，三列像素级等高、标题/描述/标签严格对齐并全面接入双主题设计令牌。
 
-### [v0.2.113](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.113)（建议升级 Hub · 顺序不限）
+### [v0.2.113](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.113)（建议升级 Hub · 顺序不限）
 - **修复打开任务时界面崩溃**：任务详情尚未加载完就打开任务页会触发 React error #310，整页报错；v0.2.111 引入，建议 v0.2.111 / v0.2.112 用户尽快升级桌面端。
 - **修复飞书验证卡片点击后无变化**：确认后卡片变为绿色「已通过」并移除按钮。个人版升级桌面端生效，团队版需升级 Hub。
 - **修复「代码与分支」提交列表日期错乱**：严格按提交时间倒序，同一天只出现一组，提交图连线与列表顺序一致。
 
-### [v0.2.112](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.112)（纯清理版 · 无需升级 Hub）
+### [v0.2.112](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.112)（纯清理版 · 无需升级 Hub）
 - **示例项目名脱敏与规范化**：测试样例、Rust/Tauri 单元测试与优化方案文档中的具体项目名称及示例仓库路径统一替换为通用示例（`示例项目` / `demo-project`），保持全部测试语义与断言完整。
 - **公开仓历史重写清理**：重写公开仓主线提交历史以彻底清除历史提交中的残留示例名称，既有 Release 标签产物与客户端自动更新端点保持不变。
 
-### [v0.2.111](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.111)（纯桌面端升级）
+### [v0.2.111](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.111)（纯桌面端升级）
 - **任务进度清单 UI**：复刻 Hermesh 进度清单体验，当前回合停靠于输入框上方常驻展示进度环、细进度轨、`已完成/总计` 等宽计数与折叠态当前步骤预览，全完成自动折叠为单行，历史回合以可折叠清单卡保留在步骤流中。
 - **全引擎计划同步**：打通 Codex、ACP 与 Claude Code（`TodoWrite` / `TaskCreate` / `TaskUpdate`）实时计划同步与回合末快照落库。
 - **仓库清理**：全仓移除历史旧版封存提及与无效残留文档。
 
-### [v0.2.110](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.110)（需先升 Hub 再升桌面端）
+### [v0.2.110](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.110)（需先升 Hub 再升桌面端）
 - **概览「提交」Tab 优化**：仅统计本人 Git 提交（按仓库生效邮箱与 `.mailmap` 口径），分支筛选带上项目名。
 - **团队中心 Hub 10 倍数据提速**：为胶囊评论、派活与收发人补齐索引，10 倍数据下列表响应降至毫秒级（首次启动自动补建，Schema 仍为 v9）。
 - **释放回池与清理**：清掉群提单指定处理人残留元数据；删除 13 个无人调用的旧桌面命令与死代码。
 
-### [v0.2.109](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.109)（需先升 Hub 再升桌面端）
+### [v0.2.109](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.109)（需先升 Hub 再升桌面端）
 - **审计日志按动作筛选**：支持按协作胶囊、越权被拒、成员等分组筛选，翻页保留条件。
 - **飞书负责人回写回读核对**：写入多维表人员列后用同一飞书应用回读 `open_id` 校验一致才报成功。
 - **自动化验证补强**：覆盖群提单 60 秒全文去重、六种飞书卡片被拒审计与自助解绑审计。
 
-### [v0.2.108](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.108)（需先升 Hub 再升桌面端）
+### [v0.2.108](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.108)（需先升 Hub 再升桌面端）
 - 补齐卡片与桌面被拒操作审计、修复换人连续释放误写回、60 秒提单去重升级为比对全文、统一全局搜索「分支已合并」口径。
 
-### [v0.2.107](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.107)（纯桌面端升级）
+### [v0.2.107](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.107)（纯桌面端升级）
 - 概览页新增本机只读 Git「提交」Tab，支持按今天 / 7 天 / 30 天、项目与多分支筛选。
 
-### [v0.2.104](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.104)（纯桌面端升级）
+### [v0.2.104](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.104)（纯桌面端升级）
 - 新增顶栏铃铛「通知中心」（按时间分组、展示 Agent 头像、状态与 `+/-` 代码行数）及失焦系统横幅摘要。
 
 ---

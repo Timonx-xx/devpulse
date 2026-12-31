@@ -1,13 +1,22 @@
 # 变更记录
 
-## devpulse：正式更名为 Miaomo（喵蘑）与全链路平滑升级兼容（v0.2.144）（Hub 同步：无需强制同步，推荐择机同步，Schema 仍为 v12）
+## devpulse：统一品牌名 Miaomo、仓库更名 Timonx-xx/miaomo 与升级路径验证（v0.2.145）（Hub 同步：无需强制同步，推荐择机同步，Schema 仍为 v12）
+
+- **Hub 同步说明（无需强制同步，推荐择机同步 · Schema 仍为 v12）**：本次无数据库或接口破坏性变更，旧版 Hub 与新版 Miaomo 客户端双向兼容；使用 `devpulse-hub-update.sh` 或 `devpulse-upgrade.sh` 升级脚本的团队可择机拉取新版脚本以默认指向 `Timonx-xx/miaomo` 与 `ghcr.io/timonx-xx/miaomo-hub`。
+- **1. 品牌名全量统一为 Miaomo**：移除代码、应用配置、托盘提示、README、工程手册、`CHANGELOG` 与 `gh-pages` 在线图文手册中所有中文别名，全端保持纯英文品牌名 **Miaomo**。
+- **2. GitHub 仓库更名与 Updater 端点切换验证**：
+  - 官方仓库由 `Timonx-xx/devpulse` 更名为 `Timonx-xx/miaomo`，在线手册地址同步为 `https://timonx-xx.github.io/miaomo/`。
+  - `tauri.conf.json`、`updater.rs`、`generate-latest-json.mjs` 与前端反馈/手册入口主仓库切至 `Timonx-xx/miaomo`，保留 `Timonx-xx/devpulse` 备用端点。
+  - 实测验证 `Timonx-xx/devpulse/releases/latest/download/latest.json` 与 `api.github.com/repos/Timonx-xx/devpulse/releases/latest` 均经 GitHub 301 重定向直达 `Timonx-xx/miaomo` 且全部跳转域名满足 `is_allowed_url()` 白名单，旧版 DevPulse 客户端可无缝应用内升级至 Miaomo。
+
+## devpulse：正式更名为 Miaomo 与全链路平滑升级兼容（v0.2.144）（Hub 同步：无需强制同步，推荐择机同步，Schema 仍为 v12）
 
 - **Hub 同步说明（无需强制同步，推荐择机同步 · Schema 仍为 v12）**：本次升级不涉及 Hub 数据库 Schema 迁移（仍为 v12），`/api/health` 保留 `"service": "devpulse-hub"` 并追加 `"product": "miaomo-hub"`、`"brand": "Miaomo"`；通信协议仍为 `1`，双端均识别 `X-Miaomo-Protocol` 与 `X-DevPulse-Protocol`。已有团队无需停服即可让成员先升级至 Miaomo 桌面端；择机升级 Hub 后可使用 `MIAOMO_HUB_*` 环境变量与新域名零停机切换模板。
 - **1. 品牌视觉与全套图标资产**：
   - 基于 neon 蜷云精修版落地 `apps/desktop/src/brand/`（`dark.svg` / `light.svg` / `mono.svg` / `mark-white.svg`）、`apps/desktop/public/app-icon.svg` 与 `docs/assets/brand/` 矢量及 1024px PNG 资产。
   - 重新生成全套桌面端 Tauri 图标资产：Windows `icon.ico` 与 StoreLogo 系列、符合 macOS HIG 圆角留白规范的 `icon.icns`（824×824 居中于 1024×1024 画布并带柔和阴影）以及 44×44 单色透明 `tray-template.png`；同步更新新任务首页 `MiaomoCurlMark` 单路径矢量。
 - **2. 桌面应用标识、Updater 双端点与开机自启平滑迁移**：
-  - `tauri.conf.json`、`tauri.macos.conf.json`、`package.json`、`index.html`、`Info.plist` 与 `Cargo.toml` 更新为 `productName: "Miaomo"`、`identifier: "dev.miaomo.workbench"`、窗口标题 `Miaomo`，菜单栏/托盘/系统通知/诊断反馈/迁移包与全端 UI 文案统一切换为 Miaomo（喵蘑）。
+  - `tauri.conf.json`、`tauri.macos.conf.json`、`package.json`、`index.html`、`Info.plist` 与 `Cargo.toml` 更新为 `productName: "Miaomo"`、`identifier: "dev.miaomo.workbench"`、窗口标题 `Miaomo`，菜单栏/托盘/系统通知/诊断反馈/迁移包与全端 UI 文案统一切换为 Miaomo。
   - 保留原 Ed25519 更新签名公钥不变，Updater 同时配置 `Timonx-xx/devpulse`（主）与 `Timonx-xx/miaomo`（备）双端点，确保仓库更名前后新旧版本均可在应用内平滑升级；`startup_verify` 自动核验并清理旧 `dev.devpulse.workbench` 的更新事务与备份目录。
   - Windows / macOS / Linux 开机自启双读旧 `DevPulse` / `dev.devpulse.workbench` 启动项，写入新 `Miaomo` / `dev.miaomo.workbench` 启动项或关闭时自动清理旧项，杜绝重复自启。
 - **3. 本地数据目录、系统凭据与插件/Bot 命名双读兼容**：
@@ -964,7 +973,7 @@
 - **空白新 Hub 隔离校验导入、飞书切连与失败回滚**：新中心先在隔离暂存库校验 5 项哈希、逐项条目计数及飞书/备份密文解密能力，通过后原子恢复磁盘附件、`.hub-secret.key` 与 SQLite 主库、清空旧令牌并在新中心自动重连飞书长连接；校验失败零污染新中心，旧中心支持一键回滚解冻继续服务并重连飞书。
 - **客户端更换 Hub 地址与成员迁移引导**：「团队管理」页「团队中心地址」卡片、右上角菜单、迁移冻结/封存顶栏横幅与离线重连页均支持测试连接与 `team_id` 一致性校验（不一致硬拦截防连错团队），支持原地切换地址并一步重新登录/同步（保留本机目录绑定与历史任务）；迁移完成自动生成可复制的 Markdown 迁移报告与成员切换通知。运维 GHCR 镜像部署与完整步骤见 [hub-deploy.md](hub-deploy.md#8-换服务器完整迁移ghcr-镜像部署与迁移向导)。
 
-## [0.2.62](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.62-v2-rust.74801253) · 2026-12-25
+## [0.2.62](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.62-v2-rust.74801253) · 2026-12-25
 
 - Windows x64 桌面新增「团队 → 备份」。管理员可设置口令、保存恢复文件、初始化、生成快照和执行只读解密演练。在线成员端定期拉取并校验加密副本，状态卡按最新快照近 24 小时回执统计成员和份数。
 - 运维需[先更新 Hub](hub-deploy.md#7-多端备份上线与回滚)，确认健康接口声明 `replica_backup`，再分批更新桌面。自动化测试覆盖临时 Hub 和本地副本，未做生产团队多端及整机恢复验收。

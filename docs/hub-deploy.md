@@ -1,6 +1,6 @@
 # Miaomo Hub（原 DevPulse Hub）部署与管理教程
 
-> **更名兼容与升级说明（v0.2.144）**　产品更名为 **Miaomo（喵蘑）** 后，Hub 数据库 Schema 仍为 **v12**（无需改库迁移）、`/api/health` 保留 `"service": "devpulse-hub"` 并追加 `"product": "miaomo-hub"`，同时识别 `X-Miaomo-Protocol` 与 `X-DevPulse-Protocol` 请求头。**旧版 Hub 与新版 Miaomo 客户端双向兼容，无需强制同步升级，推荐择机升级**以启用 `MIAOMO_HUB_*` 环境变量与双域名零停机切换模板。
+> **更名兼容与升级说明（v0.2.144+）**　产品更名为 **Miaomo** 后，Hub 数据库 Schema 仍为 **v12**（无需改库迁移）、`/api/health` 保留 `"service": "devpulse-hub"` 并追加 `"product": "miaomo-hub"`，同时识别 `X-Miaomo-Protocol` 与 `X-DevPulse-Protocol` 请求头。**旧版 Hub 与新版 Miaomo 客户端双向兼容，无需强制同步升级，推荐择机升级**以启用 `MIAOMO_HUB_*` 环境变量与双域名零停机切换模板。
 >
 > **标准插件与私人 Bot 中继升级**　单机使用本机插件或私人 Bot 直连均无需部署或同步 Hub。若团队需在共享中心上架标准插件（`.mpkg`）、启用风险插件联动停用或托管团队渠道插件，请先备份数据库再升级 Hub 至 **v0.2.143 或更新版本**（启动前自动备份 `hub.db.pre-v12-<毫秒>.bak` 并迁至 **Schema v12**，通信协议仍为 `1`；反向代理请求体建议允许至少 `22 MiB`）。启用私人 Bot 跨网中继需 v0.2.142+（Schema v11+）：反向代理保留 HTTPS、Authorization、X-Miaomo-Protocol / X-DevPulse-Protocol 和 X-Bot-Token-Hash，允许 `POST /api/bot/v1/` 下的子路径、`/api/plugins/channels/` 渠道回调和 `/api/stream` 长连接，避免记录请求体及认证头。降级前还原升级前的数据库。详见[插件开发指南](plugin-api.md)与[私人 Bot 说明](private-bots.md)。
 
@@ -112,7 +112,7 @@ docker build \
 2. **下载、校验 SHA-256 并安装静态二进制**（两种方式任选）：
    - **方式 A（推荐）：用一键更新脚本首次安装**（自动识别 `x86_64` / `aarch64`、校验 `devpulse-hub-SHA256SUMS.txt` 与 `devpulse-hub-manifest.json` 并预检可执行性）：
      ```bash
-     sudo curl -fsSL https://raw.githubusercontent.com/Timonx-xx/devpulse/main/deploy/hub/native/devpulse-hub-update.sh \
+     sudo curl -fsSL https://raw.githubusercontent.com/Timonx-xx/miaomo/main/deploy/hub/native/devpulse-hub-update.sh \
        -o /usr/local/bin/devpulse-hub-update.sh
      sudo chmod 0755 /usr/local/bin/devpulse-hub-update.sh
      sudo /usr/local/bin/devpulse-hub-update.sh update --install --no-restart
@@ -120,7 +120,7 @@ docker build \
      > 若需固定某个发布版本，附加 `--tag v0.2.68-v2-rust.<short_sha>`；境内轻量机可附加 `--download-base https://<你的GitHub加速前缀>/https://github.com`。
    - **方式 B：手动下载与校验（x86_64 示例；ARM64 将 `x86_64` 换为 `aarch64`）**：
      ```bash
-     BASE="https://github.com/Timonx-xx/devpulse/releases/latest/download"
+     BASE="https://github.com/Timonx-xx/miaomo/releases/latest/download"
      TMP="$(mktemp -d)"
      curl -fsSL "$BASE/devpulse-hub-SHA256SUMS.txt" -o "$TMP/devpulse-hub-SHA256SUMS.txt"
      curl -fsSL "$BASE/devpulse-hub-linux-x86_64-musl.tar.gz" -o "$TMP/devpulse-hub-linux-x86_64-musl.tar.gz"
@@ -131,12 +131,12 @@ docker build \
      ```
 3. **配置环境变量与 systemd 单元**：
    ```bash
-   sudo curl -fsSL https://raw.githubusercontent.com/Timonx-xx/devpulse/main/deploy/hub/native/hub.env.example \
+   sudo curl -fsSL https://raw.githubusercontent.com/Timonx-xx/miaomo/main/deploy/hub/native/hub.env.example \
      -o /etc/devpulse-hub/hub.env
    sudo chown root:devpulse /etc/devpulse-hub/hub.env
    sudo chmod 0640 /etc/devpulse-hub/hub.env
 
-   sudo curl -fsSL https://raw.githubusercontent.com/Timonx-xx/devpulse/main/deploy/hub/native/devpulse-hub.service \
+   sudo curl -fsSL https://raw.githubusercontent.com/Timonx-xx/miaomo/main/deploy/hub/native/devpulse-hub.service \
      -o /etc/systemd/system/devpulse-hub.service
    sudo chmod 0644 /etc/systemd/system/devpulse-hub.service
    ```
@@ -158,7 +158,7 @@ docker build \
 
 配置更新脚本参数（不写任何凭据）：
 ```bash
-sudo curl -fsSL https://raw.githubusercontent.com/Timonx-xx/devpulse/main/deploy/hub/native/update.conf.example \
+sudo curl -fsSL https://raw.githubusercontent.com/Timonx-xx/miaomo/main/deploy/hub/native/update.conf.example \
   -o /etc/devpulse-hub/update.conf
 sudo chmod 0644 /etc/devpulse-hub/update.conf
 ```
@@ -195,7 +195,7 @@ Caddy 无需手动续签证书，单进程内存占用约 15–30 MiB，非常�
 1. 安装 Caddy（Debian / Ubuntu 官方源详见 Caddy 文档，或 `apt install caddy`），复制仓库模板：
    ```bash
    sudo mkdir -p /var/log/caddy && sudo chown caddy:caddy /var/log/caddy
-   sudo curl -fsSL https://raw.githubusercontent.com/Timonx-xx/devpulse/main/deploy/hub/native/Caddyfile.example \
+   sudo curl -fsSL https://raw.githubusercontent.com/Timonx-xx/miaomo/main/deploy/hub/native/Caddyfile.example \
      -o /etc/caddy/Caddyfile
    ```
 2. 将 `/etc/caddy/Caddyfile` 中的 `hub.example.com` 替换为你的域名（核心片段如下，完整版含日志轮转见 [Caddyfile.example](../deploy/hub/native/Caddyfile.example)）：
@@ -384,7 +384,7 @@ server {
 
 ### 用更新脚本检查与升级（默认镜像优先）
 
-`deploy/hub/devpulse-upgrade.sh` 供更新面板或管理员调用，默认跟踪 `main` 并**默认采用 GHCR 预构建镜像模式（`UPGRADE_MODE=image`、`IMAGE_REPO=ghcr.io/timonx-xx/devpulse-hub`）**；拉取或校验失败时**绝不自动回退本机 `cargo` 编译**，防止小内存业务机触发内核 OOM/SIGKILL。
+`deploy/hub/devpulse-upgrade.sh` 供更新面板或管理员调用，默认跟踪 `main` 并**默认采用 GHCR 预构建镜像模式（`UPGRADE_MODE=image`、`IMAGE_REPO=ghcr.io/timonx-xx/miaomo-hub`）**；拉取或校验失败时**绝不自动回退本机 `cargo` 编译**，防止小内存业务机触发内核 OOM/SIGKILL。
 
 ```bash
 sudo install -m 755 deploy/hub/devpulse-upgrade.sh /usr/local/bin/devpulse-upgrade.sh
@@ -451,10 +451,10 @@ sudo devpulse-upgrade.sh upgrade    # 拉取代码、拉取并校验预构建镜
    ```ini
    UPGRADE_MODE=image
    ALLOW_SOURCE_BUILD=false
-   IMAGE_REPO=ghcr.io/timonx-xx/devpulse-hub
+   IMAGE_REPO=ghcr.io/timonx-xx/miaomo-hub
    PULL_TIMEOUT=300
    ```
-   > 说明：即使旧配置暂未显式写 `IMAGE_REPO`，新版脚本也已默认采用 `UPGRADE_MODE=image` 与 `ghcr.io/timonx-xx/devpulse-hub`，且拉取失败绝不回退本机编译；显式写入 `/etc/devpulse-upgrade.conf` 便于运维审计与明确锁定行为。
+   > 说明：即使旧配置暂未显式写 `IMAGE_REPO`，新版脚本也已默认采用 `UPGRADE_MODE=image` 与 `ghcr.io/timonx-xx/miaomo-hub`，且拉取失败绝不回退本机编译；显式写入 `/etc/devpulse-upgrade.conf` 便于运维审计与明确锁定行为。
 5. **（如包为私有）配置 GHCR 只读登录**：
    用实际执行升级的部署账号运行一次 `docker login ghcr.io`（Token 仅需 `read:packages` 权限；切勿把凭据写入 `/etc/devpulse-upgrade.conf`）。若为公开包可跳过此步。
 6. **核对配置并执行镜像模式升级**：
@@ -495,7 +495,7 @@ tail -n 60 -f /var/log/devpulse-upgrade.log    # Ctrl-C 仅退出跟踪
 **默认镜像模式（Linux amd64 推荐）**：
 1. 在目标仓库的 Actions 手动运行 `main` 上的 **Hub image**，或设置仓库变量 `PUBLISH_HUB_IMAGE=true` 为每次 `main` 推送自动构建。需允许工作流写入 Packages。工作流启动临时容器验证 `/api/health` 和完整 40 位提交后才推送 `ghcr.io/<小写组织>/<小写仓库名>-hub:sha-<完整提交>`。旧提交不会自动补发。
 2. 确认目标提交已发布且部署账号可拉取（私有包用部署账号单独执行 `docker login ghcr.io`，只授 `read:packages`，凭据不写入配置）。
-3. 脚本默认 `UPGRADE_MODE=image` 与 `IMAGE_REPO=ghcr.io/timonx-xx/devpulse-hub`：依次核对 Compose 解析结果、拉取镜像、核对 `org.opencontainers.image.revision` 标签，再执行 `docker compose up -d --no-build --pull never` 并严格校验 `/api/health` 的完整 `commit`。**镜像未发布、拉取断网、权限拒绝或 revision 不符时立即停止并保留旧容器，绝不自动回退编译。**
+3. 脚本默认 `UPGRADE_MODE=image` 与 `IMAGE_REPO=ghcr.io/timonx-xx/miaomo-hub`：依次核对 Compose 解析结果、拉取镜像、核对 `org.opencontainers.image.revision` 标签，再执行 `docker compose up -d --no-build --pull never` 并严格校验 `/api/health` 的完整 `commit`。**镜像未发布、拉取断网、权限拒绝或 revision 不符时立即停止并保留旧容器，绝不自动回退编译。**
 
 **显式开启本机源码编译兜底（仅限 ARM64 或离线自建，须保证足够内存）**：
 若确需在服务器上本机编译，必须在 `/etc/devpulse-upgrade.conf` **同时显式配置**以下两项开关与限流参数：
@@ -653,7 +653,7 @@ ARM64 服务器暂改用源码构建（`DEVPULSE_BUILD_COMMIT=<完整40位提交
    mkdir -p /opt/devpulse-hub-new && cd /opt/devpulse-hub-new
 
    cat > .env <<'EOF'
-   DEVPULSE_HUB_IMAGE=ghcr.io/timonx-xx/devpulse-hub:sha-<替换为完整40位提交号>
+   DEVPULSE_HUB_IMAGE=ghcr.io/timonx-xx/miaomo-hub:sha-<替换为完整40位提交号>
    DEVPULSE_HUB_PORT=7878
    # 强烈建议设置一次性强口令，防止空白新中心在导入迁移包前被公网未授权初始化
    DEVPULSE_HUB_SETUP_TOKEN=<替换为至少24位随机口令>

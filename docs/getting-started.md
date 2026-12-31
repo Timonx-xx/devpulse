@@ -6,9 +6,9 @@ covers: ["README.md", "apps/desktop/src/pilot.ts", "apps/desktop/src/components/
 
 # 首装引导
 
-> 带真实界面截图的零门槛版见 **[Miaomo（喵蘑）新手图文入门手册（在线版）](https://timonx-xx.github.io/devpulse/)**，也可在桌面端 **设置 → 关于 → 打开新手入门手册** 一键直达。
+> 带真实界面截图的零门槛版见 **[Miaomo 新手图文入门手册（在线版）](https://timonx-xx.github.io/miaomo/)**，也可在桌面端 **设置 → 关于 → 打开新手入门手册** 一键直达。
 >
-> **从旧版 DevPulse 升级**：v0.2.144 起产品更名为 **Miaomo（喵蘑）**。旧版 DevPulse 用户可直接在应用内升级或安装新版，原数据目录（`dev.devpulse.workbench` / `devpulse.db`）、系统凭据与团队连接会自动承接，无需重新初始化。
+> **从旧版 DevPulse 升级**：产品已更名为 **Miaomo**（仓库同步更名为 `Timonx-xx/miaomo`，旧地址 `Timonx-xx/devpulse` 保留 GitHub 301 重定向）。旧版 DevPulse 用户可直接在应用内升级或安装新版，原数据目录（`dev.devpulse.workbench` / `devpulse.db`）、系统凭据与团队连接会自动承接，无需重新初始化。
 
 按顺序做完即可开始派活。首次打开应用时，会先全屏显示 **3 步引导**（选 Agent → 选项目 → 示例任务），走完或跳过后才进入主界面；卡在哪一步会直接给出中文排查建议与一键操作。个人使用不必部署团队中心；飞书绑定放在最后。
 
@@ -16,7 +16,7 @@ covers: ["README.md", "apps/desktop/src/pilot.ts", "apps/desktop/src/components/
 
 先装好 **Git**，并确认终端里能运行 `git --version`。Windows 上 Miaomo 首次启动和环境检测会自动为未配置的 Git 开启长路径支持（`git config --global core.longpaths true`）；若本机曾显式关闭或 `.gitconfig` 权限受限，首装检查与「环境自检中心」也会提供一键开启按钮。
 
-从 [GitHub Releases](https://github.com/Timonx-xx/devpulse/releases) 下载 Windows x64 安装包 `Miaomo_<版本>_x64-setup.exe`。双击后按提示安装到当前用户。缺少 WebView2 时安装器会引导联网安装。之后的版本在应用内更新，见[更新 Miaomo](#6-更新-miaomo)。
+从 [GitHub Releases](https://github.com/Timonx-xx/miaomo/releases) 下载 Windows x64 安装包 `Miaomo_<版本>_x64-setup.exe`。双击后按提示安装到当前用户。缺少 WebView2 时安装器会引导联网安装。之后的版本在应用内更新，见[更新 Miaomo](#6-更新-miaomo)。
 
 macOS（Apple Silicon，macOS 13 以上）下载 `Miaomo_<版本>_aarch64.dmg`，打开后把 Miaomo 拖入「应用程序」，再从「应用程序」里启动，不要直接在 dmg 窗口里运行。Intel 机型暂无预编译包，参考[从源码运行](../README.md#从源码运行)。
 
