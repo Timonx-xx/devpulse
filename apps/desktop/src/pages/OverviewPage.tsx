@@ -116,6 +116,8 @@ function LiveView() {
   const own = tasks.filter((t) => t.space_id === activeId && matches(t));
   const attention = tasks.filter((t) => needsConfirmation(t, briefs[t.id]));
   const working = tasks.filter((t) => t.status === "active" && matches(t) && onDevice(t));
+  // 停下的接力留在原位，能看到停在哪一棒；待处理里同时有入口
+  const heldRelays = attention.filter((t) => briefs[t.id]?.relay && briefs[t.id].relay!.status !== "done" && matches(t) && onDevice(t));
   const other = own.filter((t) => t.status === "attention" && !needsConfirmation(t, briefs[t.id]));
   const done = own.filter((t) => t.status === "done");
   const stopped = own.filter((t) => t.status === "stopped");
@@ -176,7 +178,7 @@ function LiveView() {
       <LinkMap tasks={tasks} briefs={briefs} projects={projects} spaces={spaces} hubSpaces={hubSpaces} activeSpaceId={activeId}
         devices={devices} syncDevices={sync?.enabled ? sync.devices : undefined} localId={localId} engines={agents.filter((a) => a.enabled).map((a) => a.id)}
         pick={pick} onPick={onPick} scope={scope} onScope={(id) => { setScope(id); setPick(null); }} onAddProject={addProjectFlow}>
-        <RunBoard key={`${pick?.spaceId}|${pick?.id}|${scope}`} tasks={working} filter={filterName} onClear={() => setPick(null)}
+        <RunBoard key={`${pick?.spaceId}|${pick?.id}|${scope}`} tasks={[...working, ...heldRelays]} held={heldRelays.length} filter={filterName} onClear={() => setPick(null)}
           empty={history ? <div className="ov-line"><span>没有运行中的任务</span><button type="button" className="link" onClick={() => actions.go({ kind: "new" })}>新建任务</button></div> : empty()}>
           {(t, list) => <RunCard key={t.id} t={t} b={briefs[t.id]} project={bucketName(bucketOf(t, index), index)} place={where(t)} list={list} now={now} onOpen={() => open(t)} />}
         </RunBoard>

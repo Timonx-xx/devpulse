@@ -1,8 +1,10 @@
-import { useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { timeAgo, type HubSpaceState, type ProjectView, type Space, type Task, type TaskBrief } from "../api";
 import { Icon } from "../components/Icon";
 import { SourceMark } from "../components/SessionInfo";
 import { agentDisplayName } from "../agent";
+import { relayAria } from "../relayTrack";
+import { PAW_PATH, RelayStrip } from "./RelayTrack";
 import { buildLinkGraph, MORE, nodeKey, type Column, type DeviceNode, type LinkCounts, type Pick, type ProjectNode, type SpaceNode, type Wire } from "./linkModel";
 
 export { linkCounts, type Pick } from "./linkModel";
@@ -16,6 +18,22 @@ export const wirePath = (a: Box, b: Box) => {
   const h = (a.right + b.left) / 2;
   return `M${a.right} ${a.mid} C${h} ${a.mid} ${h} ${b.mid} ${b.left} ${b.mid}`;
 };
+
+/** 曲线上的点；控制点与 `wirePath` 相同。 */
+export const wirePoint = (a: Box, b: Box, t: number) => {
+  const h = (a.right + b.left) / 2, u = 1 - t, m = 3 * u * t;
+  return { x: u ** 3 * a.right + m * h + t ** 3 * b.left, y: a.mid * (u ** 3 + m * u) + b.mid * (t ** 3 + m * t) };
+};
+
+/** 接力在连线上的样子：空间到项目走三枚爪印，其余一颗毛线点；停下后点停在中间。 */
+function RelayPulse({ w, a, b, d }: { w: Wire; a: Box; b: Box; d: string }) {
+  if (w.relay === "waiting") { const p = wirePoint(a, b, .5); return <circle className="wire-stop" cx={p.x} cy={p.y} r="4" />; }
+  if (!w.to.startsWith("p:")) return <path className="wire-bead" d={d} pathLength={100} />;
+  return <g className="wire-paws">{[.26, .52, .78].map((t) => {
+    const p = wirePoint(a, b, t);
+    return <path key={t} d={PAW_PATH} transform={`translate(${p.x} ${p.y}) rotate(90) scale(.36) translate(-12.5 -12.5)`} />;
+  })}</g>;
+}
 
 /** 连线画在节点下层，位置量自真实节点，因此节点高度随内容变化时仍能对准。 */
 function Wires({ wires }: { wires: Wire[] }) {
@@ -48,9 +66,10 @@ function Wires({ wires }: { wires: Wire[] }) {
         const a = boxes[w.from], b = boxes[w.to];
         const d = a && b ? wirePath(a, b) : undefined;
         return (
-          <g key={`${w.from}|${w.to}`} data-from={w.from} data-to={w.to} className={["wire", w.state, w.off && "off", !w.lit && "dim"].filter(Boolean).join(" ")}>
+          <g key={`${w.from}|${w.to}`} data-from={w.from} data-to={w.to} className={["wire", w.state, w.off && "off", !w.lit && "dim", w.relay && `relay-${w.relay}`].filter(Boolean).join(" ")}>
             <path d={d} />
-            {w.state && w.lit && <path className="wire-flow" d={d} />}
+            {w.state && w.lit && !w.relay && <path className="wire-flow" d={d} />}
+            {w.relay && w.lit && a && b && <RelayPulse w={w} a={a} b={b} d={d!} />}
             {b && <circle cx={b.left} cy={b.mid} r="3" />}
           </g>
         );
@@ -86,6 +105,12 @@ export function LinkMap({
   const [expanded, setExpanded] = useState<Record<string, boolean | undefined>>({});
   const [open, setOpen] = useState(() => { try { return localStorage.getItem(OPEN_KEY) !== "false"; } catch { return true; } });
   const fold = () => { try { localStorage.setItem(OPEN_KEY, String(!open)); } catch { /* 存储受限时只在本次生效 */ } setOpen(!open); };
+  const [hidden, setHidden] = useState(() => document.visibilityState === "hidden");
+  useEffect(() => {
+    const on = () => setHidden(document.visibilityState === "hidden");
+    document.addEventListener("visibilitychange", on);
+    return () => document.removeEventListener("visibilitychange", on);
+  }, []);
   const toggle = (k: string) => setExpanded((e) => ({ ...e, [k]: !e[k] }));
   const { origins, devices: dv, spaces: sp, wires, counts, totals } = buildLinkGraph({ tasks, briefs, projects, spaces, hubSpaces, activeSpaceId, devices, syncDevices, localId, pick, scope, expanded });
   const names = engines.map((e) => agentDisplayName(e));
@@ -102,17 +127,18 @@ export function LinkMap({
   const spaceNote = (s: SpaceNode) => [s.offline && "中心离线", s.counts.waiting && `${s.counts.waiting} 待确认`, s.failed && `${s.failed} 异常`].filter(Boolean).join(" · ");
   const projectState = (p: ProjectNode) => liveCount(p.counts) ? p.counts.label : p.lastAt ? timeAgo(p.lastAt) : "暂无任务";
   const project = (s: SpaceNode, p: ProjectNode) => (
-    <button key={p.id} type="button" className="map-proj" aria-pressed={p.picked}
-      title={[p.name, s.name, projectState(p), p.engines.map((e) => agentDisplayName(e)).join("、")].filter(Boolean).join(" · ")}
+    <button key={p.id} type="button" className="map-proj" data-relay={p.relay ? (p.relay.blocked ? "wait" : "run") : undefined} aria-pressed={p.picked}
+      title={[p.name, s.name, projectState(p), p.relay && relayAria(p.relay.brief, p.relay.blocked), p.engines.map((e) => agentDisplayName(e)).join("、")].filter(Boolean).join(" · ")}
       onClick={() => onPick(p.picked ? null : { spaceId: s.id, id: p.id })}>
       <Icon name={p.project ? "folder" : "compose"} size={14} />
       <b>{p.name}</b>
-      {liveCount(p.counts) ? <span className={"map-qty" + (p.counts.waiting ? " wait" : "")} role="img" aria-label={p.counts.label}>{liveCount(p.counts)}</span> : <small>{projectState(p)}</small>}
+      {p.relay && <RelayStrip relay={p.relay.brief} blocked={p.relay.blocked} />}
+      {p.relay && liveCount(p.counts) < 2 ? null : liveCount(p.counts) ? <span className={"map-qty" + (p.counts.waiting ? " wait" : "")} role="img" aria-label={p.counts.label}>{liveCount(p.counts)}</span> : <small>{projectState(p)}</small>}
     </button>
   );
 
   return (
-    <section className="chain" aria-label="任务链路">
+    <section className="chain" aria-label="任务链路" data-still={hidden || undefined}>
       <div className="chain-h">
         <h2><button type="button" className="chain-fold" aria-expanded={open} title={open ? "收起链路图" : "展开链路图"} onClick={fold}>任务链路<Icon name="chevron" size={14} /></button></h2>
         <span className="chain-sum">{summary}</span>

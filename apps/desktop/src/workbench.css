@@ -252,12 +252,54 @@ html[data-os] .run-board-h .btn { height: 24px; padding: 0 9px; border-radius: 6
 .rc-p code { padding: 0; border: 0; background: none; font-size: inherit; color: inherit; } .rc-p > .icon { flex: none; } .rc-p > :last-child:not(code) { margin-left: auto; }
 .rc-s > i { flex: none; font-style: normal; font-variant-numeric: tabular-nums; }
 .rc-bar { display: flex; gap: 3px; } .rc-bar i { flex: 1; min-width: 0; height: 4px; border-radius: 4px; background: var(--border-strong); } .rc-bar i.done { background: var(--accent); } .rc-bar i.now { background: linear-gradient(90deg, var(--accent) 50%, var(--border-strong) 50%); }
+/* 接力：链路图项目行走爪印，运行卡抛毛线球。只有执棒中有动画，且只动 transform、opacity 与 stroke-dashoffset */
+.rl-badge { position: relative; flex: none; display: inline-grid; place-items: center; width: 20px; height: 20px; border: 1px solid var(--success-border); border-radius: 50%; background: var(--bg-surface); } .rl-badge .agent-mark { margin: 0; --mark-size: 12px; }
+.rl-badge.now { border-color: var(--accent-text); } .rl-badge:is(.wait, .next) { border-color: var(--light-attention); } .rl-badge.bad { border-color: var(--light-failed); } .rl-badge:is(.idle, .next) { border-style: dashed; } .rl-badge.idle { border-color: var(--border-strong); } .rl-badge.idle .agent-mark { opacity: .55; }
+.rl-strip { flex: none; display: inline-flex; align-items: center; gap: 3px; } .rl-more { flex: none; font-size: var(--fs-micro); font-style: normal; color: var(--text-tertiary); font-variant-numeric: tabular-nums; }
+.rl-n { flex: none; margin-left: 4px; font-size: var(--fs-micro); color: var(--accent-text); font-variant-numeric: tabular-nums; } .map-proj .rl-n { font-weight: var(--fw-strong); } .rl-n.wait { color: var(--warning-text); } .rl-n.bad { color: var(--danger-text); }
+.map-proj[data-relay="run"] { background: var(--accent-subtle); } .map-proj[data-relay="wait"] { background: var(--warning-subtle); }
+.rl-paws { flex: none; width: 24px; height: 8px; fill: var(--text-tertiary); } .rl-paws path { opacity: .32; } .rl-paws.ok path { opacity: .6; } .rl-paws.wait { fill: var(--light-attention); } .rl-paws.wait path { opacity: 1; }
+.rl-paws.step, .wire .wire-paws path { fill: var(--accent-text); stroke: none; } :is(.rl-paws.step, .wire-paws) path:nth-child(1) { opacity: .32; } :is(.rl-paws.step, .wire-paws) path:nth-child(2) { opacity: .68; } :is(.rl-paws.step, .wire-paws) path:nth-child(3) { opacity: 1; }
+.wire .wire-bead { stroke: var(--accent-text); stroke-width: 7; stroke-linecap: round; stroke-dasharray: .01 100; stroke-dashoffset: -50; opacity: 1; } .wire .wire-stop { fill: var(--light-attention); } .wire.relay-waiting > path { stroke-dasharray: 4 4; }
+.run-card.relay.run { border-color: var(--accent-border); } .run-card.relay.wait { border-color: var(--warning-border); } .run-card.relay.bad { border-color: var(--danger-border); } .run-card.relay:is(.wait, .bad) time { color: var(--text-tertiary); }
+.rl-chip { flex: none; padding: 0 7px; border-radius: 9px; background: var(--accent-subtle); color: var(--accent-text); font-size: var(--fs-micro); font-style: normal; font-weight: var(--fw-strong); line-height: 18px; white-space: nowrap; font-variant-numeric: tabular-nums; } .rl-chip.wait { background: var(--warning-subtle); color: var(--warning-text); } .rl-chip.bad { background: var(--danger-subtle); color: var(--danger-text); }
+.rl-toss { display: flex; align-items: flex-start; justify-content: center; padding-top: 14px; } .rl-toss > .rl-more { line-height: 28px; }
+.rl-node { position: relative; flex: none; display: flex; flex-direction: column; align-items: center; gap: 2px; width: 48px; } .rl-node small { font-size: var(--fs-micro); line-height: 16px; white-space: nowrap; color: var(--text-tertiary); }
+.rl-node.now small { color: var(--accent-text); font-weight: var(--fw-strong); } .rl-node:is(.wait, .next) small { color: var(--warning-text); font-weight: var(--fw-strong); } .rl-node.bad small { color: var(--danger-text); font-weight: var(--fw-strong); }
+.rl-node .rl-badge { width: 28px; height: 28px; border-width: 2px; z-index: 1; } .rl-node .rl-badge .agent-mark { --mark-size: 16px; }
+.rl-arc { position: relative; flex: 0 1 96px; min-width: 16px; height: 24px; margin: -9px -10px 0; } .rl-arc > svg:first-child { display: block; width: 100%; height: 100%; overflow: visible; } .rl-arc path { fill: none; stroke: var(--border-strong); stroke-width: 1.5; stroke-dasharray: 4 4; }
+.rl-arc.ok path { stroke: var(--success-border); } .rl-arc.now path { stroke: var(--accent-border-strong); } .rl-arc.wait path { stroke: var(--light-attention); }
+.rl-yarn { display: block; width: 14px; height: 14px; } .rl-yarn circle { fill: var(--accent); } .rl-arc .rl-yarn path, .rl-yarn path { fill: none; stroke: var(--text-on-solid); stroke-width: 1.2; stroke-dasharray: none; stroke-linecap: round; opacity: .6; } :is(.rl-hold, .rl-hop.still) .rl-yarn circle { fill: var(--light-attention); }
+.rl-hold { position: absolute; left: 50%; top: 3px; padding: 3px; border-radius: 50%; background: var(--light-attention-halo); transform: translate(-50%, -50%); }
+.rl-hop { position: absolute; left: 50%; bottom: 100%; margin: 0 0 -4px -7px; z-index: 2; } .rl-hop.still { margin: 0 0 -1px -10px; padding: 3px; border-radius: 50%; background: var(--light-attention-halo); }
+.rl-x { position: absolute; inset: 0; opacity: 0; } .rl-y { position: absolute; left: -7px; top: 15px; } .rl-y > i { display: block; width: 6px; height: 6px; margin: 4px; border-radius: 50%; background: var(--accent); } .g1 .rl-y > i { opacity: .5; } .g2 .rl-y > i { opacity: .25; }
+.rl-arc .rl-head { position: absolute; right: 8px; top: 9px; width: 8px; height: 8px; } .rl-arc .rl-head path { fill: var(--accent-text); stroke: none; }
+.rl-ripple { position: absolute; inset: -2px; border: 1px solid var(--accent-text); border-radius: 50%; opacity: 0; }
+.rl-loose { position: absolute; left: -28px; top: 11px; width: 80px; height: 20px; z-index: -1; } .rl-loose path { fill: none; stroke: var(--light-failed); stroke-width: 1.6; stroke-linecap: round; }
+.rc-bar.legs i.ok { background: var(--success); } .rc-bar.legs i.run { background: linear-gradient(90deg, var(--accent) var(--part), var(--border-strong) var(--part)); } .rc-bar.legs i.wait { background: var(--light-attention); } .rc-bar.legs i.bad { background: var(--light-failed); }
+@media (prefers-reduced-motion: no-preference) {
+  .rl-paws.step path { animation: relay-paw 1.8s linear infinite; } .wire-paws path { animation: relay-paw 2.4s linear infinite; }
+  :is(.rl-paws.step, .wire-paws) path:nth-child(2) { animation-delay: .4s; } :is(.rl-paws.step, .wire-paws) path:nth-child(3) { animation-delay: .8s; }
+  .wire-bead { animation: relay-bead 2.4s linear infinite; } .rl-arc .rl-head { display: none; }
+  .rl-x { animation: relay-x 2s linear infinite; } .rl-y { animation: relay-y 2s linear infinite; } .g1, .g1 .rl-y { animation-delay: .07s; } .g2, .g2 .rl-y { animation-delay: .14s; }
+  .rl-node.now .rl-badge { animation: relay-catch 2s linear infinite; } .rl-ripple { animation: relay-ripple 2s ease-out infinite; } .rl-hop:not(.still) { animation: relay-hop 2s linear infinite; }
+}
+/* 项目行放不下时只留上一棒与当前棒 */
+.map-bucket { container-type: inline-size; } @container (max-width: 300px) { .rl-strip :is(.far, .rl-badge.idle, .rl-paws.idle) { display: none; } }
+.chain[data-still] * { animation: none !important; }
+@keyframes relay-paw { 0%, 100% { opacity: .32; } 8%, 20% { opacity: 1; } 34% { opacity: .68; } 60% { opacity: .32; } }
+@keyframes relay-bead { from { stroke-dashoffset: 0; } to { stroke-dashoffset: -100; } }
+@keyframes relay-x { 0% { opacity: 0; transform: translateX(0); } 8% { opacity: 1; transform: translateX(0); } 56% { opacity: 1; transform: translateX(100%); } 60%, 100% { opacity: 0; transform: translateX(100%); } }
+@keyframes relay-y { 0%, 8% { transform: translateY(0); animation-timing-function: cubic-bezier(.33, .67, .67, 1); } 32% { transform: translateY(-19px); animation-timing-function: cubic-bezier(.33, 0, .67, .33); } 56%, 100% { transform: translateY(0); } }
+@keyframes relay-catch { 0%, 54%, 74%, 100% { transform: scale(1); } 61% { transform: scale(1.09); } 68% { transform: scale(.98); } }
+@keyframes relay-ripple { 0%, 56% { opacity: 0; transform: scale(1); } 60% { opacity: .7; } 90%, 100% { opacity: 0; transform: scale(1.6); } }
+@keyframes relay-hop { 0%, 100% { transform: translateY(0); animation-timing-function: cubic-bezier(.33, .67, .67, 1); } 40% { transform: translateY(-9px); animation-timing-function: cubic-bezier(.33, 0, .67, .33); } 80% { transform: translateY(0); } }
 .run-cards.list { display: flex; flex-direction: column; gap: 0; }
 .run-cards.list .run-card { flex-direction: row; align-items: center; gap: 12px; height: 36px; padding: 0 6px; border: 0; border-top: 1px solid var(--border-subtle); border-radius: 0; background: none; } .run-cards.list .run-card:hover { background: var(--fill-hover); }
 .run-cards.list .rc-h { flex: 0 0 132px; } .run-cards.list .run-card > b { flex: 1; font-weight: var(--fw-medium); } .run-cards.list time { min-width: 60px; text-align: right; }
 @container (max-width: 640px) {
   .chain-map { grid-template-columns: minmax(0, 1fr); gap: 8px; } .chain-map > :is(.map-col, .map-node, .map-bucket, .map-spaces-more), .map-col.aligned > .map-node { grid-column: 1; grid-row: auto !important; }
-  .map-wires { display: none; } .run-cards { grid-template-columns: minmax(0, 1fr); } .run-cards.list .rc-h { flex-basis: 96px; }
+  .map-wires { display: none; } .run-cards { grid-template-columns: minmax(0, 1fr); } .run-cards.list .rc-h { flex-basis: 96px; } .run-cards.list .rl-chip + .rc-w { display: none; }
 }
 html[data-os] .page:not(.taskpage) > .ctool:has(> .ctool-date) > .ctool-title { min-width: 0; margin-right: 0; }
 

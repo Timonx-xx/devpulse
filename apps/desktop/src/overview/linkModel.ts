@@ -1,7 +1,8 @@
-import type { HubSpaceState, ProjectView, Space, Task, TaskBrief, TaskSource } from "../api";
+import type { HubSpaceState, RelayBrief, ProjectView, Space, Task, TaskBrief, TaskSource } from "../api";
 import { needsConfirmation } from "../taskGroups";
 import { sourceCaption, sourceOf } from "../taskSource";
 import { formatDeviceName } from "../deviceName";
+import { isStopped } from "../relayTrack";
 
 type Briefs = Record<string, TaskBrief>;
 
@@ -18,14 +19,14 @@ export interface LinkCounts { running: number; waiting: number; label: string }
 export interface OriginNode { key: string; source: TaskSource | null; name: string; caption: string; counts: LinkCounts }
 /** 执行设备。只有本机能确定在线；其他设备只知道最近一次同步时间。 */
 export interface DeviceNode { id: string; name: string; local: boolean; syncedAt: number | null; spaces: number; counts: LinkCounts }
-export interface ProjectNode { id: string; name: string; project: boolean; lastAt: number | null; engines: string[]; counts: LinkCounts; picked: boolean }
+export interface ProjectNode { id: string; name: string; project: boolean; lastAt: number | null; engines: string[]; counts: LinkCounts; picked: boolean; /** 最该关注的一条接力；blocked 为其中有操作待审批 */ relay: { brief: RelayBrief; blocked: boolean } | null }
 export interface SpaceNode {
   id: string; name: string; team: boolean; current: boolean; offline: boolean; failed: number; counts: LinkCounts; picked: boolean;
   /** 空间在整体顺序里的位置，用来取固定的文件夹颜色。 */
   tone: number; total: number; projects: Column<ProjectNode>;
 }
 /** 两个节点间的连线，两端为节点键。off 为中心离线，或对端设备没有正在进行的任务、在线状态未知；lit 为 false 表示被筛选熄灭。 */
-export interface Wire { from: string; to: string; state: LinkState; off: boolean; lit: boolean }
+export interface Wire { from: string; to: string; state: LinkState; off: boolean; lit: boolean; /** 有接力在跑，或这条线上只剩停下的接力 */ relay: LinkState }
 /** 收起的节点只汇总数量，待确认与运行中不能被藏起来。 */
 export interface Column<T> { shown: T[]; hidden: number; hiddenCounts: LinkCounts; expandable: boolean }
 export interface LinkGraph {
@@ -50,6 +51,20 @@ export function linkCounts(tasks: Task[], briefs: Briefs): LinkCounts {
 
 /** 正在运行或等待确认，需要跨空间提示的任务。 */
 export const isLive = (t: Task, b?: TaskBrief) => !t.archived_at && (t.status === "active" || needsConfirmation(t, b));
+
+/** 仍在进行的接力。 */
+const openRelay = (b?: TaskBrief) => (b?.relay && b.relay.status !== "done" ? b.relay : null);
+/** 项目行只画一条：等人处理的优先，其次最近活跃的。 */
+function relayOf(tasks: Task[], briefs: Briefs) {
+  const list = tasks.filter((t) => isLive(t, briefs[t.id]) && openRelay(briefs[t.id]))
+    .sort((a, b) => Number(needsConfirmation(b, briefs[b.id])) - Number(needsConfirmation(a, briefs[a.id])) || b.created_at - a.created_at);
+  return list.length ? { brief: openRelay(briefs[list[0].id])!, blocked: needsConfirmation(list[0], briefs[list[0].id]) } : null;
+}
+function relayState(tasks: Task[], briefs: Briefs): LinkState {
+  if (!tasks.length) return "";
+  if (tasks.some((t) => t.status === "active" && openRelay(briefs[t.id])?.status === "running")) return "running";
+  return tasks.every((t) => { const r = openRelay(briefs[t.id]); return !!r && isStopped(r); }) ? "waiting" : "";
+}
 
 const stateOf = (c: LinkCounts): LinkState => (c.waiting ? "waiting" : c.running ? "running" : "");
 const urgency = (c: LinkCounts) => (c.waiting ? 2 : c.running ? 1 : 0);
@@ -167,7 +182,7 @@ export function buildLinkGraph({ tasks: all, briefs, projects, spaces, hubSpaces
       id, name: bucketName(id, known), project: known.has(id),
       lastAt: ts.length ? Math.max(...ts.map((t) => t.last_activity_at)) : null,
       engines: [...new Set(ts.filter((t) => isLive(t, briefs[t.id])).map((t) => briefs[t.id]?.engine).filter((e): e is string => !!e))],
-      counts: linkCounts(ts, briefs), picked: pick?.spaceId === s.id && pick.id === id,
+      counts: linkCounts(ts, briefs), picked: pick?.spaceId === s.id && pick.id === id, relay: relayOf(ts, briefs),
     })).sort((a, b) => urgency(b.counts) - urgency(a.counts) || (b.lastAt ?? 0) - (a.lastAt ?? 0));
     const shown = expanded[s.id] ? nodes : nodes.slice(0, PROJECT_SLOTS);
     const rest = nodes.slice(shown.length);
@@ -205,7 +220,7 @@ export function buildLinkGraph({ tasks: all, briefs, projects, spaces, hubSpaces
   const by = new Map<string, Wire & { tasks: Task[] }>();
   const join = (from: string, to: string, off: boolean, t?: Task) => {
     const k = JSON.stringify([from, to]);
-    const w = by.get(k) ?? { from, to, state: "" as LinkState, off, lit: true, tasks: [] };
+    const w = by.get(k) ?? { from, to, state: "" as LinkState, off, lit: true, relay: "" as LinkState, tasks: [] };
     if (!off) w.off = false;
     if (t) w.tasks.push(t);
     by.set(k, w);
@@ -228,7 +243,7 @@ export function buildLinkGraph({ tasks: all, briefs, projects, spaces, hubSpaces
   // 筛选只熄灭连线，不改变节点、顺序和位置。
   const wires = [...by.values()].map(({ tasks: ts, ...w }): Wire => {
     const on = ts.filter(hit);
-    return { ...w, state: stateOf(linkCounts(on, briefs)), lit: !pick || on.length > 0 || w.from === nodeKey("s", pick.spaceId) };
+    return { ...w, state: stateOf(linkCounts(on, briefs)), relay: relayState(on, briefs), lit: !pick || on.length > 0 || w.from === nodeKey("s", pick.spaceId) };
   });
 
   return {
