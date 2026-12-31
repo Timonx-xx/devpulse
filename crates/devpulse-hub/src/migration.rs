@@ -667,13 +667,13 @@ pub async fn import_bundle(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     if !valid_setup_token(
-        std::env::var("DEVPULSE_HUB_SETUP_TOKEN").ok().as_deref(),
+        crate::configured_setup_token().as_deref(),
         supplied_setup,
     ) {
         let msg = if supplied_setup.trim().is_empty() {
-            "目标新 Hub 已设置初始化口令（DEVPULSE_HUB_SETUP_TOKEN），请填写后再导入"
+            "目标新 Hub 已设置初始化口令（MIAOMO_HUB_SETUP_TOKEN / DEVPULSE_HUB_SETUP_TOKEN），请填写后再导入"
         } else {
-            "目标新 Hub 的初始化口令（DEVPULSE_HUB_SETUP_TOKEN）无效或不正确，请向运维确认后重试"
+            "目标新 Hub 的初始化口令（MIAOMO_HUB_SETUP_TOKEN / DEVPULSE_HUB_SETUP_TOKEN）无效或不正确，请向运维确认后重试"
         };
         return Err(ApiError(StatusCode::FORBIDDEN, msg.into()));
     }

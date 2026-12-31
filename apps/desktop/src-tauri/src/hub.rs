@@ -352,6 +352,10 @@ impl HubClient {
         self.checked.lock().unwrap_or_else(|e| e.into_inner()).remove(base);
     }
 
+fn is_valid_hub_service(service: Option<&str>) -> bool {
+    matches!(service, Some("devpulse-hub" | "miaomo-hub"))
+}
+
     async fn handshake(&self, base: &str) -> Result<(), String> {
         if self.checked.lock().unwrap().get(base).is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
             return Ok(());
@@ -363,7 +367,7 @@ impl HubClient {
         let v = parse(resp).await?;
         let number = |k: &str| v[k].as_u64().and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
         protocol::check(protocol::CURRENT, number("protocol_min"), number("protocol_max"))?;
-        if v["service"] != "devpulse-hub" { return Err("请检查团队中心地址".into()); }
+        if !is_valid_hub_service(v["service"].as_str()) { return Err("请检查团队中心地址".into()); }
         self.checked.lock().unwrap().insert(base.into(), Instant::now());
         Ok(())
     }
@@ -376,7 +380,7 @@ impl HubClient {
         let base = normalize(url)?;
         self.handshake(&base).await?;
         body["device"] = json!(device);
-        let resp = self.http.post(format!("{base}/api/{kind}")).header(protocol::HEADER, protocol::CURRENT).json(&body).send().await.map_err(net_err)?;
+        let resp = self.http.post(format!("{base}/api/{kind}")).header(protocol::HEADER_MIAOMO, protocol::CURRENT).header(protocol::HEADER, protocol::CURRENT).json(&body).send().await.map_err(net_err)?;
         let v = parse(resp).await?;
         let token = v.get("token").and_then(Value::as_str).ok_or("团队中心未返回令牌")?.to_string();
         let user = v.get("user").cloned().unwrap_or(Value::Null);
@@ -401,8 +405,8 @@ impl HubClient {
             return Err("目标地址缺少 /api/health 接口，请检查地址或先升级 Hub".into());
         }
         let v = parse(resp).await?;
-        if v["service"] != "devpulse-hub" {
-            return Err("目标地址不是有效的 DevPulse 团队中心（service 不匹配）".into());
+        if !is_valid_hub_service(v["service"].as_str()) {
+            return Err("目标地址不是有效的 Miaomo / DevPulse 团队中心（service 不匹配）".into());
         }
         let number = |k: &str| v[k].as_u64().and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
         let pmin = number("protocol_min");

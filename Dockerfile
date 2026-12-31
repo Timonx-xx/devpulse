@@ -23,6 +23,7 @@ ENV CARGO_REGISTRIES_CRATES_IO_PROTOCOL=sparse \
     CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS} \
     CARGO_PROFILE_RELEASE_CODEGEN_UNITS=${CARGO_PROFILE_RELEASE_CODEGEN_UNITS}
 # 写入 /api/health 的 commit，用来核对正在运行的程序；放在构建前一行，提交变化时必定重新编译
+ARG MIAOMO_BUILD_COMMIT=
 ARG DEVPULSE_BUILD_COMMIT=
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
@@ -36,6 +37,7 @@ RUN apt-get update \
     && useradd --uid 10001 --gid 10001 --home-dir /data --shell /usr/sbin/nologin --create-home devpulse
 
 COPY --from=builder /src/target/release/devpulse-hub /usr/local/bin/devpulse-hub
+RUN ln -sf /usr/local/bin/devpulse-hub /usr/local/bin/miaomo-hub
 
 USER devpulse
 WORKDIR /data

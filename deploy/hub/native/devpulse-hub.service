@@ -9,7 +9,7 @@
 # 适用规格：1 核 2G 及以上 Linux 服务器（静态 musl 二进制，无 glibc/Docker 依赖）。
 
 [Unit]
-Description=DevPulse Team Hub (Self-hosted SQLite team server)
+Description=Miaomo (DevPulse) Team Hub (Self-hosted SQLite team server)
 Documentation=https://github.com/Timonx-xx/devpulse/blob/main/docs/hub-deploy.md
 After=network-online.target
 Wants=network-online.target
@@ -22,17 +22,18 @@ User=devpulse
 Group=devpulse
 
 # 数据目录：保存 hub.db（WAL）、.hub-secret.key（0600）、attachments/ 与升级前自动备份。
-# 配合 systemd 自动创建并维持属主与 0750 权限（也可手动创建并 chown devpulse:devpulse）。
+# 存量部署沿用 /var/lib/devpulse-hub 实现零迁移原地升级。
 WorkingDirectory=/var/lib/devpulse-hub
 StateDirectory=devpulse-hub
 StateDirectoryMode=0750
 UMask=0027
 
-# 默认环境变量（可在 /etc/devpulse-hub/hub.env 中覆盖，前缀 "-" 表示文件不存在时不报错）
-Environment=DEVPULSE_HUB_LISTEN=127.0.0.1:7878
-Environment=DEVPULSE_HUB_DATA=/var/lib/devpulse-hub
+# 默认环境变量（支持 /etc/devpulse-hub/hub.env 与 /etc/miaomo-hub/hub.env，前缀 "-" 表示文件不存在时不报错）
+Environment=MIAOMO_HUB_LISTEN=127.0.0.1:7878
+Environment=MIAOMO_HUB_DATA=/var/lib/devpulse-hub
 Environment=TZ=Asia/Shanghai
 EnvironmentFile=-/etc/devpulse-hub/hub.env
+EnvironmentFile=-/etc/miaomo-hub/hub.env
 
 ExecStart=/usr/local/bin/devpulse-hub
 

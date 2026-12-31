@@ -3163,20 +3163,21 @@ pub(crate) fn parse_outbox_backoff_ms(raw: Option<&str>) -> Vec<i64> {
 }
 
 fn outbox_backoff_ms() -> Vec<i64> {
-    parse_outbox_backoff_ms(std::env::var("DEVPULSE_FEISHU_OUTBOX_BACKOFF_MS").ok().as_deref())
+    parse_outbox_backoff_ms(
+        crate::env_dual("MIAOMO_FEISHU_OUTBOX_BACKOFF_MS", "DEVPULSE_FEISHU_OUTBOX_BACKOFF_MS")
+            .as_deref(),
+    )
 }
 
 fn outbox_lease_ms() -> i64 {
-    std::env::var("DEVPULSE_FEISHU_OUTBOX_LEASE_MS")
-        .ok()
+    crate::env_dual("MIAOMO_FEISHU_OUTBOX_LEASE_MS", "DEVPULSE_FEISHU_OUTBOX_LEASE_MS")
         .and_then(|s| s.trim().parse::<i64>().ok())
         .map(|v| v.clamp(200, 300_000))
         .unwrap_or(OUTBOX_LEASE_MS)
 }
 
 fn outbox_tick_duration() -> Duration {
-    let ms = std::env::var("DEVPULSE_FEISHU_OUTBOX_TICK_MS")
-        .ok()
+    let ms = crate::env_dual("MIAOMO_FEISHU_OUTBOX_TICK_MS", "DEVPULSE_FEISHU_OUTBOX_TICK_MS")
         .and_then(|s| s.trim().parse::<u64>().ok())
         .map(|v| v.clamp(50, 60_000))
         .unwrap_or(5_000);

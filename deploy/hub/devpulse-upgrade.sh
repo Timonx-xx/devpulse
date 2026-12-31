@@ -18,10 +18,18 @@
 #   check_failed       没有取到远端或本地版本，reason 写明原因（退出码 1），不得当作最新
 #   upgrade_failed     升级没有完成，reason 与 error_class 写明分类与原因（退出码 1）
 #
-# 配置见 upgrade.conf.example，默认读取 /etc/devpulse-upgrade.conf。
+# 配置见 upgrade.conf.example，默认按序读取 MIAOMO_UPGRADE_CONF / DEVPULSE_UPGRADE_CONF、/etc/miaomo-upgrade.conf 或 /etc/devpulse-upgrade.conf。
 set -uo pipefail
 
-CONF="${DEVPULSE_UPGRADE_CONF:-/etc/devpulse-upgrade.conf}"
+if [ -n "${MIAOMO_UPGRADE_CONF:-}" ]; then
+  CONF="$MIAOMO_UPGRADE_CONF"
+elif [ -n "${DEVPULSE_UPGRADE_CONF:-}" ]; then
+  CONF="$DEVPULSE_UPGRADE_CONF"
+elif [ -f /etc/miaomo-upgrade.conf ]; then
+  CONF=/etc/miaomo-upgrade.conf
+else
+  CONF=/etc/devpulse-upgrade.conf
+fi
 DEPLOY_DIR=/opt/DevPulse
 REMOTE=origin
 BRANCH=main

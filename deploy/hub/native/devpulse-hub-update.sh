@@ -32,10 +32,18 @@
 #   --json                   标准输出单行 JSON 摘要（日志仍输出到 stderr 与日志文件）
 #   -h, --help               显示帮助
 #
-# 配置文件默认读取 /etc/devpulse-hub/update.conf（可通过 DEVPULSE_NATIVE_UPDATE_CONF 覆盖）。
+# 配置文件默认按序读取 MIAOMO_NATIVE_UPDATE_CONF / DEVPULSE_NATIVE_UPDATE_CONF、/etc/miaomo-hub/update.conf 或 /etc/devpulse-hub/update.conf。
 set -euo pipefail
 
-CONF="${DEVPULSE_NATIVE_UPDATE_CONF:-/etc/devpulse-hub/update.conf}"
+if [ -n "${MIAOMO_NATIVE_UPDATE_CONF:-}" ]; then
+  CONF="$MIAOMO_NATIVE_UPDATE_CONF"
+elif [ -n "${DEVPULSE_NATIVE_UPDATE_CONF:-}" ]; then
+  CONF="$DEVPULSE_NATIVE_UPDATE_CONF"
+elif [ -f /etc/miaomo-hub/update.conf ]; then
+  CONF="/etc/miaomo-hub/update.conf"
+else
+  CONF="/etc/devpulse-hub/update.conf"
+fi
 REPO="Timonx-xx/devpulse"
 TARGET_TAG="latest"
 DOWNLOAD_BASE_URL="https://github.com"
@@ -45,9 +53,13 @@ BIN_PATH="/usr/local/bin/devpulse-hub"
 BACKUP_DIR="/var/lib/devpulse-hub/backups/bin"
 KEEP_BACKUPS=5
 SERVICE_NAME="devpulse-hub"
-RESTART_CMD="${DEVPULSE_RESTART_CMD:-}"
-STOP_CMD="${DEVPULSE_STOP_CMD:-}"
-HUB_ENV_FILE="/etc/devpulse-hub/hub.env"
+RESTART_CMD="${MIAOMO_RESTART_CMD:-${DEVPULSE_RESTART_CMD:-}}"
+STOP_CMD="${MIAOMO_STOP_CMD:-${DEVPULSE_STOP_CMD:-}}"
+if [ -f /etc/miaomo-hub/hub.env ] && [ ! -f /etc/devpulse-hub/hub.env ]; then
+  HUB_ENV_FILE="/etc/miaomo-hub/hub.env"
+else
+  HUB_ENV_FILE="/etc/devpulse-hub/hub.env"
+fi
 DATA_DIR=""
 HEALTH_URL="http://127.0.0.1:7878/api/health"
 HEALTH_TRIES=30
@@ -466,10 +478,13 @@ stop_service() {
   systemctl stop "$SERVICE_NAME"
 }
 
-# 数据目录：update.conf 的 DATA_DIR > hub.env 的 DEVPULSE_HUB_DATA > 默认目录
+# 数据目录：update.conf 的 DATA_DIR > hub.env 的 MIAOMO_HUB_DATA / DEVPULSE_HUB_DATA > 默认目录
 resolve_data_dir() {
   if [ -z "$DATA_DIR" ] && [ -f "$HUB_ENV_FILE" ]; then
-    DATA_DIR="$(sed -nE 's/^[[:space:]]*DEVPULSE_HUB_DATA[[:space:]]*=[[:space:]]*"?([^"#]*[^"#[:space:]]).*$/\1/p' "$HUB_ENV_FILE" | tail -n 1)"
+    DATA_DIR="$(sed -nE 's/^[[:space:]]*MIAOMO_HUB_DATA[[:space:]]*=[[:space:]]*"?([^"#]*[^"#[:space:]]).*$/\1/p' "$HUB_ENV_FILE" | tail -n 1)"
+    if [ -z "$DATA_DIR" ]; then
+      DATA_DIR="$(sed -nE 's/^[[:space:]]*DEVPULSE_HUB_DATA[[:space:]]*=[[:space:]]*"?([^"#]*[^"#[:space:]]).*$/\1/p' "$HUB_ENV_FILE" | tail -n 1)"
+    fi
   fi
   [ -n "$DATA_DIR" ] || DATA_DIR="/var/lib/devpulse-hub"
 }

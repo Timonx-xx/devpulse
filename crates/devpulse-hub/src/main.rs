@@ -565,15 +565,24 @@ fn create_user(hub: &Hub, req: &SetupReq, setup: bool) -> Result<Json<Value>, Ap
 /// 本程序具备的可选能力，桌面端据此判断功能是否可用；新增能力时追加。
 const FEATURES: &[&str] = &["private_bots", "owner", "audit", "store", "store_mcp", "store_scan", "store_history", "store_layouts", "store_plugins", "replica_backup", "backup_restore", "hub_migration", "feishu_intake_mapping", "dispatch_hold", "agent_readiness_guard", "capsule_subtasks", "password_reset"];
 
-/// 正在运行的程序由哪个提交构建；构建时没有传入则为空。它与部署目录里的源码版本可能不同。
-fn build_commit() -> Option<&'static str> {
-    option_env!("DEVPULSE_BUILD_COMMIT").map(str::trim).filter(|s| !s.is_empty())
+/// 双读环境变量：优先新命名 `MIAOMO_*`，兼容回退旧命名 `DEVPULSE_*`。
+pub(crate) fn env_dual(miaomo_key: &str, legacy_key: &str) -> Option<String> {
+    std::env::var(miaomo_key)
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var(legacy_key).ok().filter(|s| !s.trim().is_empty()))
 }
 
-fn configured_setup_token() -> Option<String> {
-    std::env::var("DEVPULSE_HUB_SETUP_TOKEN")
-        .ok()
+/// 正在运行的程序由哪个提交构建；构建时没有传入则为空。它与部署目录里的源码版本可能不同。
+fn build_commit() -> Option<&'static str> {
+    option_env!("MIAOMO_BUILD_COMMIT")
+        .or(option_env!("DEVPULSE_BUILD_COMMIT"))
+        .map(str::trim)
         .filter(|s| !s.is_empty())
+}
+
+pub(crate) fn configured_setup_token() -> Option<String> {
+    env_dual("MIAOMO_HUB_SETUP_TOKEN", "DEVPULSE_HUB_SETUP_TOKEN")
 }
 
 fn setup_token_required_from(expected: Option<&str>) -> bool {
@@ -588,7 +597,10 @@ fn health_payload(hub: &Hub, configured_token: Option<&str>) -> Result<Value, Ap
     let mig = migration::load_state(&db);
     Ok(json!({
         "ok": true,
+        // 保持 "devpulse-hub" 兼容存量客户端与更新脚本；新客户端同时识别 product/brand
         "service": "devpulse-hub",
+        "product": "miaomo-hub",
+        "brand": "Miaomo",
         "protocol_min": devpulse_core::protocol::MIN,
         "protocol_max": devpulse_core::protocol::CURRENT,
         "version": env!("CARGO_PKG_VERSION"),
@@ -622,7 +634,7 @@ fn check_setup_token(expected: Option<&str>, supplied: &str) -> Result<(), ApiEr
     let msg = if supplied.trim().is_empty() {
         "服务器已设置初始化口令，请填写初始化口令后再试"
     } else {
-        "初始化口令无效或不正确，请向部署服务器的运维人员确认 DEVPULSE_HUB_SETUP_TOKEN"
+        "初始化口令无效或不正确，请向部署服务器的运维人员确认 MIAOMO_HUB_SETUP_TOKEN / DEVPULSE_HUB_SETUP_TOKEN"
     };
     Err(ApiError(StatusCode::FORBIDDEN, msg.into()))
 }
@@ -3760,14 +3772,10 @@ async fn shutdown_signal() {
 
 #[tokio::main]
 async fn main() {
-    let mut listen: SocketAddr = std::env::var("DEVPULSE_HUB_LISTEN")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(|v| v.parse().expect("DEVPULSE_HUB_LISTEN 需要 host:port"))
+    let mut listen: SocketAddr = env_dual("MIAOMO_HUB_LISTEN", "DEVPULSE_HUB_LISTEN")
+        .map(|v| v.parse().expect("MIAOMO_HUB_LISTEN / DEVPULSE_HUB_LISTEN 需要 host:port"))
         .unwrap_or_else(|| "0.0.0.0:7878".parse().unwrap());
-    let mut data = std::env::var("DEVPULSE_HUB_DATA")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
+    let mut data = env_dual("MIAOMO_HUB_DATA", "DEVPULSE_HUB_DATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("hub-data"));
     let mut run_healthcheck = false;
@@ -3780,18 +3788,19 @@ async fn main() {
             "--data" => data = PathBuf::from(args.next().expect("--data 需要目录")),
             "--healthcheck" => run_healthcheck = true,
             "owner" => {
-                assert_eq!(args.next().as_deref(), Some("set"), "用法：devpulse-hub [--data 目录] owner set <用户名>");
+                assert_eq!(args.next().as_deref(), Some("set"), "用法：miaomo-hub [--data 目录] owner set <用户名>");
                 new_owner = Some(args.next().expect("owner set 需要用户名"));
             }
             "password" => {
-                assert_eq!(args.next().as_deref(), Some("reset"), "用法：devpulse-hub [--data 目录] password reset <用户名>");
+                assert_eq!(args.next().as_deref(), Some("reset"), "用法：miaomo-hub [--data 目录] password reset <用户名>");
                 reset_pw_user = Some(args.next().expect("password reset 需要用户名"));
             }
             "-h" | "--help" => {
                 println!(
-                    "devpulse-hub [--listen 0.0.0.0:7878] [--data ./hub-data] [--healthcheck]\n\
-                     devpulse-hub [--data ./hub-data] owner set <用户名>         停服并备份后重设超级管理员\n\
-                     devpulse-hub [--data ./hub-data] password reset <用户名>    停服并备份后重置指定账号密码"
+                    "miaomo-hub (兼容别名 devpulse-hub) [--listen 0.0.0.0:7878] [--data ./hub-data] [--healthcheck]\n\
+                     miaomo-hub [--data ./hub-data] owner set <用户名>         停服并备份后重设超级管理员\n\
+                     miaomo-hub [--data ./hub-data] password reset <用户名>    停服并备份后重置指定账号密码\n\
+                     环境变量支持 MIAOMO_HUB_*（优先）与 DEVPULSE_HUB_*（兼容）"
                 );
                 return;
             }
@@ -3850,7 +3859,7 @@ async fn main() {
     feishu_bot::spawn_dispatch_watch(hub.clone());
     feishu_bot::spawn_stale_dispatch_watchdog(hub.clone());
     let listener = tokio::net::TcpListener::bind(listen).await.expect("监听端口");
-    println!("devpulse-hub {}（构建 {}）监听 http://{listen}（数据：{}）", env!("CARGO_PKG_VERSION"), build_commit().unwrap_or("未知"), data.display());
+    println!("miaomo-hub (devpulse-hub) {}（构建 {}）监听 http://{listen}（数据：{}）", env!("CARGO_PKG_VERSION"), build_commit().unwrap_or("未知"), data.display());
     let hub_shutdown = hub.clone();
     axum::serve(listener, app(hub).into_make_service_with_connect_info::<std::net::SocketAddr>())
         .with_graceful_shutdown(shutdown_signal())
@@ -3900,6 +3909,9 @@ mod tests {
 
         let h = hub();
         let health_no_tok = health_payload(&h, None).unwrap();
+        assert_eq!(health_no_tok["service"], json!("devpulse-hub"));
+        assert_eq!(health_no_tok["product"], json!("miaomo-hub"));
+        assert_eq!(health_no_tok["brand"], json!("Miaomo"));
         assert_eq!(health_no_tok["initialized"], json!(false));
         assert_eq!(health_no_tok["setup_token_required"], json!(false));
         let health_empty_tok = health_payload(&h, Some("")).unwrap();

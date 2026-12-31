@@ -41,7 +41,9 @@ const AAD_ENCRYPT_KEY: &str = "encrypt_key";
 
 /// 可选的飞书 Open API 基址覆写（仅用于沙箱/CI 模拟测试连接本地假飞书服务器；未设置时严格沿用官方域名）。
 pub(crate) fn feishu_open_base_override() -> Option<String> {
-    parse_feishu_open_base(std::env::var("DEVPULSE_FEISHU_OPEN_BASE").ok().as_deref())
+    parse_feishu_open_base(
+        crate::env_dual("MIAOMO_FEISHU_OPEN_BASE", "DEVPULSE_FEISHU_OPEN_BASE").as_deref(),
+    )
 }
 
 pub(crate) fn parse_feishu_open_base(raw: Option<&str>) -> Option<String> {

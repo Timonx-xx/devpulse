@@ -1,7 +1,7 @@
-# DevPulse Hub Caddy 自动 HTTPS 反向代理示例（复制到 /etc/caddy/Caddyfile）
+# Miaomo（原 DevPulse）Hub Caddy 自动 HTTPS 反向代理示例（复制到 /etc/caddy/Caddyfile）
 #
 # 前置要求：
-#   1. 将 hub.example.com 的 DNS A/AAAA 记录解析到本服务器公网 IP；
+#   1. 将 hub.miaomo.example.com（及平滑迁移期的旧域名，如 hub.devpulse.example.com）的 DNS A/AAAA 记录解析到本服务器公网 IP；
 #   2. 防火墙入站仅需放行 80/tcp（ACME 验证与 HTTP→HTTPS 跳转）与 443/tcp（HTTPS），
 #      7878/tcp 保持仅监听 127.0.0.1，不要对公网开放；
 #   3. 飞书团队机器人采用 Hub 主动出站 WebSocket 长连接（TCP 443 出网），无需额外开放回调端口；
@@ -12,11 +12,18 @@
 	# email ops@example.com
 }
 
-hub.example.com {
+# 域名迁移提示：
+#   - 若从旧域名迁至新域名，建议在过渡期同时绑定新旧两个域名指向同一 127.0.0.1:7878（如下），
+#     确保尚未切换地址的旧版 DevPulse 客户端与已切换的新版 Miaomo 客户端均可无感读写同一份数据；
+#   - 待全员在桌面端「团队 → 团队中心地址 → 更换地址」切到新域名后，再移除旧域名条目。
+hub.miaomo.example.com {
+	# 过渡期双域名并存示例（按需取消注释并改为实际旧域名）：
+	# hub.miaomo.example.com, hub.devpulse.example.com {
+
 	# 启用静态压缩（SSE 响应本身为 text/event-stream，Caddy 不会缓冲流式事件）
 	encode zstd gzip
 
-	# 放宽请求体上限：共享中心单次上架至少需 8MB，换服务器上传 .dpmig 迁移包或大附件建议 512MB
+	# 放宽请求体上限：共享中心单次上架至少需 8MB（插件包需 ≥22MB），换服务器上传 .dpmig 迁移包或大附件建议 512MB
 	request_body {
 		max_size 512MB
 	}
@@ -29,7 +36,7 @@ hub.example.com {
 	}
 
 	reverse_proxy 127.0.0.1:7878 {
-		# 关键：关闭缓冲以支持 DevPulse Hub SSE（/api/events）实时推送
+		# 关键：关闭缓冲以支持 Miaomo Hub SSE（/api/events、/api/stream）实时推送
 		flush_interval -1
 
 		# 适配大文件附件上传、迁移包导入与长连接
@@ -46,7 +53,7 @@ hub.example.com {
 
 	# 访问日志滚动（适配 1 核 2G 轻量机小磁盘，最多保留 5 × 20MB = 100MB）
 	log {
-		output file /var/log/caddy/devpulse-hub.access.log {
+		output file /var/log/caddy/miaomo-hub.access.log {
 			roll_size 20mb
 			roll_keep 5
 			roll_keep_for 168h
