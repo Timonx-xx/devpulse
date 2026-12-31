@@ -53,8 +53,8 @@ export function LaneFacts({ e, now }: { e: RaceEntryScorecard; now: number }) {
     <span className="race-facts">
       {ms > 0 && <time>{clock(ms)}</time>}
       {e.total_tokens > 0 && <span className="race-tok" title={`${e.total_tokens.toLocaleString()} Token`}>{formatTokenBrief(e.total_tokens)}</span>}
-      {e.changed_files > 0 && <span title={`${e.changed_files} 个文件`}><b className="add">+{e.additions}</b> <b className="del">−{e.deletions}</b></span>}
-      {tests > 0 && <span className={e.test_failed ? "bad" : "ok"} title="按测试命令最近一次的退出结果统计">{e.test_failed ? `测试 ${e.test_passed}/${tests}` : "测试通过"}</span>}
+      {e.changed_files > 0 && <span className="race-diffn" title={`${e.changed_files} 个文件`}><b className="add">+{e.additions}</b> <b className="del">−{e.deletions}</b></span>}
+      {tests > 0 && <span className={e.test_failed ? "bad" : "ok"} title="按测试命令最近一次的退出结果统计">{e.test_passed}/{tests} 通过</span>}
       {e.drift_status === "drifted" && <span className="bad">偏离需求</span>}
     </span>
   );
@@ -113,28 +113,29 @@ export function RaceArenaBar({ raceId }: { raceId: string }) {
   };
   return (
     <div className="race-bar" role="group" aria-label={`同题赛马：${group.title}`} data-testid="race-bar">
+      <div className="race-main">
       <div className="race-title" title={group.prompt}>
-        <Icon name="flag" size={14} />
-        <span><b>{group.title}</b><small>{group.base_commit ? `基线 ${group.base_ref ? `${group.base_ref}@` : ""}${group.base_commit.slice(0, 8)}` : `${entries.length} 路各自作答`}</small></span>
+        <b>赛马：{group.title}</b><small>{group.base_commit ? `基线 ${group.base_ref ? `${group.base_ref}@` : ""}${group.base_commit.slice(0, 8)} · ${entries.length} 路隔离 worktree` : `${entries.length} 路各自作答`}</small>
       </div>
       <div className="race-cards">
         {entries.map((e) => {
           const st = entryState(e);
           return (
-            <button key={e.task_id} type="button" className={"race-card" + (focused === e.task_id ? " on" : "") + (shown.includes(e.task_id) ? "" : " off") + (e.disposition === "discarded" ? " out" : "")}
-              aria-pressed={focused === e.task_id} aria-label={`${laneLabel(e, name(e))}，${st.text}`} title={[laneLabel(e, name(e)), e.model, st.text].filter(Boolean).join(" · ")} onClick={() => showLane(e.task_id)}>
-              {st.tone === "ok" ? <Icon name="check" size={13} className="race-ok" /> : <i className={"race-dot " + st.tone} />}
+            <button key={e.task_id} type="button" className={"race-card" + (focused === e.task_id ? " cur" : "") + (shown.includes(e.task_id) ? " on" : " off") + (e.disposition === "discarded" ? " out" : "")}
+              aria-pressed={focused === e.task_id} aria-label={`${laneLabel(e, name(e))}，${st.text}`} title={[laneLabel(e, name(e)), e.model, st.text, e.total_tokens > 0 && `${e.total_tokens.toLocaleString()} Token`, shown.includes(e.task_id) ? "点击聚焦此格" : "点击切入当前格"].filter(Boolean).join(" · ")} onClick={() => showLane(e.task_id)}>
+              {st.tone === "ok" ? <Icon name="check" size={12} className="race-ok" /> : st.tone === "run" ? <span className="run-dots" aria-hidden="true"><i /><i /><i /></span> : <i className={"race-dot " + st.tone} />}
               <AgentMark engine={e.engine} />
-              <span className="race-card-n">#{e.ordinal}<span> {name(e)}</span></span>
-              {st.tone !== "run" && <em className={st.tone}>{st.text}</em>}
+              <b className="race-card-n">#{e.ordinal}</b>
+              {(st.tone === "bad" || e.disposition === "winner") && <em className={st.tone}>{st.text}</em>}
               <LaneFacts e={e} now={now} />
             </button>
           );
         })}
       </div>
+      </div>
       <div className="race-acts">
         {group.base_commit && <button type="button" className="btn small" onClick={() => setDiff(true)}>改动对比</button>}
-        {open && <button ref={pickRef} type="button" className="btn small primary" disabled={acting} aria-haspopup="menu" aria-expanded={menu === "pick"} onClick={() => setMenu("pick")}>选定方案…</button>}
+        {open && <button ref={pickRef} type="button" className="btn small primary" disabled={acting} aria-haspopup="menu" aria-expanded={menu === "pick"} onClick={() => setMenu("pick")}>选定方案…<Icon name="chevronDown" size={12} /></button>}
         {!open && losers > 0 && <button type="button" className="btn small" disabled={acting} onClick={() => void run("清理失败", () => cleanupLosers(raceId, losers))}>清理落选方案…</button>}
         {!open && <button type="button" className="btn small" disabled={acting} onClick={() => void undo()}>{group.status === "merged" ? "撤销合并…" : "重新选优…"}</button>}
         {open && <button ref={moreRef} type="button" className="btn icon ghost" title="更多赛马操作" aria-label="更多赛马操作" aria-haspopup="menu" aria-expanded={menu === "more"} onClick={() => setMenu("more")}><Icon name="more" size={15} /></button>}

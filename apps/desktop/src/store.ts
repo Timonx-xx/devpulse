@@ -7,7 +7,7 @@ import { markTaskViewed } from "./newTaskLayout";
 import { syncCompletedTurnToCapsule } from "./capsuleAutoSync";
 import {
   clampRatio, closeSlot, dropTasks, focusedSlot, focusSlot, isCanvasView, MAX_PANES, newSlotId, openInFocused, parseSplit, replaceSlot,
-  serializeSplit, slotsOf, splitKey, splitWith, taskIdsOf, viewOfSlot, visibleTaskIds,
+  moveEdge, orderedSlots, serializeSplit, splitKey, splitWith, taskIdsOf, viewOfSlot, visibleTaskIds,
   type SlotContent, type SplitDirection, type SplitSlot, type SplitWorkspace,
 } from "./splitLayout";
 
@@ -865,7 +865,7 @@ export const actions = {
   },
   /** 按序号或相对位置切换窗格。 */
   focusPane(to: number | "next" | "prev") {
-    const all = slotsOf(state.split);
+    const all = orderedSlots(state.split);
     if (!state.split || !all.length) return;
     const cur = all.findIndex((s) => s.id === state.split!.focusedId);
     const i = typeof to === "number" ? to - 1 : (cur + (to === "next" ? 1 : -1) + all.length) % all.length;
@@ -887,12 +887,16 @@ export const actions = {
     if (!ws) return;
     applySplit({ ...focusSlot(ws, id), maximizedId: ws.maximizedId === id ? null : id });
   },
-  resizeSplit(patch: { columnRatio?: number; column?: number; rowRatio?: number }) {
+  /** `edge` 为第几条竖分隔线，`at` 为空时均分。 */
+  resizeColumns(edge: number, at: number | null) {
+    set((s) => (s.split ? { split: moveEdge(s.split, edge, at) } : {}));
+    saveSplit();
+  },
+  resizeSplit(patch: { column: number; rowRatio: number }) {
     set((s) => (s.split ? {
       split: {
         ...s.split,
-        columnRatio: clampRatio(patch.columnRatio ?? s.split.columnRatio),
-        columns: s.split.columns.map((c, i) => (i === patch.column && patch.rowRatio !== undefined ? { ...c, rowRatio: clampRatio(patch.rowRatio) } : c)),
+        columns: s.split.columns.map((c, i) => (i === patch.column ? { ...c, rowRatio: clampRatio(patch.rowRatio) } : c)),
       },
     } : {}));
     saveSplit();

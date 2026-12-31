@@ -55,12 +55,12 @@ export function buildParity(now) {
     t3: [["计算设备关联空间重心顺序", 2], ["绘制双向高亮贝塞尔流光连线", 1], ["验证 1240 宽度自适应折叠", 0]],
     t4: [["核对预发超时阈值", 2], ["等待执行配置校验命令", 1]],
   };
-  const detail = (d) => {
+  const detail = (d, ask = approvals[d[0]]) => {
     const [id, , , engine, model, effort, status, , , tokens, branch, , , , , baseCommit, dev, mode, prompt, reply] = d;
     const b = brief(d), text = prompt || racePrompt;
     return {
       source: source[id] ?? { kind: "desktop", name: "我" }, fork: null, task: task(d),
-      workspace_fallback: id === "t4" ? { reason: "仓库存在未清理的 .git/index.lock，已自动降级为直接改原目录。", branch_protection_notice: "", can_restore: true } : null,
+      workspace_fallback: id === "t4" ? { reason: "仓库存在未清理的 .git/index.lock，已自动降级为直接改原目录。", branch: "main", protected_branch: true, branch_protection_notice: "当前直接在受保护分支 main 上修改，禁止擅自切换、合并或删除分支，提交前请逐项核对改动。", can_restore: true } : null,
       sessions: [{ id: "s1", task_id: id, engine, engine_thread_id: "th", exec_device: devices[dev], workspace_mode: mode, cwd: `/Users/dev/.devpulse/wt/${id}`, branch, base_commit: baseCommit, status: running(status) ? b.turn_status : "idle", ...stamp }],
       turns: [{ id: "u1", session_id: "s1", ordinal: 1, intent: "chat", status: b.turn_status, prompt: text, engine_turn_id: null, failure_kind: status === "failed" ? "process" : null, failure_message: b.failure_message, started_at: b.started_at, ended_at: b.ended_at, created_at: b.started_at }],
       usage: [{ turn_id: "u1", model, effort, input: tokens - 2400, cached: Math.round(tokens * 0.6), output: 2400, reasoning: 600, total: tokens, calls: 4, last_context: 62000, peak_context: 71000, context_window: 200000 }],
@@ -73,7 +73,7 @@ export function buildParity(now) {
         ...(id === "t1" ? [item(4, "file_change", { changes: ["src/idempotency.ts", "src/webhook.ts"].map((path) => ({ path, kind: { type: "update" }, diff: "@@ -1,2 +1,3 @@\n a\n-b\n+c\n+d\n" })) })] : []),
         ...(plans[id] ? [item(5, "todo", { type: "planSnapshot", plan: plans[id].map(([step, s]) => ({ step, status: ["pending", "inProgress", "completed"][s] })) })] : []),
         item(6, "agent_message", { text: reply }),
-        ...(approvals[id] ? [item(7, "approval_request", { approvalId: `ap-${id}`, kind: "command", method: "item/commandExecution/requestApproval", params: { command: approvals[id], cwd: "/Users/dev/code/demo", reason: "" }, command: approvals[id], reason: "" })] : []),
+        ...(ask ? [item(7, "approval_request", { approvalId: `ap-${id}`, kind: "command", method: "item/commandExecution/requestApproval", params: { command: ask, cwd: "/Users/dev/code/demo", reason: "" }, command: ask, reason: "" })] : []),
       ],
     };
   };
@@ -92,14 +92,17 @@ export function buildParity(now) {
     const tests = [[3, 0], [3, 0], [2, 1], [3, 0]];
     const status = o.winner ? "merged" : o.running ? "running" : "ready_to_pick";
     const title = "支付回调幂等键实现对比";
-    const live = (i) => !!o.running && i > 0;
+    const live = (i) => !!o.running && i >= 0 && i < 2;
+    const ask = (i) => (o.running && i === 1 ? "pnpm test src/idempotency.spec.ts" : undefined);
+    const now = defs.map((d, i) => (live(i) ? Object.assign([...d], { 6: i ? "attention" : "running" }) : d));
     return {
-      list_tasks: tasks.filter((t) => t.id[0] !== "r" || defs.some((d) => d[0] === t.id)).map((t) => (live(defs.findIndex((d) => d[0] === t.id)) ? { ...t, status: "active" } : t)),
+      list_tasks: tasks.filter((t) => t.id[0] !== "r" || defs.some((d) => d[0] === t.id)).map((t) => (live(defs.findIndex((d) => d[0] === t.id)) ? { ...t, status: ask(defs.findIndex((d) => d[0] === t.id)) ? "attention" : "active" } : t)),
+      ...(o.running ? { ...Object.fromEntries(now.map((d, i) => [`task_detail:${d[0]}`, detail(d, ask(i))])), task_briefs: def.map((d) => brief(now.find((x) => x[0] === d[0]) ?? d)), pending_approvals: ["ap-t2", "ap-t4", "ap-r2"] } : {}),
       race_memberships: Object.fromEntries(defs.map((d, i) => [d[0], { race_id: "race1", ordinal: i + 1, total: n, disposition: o.winner ? (i ? "discarded" : "winner") : "pending", status, title }])),
       race_detail: {
         group: { id: "race1", space_id: LOCAL, project_id: "p1", title, prompt: racePrompt, base_ref: "main", base_commit: "74a672e4aa", scratch: false, read_only_start: false, status, winner_task_id: o.winner ? "r1" : null, target_branch: o.winner ? "main" : null, undo_ref: null, losers_cleaned_at: null, ...stamp },
         entries: defs.map(([task_id, , , engine, model, effort, , , secs, total_tokens, branch, , additions, deletions, changed_files], i) => ({
-          ordinal: i + 1, task_id, engine, model, effort, disposition: o.winner ? (i ? "discarded" : "winner") : "pending", task_status: live(i) ? "active" : "done", turn_status: live(i) ? "running" : "completed", busy: live(i), branch, cwd_exists: true, archived: false,
+          ordinal: i + 1, task_id, engine, model, effort, disposition: o.winner ? (i ? "discarded" : "winner") : "pending", task_status: ask(i) ? "attention" : live(i) ? "active" : "done", turn_status: ask(i) ? "waiting_input" : live(i) ? "running" : "completed", busy: live(i), branch, cwd_exists: true, archived: false,
           elapsed_ms: secs * 1e3, running_since: null, total_tokens, changed_files, additions, deletions, dirty_count: changed_files, test_passed: tests[i][0], test_failed: tests[i][1], drift_status: null,
         })),
       },

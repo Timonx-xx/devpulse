@@ -73,6 +73,8 @@ export function TaskPage({ taskId }: { taskId: string }) {
   const devices = useStore((s) => s.devices);
   const pane = usePane();
   const split = pane.count > 1;
+  /** 在自己那场赛马的分屏里：标题改用「#序号 Agent」，题目由上方赛马栏统一展示 */
+  const arenaLane = useStore((s) => { const lane = liveRace(s.races?.[taskId]); return lane && s.split?.raceId === lane.race_id ? lane : null; });
   const [panel, setPanel] = useState<"info" | "jobs" | "highlights" | "changes" | "sidechat" | null>(() => window.innerWidth >= 1180 && pane.count === 1 ? "info" : null);
   const scroller = useRef<HTMLDivElement>(null);
   const threadRef = useRef<HTMLDivElement>(null);
@@ -483,9 +485,9 @@ export function TaskPage({ taskId }: { taskId: string }) {
     <div ref={root} onKeyDown={(e) => { if (split && panel && e.key === "Escape" && !e.defaultPrevented) setPanel(null); }} className={"taskpage" + (panel === "info" || panel === "jobs" || panel === "highlights" ? " with-info" : panel ? " with-panel" : "")} style={{ ...paneVar("--info-w", infoW, INFO), ...(panel === "sidechat" ? { "--chg-w": `${sideW}px` } as CSSProperties : paneVar("--chg-w", chgW, CHANGES)) }}>
       <Toolbar>
         <AgentMark engine={session.engine} />
-        <div className="ctool-title" onDoubleClick={rename} title="双击重命名">
+        <div className="ctool-title" onDoubleClick={rename} title={arenaLane ? `${task.title}（双击重命名）` : "双击重命名"}>
           {task.scratch && <span className="tag">临时</span>}
-          {task.title}
+          {arenaLane ? `#${arenaLane.ordinal} ${agentDisplayName(session.engine, agents)}` : task.title}
         </div>
         <div className="crumb" title={[agentDisplayName(session.engine, agents), session.branch].filter(Boolean).join(" · ")}>
           {foreign && <Icon name="device" size={14} />}
@@ -1999,6 +2001,13 @@ function Composer({
   const att = useAttachments();
   const dock = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const pane = usePane();
+  // 三格以上同屏时，没聚焦且没写东西的格子把输入框收成一行；聚焦后展开并接管光标
+  const folded = pane.count >= 3 && !pane.focused && !pane.maximized && !text && !quotes.length && !att.list.length && !composerGuard;
+  const wake = useRef(false);
+  useEffect(() => {
+    if (!folded && wake.current) { wake.current = false; inputRef.current?.focus({ preventScroll: true }); }
+  }, [folded]);
 
   useEffect(() => {
     setKeepReadOnly(inAnalysisPhase);
@@ -2108,7 +2117,7 @@ function Composer({
           onDismiss={() => setComposerGuard(null)}
         />
       )}
-      {dockedChecklist && (
+      {dockedChecklist && !folded && (
         <TaskChecklist
           data={dockedChecklist.data}
           variant="dock"
@@ -2117,14 +2126,19 @@ function Composer({
           waiting={waitingApproval}
         />
       )}
-      <div className={"cmp glass" + (att.over ? " over" : "")}>
+      {folded && (
+        <button type="button" className="cmp cmp-fold" onPointerDownCapture={() => { wake.current = true; }} onFocus={() => { wake.current = true; }}>
+          <span>点击展开追问 {agentDisplayName(sessionEngine, agents)}…</span><AgentMark engine={sessionEngine} />
+        </button>
+      )}
+      <div className={"cmp glass" + (att.over ? " over" : "")} hidden={folded}>
         <ComposerQuoteStrip quotes={quotes} onRemove={(id) => onRemoveQuote?.(id)} onJump={onJumpQuote} />
         <AttachStrip list={att.list} onRemove={att.remove} />
         <textarea
           ref={inputRef}
           onPaste={att.onPaste}
           value={text}
-          placeholder={running ? "继续说，会直接插入当前回合；/btw 开头则在边聊提问" : switched ? `将切换为 ${agentDisplayName(agentId, agents)} 在同一工作区继续，Enter 发送` : "继续追问或补充需求（Enter 发送）"}
+          placeholder={running ? "继续说，会直接插入当前回合；/btw 开头则在边聊提问" : switched ? `将切换为 ${agentDisplayName(agentId, agents)} 在同一工作区继续，Enter 发送` : pane.count > 1 ? `继续追问 ${agentDisplayName(agentId, agents)}…` : "继续追问或补充需求（Enter 发送）"}
           onChange={(e) => setText(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {

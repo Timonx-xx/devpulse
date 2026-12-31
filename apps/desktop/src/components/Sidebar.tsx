@@ -25,7 +25,7 @@ import { mentionLabel, mentionSourcesOf } from "../mentions";
 import { detectIsMac, formatShortcutKeys } from "../shortcuts";
 import { setSideSlot } from "../sideSlot";
 import { beginTaskDrag } from "../splitDrag";
-import { focusedSlot, slotsOf } from "../splitLayout";
+import { focusedSlot, orderedSlots } from "../splitLayout";
 
 interface RowOpts { place?: boolean; pin?: boolean; /** 赛马里的第几路：标题只写「#1 Codex」，副行写改动量 */ lane?: number }
 type Bucket = "pinned" | "active" | "done" | "archived";
@@ -70,7 +70,7 @@ export function Sidebar() {
   const unread = useStore((s) => s.unread);
   const split = useStore((s) => s.split);
   /** 已在分屏中打开的任务 → 窗格序号 */
-  const paneNo = useMemo(() => new Map(slotsOf(split).flatMap((s, i) => (s.content.kind === "task" ? [[s.content.id, i + 1] as const] : []))), [split]);
+  const paneNo = useMemo(() => new Map(orderedSlots(split).flatMap((s, i) => (s.content.kind === "task" ? [[s.content.id, i + 1] as const] : []))), [split]);
   /** 焦点格还没选会话 */
   const picking = !!split && focusedSlot(split).content.kind === "picker";
   const projects = useStore(scopedProjectsOf);

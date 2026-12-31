@@ -19,6 +19,7 @@ import { RaceArena } from "../src/components/RaceArenaBar";
 import { Sidebar } from "../src/components/Sidebar";
 import { NewTaskPage } from "../src/pages/NewTaskPage";
 import { liveRace, openRace, raceWorkspace } from "../src/race";
+import { closeSlot, moveEdge, orderedSlots, parseSplit, serializeSplit, slotBoxes, type SplitWorkspace } from "../src/splitLayout";
 import { slotsOf, taskIdsOf } from "../src/splitLayout";
 import { actions, getState } from "../src/store";
 
@@ -140,7 +141,7 @@ test("选定方案：合并后带撤销点记录胜者，确认后清理落选",
   known.racePickWinner = () => ({ group: { ...group, status: "merged" }, entries: [entry(1, { disposition: "discarded" }), entry(2, { disposition: "winner" })] });
   known.raceCleanupLosers = () => ({ cleaned: 1, snapshots: 1, kept: [] });
   await arena();
-  expect($("[data-testid=race-bar]")!.textContent).toMatch(/基线 main@a1b2c3d4[\s\S]*#1 Codex[\s\S]*\+74[\s\S]*测试通过/);
+  expect($("[data-testid=race-bar]")!.textContent).toMatch(/基线 main@a1b2c3d4[\s\S]*#1[\s\S]*\+74[\s\S]*通过/);
   await click(btn("选定方案", ".race-bar"));
   await click(btn("#2 Claude Code", ".menu"));
   await flush(50);
@@ -191,7 +192,7 @@ test("改动对比列出文件并集，并排展示两路，可把单个文件�
   await flush();
   const [a, b] = document.querySelectorAll(".race-side");
   expect(a.textContent).toContain("没有改动此文件");
-  await click(b.querySelector<HTMLElement>("footer .link"));
+  await click(b.querySelector<HTMLElement>("footer .btn"));
   await click($(".dialog-f .primary"));
   expect(named("raceTakeFile")[0].slice(1)).toEqual(["r1", "t2", "t1", "tests/lock.rs"]);
 });
@@ -236,12 +237,32 @@ test("侧栏把同场任务收在一起，点组头并排打开；放弃后恢�
   expect(liveRace({ ...lanes(1).t1, status: "abandoned" } as never)).toBeUndefined();
 });
 
-test("窄窗口只并排两路，指定的那一路必须可见", async () => {
-  known.raceDetail = () => ({ group, entries: [1, 2, 3, 4].map((n) => entry(n)) });
-  Object.defineProperty(window, "innerWidth", { value: 1280, configurable: true });
-  await act(async () => { await openRace("r1", "t4"); });
-  expect(taskIdsOf(getState().split)).toEqual(["t1", "t4"]);
-  Object.defineProperty(window, "innerWidth", { value: 1600, configurable: true });
-  await act(async () => { await openRace("r1"); });
-  expect(taskIdsOf(getState().split)).toHaveLength(4);
+test("不论窗口宽窄各路都同屏：三路并排三列，四路两行两列，指定的那一路获得焦点", async () => {
+  Object.defineProperty(window, "innerWidth", { value: 1240, configurable: true });
+  const open = async (n: number, prefer?: string) => {
+    known.raceDetail = () => ({ group, entries: Array.from({ length: n }, (_, i) => entry(i + 1)) });
+    await act(async () => { await openRace("r1", prefer); });
+    return getState().split!;
+  };
+  expect((await open(2)).columns.map((c) => c.rows.length)).toEqual([1, 1]);
+  const three = await open(3, "t3");
+  expect(three.columns.map((c) => c.rows.length)).toEqual([1, 1, 1]);
+  expect(getState().view).toMatchObject({ kind: "task", id: "t3" });
+  const four = await open(4);
+  expect(four.columns.map((c) => c.rows.length)).toEqual([2, 2]);
+  // 序号与参赛序号一致：上排 1 2，下排 3 4
+  expect(orderedSlots(four).map((s) => s.content.kind === "task" && s.content.id)).toEqual(["t1", "t2", "t3", "t4"]);
+  expect(slotBoxes(four).map((b) => [b.index, b.left, b.top])).toEqual([[1, 0, 0], [3, 0, 50], [2, 50, 0], [4, 50, 50]]);
+});
+
+test("三列可各自拖宽、恢复均分并随布局保存；关掉一格后回到两列均分", () => {
+  const ws = raceWorkspace("r1", ["t1", "t2", "t3"]);
+  const wide = (w: SplitWorkspace) => slotBoxes(w).map((b) => Math.round(b.width));
+  expect(wide(ws)).toEqual([33, 33, 33]);
+  const moved = moveEdge(ws, 1, 0.45);
+  expect(wide(moved)).toEqual([45, 22, 33]);
+  expect(wide(moveEdge(moved, 2, 0.1))).toEqual([45, 20, 35]);
+  expect(wide(parseSplit(serializeSplit(moved))!)).toEqual([45, 22, 33]);
+  expect(wide(moveEdge(moved, 1, null))).toEqual([33, 33, 33]);
+  expect(wide(closeSlot(moved, moved.columns[0].rows[0].id).ws!)).toEqual([50, 50]);
 });

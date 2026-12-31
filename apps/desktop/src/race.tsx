@@ -6,8 +6,6 @@ import { newSlotId, RATIO, slotOfTask, slotsOf, taskIdsOf, type SplitWorkspace }
 import { actions, getState, toast, toastError } from "./store";
 
 export const MAX_LANES = 4;
-/** 窄于此宽度时先并排前两路，其余从赛马栏切入。 */
-const WIDE = 1360;
 
 export interface RaceLane { key: string; engine: string; choice: ModelChoice }
 
@@ -21,24 +19,24 @@ export const raceOpen = (status: string | undefined) => status === "running" || 
 export function raceWorkspace(raceId: string, ids: string[]): SplitWorkspace {
   const cell = (id: string) => ({ id: newSlotId(), content: { kind: "task" as const, id } });
   const cells = ids.slice(0, MAX_LANES).map(cell);
-  // 按序号先左后右、再上后下：1 2 / 3 4
-  const columns = [cells.filter((_, i) => i % 2 === 0), cells.filter((_, i) => i % 2 === 1)].map((rows) => ({ rowRatio: RATIO.def, rows }));
-  return { columns, columnRatio: RATIO.def, focusedId: cells[0].id, maximizedId: null, raceId };
+  // 两路、三路各占一列；四路按 1 2 / 3 4 排成两行两列
+  const groups = cells.length <= 3 ? cells.map((c) => [c]) : [[cells[0], cells[2]], [cells[1], cells[3]]];
+  const columns = groups.map((rows) => ({ rowRatio: RATIO.def, rows }));
+  const thirds = columns.length === 3 ? { columnRatio: 1 / 3, columnRatio2: 2 / 3 } : { columnRatio: RATIO.def };
+  return { columns, ...thirds, focusedId: cells[0].id, maximizedId: null, raceId };
 }
 
-/** 并排打开一场赛马；`prefer` 是窄窗口下必须可见的那一路。 */
+/** 并排打开一场赛马，各路全部同屏；`prefer` 是打开后聚焦的那一路。 */
 export async function openRace(raceId: string, prefer?: string) {
   const split = getState().split;
   try {
     const { entries } = await api.raceDetail(raceId);
-    let ids = entries.map((e) => e.task_id);
-    if (ids.length > 2 && window.innerWidth < WIDE) {
-      const second = prefer && prefer !== ids[0] ? prefer : ids[1];
-      ids = [ids[0], second];
-    }
+    const ids = entries.map((e) => e.task_id);
     if (ids.length < 2) return ids[0] && actions.go({ kind: "task", id: ids[0] });
     if (split?.raceId === raceId && slotsOf(split).length === ids.length && ids.every((id) => taskIdsOf(split).includes(id))) actions.openSplit(split);
     else actions.openSplit(raceWorkspace(raceId, ids));
+    const at = prefer && slotOfTask(getState().split, prefer);
+    if (at) actions.focusSlot(at.id);
     ids.forEach((id) => void actions.loadDetail(id));
   } catch (e) {
     toastError(e, "打开赛马失败");

@@ -4,7 +4,7 @@ import { layout } from "../layout";
 import { PaneContext, usePane, type Pane } from "../pane";
 import { detectIsMac, formatShortcutKeys } from "../shortcuts";
 import { useSplitDrag } from "../splitDrag";
-import { clampRatio, isCanvasView, RATIO, slotBoxes, slotsOf, taskIdsOf, type CanvasView, type SlotContent } from "../splitLayout";
+import { clampRatio, columnEdges, isCanvasView, RATIO, slotBoxes, slotsOf, taskIdsOf, type CanvasView, type SlotContent } from "../splitLayout";
 import { actions, scopedTasksOf, useStore } from "../store";
 import { recency, taskSignal } from "../taskGroups";
 import { AgentMark } from "./AgentMark";
@@ -78,42 +78,43 @@ function PaneBoundary({ pane, children }: { pane: Pane; children: ReactNode }) {
 function SplitHandles() {
   const split = useStore((s) => s.split);
   if (!split) return null;
-  const left = split.columnRatio * 100;
+  const edges = columnEdges(split);
   return (
     <>
-      {split.columns.length > 1 && (
-        <Handle axis="x" label="调整左右窗格宽度" ratio={split.columnRatio} style={{ left: `${left}%`, top: 0, height: "100%" }} onChange={(columnRatio) => actions.resizeSplit({ columnRatio })} />
-      )}
+      {edges.slice(1, -1).map((at, i) => (
+        <Handle key={`x${i}`} axis="x" label={edges.length > 3 ? `调整第 ${i + 1}、${i + 2} 列宽度` : "调整左右窗格宽度"} ratio={at} style={{ left: `${at * 100}%`, top: 0, height: "100%" }} onChange={(v) => actions.resizeColumns(i + 1, v)} />
+      ))}
       {split.columns.map((c, i) => c.rows.length > 1 && (
         <Handle
           key={i} axis="y" label="调整上下窗格高度" ratio={c.rowRatio}
-          style={{ top: `${c.rowRatio * 100}%`, left: i ? `${left}%` : 0, width: split.columns.length > 1 ? `${i ? 100 - left : left}%` : "100%" }}
-          onChange={(rowRatio) => actions.resizeSplit({ column: i, rowRatio })}
+          style={{ top: `${c.rowRatio * 100}%`, left: `${edges[i] * 100}%`, width: `${(edges[i + 1] - edges[i]) * 100}%` }}
+          onChange={(rowRatio) => actions.resizeSplit({ column: i, rowRatio: rowRatio ?? RATIO.def })}
         />
       ))}
     </>
   );
 }
 
-function Handle({ axis, label, ratio, style, onChange }: { axis: "x" | "y"; label: string; ratio: number; style: CSSProperties; onChange: (ratio: number) => void }) {
+function Handle({ axis, label, ratio, style, onChange }: { axis: "x" | "y"; label: string; ratio: number; style: CSSProperties; onChange: (ratio: number | null) => void }) {
   return (
     <div
       className={"split-handle " + axis} style={style} role="separator" tabIndex={0} aria-label={label} title="拖动调整大小，双击恢复均分"
       aria-orientation={axis === "x" ? "vertical" : "horizontal"} aria-valuenow={Math.round(ratio * 100)} aria-valuemin={RATIO.min * 100} aria-valuemax={RATIO.max * 100}
-      onDoubleClick={() => onChange(RATIO.def)}
+      onDoubleClick={() => onChange(null)}
       onKeyDown={(e) => {
         const dir = e.key === (axis === "x" ? "ArrowLeft" : "ArrowUp") ? -1 : e.key === (axis === "x" ? "ArrowRight" : "ArrowDown") ? 1 : 0;
         const box = e.currentTarget.parentElement!;
         if (!dir) return;
         e.preventDefault();
-        onChange(clampRatio(ratio + (dir * 16) / Math.max(1, axis === "x" ? box.clientWidth : box.clientHeight)));
+        const next = ratio + (dir * 16) / Math.max(1, axis === "x" ? box.clientWidth : box.clientHeight);
+        onChange(axis === "x" ? next : clampRatio(next));
       }}
       onPointerDown={(e) => {
         if (e.button !== 0) return;
         const el = e.currentTarget;
         const r = el.parentElement!.getBoundingClientRect();
         el.setPointerCapture(e.pointerId);
-        const move = (ev: PointerEvent) => onChange(clampRatio(axis === "x" ? (ev.clientX - r.left) / r.width : (ev.clientY - r.top) / r.height));
+        const move = (ev: PointerEvent) => onChange(axis === "x" ? (ev.clientX - r.left) / r.width : clampRatio((ev.clientY - r.top) / r.height));
         el.addEventListener("pointermove", move);
         el.addEventListener("lostpointercapture", () => el.removeEventListener("pointermove", move), { once: true });
       }}
@@ -156,9 +157,9 @@ function SlotPicker({ slotId }: { slotId: string }) {
   }, [tasks, split, query]);
   return (
     <div className="page slot-picker">
-      <Toolbar title="选择会话" />
+      <Toolbar title="选择会话（或从左侧拖入任务）"><div className="spacer" /></Toolbar>
       <div className="slot-picker-b">
-        <button type="button" className="btn primary" onClick={() => actions.replaceSlot(slotId, { kind: "new" })}><Icon name="plus" size={14} />在此格新建任务</button>
+        <button type="button" className="btn" onClick={() => actions.replaceSlot(slotId, { kind: "new" })}><Icon name="plus" size={14} />在此格新建任务</button>
         <label className="side-filter">
           <Icon name="search" size={14} />
           <input ref={input} placeholder="查找会话" aria-label="查找会话" value={query} onChange={(e) => setQuery(e.target.value)}

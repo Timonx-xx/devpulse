@@ -59,11 +59,12 @@ export function RaceDiffDrawer({ detail, onPick, onChanged, onClose }: { detail:
       <div className="race-drawer" role="dialog" aria-modal="true" aria-label="改动对比">
         <div className="race-drawer-h">
           <b>改动对比</b>
-          <span className="muted small">{group.title} · 均相对基线 {group.base_commit?.slice(0, 8)}</span>
+          <span className="muted small">均相对基线 {group.base_ref ? `${group.base_ref}@` : ""}{group.base_commit?.slice(0, 8)}</span>
           <button type="button" className="btn icon ghost" aria-label="关闭" onClick={onClose}><Icon name="x" /></button>
         </div>
         <div className="race-drawer-b">
           <div className="race-files" role="listbox" aria-label="改动文件">
+            {!!rows?.length && <h4>改动文件（{rows.length}）</h4>}
             {error ? <p className="muted small pad">读取改动失败：{error}</p> : !rows ? <p className="muted small pad"><span className="spin" /> 正在读取…</p> : !rows.length ? <p className="muted small pad">各路都没有文件改动</p> : rows.map((r) => (
               <button key={r.path} type="button" role="option" aria-selected={r.path === path} className="race-file" title={r.path} onClick={() => setPath(r.path)}>
                 <span className="race-file-p"><bdi>{r.path}</bdi></span>
@@ -89,7 +90,7 @@ export function RaceDiffDrawer({ detail, onPick, onChanged, onClose }: { detail:
                   <div className="race-diff">
                     {cell?.binary ? <p className="muted pad">二进制文件，无法逐行对比</p> : cell && path ? <LaneDiff raceId={group.id} taskId={e.task_id} path={path} mark={mark} /> : <p className="muted pad">{path ? "这路没有改动此文件" : ""}</p>}
                   </div>
-                  {open && cell && other?.cwd_exists && !other.busy && <footer><button type="button" className="link" onClick={() => void take(e, other)}>带入 #{other.ordinal}…</button></footer>}
+                  {open && cell && other?.cwd_exists && !other.busy && <footer><button type="button" className="btn small" onClick={() => void take(e, other)}>带入 #{other.ordinal}…</button></footer>}
                 </section>
               );
             })}

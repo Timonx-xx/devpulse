@@ -1,6 +1,6 @@
 import type { View } from "./store";
 
-/** 主窗口分屏：最多 2 列，每列最多 2 行。只有一个窗格时整个状态为 null，界面与不分屏一致。 */
+/** 主窗口分屏：手动拆分最多 2 列 × 2 行，三路赛马用 3 列并排。只有一个窗格时整个状态为 null，界面与不分屏一致。 */
 export const MAX_PANES = 4;
 export const RATIO = { min: 0.28, max: 0.72, def: 0.5 } as const;
 /** 两列并排时，窗口窄于此宽度自动收起左栏。 */
@@ -18,8 +18,10 @@ export interface SplitColumn {
 }
 export interface SplitWorkspace {
   columns: SplitColumn[];
-  /** 左右两列的宽度比，取左列 */
+  /** 第一条竖分隔线的位置（占主区宽度的比例） */
   columnRatio: number;
+  /** 三列并排时第二条竖分隔线的位置 */
+  columnRatio2?: number;
   focusedId: string;
   /** 临时铺满主区的窗格 */
   maximizedId: string | null;
@@ -30,10 +32,39 @@ export interface SlotBox { id: string; index: number; left: number; top: number;
 
 export const clampRatio = (r: number) => (Number.isFinite(r) ? Math.min(RATIO.max, Math.max(RATIO.min, r)) : RATIO.def);
 
+/** 三列时每列的最小宽度占比 */
+const MIN_THIRD = 0.2;
+const clampIn = (v: number | undefined, lo: number, hi: number, def: number) => (typeof v === "number" && Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : def);
+
+/** 各列的左边界与最后的右边界，取值 0–1。 */
+export function columnEdges(ws: Pick<SplitWorkspace, "columns" | "columnRatio" | "columnRatio2">): number[] {
+  if (ws.columns.length < 2) return [0, 1];
+  return ws.columns.length === 2 ? [0, ws.columnRatio, 1] : [0, ws.columnRatio, ws.columnRatio2 ?? 2 / 3, 1];
+}
+
+/** 拖动第 `edge` 条竖分隔线（从 1 数起）；`at` 为空时恢复均分。 */
+export function moveEdge(ws: SplitWorkspace, edge: number, at: number | null): SplitWorkspace {
+  if (ws.columns.length < 3) return { ...ws, columnRatio: at === null ? RATIO.def : clampRatio(at) };
+  const [, a, b] = columnEdges(ws);
+  if (at === null) return { ...ws, columnRatio: 1 / 3, columnRatio2: 2 / 3 };
+  return edge === 1 ? { ...ws, columnRatio: clampIn(at, MIN_THIRD, b - MIN_THIRD, 1 / 3), columnRatio2: b } : { ...ws, columnRatio2: clampIn(at, a + MIN_THIRD, 1 - MIN_THIRD, 2 / 3) };
+}
+
+/** 列数变化后重新均分；列数不变时保留用户拖过的宽度。 */
+function fitColumns(ws: SplitWorkspace): SplitWorkspace {
+  if (ws.columns.length === 3) return ws.columnRatio2 === undefined ? { ...ws, columnRatio: 1 / 3, columnRatio2: 2 / 3 } : ws;
+  if (ws.columnRatio2 === undefined) return ws;
+  const { columnRatio2: _, ...rest } = ws;
+  return { ...rest, columnRatio: RATIO.def };
+}
+
 let seq = 0;
 export const newSlotId = () => `slot-${++seq}`;
 
 export const slotsOf = (ws: SplitWorkspace | null | undefined): SplitSlot[] => ws?.columns.flatMap((c) => c.rows) ?? [];
+/** 窗格序号的顺序：赛马按参赛序号（先行后列），手动分屏先列后行。 */
+export const orderedSlots = (ws: SplitWorkspace | null | undefined): SplitSlot[] =>
+  !ws?.raceId ? slotsOf(ws) : [0, 1].flatMap((row) => ws.columns.flatMap((c) => c.rows.slice(row, row + 1)));
 export const focusedSlot = (ws: SplitWorkspace): SplitSlot => slotsOf(ws).find((s) => s.id === ws.focusedId) ?? slotsOf(ws)[0];
 export const slotOfTask = (ws: SplitWorkspace | null | undefined, taskId: string) =>
   slotsOf(ws).find((s) => s.content.kind === "task" && s.content.id === taskId);
@@ -56,12 +87,12 @@ function settle(ws: SplitWorkspace): SplitWorkspace | null {
   const columns = ws.columns.filter((c) => c.rows.length > 0);
   const all = columns.flatMap((c) => c.rows);
   if (all.length <= 1) return null;
-  return {
+  return fitColumns({
     ...ws,
     columns,
     focusedId: all.some((s) => s.id === ws.focusedId) ? ws.focusedId : all[0].id,
     maximizedId: all.some((s) => s.id === ws.maximizedId) ? ws.maximizedId : null,
-  };
+  });
 }
 
 const mapSlots = (ws: SplitWorkspace, f: (s: SplitSlot) => SplitSlot): SplitWorkspace => ({
@@ -128,7 +159,7 @@ export function splitWith({ ws, solo, anchorId, dir, content }: SplitInput): Spl
   const addRow = (col: number, before: boolean) => columns[col].rows.splice(before ? 0 : columns[col].rows.length, 0, slot);
   const roomy = columns.findIndex((c) => c.rows.length < 2);
   if (dir === "left" || dir === "right") {
-    const want = columns.length < 2 ? -1 : dir === "left" ? 0 : 1;
+    const want = columns.length < 2 ? -1 : dir === "left" ? 0 : columns.length - 1;
     if (want < 0) addColumn(dir === "left");
     else addRow(columns[want].rows.length < 2 ? want : roomy, false);
   } else if (columns[at].rows.length < 2) addRow(at, dir === "up");
@@ -155,18 +186,18 @@ export function dropTasks(ws: SplitWorkspace, gone: (taskId: string) => boolean)
   return cur;
 }
 
-/** 各窗格在主区内的位置，单位为百分比。序号先列后行，与左栏数字角标一致。 */
+/** 各窗格在主区内的位置，单位为百分比。序号与左栏数字角标一致。 */
 export function slotBoxes(ws: SplitWorkspace): SlotBox[] {
-  let index = 0;
-  const two = ws.columns.length > 1;
-  return ws.columns.flatMap((c, ci) => {
-    const width = two ? (ci === 0 ? ws.columnRatio : 1 - ws.columnRatio) * 100 : 100;
-    const left = ci === 0 ? 0 : ws.columnRatio * 100;
-    return c.rows.map((s, ri) => {
-      const height = c.rows.length > 1 ? (ri === 0 ? c.rowRatio : 1 - c.rowRatio) * 100 : 100;
-      return { id: s.id, index: ++index, left, width, top: ri === 0 ? 0 : c.rowRatio * 100, height };
-    });
-  });
+  const edges = columnEdges(ws);
+  const order = orderedSlots(ws).map((s) => s.id);
+  return ws.columns.flatMap((c, ci) => c.rows.map((s, ri) => ({
+    id: s.id,
+    index: order.indexOf(s.id) + 1,
+    left: edges[ci] * 100,
+    width: (edges[ci + 1] - edges[ci]) * 100,
+    top: ri === 0 ? 0 : c.rowRatio * 100,
+    height: c.rows.length > 1 ? (ri === 0 ? c.rowRatio : 1 - c.rowRatio) * 100 : 100,
+  })));
 }
 
 export const splitKey = (spaceId: string) => `dp.split.v1.${spaceId}`;
@@ -193,7 +224,7 @@ export function parseSplit(raw: string | null): SplitWorkspace | null {
     const v = JSON.parse(raw) as SplitWorkspace;
     const seen = new Set<string>();
     const ids = new Map<string, string>();
-    const columns = v.columns.slice(0, 2).map((c) => ({
+    const columns = v.columns.slice(0, 3).map((c) => ({
       rowRatio: clampRatio(c.rowRatio),
       rows: c.rows.slice(0, 2).flatMap((s): SplitSlot[] => {
         const content = s.content;
@@ -206,9 +237,11 @@ export function parseSplit(raw: string | null): SplitWorkspace | null {
         return [{ id, content }];
       }),
     }));
+    const wide = columns.length === 3 && typeof v.columnRatio2 === "number";
     return settle({
       columns,
-      columnRatio: clampRatio(v.columnRatio),
+      columnRatio: wide ? clampIn(v.columnRatio, MIN_THIRD, 1 - 2 * MIN_THIRD, 1 / 3) : clampRatio(v.columnRatio),
+      ...(wide ? { columnRatio2: clampIn(v.columnRatio2, clampIn(v.columnRatio, MIN_THIRD, 1 - 2 * MIN_THIRD, 1 / 3) + MIN_THIRD, 1 - MIN_THIRD, 2 / 3) } : {}),
       focusedId: ids.get(v.focusedId) ?? "",
       maximizedId: null,
       raceId: typeof v.raceId === "string" ? v.raceId : null,

@@ -3016,7 +3016,6 @@ button:is(.route-node, .route-more):active:where(:not(:disabled)) { background: 
 .race-lane > i { font-style: normal; font-variant-numeric: tabular-nums; } .race-lane .agent-mark { margin: 0; } .race-lane-n { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .race-lane .select { height: 24px; padding: 0 4px; background: none; border: 0; box-shadow: none; font-size: var(--fs-caption); color: var(--text-secondary); } .race-lane .select-v { max-width: 160px; }
 .race-bar { container: racebar / inline-size; flex: none; display: flex; align-items: center; gap: 12px; min-width: 0; min-height: 48px; padding: 6px 12px 6px 16px; border-bottom: 1px solid var(--border-subtle); background: var(--bg-surface); }
-.race-title { flex: 0 1 200px; display: flex; align-items: center; gap: 8px; min-width: 88px; } .race-title > .icon { flex: none; color: var(--accent-text); } .race-title > span { min-width: 0; } .race-title :is(b, small) { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .race-title b { font-size: var(--fs-body); font-weight: var(--fw-medium); line-height: 18px; } .race-title small { font-size: var(--fs-caption); line-height: 16px; color: var(--text-tertiary); }
 .race-cards { flex: 1; display: flex; gap: 6px; min-width: 0; overflow-x: auto; scrollbar-width: none; }
 .race-card { flex: 0 0 auto; display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px; border: 1px solid var(--border-subtle); border-radius: var(--r-md); background: none; color: var(--text-primary); font-size: var(--fs-caption); white-space: nowrap; }
 .race-card:hover:where(:not(:disabled)) { background: var(--fill-hover); } .race-card.on { border-color: var(--accent-border-strong); background: var(--accent-subtle); } .race-card:focus-visible { outline: 2px solid var(--focus-ring-color); outline-offset: -2px; } .race-card.off { border-style: dashed; } .race-card.out { color: var(--text-tertiary); }
@@ -3024,9 +3023,6 @@ button:is(.route-node, .route-more):active:where(:not(:disabled)) { background: 
 .race-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--light-idle); } .race-ok { flex: none; color: var(--success-text); } .race-dot.wait { background: var(--warning-text); } .race-card em.wait { color: var(--warning-text); }
 .race-dot.run { background: var(--light-running); } .race-dot.ok { background: var(--success-text); } .race-dot.bad { background: var(--danger-text); }
 .race-facts { display: inline-flex; align-items: center; gap: 8px; color: var(--text-secondary); font-size: var(--fs-caption); font-variant-numeric: tabular-nums; white-space: nowrap; } .race-facts b { font-weight: var(--fw-regular); } .race-facts .ok { color: var(--success-text); } .race-facts .bad { color: var(--danger-text); }
-/* 空间不足时先收起可在悬停提示里看到的次要信息，失败与待审批始终可见 */
-@container racebar (max-width: 1240px) { .race-card em:is(.ok, .idle), .race-card :is(.race-tok, .race-card-n > span) { display: none; } }
-@container racebar (max-width: 1120px) { .race-card time { display: none; } .race-title { flex-basis: 120px; } }
 .race-acts { flex: none; display: flex; align-items: center; gap: 6px; }
 .race-chip { flex: none; gap: 4px; color: var(--accent-text); } .race-chip-t { margin-left: 4px; color: var(--text-secondary); }
 @container pane (max-width: 640px) { .race-chip-t { display: none; } }

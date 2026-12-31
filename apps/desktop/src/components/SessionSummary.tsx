@@ -3,6 +3,7 @@ import { api, type TaskDetail, type TaskGlance, type TaskReport, type TurnItem }
 import { DiffCount } from "./DeliveryCard";
 import { Icon } from "./Icon";
 import { useMergeGate } from "./MergeGate";
+import { usePane } from "../pane";
 
 // 只统计独立测试命令的退出状态，不用 Agent 文案或复合命令末尾的退出码判断通过。
 export function testRuns(items: TurnItem[]) {
@@ -82,18 +83,20 @@ export function SessionSummary({ detail, glance, fresh = false, onShowChanges, o
   // 本回合没跑通时不突出合并
   const shaky = tests.includes("失败") || turns.at(-1)?.status !== "completed";
   const changed = !!glance && glance.files > 0;
+  // 多格并排时不让每格都有一个蓝色主按钮
+  const main = usePane().count > 1 ? "" : " primary";
   return <section className={"session-summary turn-bar" + (enter ? " enter" : "")} aria-label="改动与用量" data-testid="turn-bar">
     <div className="tb-main">
       {!git ? <span className="muted">会话汇总</span>
         : glance === undefined ? <span className="muted">读取改动…</span>
         : glance === null ? <span className="muted">当前工作区不可用</span>
-        : changed ? <span className="tb-n" title="相对任务起点的累计改动"><Icon name="diff" size={15} /><b>累计 {glance.files} 个文件{step === "commit" ? "未提交" : "改动"}</b> <DiffCount add={glance.additions} del={glance.deletions} /></span>
+        : changed ? <span className="tb-n" title="相对任务起点的累计改动"><Icon name="diff" size={15} /><b>累计 {glance.files} <i>个</i>文件<i>{step === "commit" ? "未提交" : "改动"}</i></b> <DiffCount add={glance.additions} del={glance.deletions} /></span>
         : <span className="muted">当前工作区干净，没有代码改动</span>}
       {tests.includes("失败") && <span className="bad tb-test">测试{tests}</span>}
       <span className="tb-acts">
         {changed && onShowChanges && <button type="button" className="btn small" onClick={onShowChanges}>看改动</button>}
-        {step === "commit" && onCommit && <button type="button" className="btn small primary" onClick={onCommit}>提交…</button>}
-        {step === "merge" && <button type="button" className={"btn small" + (shaky ? "" : " primary")} onClick={merge.open}>合并到 {checkout ?? "项目目录"}…</button>}
+        {step === "commit" && onCommit && <button type="button" className={"btn small" + main} onClick={onCommit}>提交…</button>}
+        {step === "merge" && <button type="button" className={"btn small" + (shaky ? "" : main)} onClick={merge.open}>合并到 {checkout ?? "项目目录"}…</button>}
         {step === "merged" && <span className="tb-done"><Icon name="merge" size={14} />已合并到 {mergedTo ?? glance?.target_ref ?? "目标分支"}</span>}
         <button type="button" className="btn icon ghost" aria-expanded={open} aria-label={open ? "收起用量与提交明细" : "展开用量与提交明细"} title={open ? "收起明细" : "用量与提交明细"} onClick={() => setOpen(!open)}><Icon name="chevronDown" size={14} className={open ? "flip" : ""} /></button>
       </span>
