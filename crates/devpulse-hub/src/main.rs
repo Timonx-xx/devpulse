@@ -25,6 +25,7 @@ mod replica;
 mod requirements;
 mod store;
 mod stream;
+mod private_bots;
 #[cfg(test)]
 mod gameday_tests;
 
@@ -310,6 +311,7 @@ pub(crate) fn run_all_migrations(
     cipher: &feishu::HubSecretCipher,
 ) -> Result<(), String> {
     conn.execute_batch(SCHEMA).map_err(|e| format!("初始化基础表失败：{e}"))?;
+    conn.execute_batch(private_bots::SCHEMA).map_err(|e| e.to_string())?;
     conn.execute_batch(ACCESS_SCHEMA).map_err(|e| format!("初始化权限表失败：{e}"))?;
     conn.execute_batch(feishu::FEISHU_SCHEMA).map_err(|e| format!("初始化飞书表失败：{e}"))?;
     feishu::ensure_feishu_bot_columns(conn).map_err(|e| format!("升级飞书配置表失败：{e}"))?;
@@ -560,7 +562,7 @@ fn create_user(hub: &Hub, req: &SetupReq, setup: bool) -> Result<Json<Value>, Ap
 }
 
 /// 本程序具备的可选能力，桌面端据此判断功能是否可用；新增能力时追加。
-const FEATURES: &[&str] = &["owner", "audit", "store", "store_mcp", "store_scan", "store_history", "store_layouts", "replica_backup", "backup_restore", "hub_migration", "feishu_intake_mapping", "dispatch_hold", "agent_readiness_guard", "capsule_subtasks", "password_reset"];
+const FEATURES: &[&str] = &["private_bots", "owner", "audit", "store", "store_mcp", "store_scan", "store_history", "store_layouts", "replica_backup", "backup_restore", "hub_migration", "feishu_intake_mapping", "dispatch_hold", "agent_readiness_guard", "capsule_subtasks", "password_reset"];
 
 /// 正在运行的程序由哪个提交构建；构建时没有传入则为空。它与部署目录里的源码版本可能不同。
 fn build_commit() -> Option<&'static str> {
@@ -3660,6 +3662,7 @@ fn app(hub: Hub) -> Router {
         .route("/api/auth/device-verify", post(recovery::device_verify))
         .route("/api/activity", get(team_activity))
         .route("/api/events", get(events))
+        .route("/api/bot/v1/{*action}", post(private_bots::route))
         .route("/api/stream", get(stream::sse_stream))
         .route("/api/feishu/capabilities", get(feishu::capabilities))
         .route(

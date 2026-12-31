@@ -31,6 +31,7 @@ const BACKFILL_PAGE: i64 = 100;
 
 #[derive(Clone, Debug)]
 pub enum BroadcastSignal {
+    PrivateBot { user_id:String, seq:i64 },
     /// 有新的持久化定向事件落库，唤醒目标用户连接增量拉取。
     UserEvent { user_id: String, seq: i64 },
     /// 瞬态项目或团队动态信号；`project_ids` 非空时仅向具备对应项目权限的连接推送。
@@ -64,6 +65,10 @@ impl StreamBus {
 
     pub fn subscribe(&self) -> broadcast::Receiver<BroadcastSignal> {
         self.tx.subscribe()
+    }
+
+    pub fn notify_private_bot(&self,user_id:String,seq:i64){
+        let _ = self.tx.send(BroadcastSignal::PrivateBot{user_id,seq});
     }
 
     pub fn notify_user_event(&self, user_id: &str, seq: i64) {
@@ -376,6 +381,12 @@ pub async fn sse_stream(
                 }
                 recv = bus_rx.recv() => {
                     match recv {
+                        Ok(BroadcastSignal::PrivateBot {user_id,seq}) => {
+                            if user_id != uid { continue; }
+                            if !token_still_active(&hub_bg.db(), &token_hash, &uid) { break; }
+                            let event = Event::default().event("private_bot.pending").data(json!({"seq":seq}).to_string());
+                            if tx.send(Ok(event)).await.is_err() { break; }
+                        }
                         Ok(BroadcastSignal::UserEvent { user_id, seq }) => {
                             if user_id != uid || seq <= last_seq {
                                 continue;
