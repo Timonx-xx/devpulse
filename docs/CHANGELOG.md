@@ -1,5 +1,20 @@
 # 变更记录
 
+## devpulse：桌面状态小组件（v5 云泡/手作吊牌）与 macOS/Windows 新蜷猫顶栏/任务栏图标（v0.2.149）（Hub 同步：无需升级 Hub，Schema 仍为 v12）
+
+- **Hub 同步说明（无需升级 Hub · Schema 仍为 v12）**：本次为纯桌面端功能与图标资产更新，不改动 Hub 服务端、通信协议或 SQLite 数据库结构，个人版与团队版直接升级桌面客户端即可使用。
+- **1. 双平台异形透明桌面小组件内核（`apps/desktop/src-tauri/src/widget.rs`、`capabilities/widget.json`）**：
+  - 支持 macOS 与 Windows 双端无边框、透明、无系统阴影、跳过任务栏的异形悬浮窗（macOS 启用 `visible_on_all_workspaces` 与 `accept_first_mouse`，Windows 启用透明 WebView2 背景与 PerMonitorV2 高 DPI 位置钳位），独立路由 `index.html?window=widget` 按需懒加载轻量子包（gzip ~14.5 KB），关闭时销毁 WebView 与轮询任务实现零常驻占用。
+  - 实现基于 `HitRegion` 的自适应低耗点击穿透（空白区 100% 系统级穿透，悬停猫身/毛球/云泡瞬时接管），拖拽猫身可自由定位并跨重启持久化，靠屏幕左侧时自动向右翻转展开云泡。
+  - 接入主窗口实时状态桥（`widgetBridge.ts`，摘要去重、流式 delta 零唤醒）与主窗口隐藏时的 SQLite/引擎事件兜底快照，确保待审批、执行失败与刚完成未读及时同步；点击毛球或云泡即唤起主窗口并跨空间直达对应任务。
+- **2. v5 有机云泡 / 手作毛线吊牌与多任务杂耍抛球（`apps/desktop/src/widget/`）**：
+  - 雕塑蜷猫与 21+ 官方 Agent 毛线球采用纯 CSS 合成器 `translateX` ⊕ `translateY` 物理抛物线动画（1 球独颠 / 2 球 180° 交替 / 3 球 120° 杂耍 / 5+ 溢出 `+N` 结球）；混合态下待审批离轨高悬亮暖琥珀光环、失败滚落脚旁散红线、刚完成未读亮品牌蓝珠；无运行任务时与减弱动效/不可见态严格 **0 FPS 硬停帧**。
+  - 悬停任意毛球瞬间原位定格，动态锚定被指毛球中心牵出同色系毛线与**有机云泡（默认）**或**手作毛线吊牌**（零矩形卡片框、零分隔线、零 `backdrop-filter`，仅悬停时按需挂载 DOM），展示两行呼吸信息（任务名 + 耗时/状态/增删行、实时一步 + Miaomo 爪印进度 `3/5` 或直达箭）。
+  - 支持右键猫身原生菜单、系统托盘菜单、macOS 顶部「显示」菜单与「设置 → 外观与常规」统一开关与配置（云泡/吊牌切换、72/96/124px 三档尺寸、始终置顶、重置位置）。
+- **3. macOS 顶栏与 Windows 任务栏/托盘新蜷猫图标**：
+  - 重新栅格化 macOS 菜单栏 `tray-template.png`（44×44 纯黑模板，紧贴光学边距，在 18pt 顶栏中锐利清晰）；
+  - 为 Windows 任务栏重新生成多尺寸新蜷猫轮廓 `icon.ico`（16–256px）及 `32x32.png` / `64x64.png`，新增按 Windows 任务栏深浅主题（`SystemUsesLightTheme`）自动切换的 `tray-win-dark.png` 与 `tray-win-light.png`，并更新 `apps/desktop/app-icon.svg` 清除旧版图标残留。
+
 ## devpulse：修复 macOS 应用内热更新清单缺失与双平台 Latest 门禁（v0.2.148）（Hub 同步：无需升级 Hub，Schema 仍为 v12）
 
 - **Hub 同步说明（无需升级 Hub · Schema 仍为 v12）**：本次仅涉及发布流水线、桌面端更新诊断文案与文档，无 Hub 代码或数据库变更。

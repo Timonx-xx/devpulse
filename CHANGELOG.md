@@ -4,6 +4,12 @@
 
 ## 近期重点版本速览
 
+### [v0.2.149](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.149)（桌面状态小组件 v5 云泡/手作吊牌、多任务杂耍抛球与双端新蜷猫顶栏/任务栏图标 · 无需升级 Hub · Schema 仍为 v12）
+- **桌面状态小组件（macOS + Windows 双端落地）**：新增无边框异形透明悬浮窗，雕塑蜷猫以尾巴流畅抛接运行中的 Agent 毛线球（1 球独颠 / 2 球交替 / 3 球杂耍 / 5+ 溢出 `+N` 结球），空白区支持系统级点击穿透；鼠标悬停任意毛球瞬间原位定格，顺滑牵出与毛球同色系的**有机云泡（默认）**或**手作毛线吊牌**展示两行缩略信息（耗时、实时一步、爪印进度 `3/5` 或 `+/-` 代码行数），点击毛球或云泡直接打开主界面对应任务。
+- **及时提醒与低耗省电**：待审批任务离轨高悬并亮暖琥珀光环、执行失败任务滚落脚旁并散出红线、刚完成未读亮品牌蓝珠；无运行任务时严格 **0 FPS 硬停帧**，未悬停时不挂载浮窗 DOM，关闭小组件时彻底销毁 WebView 与命中检测任务实现零常驻开销。支持右键原生菜单与「设置 → 外观与常规」切换有机云泡/手作吊牌、三档尺寸（72 / 96 / 124px）、始终置顶与重置位置，系统托盘与 macOS 顶部菜单栏均提供一键显隐入口。
+- **macOS 顶栏与 Windows 任务栏/托盘新蜷猫图标**：优化 macOS 菜单栏 44×44 单色模板蜷猫图标光学留白；Windows 任务栏主图标（多尺寸 `icon.ico` 与 `32×32` / `64×64`）更新为高对比新蜷猫剪影，Windows 托盘按系统任务栏深浅主题自动切换纯白/深墨新蜷猫，同时替换旧版 `app-icon.svg`。
+- **Hub 同步说明**：**无需升级 Hub，Schema 仍为 v12**（纯桌面端能力升级，个人版与团队版均直接生效）。
+
 ### [v0.2.148](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.148)（修复 macOS 应用内热更新清单缺失与发布流水线双平台 Latest 门禁 · 无需升级 Hub · Schema 仍为 v12）
 - **根治 macOS `latest.json` 缺 `darwin-aarch64` 条目**：全平台正式发版时，Windows 与 Hub 产物先以 `--latest=false` 上传，待 macOS 构建完成、把 `darwin-aarch64` 合并进 `latest.json` 并校验双平台条目齐全后再原子提升为 GitHub `Latest`；同步为 `actions/upload-artifact@v4` 与 `gh release upload` 增加 3 次阶梯重试，避免 GitHub Twirp 瞬时超时导致丢弃 macOS 产物（解决 `v0.2.147` 缺 macOS 包导致 macOS 客户端无法热更新的问题）。
 - **明确展示不可自动更新的具体原因**：后端 `ReleaseInfo` 新增 `unavailable_reason`，更新弹窗与「设置 → 关于」按系统架构与错误类型精准区分「当前版本清单暂缺 macOS（Apple Silicon）包」「Intel Mac 暂未提供预编译包」与「尚未附带 `latest.json`」，不再一律笼统提示「此版本不支持在当前设备上自动更新」。

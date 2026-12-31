@@ -41,6 +41,12 @@ A local-first desktop workbench for dispatching coding agents, picking up ticket
 
 <table>
   <tr>
+    <td colspan="2">
+      <img src="docs/assets/desktop-widget.png" alt="Miaomo desktop status widget (organic cloud and yarn hangtag)" />
+      <br /><sub><strong>Desktop Status Widget (macOS &amp; Windows)</strong>: shaped transparent curled cat juggling active agent yarn balls with click-through empty space; hover any ball to freeze in place and tether an organic cloud or handmade hangtag with live progress, click to jump straight to that task, and hard-freeze at 0 FPS when idle.</sub>
+    </td>
+  </tr>
+  <tr>
     <td width="50%">
       <img src="docs/assets/new-task-home-light.png" alt="New task home (light): Miaomo centerpiece and bottom-anchored monolith composer" />
       <br /><sub><strong>New Task Home (Light)</strong>: serene curled-cat centerpiece with repository path and workspace mode, paired with a bottom-anchored single-layer composer.</sub>

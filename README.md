@@ -41,6 +41,12 @@
 
 <table>
   <tr>
+    <td colspan="2">
+      <img src="docs/assets/desktop-widget.png" alt="Miaomo 桌面状态小组件（有机云泡与手作毛线吊牌）" />
+      <br /><sub><strong>桌面状态小组件（macOS + Windows）</strong>：异形透明蜷猫以尾巴抛接运行中 Agent 毛线球（支持多任务杂耍与待审批/失败/完成离轨提醒），悬停瞬间定格并牵出有机云泡或手作毛线吊牌，点击直达对应任务，空闲严格 0 FPS 停帧。</sub>
+    </td>
+  </tr>
+  <tr>
     <td width="50%">
       <img src="docs/assets/new-task-home-light.png" alt="新任务首页（浅色）：蜷猫主视觉与单层沉底输入舱" />
       <br /><sub><strong>新任务首页（浅色）</strong>：上半区蜷猫主视觉展示项目路径与工作区模式，下半区单层沉底输入舱集成项目/分支、Agent/模型、赛马、高级选项与附件。</sub>
