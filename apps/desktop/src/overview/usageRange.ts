@@ -108,16 +108,14 @@ export function axisText(p: UsagePlan): string[] {
   return [p.from, localDayStart(p.from, Math.floor((p.days - 1) / 2)), p.to].map(label);
 }
 
-/** 从结束日向前数连续有用量的自然日，可跨过范围起点；今天还没用时从昨天数起。 */
-export function streakDays(days: readonly (readonly [string, number])[], to: Date, now: Date): number {
-  const used = new Set(days.filter(([, n]) => n > 0).map(([d]) => d));
-  let at = localDayStart(to);
-  if (dayKey(at) === dayKey(now) && !used.has(dayKey(at))) at = localDayStart(at, -1);
+/** 从结束日及之前最近一次使用的那天向前数连续有用量的自然日，可跨过范围起点。 */
+export function streakDays(days: readonly (readonly [string, number])[], to: Date): number {
+  const end = dayKey(to);
+  const used = new Set(days.filter(([d, n]) => n > 0 && d <= end).map(([d]) => d));
+  const last = parseDay([...used].sort().at(-1) ?? "");
+  if (!last) return 0;
   let n = 0;
-  while (used.has(dayKey(at))) {
-    n++;
-    at = localDayStart(at, -1);
-  }
+  while (used.has(dayKey(localDayStart(last, -n)))) n++;
   return n;
 }
 

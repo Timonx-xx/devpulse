@@ -43,13 +43,17 @@ describe("时间范围", () => {
     expect(spanError({ from: "2026-02-30", to: "2026-12-01" }, NOW)).toContain("请选择");
   });
 
-  test("连续使用可跨过范围起点，今天还没用时从昨天数起", () => {
+  test("连续使用从最近一次使用的那天往前数，可跨过范围起点，隔几天没用也不归零", () => {
     const days = ["2026-12-27", "2026-12-28", "2026-12-29", "2026-12-30"].map((d) => [d, 5] as [string, number]);
     const end = new Date(2026, 11, 31);
-    expect(streakDays(days, end, NOW)).toBe(4);
-    expect(streakDays([...days, ["2026-12-31", 1]], end, NOW)).toBe(5);
-    expect(streakDays([...days.slice(0, 3), ["2026-12-30", 0]], end, NOW)).toBe(0);
-    expect(streakDays(days, new Date(2026, 11, 26), NOW)).toBe(0);
+    expect(streakDays(days, end)).toBe(4);
+    expect(streakDays([...days, ["2026-12-31", 1]], end)).toBe(5);
+    // 最近两天都没用：旧口径会得到 0
+    expect(streakDays([...days.slice(0, 2), ["2026-12-29", 0], ["2026-12-30", 0]], end)).toBe(2);
+    expect(streakDays([["2026-12-20", 5], ["2026-12-22", 5]], end)).toBe(1);
+    // 结束日之后的用量不算；此前从未用过才是 0
+    expect(streakDays(days, new Date(2026, 11, 28))).toBe(2);
+    expect(streakDays(days, new Date(2026, 11, 26))).toBe(0);
   });
 });
 
@@ -76,7 +80,7 @@ const stats = (o: Partial<UsageStats> = {}): UsageStats => ({
   ...o,
 });
 const card = (o: Partial<Parameters<typeof buildUsageCard>[0]> = {}) =>
-  buildUsageCard({ stats: stats(), plan: usagePlan("30", NONE, NOW), commits: { count: 3, partial: false, failed: [] }, showNames: false, filters: [], now: NOW, ...o });
+  buildUsageCard({ stats: stats(), plan: usagePlan("30", NONE, NOW), commits: { count: 3, partial: false, failed: [] }, showNames: false, filters: [], ...o });
 
 describe("卡片与长图内容", () => {
   test("默认脱敏时整份数据都不含项目全名与自定义模型名", () => {

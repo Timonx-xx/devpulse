@@ -52,14 +52,13 @@ export interface UsageCardData {
 const VENDOR_COLOR: Record<string, RowColor> = { OpenAI: "bar", Anthropic: "rust", Google: "slate" };
 const UNKNOWN_VENDOR = "未识别";
 
-export function buildUsageCard({ stats, plan, commits, showNames, filters, now }: {
+export function buildUsageCard({ stats, plan, commits, showNames, filters }: {
   stats: UsageStats;
   plan: UsagePlan;
   /** null 表示当前筛选下提交数不适用或读取失败。 */
   commits: UsageCommitCount | null;
   showNames: boolean;
   filters: string[];
-  now: Date;
 }): UsageCardData {
   const masks = maskProjects(stats.directory);
   const { sum } = stats;
@@ -75,7 +74,7 @@ export function buildUsageCard({ stats, plan, commits, showNames, filters, now }
     input: sum.input,
     output: sum.output,
     cache: percent(sum.cache_read ?? 0, sum.cache_base),
-    streak: streakDays(stats.days, plan.to, now),
+    streak: sum.total > 0 ? streakDays(stats.days, plan.to) : 0,
     chartTitle: chartTitle(plan),
     bars: stats.buckets.map((value, i) => ({ text: bucketText(plan, i), value })),
     axis: axisText(plan),
