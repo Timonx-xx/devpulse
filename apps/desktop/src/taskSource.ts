@@ -11,7 +11,7 @@ export function capsuleSource(c: CapsuleItem): TaskSource {
   return { kind: "capsule", name: c.from_name };
 }
 
-export const sourceLabels = { feishu: "飞书提单", desktop: "手动发起", capsule: "来自协作胶囊", requirement: "由需求文档拆出", snapshot: "从本机快照继续" };
+export const sourceLabels = { private_bot: "来自私人 Bot", feishu: "飞书提单", desktop: "手动发起", capsule: "来自协作胶囊", requirement: "由需求文档拆出", snapshot: "从本机快照继续" };
 
 /** 来源的一句话说明：飞书群写出群名，其余用日常说法。 */
 export const sourceCaption = (s: TaskSource) => s.kind === "feishu" && s.group ? `飞书群「${s.group}」` : sourceLabels[s.kind];

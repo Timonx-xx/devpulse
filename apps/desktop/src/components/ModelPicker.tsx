@@ -219,6 +219,7 @@ const DRIVER_SHORT: Record<string, string> = {
   claude_stream: "原生 Claude",
   grok_stream: "原生 Grok",
   acp: "ACP",
+  external_bot: "外部执行",
 };
 
 /** 派活 / 会话内切换执行 Agent 的轻量选择器。 */
@@ -242,11 +243,12 @@ export function AgentPicker({
   const discovered = useStore((s) => s.discoveredAgents) ?? [];
   const probes = useStore((s) => s.agentProbes) ?? {};
   const enabled = agents.filter((a) => a.enabled);
-  const list = enabled;
+  const list = enabled.toSorted((a,b)=>Number(a.id.startsWith("bot:"))-Number(b.id.startsWith("bot:")));
   const current = value ? (list.find((a) => a.id === value) ?? agents.find((a) => a.id === value)) : undefined;
   const label = value ? (current?.name ?? agentDisplayName(value, agents)) : "选择 Agent";
 
   const statusTagOf = (id: string): string => {
+    if(id.startsWith("bot:")) return "离线可排队";
     const disc = discovered.find((d) => d.id === id);
     const pr = probes[id];
     if (disc && !disc.found) return "未安装";
@@ -393,6 +395,12 @@ export function ModelPicker({
   const agentLabel = agentDisplayName(agentId, agents);
   const { models, loading, error, reload } = useModels(agentId);
   if (!agentId?.trim()) return null;
+  if (agentId.startsWith("bot:")) {
+    const roles=agents.find(a=>a.id===agentId)?.custom_models ?? [];
+    return roles.length ? <select aria-label="子角色" value={value.model??roles[0]} onChange={e=>onChange({model:e.target.value,effort:null})}>
+      {roles.map(role=><option key={role}>{role}</option>)}
+    </select> : null;
+  }
   const def = models?.find((m) => m.is_default);
   const cur = value.model ? models?.find((m) => m.id === value.model) : def;
   const effort = fitEffort(cur, value.model ? value.effort ?? cur?.default_effort ?? null : def?.default_effort ?? null);

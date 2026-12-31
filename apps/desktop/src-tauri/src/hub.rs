@@ -2063,6 +2063,7 @@ impl HubStreamManager {
                     Ok(Some(bytes)) => {
                         for frame in parser.push_bytes(&bytes) {
                             match frame.event.as_str() {
+                                "private_bot.pending" => crate::private_bots::SIGNAL.notify_one(),
                                 "ready" => {
                                     got_ready = true;
                                     backoff_secs = 1;

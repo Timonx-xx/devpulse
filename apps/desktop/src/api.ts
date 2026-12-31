@@ -19,7 +19,7 @@ export interface Task {
 }
 export interface Session {
   id: string; task_id: string; engine: string; engine_thread_id: string | null; exec_device: string;
-  workspace_mode: "worktree" | "in_place" | "scratch_dir" | "empty_dir"; cwd: string | null; branch: string | null;
+  workspace_mode: "remote_bot" | "worktree" | "in_place" | "scratch_dir" | "empty_dir"; cwd: string | null; branch: string | null;
   base_commit: string | null; status: "idle" | "running" | "waiting_input" | "crashed" | "closed";
   created_at: number; updated_at: number; rev: number;
 }
@@ -671,7 +671,7 @@ export interface CodexProbe {
   found: boolean; binary_path: string | null; native: boolean; version: string | null; app_server_ok: boolean;
   account_type: string | null; plan_type: string | null; logged_in: boolean; error: string | null; elapsed_ms: number;
 }
-export type AgentDriver = "codex_app_server" | "claude_stream" | "grok_stream" | "acp";
+export type AgentDriver = "external_bot" | "codex_app_server" | "claude_stream" | "grok_stream" | "acp";
 
 export interface AgentConfig {
   id: string;

@@ -37,6 +37,7 @@ import { liveRace, openRace } from "../race";
 import { AttachStrip, useAttachments } from "../components/Attach";
 import { DriftPreActionDialog, TaskRequirementBar, VERDICT_META } from "../components/DriftWidgets";
 import { KbContextBill, type L2ExpandedItem } from "../components/KbContextBill";
+import { BotFeedback } from "../components/PrivateBots";
 import { AgentPicker, ModelPicker, useAgentModel } from "../components/ModelPicker";
 import { AgentReadyGuardBanner, checkLocalAgentReadiness } from "../components/AgentReadyGuard";
 import { clock, fmtTok, useNow } from "../time";
@@ -746,6 +747,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
             )}
           </div>
         </div>
+        {!foreign && session.engine.startsWith("bot:") && <BotFeedback key={lastTurn?.id} detail={detail} />}
         {!foreign && (
           <Composer
             taskId={task.id}
@@ -1434,7 +1436,8 @@ function TurnView({
             <div key={id} className="think muted">{d.text}</div>
           ) : null,
         )}
-      {isLive && (
+      {isLive && turn.status === "queued" && <div className="turn-foot">待唤醒 · 已入队</div>}
+      {isLive && turn.status !== "queued" && (
         <LiveStatusCard
           taskId={taskId}
           agentName={agentDisplayName(agentId, getState().agents)}
@@ -2072,7 +2075,7 @@ function Composer({
         typeof api.agentsReadinessCheck === "function" ||
         (st.discoveredAgents?.length ?? 0) > 0 ||
         Boolean(st.agentProbes?.[agentId]));
-    if (shouldCheckReadiness) {
+    if (shouldCheckReadiness && !agentId.startsWith("bot:")) {
       const rep = await checkLocalAgentReadiness(agentId || null);
       if (!rep.selected_ready) {
         setComposerGuard(rep);

@@ -12,6 +12,7 @@ mod export;
 mod feishu;
 mod hub;
 mod hub_credentials;
+mod private_bots;
 mod instance_lock;
 mod kb_cache;
 mod migration;
@@ -354,7 +355,9 @@ async fn codex_config_repair(
 
 #[tauri::command]
 fn agents_list(st: State<'_, AppState>) -> Vec<agents::AgentConfig> {
-    st.engine.agents_list()
+    let mut agents = st.engine.agents_list();
+    agents.extend(private_bots::agents(&st));
+    agents
 }
 
 #[tauri::command]
@@ -739,6 +742,12 @@ async fn agent_upgrade(st: State<'_, AppState>, agent_id: String) -> CmdResult<a
 
 #[tauri::command]
 async fn agent_models(st: State<'_, AppState>, agent_id: String, refresh: bool) -> CmdResult<Vec<catalog::ModelInfo>> {
+    if agent_id.starts_with("bot:") {
+        let cfg = private_bots::agents(&st).into_iter().find(|a|a.id==agent_id).ok_or("Bot 未绑定")?;
+        return Ok(cfg.custom_models.into_iter().enumerate().map(|(i,name)| catalog::ModelInfo {
+            id:name.clone(), name, description:"子角色".into(), efforts:vec![],default_effort:None, images:false,is_default:i==0
+        }).collect());
+    }
     st.engine.agent_models(&agent_id, refresh).await.map_err(err)
 }
 
@@ -4135,6 +4144,7 @@ pub fn run() {
             hub_bridge.clone().spawn_poll();
             let hub_sync = hub::HubSyncScheduler::new(engine.clone(), hub.clone());
             hub_sync.clone().spawn();
+            private_bots::spawn(engine.clone(),hub.clone());
             backup::spawn(engine.clone(),hub.clone());
             let hub_streams = hub::HubStreamManager::new(
                 app.handle().clone(),
@@ -4240,6 +4250,7 @@ pub fn run() {
             codex_probe,
             codex_config_diagnose,
             codex_config_repair,
+            private_bots::private_bot,
             agents_list,
             agent_setup_command,
             agent_setup_run,

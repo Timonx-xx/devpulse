@@ -50,6 +50,7 @@ export function workspaceModeLabel(
   degraded = false,
 ): string {
   switch (mode) {
+    case "remote_bot": return "外部执行（不占本机工作区）";
     case "worktree":
       return "隔离工作区";
     case "in_place":

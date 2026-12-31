@@ -1,3 +1,4 @@
+import { useBotTimes } from "./PrivateBots";
 import { liveRace, openRace, raceOpen } from "../race";
 import { sourceOf } from "../taskSource";
 import { SourceMark } from "./SessionInfo";
@@ -50,7 +51,7 @@ export function TaskLight({ signal }: { signal: string }) {
 }
 
 /** 要人动手的状态写出文字；失败、运行中与未读只用状态灯，含义在悬停提示里。 */
-const STATE_TEXT: Record<string, string> = { 等待审批: "待处理", 待处理: "待处理", 终止中: "终止中" };
+const STATE_TEXT: Record<string, string> = { 待唤醒:"待唤醒", 等待回答:"等待回答", 连接中断:"连接中断", 等待审批: "待处理", 待处理: "待处理", 终止中: "终止中" };
 
 function bucketOf(t: Task): Bucket {
   if (t.archived_at) return "archived";
@@ -93,6 +94,7 @@ export function Sidebar() {
   const [filter, setFilter] = useState("");
   const [searching, setSearching] = useState(false);
   const briefs = useStore((s) => s.briefs);
+  const timings = useBotTimes(Object.values(briefs).some(b=>b.engine?.startsWith("bot:")));
   const races = useStore((s) => s.races);
   const [raceFolded, setRaceFolded] = useState<ReadonlySet<string>>(new Set());
   const gitMarks = useStore((s) => s.gitMarks);
@@ -252,12 +254,13 @@ export function Sidebar() {
   const row = (t: Task, { place = true, pin, lane }: RowOpts) => {
     const taskLive = liveMap[t.id];
     const brief = briefs[t.id];
-    const signal = taskSignal(t, brief, taskLive) ?? (!t.archived_at && unread[t.id] ? "未读" : null);
+    const timing = timings[t.id];
+    const signal = timing?.frozen ? "终止中" : timing?.lease && timing.lease < now ? "连接中断" : taskSignal(t, brief, taskLive) ?? (!t.archived_at && unread[t.id] ? "未读" : null);
     const gitMark = gitMarks[t.id];
     const gitBadge = sidebarGitMark(signal, !t.archived_at && !!unread[t.id], gitMark);
     const isRemote = !!brief?.exec_device && !!deviceId && brief.exec_device !== deviceId;
     const origin = sourceOf(t, brief?.source);
-    const frozenAt = signal === "终止中" ? (taskLive?.progress?.frozenAt ?? now) : now;
+    const frozenAt = timing?.frozen ?? (signal === "连接中断" && timing?.lease ? timing.lease-180000 : signal === "终止中" ? (taskLive?.progress?.frozenAt ?? now) : now);
     const diff = lane || (signal === "未读" && t.status === "done") ? diffTotals[t.id] : undefined;
     const changes = diff && diff.additions + diff.deletions > 0
       ? <span className="row-diff" title={lane ? "改动行数" : "未查看的改动"}><b className="add">+{diff.additions.toLocaleString()}</b> <b className="del">−{diff.deletions.toLocaleString()}</b></span> : null;
@@ -289,7 +292,7 @@ export function Sidebar() {
           <div className="row-t">
             {pin && <Icon name="pin" size={12} className="row-pin" role="img" aria-hidden={undefined} aria-label="已置顶" />}
             {origin?.kind === "feishu" && <SourceMark source={origin} />}
-            <span className="row-tx">{lane ? `#${lane} ${agentOf(brief, agents)?.name ?? "未知 Agent"}` : t.title}</span>
+            <span className="row-tx">{origin?.kind==="private_bot" && `[来自 ${origin.name}] `}{lane ? `#${lane} ${agentOf(brief, agents)?.name ?? "未知 Agent"}` : t.title}</span>
           </div>
           <div className="row-ind">
             {paneNo.has(t.id) && <span className={"row-pane" + (view.kind === "task" && view.id === t.id ? " on" : "")} role="img" aria-label={`已在第 ${paneNo.get(t.id)} 格打开`} title={`已在第 ${paneNo.get(t.id)} 格打开`}>{paneNo.get(t.id)}</span>}
@@ -317,7 +320,7 @@ export function Sidebar() {
           )}
           {!lane && changes}
           <time>
-            {signal === "终止中"
+            {signal === "终止中" || signal === "连接中断"
               ? (elapsedStart ? clock(Math.max(0, frozenAt - elapsedStart)) : timeAgo(t.last_activity_at))
               : signal === "运行中" && brief?.started_at
                 ? clock(Math.max(0, now - brief.started_at))

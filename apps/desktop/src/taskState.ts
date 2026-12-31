@@ -44,7 +44,7 @@ export function resolveTaskExecutionView(
     ((task.status === "active" && !lastTurn) ||
       (!!live?.progress && !["done", "stopped"].includes(live.progress.stage)));
   const isActiveOrStopping = isStopping || isRunning || isPreparing;
-  const shouldTick = isActiveOrStopping && !isStopping;
+  const shouldTick = isActiveOrStopping && !isStopping && lastTurn?.status!=="queued";
 
   let statusLabel: string;
   if (task.archived_at) {
@@ -66,7 +66,7 @@ export function resolveTaskExecutionView(
   } else if (task.status === "attention") {
     statusLabel = "待处理";
   } else {
-    statusLabel = "进行中";
+    statusLabel = lastTurn?.status==="queued" ? "待唤醒" : "进行中";
   }
 
   return {

@@ -206,7 +206,7 @@ export function NewTaskPage({
 
   // 来自飞书/胶囊跳转入新建任务页时，若尚未选定或本机无就绪 Agent，主动前置提示引导绑定/选择，不静默报错
   useEffect(() => {
-    if (!fromFeishu && !fromCapsule) return;
+    if (agentId.startsWith("bot:") || (!fromFeishu && !fromCapsule)) return;
     let alive = true;
     void checkLocalAgentReadiness(agentId || null).then((rep) => {
       if (!alive) return;
@@ -550,7 +550,7 @@ export function NewTaskPage({
       (agentId === "codex"
         ? probe != null && codexState(probe) === "ready"
         : otherProbe?.id === agentId && agentState(otherProbe) === "ready");
-    if (!agentId || !activeCfg?.enabled || !agentFound || !currentProbeKnownReady) {
+    if (!agentId.startsWith("bot:") && (!agentId || !activeCfg?.enabled || !agentFound || !currentProbeKnownReady)) {
       setCheckingReadiness(true);
       try {
         const localProbe: AgentProbe | null =
@@ -1066,7 +1066,8 @@ export function NewTaskPage({
                 <button className="btn small" onClick={() => openUrl(fromFeishu.sourceUrl).catch(toastError)}>打开飞书原文</button>
               </div>
             )}
-            {!scratch && hasLocalRepo && worktreeDegraded && (
+            {agentId.startsWith("bot:") && <p className="nt-note">外部执行 · 不占本机工作区 · 离线可排队，唤醒后自动执行</p>}
+            {!agentId.startsWith("bot:") && !scratch && hasLocalRepo && worktreeDegraded && (
               <div className="banner warn ws-mode-banner" data-testid="nt-worktree-fallback-banner" role="status">
                 <Icon name="shield" size={15} />
                 <div className="ws-fallback-body">

@@ -24,7 +24,7 @@ export function ProjectDot({ id }: { id: string | null }) {
   return <i aria-hidden="true" className="project-dot" style={{ background: `var(--series-${1 + hash % 8})` }} />;
 }
 
-const icons = { desktop: "device", capsule: "link", requirement: "list", snapshot: "archive" } as const;
+const icons = { private_bot: "device", desktop: "device", capsule: "link", requirement: "list", snapshot: "archive" } as const;
 export function SourceMark({ source }: { source?: TaskSource | null }) {
   if (!source) return null;
   if (source.kind === "feishu") {
