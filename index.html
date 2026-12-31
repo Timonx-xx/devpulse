@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>DevPulse 新手图文入门手册（v0.2.140）</title>
+<title>DevPulse 新手图文入门手册（v0.2.142）</title>
 <style>
 :root {
   --bg: #f8fafc;
@@ -779,7 +779,7 @@ pre {
       <span class="brand-badge">&lt;/&gt;</span>
       <span>DevPulse 新手入门</span>
     </a>
-    <span class="ver-pill">v0.2.140</span>
+    <span class="ver-pill">v0.2.142</span>
   </div>
   <div class="topbar-right">
     <a class="gh-btn" href="https://github.com/Timonx-xx/devpulse" target="_blank" rel="noopener noreferrer" title="返回 DevPulse GitHub 仓库并点个 Star">
@@ -881,7 +881,7 @@ pre {
         </ol>
       </div>
       <div class="hero-meta">
-        <span>对应版本：DevPulse v0.2.140（新任务首页方案 D 改版，无需升级 Hub）</span>
+        <span>对应版本：DevPulse v0.2.142（私人 Bot 直连无需 Hub，启用加密中继需升级至 Schema v11）</span>
         <span>截图来自演示环境，人名、项目、群名都是虚构的；图 14-0 为 macOS 界面，其余为 Windows 界面，新任务页已更新为 v0.2.140 截图，其余为 v0.2.139 截图；图 7-12、7-13 是飞书里的卡片，沿用此前截图</span>
       </div>
     </div>
@@ -1115,6 +1115,17 @@ pre {
       <div class="callout info">
         <div class="callout-title">派活时也能随时切换 Agent 与模型</div>
         <p>不用每次都跑回设置页。在新建任务或任务追问的输入框左下角，可以直接点选下拉菜单切换本次使用的 Agent、模型和推理强度。同一个任务甚至可以先让一个 AI 做分析，再换另一个 AI 继续改代码。</p>
+      </div>
+      <h3 id="sec-private-bot">把自己的 Bot 加入项目</h3>
+      <p>如果你已有能在另一台机器上执行任务的 Bot，可在「设置 → Agent → 私人绑定 Bot」连接它。没有外部 Bot 可以跳过这一步。</p>
+      <ol>
+        <li>从 <a href="https://github.com/Timonx-xx/devpulse/releases">下载页</a> 取对应系统的 devpulse-bot，放到 Bot 所在机器的命令路径里。</li>
+        <li>在桌面选择项目。同机保留默认地址，局域网或 Tailscale 填本机对应 IPv4。直连无需团队账号。两端只能出站时，选择已登录的 HTTPS 团队空间，需先将 Hub 升级至 Schema v11。</li>
+        <li>点「绑定私人 Bot」，15 分钟内让 Bot 运行复制的命令。不要把票据发到群里。两端六位码完全相同才确认。</li>
+        <li>新建任务，选择已授权项目和 Bot。认领前会排队，执行中可以补充要求、回答问题或停止。完成后可交给本机 Agent 接力。</li>
+      </ol>
+      <div class="callout info"><div class="callout-title">按需开启反向派活</div>
+        <p>打开「允许反向派活」后，Bot 可在勾选项目里启动本机 Agent。执行使用独立 Git 工作区，审批留在桌面。可随时修改授权或吊销。中继密钥遗失时，可用「重置加密通道」清空旧信箱并重新配对。详见<a href="https://github.com/Timonx-xx/devpulse/blob/main/docs/private-bots.md">接单、唤醒和换服操作手册</a>。</p>
       </div>
     </section>
 
@@ -3445,7 +3456,7 @@ pre {
           <a class="star-btn-primary" href="https://github.com/Timonx-xx/devpulse" target="_blank" rel="noopener noreferrer">★ 点个 Star 支持</a>
         </div>
       </div>
-      <p><strong>DevPulse 新手图文入门手册</strong> · 适用版本 v0.2.140 · 2026 年 12 月 31 日</p>
+      <p><strong>DevPulse 新手图文入门手册</strong> · 适用版本 v0.2.142 · 2026 年 12 月 31 日</p>
     </footer>
   </main>
 </div>
