@@ -214,6 +214,7 @@ impl Store {
             self.get_project(pid)?;
         }
         let tx = self.conn.transaction()?;
+        tx.execute("UPDATE bot_receipts SET response=json_object('error','permission changed') WHERE id LIKE ? || ':%'",[id])?;
         let old = tx
             .prepare("SELECT project FROM external_bot_projects WHERE bot=?")?
             .query_map([id], |r| r.get::<_, String>(0))?
@@ -522,6 +523,7 @@ impl Store {
         for turn in turns {
             state(&tx, &turn, "interrupted", now_ms())?;
         }
+        tx.execute("DELETE FROM bot_receipts WHERE id LIKE ? || ':%'", [id])?;
         tx.execute("DELETE FROM bot_inbox WHERE bot=?", [id])?;
         tx.execute("DELETE FROM external_bots WHERE id=?", [id])?;
         tx.commit()?;
@@ -692,7 +694,7 @@ impl Store {
         )?)
     }
     pub fn bot_live(&self, bot: &str, turn: &str) -> Result<String> {
-        Ok(self.conn.query_row("SELECT task FROM bot_turn_state WHERE bot=? AND turn=? AND NOT terminal AND frozen IS NULL",params![bot,turn],|r|r.get(0))?)
+        Ok(self.conn.query_row("SELECT b.task FROM bot_turn_state b JOIN turns t ON b.turn=t.id JOIN tasks k ON k.id=b.task JOIN projects p ON p.id=k.project_id WHERE b.bot=? AND b.turn=? AND NOT b.terminal AND b.frozen IS NULL AND t.status='running' AND k.deleted_at IS NULL AND p.deleted_at IS NULL",params![bot,turn],|r|r.get(0))?)
     }
     pub fn bot_times(&self) -> Result<Vec<Value>> {
         rows(&mut self.conn.prepare("SELECT json_object('task',task,'frozen',frozen,'lease',lease) FROM bot_turn_state WHERE NOT terminal")?,[])

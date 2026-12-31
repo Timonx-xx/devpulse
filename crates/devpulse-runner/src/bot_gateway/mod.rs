@@ -160,6 +160,9 @@ fn stream(e: Arc<Engine>, frame: Frame, first: Frame) -> Result<Response> {
                     .ok()?
                     .into_iter()
                     .find(|b| b["id"] == f.bot && b["enabled"] == 1 && b["peer"] == f.sender)?;
+                if db(&e).bot_auth(&f.bot, req["token"].as_str()?).ok()? != f.sender {
+                    return None;
+                }
                 req["wait"] = json!(15000);
                 let result = execute(&e, &binding, &f, &req).await.ok()?;
                 key.seal(
@@ -213,7 +216,25 @@ pub async fn process(e: &Arc<Engine>, f: &Frame, bearer: Option<&str>) -> Result
             return Err("auth".into());
         }
         let receipt = format!("{id}:{}", f.id);
-        let cached = db(e).bot_receipt(&receipt, f.sent + age as i64)?;
+        // Streaming text is transient. Keep its replay window off disk too.
+        let transient = f.op == "events"
+            && req["events"]
+                .as_array()
+                .is_some_and(|xs| !xs.is_empty() && xs.iter().all(|x| x["kind"] == "delta"));
+        let cached = if transient {
+            static SEEN: std::sync::LazyLock<Mutex<HashMap<String, i64>>> =
+                std::sync::LazyLock::new(Default::default);
+            let mut seen = SEEN.lock().unwrap();
+            if seen.len() >= 8192 {
+                seen.retain(|_, until| *until >= now_ms());
+            }
+            if seen.len() >= 8192 || seen.insert(receipt.clone(), f.sent + age as i64).is_some() {
+                return Err("duplicate or too many deltas".into());
+            }
+            None
+        } else {
+            db(e).bot_receipt(&receipt, f.sent + age as i64)?
+        };
         if let Some(result) = cached {
             result
         } else {
@@ -233,6 +254,35 @@ pub async fn process(e: &Arc<Engine>, f: &Frame, bearer: Option<&str>) -> Result
         }
     };
     Ok(key.seal(id, peer, "reply", &json!({"request":f.id,"result":result}))?)
+}
+fn queue_delta(e: &Arc<Engine>, bot: &str, id: &str, text: &str) -> Result<()> {
+    let task_id = db(e).bot_live(bot, id)?;
+    static BUFFER: std::sync::LazyLock<Mutex<HashMap<String, String>>> =
+        std::sync::LazyLock::new(Default::default);
+    let mut buffer = BUFFER.lock().unwrap();
+    if let Some(value) = buffer.get_mut(id) {
+        if value.len() + text.len() > 512_000 {
+            return Err("delta too large".into());
+        }
+        value.push_str(text);
+        return Ok(());
+    }
+    buffer.insert(id.into(), text.into());
+    let (e, bot, turn_id) = (e.clone(), bot.to_owned(), id.to_owned());
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let text = BUFFER.lock().unwrap().remove(&turn_id).unwrap_or_default();
+        if db(&e).bot_live(&bot, &turn_id).is_ok() {
+            e.emit_public(EngineEvent::Delta {
+                task_id,
+                turn_id,
+                item_id: "bot".into(),
+                kind: "agent".into(),
+                delta: clean(&text),
+            });
+        }
+    });
+    Ok(())
 }
 async fn execute(e: &Arc<Engine>, binding: &Value, f: &Frame, v: &Value) -> Result<Value> {
     let bot = &f.bot;
@@ -268,14 +318,7 @@ async fn execute(e: &Arc<Engine>, binding: &Value, f: &Frame, v: &Value) -> Resu
                 let id = field(ev, "turn")?;
                 let kind = field(ev, "kind")?;
                 if kind == "delta" {
-                    let task_id = db(e).bot_live(bot, id)?;
-                    e.emit_public(EngineEvent::Delta {
-                        task_id,
-                        turn_id: id.into(),
-                        item_id: "bot".into(),
-                        kind: "agent".into(),
-                        delta: clean(field(&ev["payload"], "text")?),
-                    });
+                    queue_delta(e, bot, id, field(&ev["payload"], "text")?)?;
                     continue;
                 }
                 let seq = ev["seq"].as_i64().ok_or("seq")?;
@@ -395,6 +438,25 @@ mod tests {
         call("commands/ack", json!({"seq":list[0]["cmd_seq"]}))
             .await
             .unwrap();
+        assert!(
+            call("commands/ack", json!({"seq":list[0]["cmd_seq"]}))
+                .await
+                .is_err()
+        );
+        let delta = build(
+            "events",
+            json!({"token":"token","events":[{"turn":turn,"kind":"delta","payload":{"text":"live"}}]}),
+        );
+        process(&e, &delta, Some("token")).await.unwrap();
+        assert!(process(&e, &delta, Some("token")).await.is_err());
+        assert!(
+            db(&e)
+                .task_detail(&t.task.id)
+                .unwrap()
+                .items
+                .iter()
+                .all(|x| x.payload["text"] != "live")
+        );
         e.dispatch(&t.task.id, "steer".to_string().into())
             .await
             .unwrap();
