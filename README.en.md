@@ -43,7 +43,7 @@ A local-first desktop workbench for dispatching coding agents, picking up ticket
   <tr>
     <td colspan="2">
       <img src="docs/assets/desktop-widget.png" alt="Miaomo desktop status widget (organic cloud and yarn hangtag)" />
-      <br /><sub><strong>Desktop Status Widget (macOS &amp; Windows)</strong>: shaped transparent curled cat juggling active agent yarn balls with click-through empty space; hover any ball to freeze in place and tether an organic cloud or handmade hangtag with live progress, click to jump straight to that task, and hard-freeze at 0 FPS when idle.</sub>
+      <br /><sub><strong>Desktop Status Widget (macOS &amp; Windows)</strong>: shaped transparent curled cat juggling active agent yarn balls with click-through empty space; hover any ball to freeze in place and tether an organic cloud or handmade hangtag with live progress, click to jump straight to that task; hard-freezes at 0 FPS when idle, with a gentle head-perk, tail-wag, and idle cloud popover on hover.</sub>
     </td>
   </tr>
   <tr>

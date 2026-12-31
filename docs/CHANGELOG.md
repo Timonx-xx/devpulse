@@ -1,5 +1,20 @@
 # 变更记录
 
+## devpulse：桌面状态小组件 1:1 还原 v5 视觉、蜷云圆润比例、品牌色对齐与空闲 Hover 轻反馈（v0.2.152）（Hub 同步：无需升级 Hub，Schema 仍为 v12）
+
+- **Hub 同步说明（无需升级 Hub · Schema 仍为 v12）**：本次为纯桌面端小组件渲染、视觉比例、品牌配色与空闲态交互优化，无 Hub 代码或数据库变更。
+- **1. 修复 macOS 透明 `WKWebView` 云泡/吊牌隐身与毛球白块问题**：
+  - 将 `CatStage.tsx` 与 `CloudPopover.tsx` 中所有渐变、路径、爪印与阴影完全内联至当前可见 `<svg>`（采用 `useId()` 隔离 ID、原生 SVG `<feDropShadow>` 替代外层 HTML CSS `filter: drop-shadow` + `animation: both` 组合），彻底根除 macOS 透明 `WKWebView` 下浮窗丢层不可见问题。
+  - 为 Codex 毛线球改用透明纯矢量渐变路径，彻底消除 `codex-color.svg` 原文件白底圆角方块在深/浅毛线球内显得突兀的问题。
+- **2. 蜷云圆润低卧比例、品牌色对齐与 v5 抛球构图还原**：
+  - 保留 Miaomo 官方蜷云原路径拓扑，按底部锚点做 `1.06 × 0.90` 低卧圆润比例微调并收细外轮廓护边（`stroke-width: 24`），同步下调三档窗口与猫身高度（`sm` 452×162 / `md` 496×186 / `lg` 552×220），告别实机观感偏高与粗贴纸边。
+  - 浅/深色蜷猫精准对齐 Miaomo 官方品牌墨黑（`#0B0B0E`）与纯云白（`#FFFFFF`），首帧读取 `localStorage("dp.theme")` 同步主应用主题偏好。
+  - 校准 2 球+待审批混合态相位避免毛球重叠，新增低位远球沿底缘绕行与高位拱起牵引贝塞尔曲线，牵引毛线绝不横切猫脸；修复 `.jball-spin` 绕本地原点 `(0,0)` 缩放消除 WebKit 偏移。
+- **3. 空闲态 Hover 猫轻反馈（抬头 / 尾摆 / 空闲云泡或吊牌）**：
+  - 无活动与通知时平时维持严格 **0 FPS 硬停帧**与零浮窗 DOM；当鼠标移至空闲蜷猫时，猫身柔和抬头（`translateY(-18px) rotate(-3.2deg)`）、尾巴舒展轻摇、爪印微亮，并牵出有机云泡或手作吊牌提示「Miaomo 蜷在静处 · 空闲中 / 去派活 ↗」，Rust 侧命中区同步覆盖桥接走廊，点击直达主窗口新建任务；移开即刻回落 0 FPS。
+- **4. 双引擎同尺寸自查与全量测试**：
+  - 通过原生 macOS `WKWebView` 与 headless Chrome 双引擎同尺寸并排对照 v5 设计稿完成逐项像素自查，更新 `docs/assets/desktop-widget.png` 与前端/Rust 回归单测（前端 105/105 文件 575 项通过，macOS Rust 77/77 与 Windows `x86_64-pc-windows-msvc` 交叉校验全绿）。
+
 ## devpulse：隐藏本机快照全部入口（单人 + 团队，设置不开放，底层代码保留）（v0.2.151）（Hub 同步：无需升级 Hub，Schema 仍为 v12）
 
 - **Hub 同步说明（无需升级 Hub · Schema 仍为 v12）**：本次为纯桌面端界面入口收口与文档同步，不涉及 Hub 服务端、通信协议或 SQLite 数据库结构变更。
