@@ -4,6 +4,13 @@
 
 ## 近期重点版本速览
 
+### [v0.2.143](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.143)（轻量标准插件基座 Phase 1-2 · 本机插件无需 Hub · 团队共享插件与渠道托管需升级至 Schema v12）
+- **进程外标准插件（`.mpkg`）**：在「设置 → 插件」导入本地 `.mpkg`、通过 HTTPS 地址安装，或开启开发者模式直接挂载本地开发目录免打包热重载；统一承载 Agent 驱动、消息渠道、MCP 工具、外部知识库叠加层（`@plugin/<slug>/*.md`）与任务钩子五类扩展能力。
+- **签名验签、权限沙箱与预算护栏**：强制校验 `plugin.toml` 最小权限清单、RFC 8785 摘要与 Ed25519 数字签名（首次安装钉扎作者公钥，公钥变更阻断升级）；子进程纯净环境隔离，密钥仅存系统凭据库，HTTP MCP 支持宿主网关代注入请求头；单轮全部插件动态注入硬封顶 **≤ 1,200 Token**，协作胶囊仅带无密钥插件指针（整体瘦身预算 ≤ 2 KiB）。
+- **团队共享中心上架与风险联动停用**：在「团队 → 共享中心 → 上架 → 插件」发布 `.mpkg`（≤ 15 MiB，双端验签与静态扫描，预览权限与版本差异）；管理员标记风险插件后，成员桌面端同步时自动停止进程并禁用；Hub 支持进程外托管团队消息渠道插件。
+- **零依赖 SDK 与 CLI 脚手架**：提供 `@miaomo/plugin-sdk`（Node/TS，附钉钉群 Webhook 渠道示例）、`miaomo-plugin-sdk`（Rust）与 `miaomo-plugin` CLI（`keygen` / `init` / `dev` / `scan` / `pack`），配套 [10 分钟开发指南](docs/plugin-api.md)。
+- **Hub 同步说明**：**单人本机使用插件无需部署或升级 Hub**；团队若使用共享中心插件上架、风险插件联动停用或团队渠道插件托管，请**先升级 Hub 至 v0.2.143（自动备份并迁移至 Schema v12，通信协议仍为 1），再升级桌面端**。
+
 ### [v0.2.142](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.142)（私人绑定 Bot · 直连无需 Hub · 中继需升级至 Schema v11）
 - [私人 Bot](docs/private-bots.md) 支持单机直连、按项目授权、实时补充与问答、独立 CLI 和反向派活。跨网可选端到端加密中继。
 

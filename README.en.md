@@ -17,9 +17,10 @@ A local-first desktop workbench for dispatching coding agents, picking up ticket
 
 </div>
 
-## Private bots
+## Private bots & standard plugins
 
-Bind a bot to selected projects under Settings → Agent. Local, LAN and Tailscale connections work without a Hub. Only the optional end-to-end encrypted relay requires Hub schema v11. Use the standalone CLI to claim work, report progress, answer follow-ups and configure wake notifications. Dispatch back to local agents requires separate permission. [Pairing and CLI examples (Chinese)](docs/private-bots.md)
+- **Private bots**: bind a bot to selected projects under Settings → Agent. Local, LAN and Tailscale connections work without a Hub. Only the optional end-to-end encrypted relay requires Hub schema v11. Use the standalone CLI to claim work, report progress, answer follow-ups and configure wake notifications. Dispatch back to local agents requires separate permission. [Pairing and CLI examples (Chinese)](docs/private-bots.md)
+- **Standard plugins (`.mpkg`)**: install Ed25519-signed out-of-process plugins from a local `.mpkg` file, an HTTPS URL, or mount a local folder with zero-pack hot reload under Settings → Plugins. Extend agent drivers, chat channels (e.g. DingTalk/Webhook), MCP tools, virtual knowledge overlays (`@plugin/<slug>/*.md`), and task hooks with OS-keychain secret isolation and a hard ≤ 1,200-token per-turn injection cap. **Local plugins require no Hub; only publishing plugins to the Team Shared Center, syncing security auto-disable flags, or Hub-hosted team channel plugins requires Hub schema v12.** [Plugin SDK & CLI quickstart (Chinese)](docs/plugin-api.md)
 
 ## Downloads & Quick Links
 
@@ -157,16 +158,19 @@ It does not provide models or resell quota. Solo use needs no server. Teams can 
 - Press **Ctrl+K** (**⌘K** on macOS) to search tasks, capsules, pending Feishu items, knowledge docs, and Shared Center listings.
 - Notification center groups updates by time with agent icons and `+/-` line counts, while transient in-app toasts appear uniformly at the top-right below the toolbar across macOS and Windows. Both platforms share the streamlined layout (Workspace sidebar group, In-Progress/Finished task sections, flattened right inspector); Overview adds an execution-device column to the collapsible route graph and running task cards, and personal multi-device sync is now always available in Settings without enabling Expert Mode.
 - **Overview → Usage** counts tokens recorded on this machine, with presets from today to 365 days or a custom range. It covers runs started from DevPulse only and does not estimate cost.
-- Share rules, Skills, and MCP templates across [25 product layouts](crates/devpulse-core/src/agent_layouts.json) with dual-side security scanning; MCP secrets stay strictly in the local OS credential store. See [store-install.md](docs/store-install.md).
+- Share rules, Skills, MCP templates, and Ed25519-signed `.mpkg` standard plugins across [25 product layouts](crates/devpulse-core/src/agent_layouts.json) with dual-side security scanning and admin risk auto-disable; MCP and plugin secrets stay strictly in the local OS credential store. See [store-install.md](docs/store-install.md) and [plugin-api.md](docs/plugin-api.md).
 
 ## Architecture
 
 | Path | Contents |
 | --- | --- |
-| `crates/devpulse-core` | Domain model, SQLite storage, sync and redaction |
-| `crates/devpulse-runner` | Agent drivers, Git, knowledge base, drift detection and connectors |
+| `crates/devpulse-core` | Domain model, SQLite storage, plugin manifest/signing, sync and redaction |
+| `crates/devpulse-runner` | Agent drivers, out-of-process plugin supervisor, `miaomo-plugin` CLI, Git, knowledge base, drift detection and connectors |
 | `crates/devpulse-feishu` | Feishu protocol, interactive cards and long connection |
+| `crates/devpulse-bot` | Standalone CLI for private bound bots |
 | `crates/devpulse-hub` | Self-hosted Team Hub server |
+| `crates/miaomo-plugin-sdk` | Thin Rust SDK for out-of-process standard plugins |
+| `packages/plugin-sdk` | Zero-dependency Node/TS plugin SDK (`@miaomo/plugin-sdk`) and webhook channel sample |
 | `apps/desktop` | Tauri 2 shell and React/TS workbench UI |
 
 ## Data & Privacy
@@ -234,6 +238,8 @@ Most detailed docs are in Chinese.
 - [Changelog highlights](CHANGELOG.md) · [Full changelog](docs/CHANGELOG.md)
 - [Contributing](CONTRIBUTING.md) · [Security policy](SECURITY.md)
 - [Project overview](docs/overview.md)
+- [Plugin API & CLI quickstart](docs/plugin-api.md)
+- [Private bots guide](docs/private-bots.md)
 - [Knowledge base conventions](docs/knowledge-base.md)
 - [Feishu integration](docs/feishu-docs.md)
 - [Multi-device sync](docs/github-sync.md)

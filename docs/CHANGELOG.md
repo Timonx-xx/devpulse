@@ -1,5 +1,25 @@
 # 变更记录
 
+## devpulse：轻量标准插件基座 Phase 1-2（v0.2.143）（Hub 同步：本机使用无需 Hub，团队共享插件与渠道托管需升级至 Schema v12）
+
+- **Hub 同步说明（本机使用无需 Hub · 团队共享插件与渠道托管需升级至 Schema v12）**：单人本机安装、挂载开发与运行插件只读写本机 SQLite（迁移 `0023` `local_plugin_installs_v1`，不写入 `change_log`），无需部署或同步 Hub。团队如需在共享中心上架/分发 `.mpkg` 标准插件、同步风险插件自动停用标记或启用 Hub 侧团队消息渠道插件托管，请**先升级 Hub 再升级桌面端**（Hub 启动前自动生成 `hub.db.pre-v12-<毫秒>.bak` 并迁至 Schema v12，新增 `store_plugins` 特性位，`X-DevPulse-Protocol` 通信协议仍为 `1`；若经 Nginx / Caddy 反代上架大体积插件，建议放行请求体至 `22 MiB` 以上）。
+- **1. 清单契约、Ed25519 验签钉扎与本机台账（`devpulse-core`）**：
+  - 实现 `plugin.toml`（`schema_version = 1`、`deny_unknown_fields`）解析与 `[permissions]` 最小权限模型（`fs`、`net`、`process`、`secrets` 槽位），硬拦截 `~/.ssh`、`~/.aws`、`~/.codex`、`~/.claude` 等宿主敏感路径越界声明与预置密钥值。
+  - 实现确定性 `.mpkg` 归档打包与流式安全解包（单包上限 `15 MiB`，防路径穿越与符号链接逃逸）、RFC 8785 JCS 规范化摘要、纯 Rust Ed25519 `SIGNATURE.json` 验签以及按 `slug` 的首次信任作者公钥钉扎（TOFU，升级时公钥指纹不一致直接阻断覆盖）。
+  - 扩充 `store_scan` 覆盖插件清单与入口脚本扫描；新增本机迁移 `0023`（`local_plugin_installs_v1`）；协作胶囊 `CapsuleContext` v2 新增无密钥 `plugin_refs` 指针并纳入 `≤ 2 KiB` 整体瘦身裁剪预算。
+- **2. `ProcessSupervisor` 与五大进程外插件协议（`devpulse-runner`）**：
+  - 落地通用进程外监督器 `ProcessSupervisor`（`stdio` JSON-RPC 2.0 常驻守护 + `oneshot` 短生命周期钩子）：启动前强制 `env_clear()`，仅注入白名单系统变量与该插件声明的凭据槽位；内置单行 `512 KiB` 帧上限、超时硬杀与 60 秒连续崩溃 3 次熔断退避。
+  - `agent-driver`：支持插件贡献标准 ACP 驱动或纯声明目录布局映射（`driver = "layout"`）。
+  - `mcp-provider`：接入本机回环网关 `LoopbackMcpGateway`（`/mcp/plugin/<16hex>`），支持宿主代向 HTTP 上游注入凭据请求头（零明文进子进程）、`readonly_only` 只读过滤以及 `env_guard` 阻断低环境任务误调 `prod` 工具。
+  - `kb-source`：外部知识同步落盘至本机虚拟叠加层 `@plugin/<slug>/*.md`（不污染 Git 工作区与多端同步日志），与 `before_turn_start` 合计执行单轮动态注入 **≤ 1,200 Token** 硬封顶，超出自动降级为 1 行路径索引按需读取。
+  - `task-hook` 与 `channel-provider`：支持 `before_turn_start`、`on_approval_request`（仅允许收紧为拒绝或维持人工确认，严禁自动放行）、`before_commit` / `before_merge`、`before_outbound_share` 四个钩子点，以及外部消息渠道提单入站和脱敏进度卡片回调（第三方渠道插件不开放远程唤醒本机休眠 Agent）。
+- **3. 桌面插件页、共享中心治理与 Hub 渠道桥接（`devpulse-hub` + `apps/desktop`）**：
+  - 桌面端新增「设置 → 插件」：支持导入本地 `.mpkg`、HTTPS URL 下载验签安装、开发者模式 `dev_link` 本地目录挂载与免打包一键热重载；根据 `config_schema` 自动渲染 4 类基础配置表单与系统凭据库密钥槽位，查看权限徽标、熔断状态与滚动脱敏日志；`KbContextBill` 独立列出插件外部知识源及 Token 占比，⌘K 命令面板支持插件搜索、热重载与知识同步。
+  - Hub 升至 Schema v12：`store_items` 支持 `kind = 'plugin'` 上架、双端验签复扫与版本差异预览；新增 `POST /api/store/updates` 批量风险状态检查，管理员标记 `security_flag = 1` 后客户端同步即自动停止该插件进程并禁用；新增 `/api/plugins/channels/{slug}/{intake,card-action}` 与 `HubChannelPluginBridge` 进程外托管团队渠道插件。
+- **4. 薄 SDK 与 CLI 脚手架**：
+  - 新增零外部依赖 Node/TS SDK `packages/plugin-sdk`（`@miaomo/plugin-sdk`，含钉钉群 Webhook 渠道完整示例 `examples/dingtalk-webhook-channel`）与 Rust SDK `crates/miaomo-plugin-sdk`。
+  - 新增 `miaomo-plugin` CLI（`keygen`、`init` 五类单文件模板、`scan`、`dev`、`pack --sign`）及 E2E 闭环测试，配套开发者快速上手文档 [docs/plugin-api.md](plugin-api.md)。
+
 ## devpulse：私人绑定 Bot 与跨网派活（v0.2.142）（Hub 同步：直连无需 Hub，中继需升级至 Schema v11）
 - **单人直连**：在设置的 Agent 页绑定私人 Bot，按项目授权，支持离线排队、运行中补充要求、提问卡片、停止、归档和本机接力。
 - **独立 CLI**：devpulse-bot 支持认领、回报、签名唤醒和子角色。单独授权后可远程启动本机 Agent，使用独立 Git 工作区，审批保留在桌面。

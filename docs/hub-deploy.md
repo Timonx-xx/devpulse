@@ -1,6 +1,6 @@
 # DevPulse Hub 部署与管理教程
 
-> **私人 Bot 中继升级**　直连无需部署或同步 Hub。启用中继前先备份数据库，再升级到 v0.2.142 或更新版本，启动后自动迁至 Schema v11，协议仍为 1。反向代理保留 HTTPS、Authorization、X-DevPulse-Protocol 和 X-Bot-Token-Hash，允许 POST /api/bot/v1/ 下的子路径和 /api/stream 长连接。避免记录请求体及认证头。降级前还原升级前的数据库。详见[配对、备份和换服说明](private-bots.md)。
+> **标准插件与私人 Bot 中继升级**　单机使用本机插件或私人 Bot 直连均无需部署或同步 Hub。若团队需在共享中心上架标准插件（`.mpkg`）、启用风险插件联动停用或托管团队渠道插件，请先备份数据库再升级 Hub 至 **v0.2.143 或更新版本**（启动前自动备份 `hub.db.pre-v12-<毫秒>.bak` 并迁至 **Schema v12**，通信协议仍为 `1`；反向代理请求体建议允许至少 `22 MiB`）。启用私人 Bot 跨网中继需 v0.2.142+（Schema v11+）：反向代理保留 HTTPS、Authorization、X-DevPulse-Protocol 和 X-Bot-Token-Hash，允许 `POST /api/bot/v1/` 下的子路径、`/api/plugins/channels/` 渠道回调和 `/api/stream` 长连接，避免记录请求体及认证头。降级前还原升级前的数据库。详见[插件开发指南](plugin-api.md)与[私人 Bot 说明](private-bots.md)。
 
 DevPulse Hub 使用 Rust 和 SQLite WAL，提供账号与权限、项目、提单、协作胶囊、共享知识库、共享中心和备份接口。Hub 存储主动分享的内容（包括技能脚本）、团队元数据、加密快照和校验回执。Agent 在成员机器执行，不通过 Hub 代理模型订阅。
 
@@ -42,6 +42,8 @@ curl -s http://127.0.0.1:7878/api/health
 | --- | --- |
 | 共享中心上架与历史 | `store`、`store_mcp`、`store_scan`、`store_history` |
 | 产品映射与扩展范围 | `store_layouts` |
+| 共享中心标准插件上架、风险联动与团队渠道插件托管 | `store_plugins` |
+| 私人 Bot 端到端加密中继 | `private_bots` |
 | 多端备份状态和初始化 | `replica_backup` |
 | 换服务器完整迁移向导 | `hub_migration` |
 
@@ -524,8 +526,8 @@ MIN_BUILD_MEM_MB=2048
 ### 权限、上架与备份边界
 
 - 超级管理员可移交所有权。普通管理员不能任免、停用或注销其他管理员，也不能关闭团队。
-- 反向代理需允许至少 8 MiB 的请求体。上架或发布新版本时，Hub 对内容独立复扫，详见[共享中心指南](store-install.md)。恢复上架也会复扫。
-- 当前数据库为 Schema v9（v8 → v9 为 `hub_feishu_bindings` 新增 `intake_config_json` 提单默认分组与字段映射配置列，启动升级前自动备份 `hub.db.pre-v9-*.bak`；v7 → v8 新增 `migration_state` 迁移冻结/封存状态表）。副本相关附表在启动时幂等建立。同一 Schema 更新不一定触发自动数据库备份，运维需先冷备。
+- 反向代理需允许至少 22 MiB 的请求体（标准插件 `.mpkg` 单包上限 15 MiB，Base64 JSON 传输约 20–22 MiB；仅用规则/技能/MCP 时至少 8 MiB）。上架或发布新版本时，Hub 对内容独立复扫并对 `.mpkg` 插件执行 Ed25519 验签，详见[共享中心指南](store-install.md)。恢复上架也会复扫。
+- 当前数据库为 Schema v12（v11 → v12 扩充 `store_items` 支持 `'plugin'` 标准插件条目、风险停用同步与团队渠道插件状态，启动升级前自动备份 `hub.db.pre-v12-*.bak`；v10 → v11 新增私人 Bot 加密中继信箱；v9 → v10 新增协作需求与子任务；v8 → v9 为 `hub_feishu_bindings` 新增 `intake_config_json`）。副本相关附表在启动时幂等建立。同一 Schema 更新不一定触发自动数据库备份，运维需先冷备。
 - 共享中心条目与审计保存在 `hub.db`，不在成员加密快照中；换服务器请使用[第 8 节换服务器完整迁移向导](#8-换服务器完整迁移ghcr-镜像部署与迁移向导)或整卷冷备。
 
 ## 升级失败与恢复入口

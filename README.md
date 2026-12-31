@@ -17,9 +17,10 @@
 
 </div>
 
-## 私人绑定 Bot
+## 私人绑定 Bot 与轻量标准插件
 
-在「设置 → Agent」按项目绑定自己的外部 Bot。本机、局域网或 Tailscale 直连无需 Hub。需要跨网时可选 HTTPS 端到端加密中继，**仅启用中继需升级 Hub 至 Schema v11**。可用独立 CLI 接单、上报、处理追问与唤醒，也可单独授权 Bot 向本机 Agent 派活。[配对与命令示例](docs/private-bots.md)
+- **私人绑定 Bot**：在「设置 → Agent」按项目绑定自己的外部 Bot。本机、局域网或 Tailscale 直连无需 Hub。需要跨网时可选 HTTPS 端到端加密中继，**仅启用中继需升级 Hub 至 Schema v11**。可用独立 CLI 接单、上报、处理追问与唤醒，也可单独授权 Bot 向本机 Agent 派活。[配对与命令示例](docs/private-bots.md)
+- **轻量标准插件（`.mpkg`）**：在「设置 → 插件」导入签名插件包、填 HTTPS 地址直装，或开启开发者模式挂载本地目录免打包热重载，按需扩展 Agent 驱动、消息渠道（如钉钉/Webhook）、MCP 工具、外部知识库叠加层与任务钩子。**单机使用无需 Hub；仅团队共享中心上架插件、风险联动停用与团队渠道托管需升级 Hub 至 Schema v12。**[10 分钟插件开发指南](docs/plugin-api.md)
 
 ## 下载与快速入口
 
@@ -173,11 +174,11 @@ DevPulse 调用你电脑上已安装并登录的编码 Agent 命令行工具（C
 - 按 **Ctrl+K**（macOS 用 **⌘K**）一次搜索任务、协作胶囊、飞书待处理、知识库和共享中心，支持多维筛选与分支交付标。
 - 顶栏铃铛提供按时间分组的通知中心，展示 Agent 头像、任务状态与 `+/-` 代码行数；应用内即时提示（任务完成、操作结果等）全平台统一出现在右上角顶栏下方，不遮挡正文与底部输入舱；Windows 与 macOS 共用同一套精简布局（侧栏「工作区」分组与按「进行中 / 已结束」分组的任务行、右侧栏按任务/进展/改动/参数平铺）；概览页同步提供「实时 / 用量 / 提交（仅本人本地只读）/ 额度」四视角，「实时」汇总个人空间与全部团队的待处理和进行中任务，链路图显示执行设备列并可收起记住，进行中任务以运行卡呈现。
 
-### 共享中心
+### 共享中心与标准插件
 
-1. 在「团队 → 共享中心 → 上架」选择通用或项目专属范围，可从本机目录导入规则、技能，或用表单 / JSON 创建 MCP 模板（环境变量仅保留键名）。
-2. 桌面预览与 Hub 入库前共用安全扫描规则，疑似密钥与高危脚本直接拦截。
-3. 支持 [25 套产品配置映射](crates/devpulse-core/src/agent_layouts.json) 预览安装、钉住版本与卸载，MCP 凭据只存本机系统凭据库。详见 [安装边界与扫描规则](docs/store-install.md)。
+1. 在「团队 → 共享中心 → 上架」选择通用或项目专属范围，可上架规则、技能、MCP 模板（环境变量仅保留键名）以及带 Ed25519 数字签名的标准插件（`.mpkg`，≤ 15 MiB）。
+2. 桌面预览与 Hub 入库前共用安全扫描与签名核验，疑似密钥、越界路径与高危脚本直接拦截；管理员标记风险插件后，成员桌面端同步时自动停止并禁用该插件。
+3. 支持 [25 套产品配置映射](crates/devpulse-core/src/agent_layouts.json) 预览安装、钉住版本与卸载，MCP 与插件凭据只存本机系统凭据库；单轮所有插件动态注入硬封顶 ≤ 1,200 Token。详见 [安装边界与扫描规则](docs/store-install.md) 与 [插件开发指南](docs/plugin-api.md)。
 
 ### 多端备份与换服务器迁移
 
@@ -225,10 +226,13 @@ DevPulse 调用你电脑上已安装并登录的编码 Agent 命令行工具（C
 
 | 路径 | 内容 |
 | --- | --- |
-| `crates/devpulse-core` | 领域模型、存储、同步与脱敏 |
-| `crates/devpulse-runner` | Agent 驱动、Git、知识库、偏离检测与连接器 |
+| `crates/devpulse-core` | 领域模型、存储、插件清单/验签、同步与脱敏 |
+| `crates/devpulse-runner` | Agent 驱动、进程外插件监督器、`miaomo-plugin` CLI、Git、知识库、偏离检测与连接器 |
 | `crates/devpulse-feishu` | 飞书协议、卡片与长连接 |
+| `crates/devpulse-bot` | 私人绑定 Bot 独立 CLI |
 | `crates/devpulse-hub` | 团队中心服务端 |
+| `crates/miaomo-plugin-sdk` | Rust 标准插件薄 SDK |
+| `packages/plugin-sdk` | 零依赖 Node/TS 标准插件 SDK（`@miaomo/plugin-sdk`）与渠道示例 |
 | `apps/desktop` | Tauri 壳与 React 界面 |
 
 ### 数据去向
@@ -307,6 +311,8 @@ curl http://127.0.0.1:7878/api/health
 - [变更记录速览](CHANGELOG.md) · [完整变更明细](docs/CHANGELOG.md)
 - [参与贡献指南](CONTRIBUTING.md) · [安全策略](SECURITY.md)
 - [项目速览](docs/overview.md)
+- [轻量标准插件开发指南](docs/plugin-api.md)
+- [私人 Bot 操作手册](docs/private-bots.md)
 - [知识库约定](docs/knowledge-base.md)
 - [飞书集成](docs/feishu-docs.md)
 - [多设备同步](docs/github-sync.md)
