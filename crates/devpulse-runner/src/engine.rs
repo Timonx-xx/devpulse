@@ -5023,7 +5023,7 @@ impl Engine {
         } else {
             None
         };
-        let mut stream_custom_mounted = if agent_cfg.driver == DriverKind::ClaudeStream {
+        let stream_custom_mounted = if agent_cfg.driver == DriverKind::ClaudeStream {
             self.connectors.discover_best_effort(project_id).await;
             let mut m = self.connectors.mount_for_agent(&task.id, project_id, &agent_cfg.id).await;
             m.extend(
