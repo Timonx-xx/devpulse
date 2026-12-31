@@ -2952,6 +2952,7 @@ export type EngineEvent =
   | { type: "turn_updated"; task_id: string; turn: Turn }
   | { type: "quota_changed" }
   | { type: "race_updated"; race_id: string; status: RaceGroup["status"] }
+  | { type: "relay_updated"; task_id: string }
   | { type: "usage_updated"; task_id: string; usage: TurnUsage }
   | { type: "item_appended"; task_id: string; item: TurnItem }
   | { type: "job_updated"; task_id: string; job: TaskJob }
@@ -3107,6 +3108,43 @@ export interface CreateRaceRequest {
   input: { source?: TaskSource; title?: string | null; project_id?: string | null; space_id?: string | null; scratch?: boolean; base_ref?: string | null };
   first: { text: string; attachments: string[]; read_only: boolean; pinned_kb: string[]; excluded_kb: string[]; task_profile: TaskProfile | null; slot_overrides: Record<string, string> | null };
   contestants: { engine: string; model: string | null; effort: string | null }[];
+}
+
+export type RelayRole = "plan" | "execute" | "review";
+export interface NewRelayLeg { role: RelayRole; engine: string; model: string | null; effort: string | null; instruction: string }
+export interface RelayPlan { legs: NewRelayLeg[]; criteria: string[]; allowed_paths: string[]; forbidden_paths: string[]; verify_commands: string[] }
+export interface FilePointer { path: string; lines: string | null; why: string }
+/** 前棒按固定格式产出的交接内容 */
+export interface HandoffPacket {
+  summary: string; steps: string[]; must_read: FilePointer[]; optional_read: FilePointer[];
+  inferences: { claim: string; path: string | null }[]; ruled_out: { what: string; why: string }[];
+  risks: string[]; questions: string[]; acceptance: { id: string; status: string; evidence: string }[];
+  proposed_criteria: string[]; proposed_verify: string[]; verdict: string | null; blocked: string | null;
+}
+export interface RelayChecks {
+  changed: { path: string; status: string; additions: number; deletions: number }[];
+  violations: { path: string; reason: string }[]; between: string[]; head_moved: string | null;
+  refs: { path: string; source: string; exists: boolean; read: string; changed: boolean }[];
+  missing_criteria: string[]; snapshot_error: string | null;
+}
+export interface RelayLeg {
+  ordinal: number; role: RelayRole; engine: string; model: string | null; effort: string | null;
+  status: "pending" | "running" | "awaiting" | "interrupted" | "confirmed"; turn_id: string | null;
+  instruction: string; attempt: number; before: { tree: string } | null; after: { tree: string } | null; output: string;
+  packet: HandoffPacket | null; packet_error: string | null; checks: RelayChecks | null; note: string; accepted_violations: boolean;
+  failure_kind: string | null; failure: string | null; started_at: number | null; ended_at: number | null;
+}
+export interface RelayVerifyRun { tree: string; results: { command: string; exit_code: number | null; note: string | null; duration_ms: number; output: string }[]; mutated: string[]; at: number }
+export interface RelayChain {
+  id: string; task_id: string; status: "running" | "awaiting" | "done" | "ended"; current: number;
+  spec: { goal: string; background: string | null; criteria: { id: string; text: string }[]; allowed_paths: string[]; forbidden_paths: string[]; verify_commands: string[] };
+  verify: RelayVerifyRun | null; rollbacks: { ordinal: number; saved: { reference: string }; files: string[]; at: number; undone: boolean; partial: boolean }[];
+  legs: RelayLeg[]; created_at: number; updated_at: number;
+}
+export interface RelayView { chain: RelayChain; busy: boolean; verifying: boolean; verify_fresh: boolean; drifted: string[]; in_place: boolean }
+export interface RelayDecision {
+  ordinal: number; packet?: HandoffPacket; note: string; accept_violations: boolean;
+  criteria?: string[]; allowed_paths?: string[]; forbidden_paths?: string[]; verify_commands?: string[]; append?: NewRelayLeg[]; next?: NewRelayLeg;
 }
 
 export interface SideChatDetail { chat: SideChat; messages: SideMessage[] }
@@ -3317,6 +3355,17 @@ export const api = {
   taskPlaces: (taskId: string) => invoke<TaskPlaces>("task_places", { taskId }),
   taskOpenFolder: (taskId: string, place: "project" | "worktree") => invoke<void>("task_open_folder", { taskId, place }),
   taskOpenTerminal: (taskId: string) => invoke<void>("task_open_terminal", { taskId }),
+  relayCreate: (input: CreateRaceRequest["input"] & { in_place?: boolean }, first: CreateRaceRequest["first"], plan: RelayPlan) => invoke<TaskDetail>("relay_create", { input, first, plan }),
+  relayStart: (taskId: string, first: { text: string; attachments: string[] }, plan: RelayPlan) => invoke<RelayView>("relay_start", { taskId, first, plan }),
+  relayView: (taskId: string) => invoke<RelayView | null>("relay_view", { taskId }),
+  relayConfirm: (taskId: string, decision: RelayDecision) => invoke<RelayView>("relay_confirm", { taskId, decision }),
+  relayRun: (taskId: string, mode: "start" | "continue" | "redo", agent: { engine: string; model: string | null; effort: string | null } | null) => invoke<RelayView>("relay_run", { taskId, mode, agent }),
+  relayVerify: (taskId: string, commands: string[] | null) => invoke<RelayView>("relay_verify", { taskId, commands }),
+  relayStopVerify: (taskId: string) => invoke<void>("relay_stop_verify", { taskId }),
+  relayRollback: (taskId: string, ordinal: number, onlyViolations: boolean) => invoke<RelayView>("relay_rollback", { taskId, ordinal, onlyViolations }),
+  relayUndoRollback: (taskId: string) => invoke<RelayView>("relay_undo_rollback", { taskId }),
+  relayEnd: (taskId: string) => invoke<RelayView>("relay_end", { taskId }),
+  relayVerifyDefaults: (projectId: string) => invoke<string[]>("relay_verify_defaults", { projectId }),
   raceCreate: (req: CreateRaceRequest) => invoke<RaceGroupDetail>("race_create", { req }),
   raceDetail: (raceId: string) => invoke<RaceGroupDetail>("race_detail", { raceId }),
   raceMemberships: () => invoke<Record<string, RaceMembership>>("race_memberships"),

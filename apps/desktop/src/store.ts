@@ -83,6 +83,8 @@ interface State {
   races: Record<string, RaceMembership>;
   /** 赛马有变化时递增，赛马栏据此刷新 */
   raceTick: Record<string, number>;
+  /** 接力有变化时递增，接力卡片据此刷新 */
+  relayTick: Record<string, number>;
   diffTotals: Record<string, DiffLineTotals>;
   settings: EngineSettings | null;
   agents: AgentConfig[];
@@ -166,6 +168,7 @@ let state: State = {
   gitMarks: {},
   races: {},
   raceTick: {},
+  relayTick: {},
   diffTotals: {},
   settings: null,
   agents: [],
@@ -1108,6 +1111,10 @@ export const actions = {
           });
         }
         markUnread(e.task_id);
+        break;
+      case "relay_updated":
+        set((s) => ({ relayTick: { ...s.relayTick, [e.task_id]: (s.relayTick[e.task_id] ?? 0) + 1 } }));
+        refreshBriefs();
         break;
       case "race_updated":
         set((s) => ({ raceTick: { ...s.raceTick, [e.race_id]: (s.raceTick[e.race_id] ?? 0) + 1 } }));

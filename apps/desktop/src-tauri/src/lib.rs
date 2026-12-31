@@ -34,7 +34,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use devpulse_core::Store;
 use devpulse_core::capsule::CapsuleContext;
 use devpulse_core::model::*;
-use devpulse_runner::{DispatchInput, Engine, EngineEvent, EngineSettings, agents, attach, capsule, catalog, coauthor, codex, codex_config, commit_flow, git, history, hooks, kb_health as kb_health_stats, kb_qa, knowledge, project, quota, race, sidechat, storage};
+use devpulse_runner::{DispatchInput, Engine, EngineEvent, EngineSettings, agents, attach, capsule, catalog, coauthor, codex, codex_config, commit_flow, git, history, hooks, kb_health as kb_health_stats, kb_qa, knowledge, project, quota, race, relay, sidechat, storage};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
@@ -1685,6 +1685,63 @@ async fn kb_qa_stop(qa_svc: State<'_, Arc<kb_qa::KbQaService>>, qa_id: String) -
 }
 
 // ---------------------------------------------------------------- 只读边聊
+
+// ---------------------------------------------------------------- 接力模式
+
+#[tauri::command]
+async fn relay_create(st: State<'_, AppState>, input: NewTask, first: DispatchInput, plan: relay::RelayPlan) -> CmdResult<TaskDetail> {
+    st.engine.relay_create(input, first, plan).await.map_err(err)
+}
+
+#[tauri::command]
+async fn relay_start(st: State<'_, AppState>, task_id: String, first: DispatchInput, plan: relay::RelayPlan) -> CmdResult<relay::RelayView> {
+    st.engine.relay_start(&task_id, first, plan).await.map_err(err)
+}
+
+#[tauri::command]
+async fn relay_view(st: State<'_, AppState>, task_id: String) -> CmdResult<Option<relay::RelayView>> {
+    st.engine.relay_view(&task_id).await.map_err(err)
+}
+
+#[tauri::command]
+async fn relay_confirm(st: State<'_, AppState>, task_id: String, decision: relay::RelayDecision) -> CmdResult<relay::RelayView> {
+    st.engine.relay_confirm(&task_id, decision).await.map_err(err)
+}
+
+#[tauri::command]
+async fn relay_run(st: State<'_, AppState>, task_id: String, mode: relay::RelayRunMode, agent: Option<relay::RelayAgent>) -> CmdResult<relay::RelayView> {
+    st.engine.relay_run(&task_id, mode, agent).await.map_err(err)
+}
+
+#[tauri::command]
+async fn relay_verify(st: State<'_, AppState>, task_id: String, commands: Option<Vec<String>>) -> CmdResult<relay::RelayView> {
+    st.engine.relay_verify(&task_id, commands).await.map_err(err)
+}
+
+#[tauri::command]
+fn relay_stop_verify(st: State<'_, AppState>, task_id: String) {
+    st.engine.relay_stop_verify(&task_id);
+}
+
+#[tauri::command]
+async fn relay_rollback(st: State<'_, AppState>, task_id: String, ordinal: i64, only_violations: bool) -> CmdResult<relay::RelayView> {
+    st.engine.relay_rollback(&task_id, ordinal, only_violations).await.map_err(err)
+}
+
+#[tauri::command]
+async fn relay_undo_rollback(st: State<'_, AppState>, task_id: String) -> CmdResult<relay::RelayView> {
+    st.engine.relay_undo_rollback(&task_id).await.map_err(err)
+}
+
+#[tauri::command]
+async fn relay_end(st: State<'_, AppState>, task_id: String) -> CmdResult<relay::RelayView> {
+    st.engine.relay_end(&task_id).await.map_err(err)
+}
+
+#[tauri::command]
+fn relay_verify_defaults(st: State<'_, AppState>, project_id: String) -> Vec<String> {
+    st.engine.relay_verify_defaults(&project_id)
+}
 
 #[tauri::command]
 async fn race_create(st: State<'_, AppState>, req: race::CreateRaceRequest) -> CmdResult<race::RaceGroupDetail> {
@@ -4378,6 +4435,17 @@ pub fn run() {
             open_location::task_places,
             open_location::task_open_folder,
             open_location::task_open_terminal,
+            relay_create,
+            relay_start,
+            relay_view,
+            relay_confirm,
+            relay_run,
+            relay_verify,
+            relay_stop_verify,
+            relay_rollback,
+            relay_undo_rollback,
+            relay_end,
+            relay_verify_defaults,
             race_create,
             race_detail,
             race_memberships,
