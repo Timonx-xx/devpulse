@@ -766,7 +766,7 @@ impl Store {
              VALUES (?1,?2,?3,?4,?5,'idle',?6,?6,?4)",
             params![session_id, task_id, engine, self.device_id, mode.as_str(), now],
         )?;
-        if !input.scratch {
+        if !input.scratch && !engine.starts_with("bot:") && !input.source.as_ref().is_some_and(|s|s.kind=="private_bot") {
             log_change(&tx, "task", &task_id, "upsert", 1, &self.device_id)?;
             log_change(&tx, "session", &session_id, "upsert", 1, &self.device_id)?;
             if space_id == self.local_space_id {

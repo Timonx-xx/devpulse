@@ -31,6 +31,7 @@ const MAX_MULTI_FILE_DIFF_SCAN: usize = 60;
 
 /// 任务侧结构化现场采集输入（在锁内从 SQLite 读出，避免持锁执行 git CLI）。
 pub struct TaskCollectSeed {
+    pub bot_pointers: Option<Vec<CapsuleCodePointer>>,
     pub task_id: String,
     pub project: Option<CapsuleProject>,
     pub task: CapsuleTask,
@@ -140,7 +141,23 @@ pub fn seed_from_task(store: &Store, task_id: &str) -> Result<TaskCollectSeed, S
         failure,
     };
 
+    let bot_pointers = if session.is_some_and(|s| s.workspace_mode == WorkspaceMode::RemoteBot) {
+        let mut pointers = Vec::new();
+        if let Some(item) = detail.items.iter().rev().find(|i| i.payload["type"] == "bot_completed" && detail.turns.last().is_some_and(|t|t.id==i.turn_id)) {
+            for raw in item.payload["code_pointers"].as_array().into_iter().flatten().take(8) {
+                let mut pointer = raw.clone();
+                if pointer.get("commit_sha").is_some() { pointer["commit"] = pointer["commit_sha"].clone(); }
+                if let Ok(mut cp) = serde_json::from_value::<CapsuleCodePointer>(pointer)
+                    && is_valid_commit_sha(&cp.commit) && cp.base_commit.as_deref().is_some_and(is_valid_commit_sha) {
+                    cp.pushed = None;
+                    pointers.push(cp);
+                }
+            }
+        }
+        Some(pointers)
+    } else { None };
     Ok(TaskCollectSeed {
+        bot_pointers,
         task_id: detail.task.id,
         project,
         task: task_ctx,
@@ -231,7 +248,7 @@ fn build_code_pointer(
 
 /// 结合任务种子与本机 git 仓库采集瘦身 v2 结构化现场（有仓指针化 + 免仓摘要 + 短结果引用）。
 pub fn collect_task_context(seed: TaskCollectSeed) -> CapsuleContext {
-    let repo_dir = seed.cwd.as_deref().filter(|d| d.is_dir() && git::is_repo(d));
+    let repo_dir = seed.cwd.as_deref().filter(|d| seed.bot_pointers.is_none() && d.is_dir() && git::is_repo(d));
     let (git_ctx, diff_ctx) = match repo_dir {
         Some(dir) => collect_git_and_diff(dir, seed.base_commit.as_deref(), seed.fallback_branch.as_deref()),
         None => (
@@ -239,7 +256,7 @@ pub fn collect_task_context(seed: TaskCollectSeed) -> CapsuleContext {
             None,
         ),
     };
-    let code_pointers = build_code_pointer(seed.project.as_ref(), repo_dir, git_ctx.as_ref(), diff_ctx.as_ref());
+    let code_pointers = seed.bot_pointers.unwrap_or_else(|| build_code_pointer(seed.project.as_ref(), repo_dir, git_ctx.as_ref(), diff_ctx.as_ref()));
     let env_evidences = seed
         .target_env
         .as_ref()

@@ -85,6 +85,9 @@ pub(super) async fn execute(
                 .as_str()
                 .map(str::to_owned)
                 .unwrap_or_else(new_id);
+            if s.bot_trace(&trace)?.is_some() {
+                return Err("LoopDetected".into());
+            }
             let input: NewTask = serde_json::from_value(
                 json!({"project_id":project,"engine":agent,"title":crate::engine::auto_title(&prompt),"source":{"kind":"private_bot","name":binding["profile"]["name"]}}),
             )?;

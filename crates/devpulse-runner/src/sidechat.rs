@@ -430,6 +430,7 @@ impl Engine {
 
     async fn side_chat_drive(self: &Arc<Self>, spec: RunSpec, sink: Arc<Sink>, stop: oneshot::Receiver<()>) -> std::result::Result<(), String> {
         match spec.cfg.driver {
+            DriverKind::ExternalBot => Err("私人 Bot 不支持本机只读边聊".into()),
             DriverKind::CodexAppServer => self.side_run_codex(spec, sink, stop).await,
             DriverKind::ClaudeStream | DriverKind::GrokStream => side_run_stream(spec, sink, stop).await,
             DriverKind::Acp => side_run_acp(self.settings().mode, spec, sink, stop).await,

@@ -2,6 +2,7 @@
 mod owner;
 pub mod wake;
 use crate::{Engine, EngineEvent};
+use axum::response::{IntoResponse, Response, Sse, sse::Event};
 use axum::{
     Json, Router,
     extract::{ConnectInfo, Path, State},
@@ -30,8 +31,24 @@ fn db(e: &Engine) -> MutexGuard<'_, Store> {
 fn field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
     Ok(v[k].as_str().ok_or("missing field")?)
 }
+#[cfg(not(test))]
 pub fn entry(id: &str) -> std::result::Result<keyring::Entry, String> {
     keyring::Entry::new("dev.devpulse.bot.v1", id).map_err(|_| "系统凭据库不可用".into())
+}
+#[cfg(test)]
+fn entry(id: &str) -> std::result::Result<Arc<keyring::Entry>, String> {
+    static KEYS: std::sync::LazyLock<Mutex<HashMap<String, Arc<keyring::Entry>>>> =
+        std::sync::LazyLock::new(Default::default);
+    Ok(KEYS
+        .lock()
+        .unwrap()
+        .entry(id.into())
+        .or_insert_with(|| {
+            Arc::new(keyring::Entry::new_with_credential(Box::new(
+                keyring::mock::MockCredential::default(),
+            )))
+        })
+        .clone())
 }
 pub fn save(id: &str, key: &Identity) -> std::result::Result<(), String> {
     entry(id)?
@@ -45,6 +62,7 @@ fn load(id: &str) -> Result<Identity> {
 }
 #[derive(Clone)]
 struct Gateway {
+    host: String,
     engine: Arc<Engine>,
     fails: Arc<Mutex<HashMap<IpAddr, (u8, i64)>>>,
 }
@@ -58,6 +76,7 @@ pub async fn listen(
     let app = Router::new()
         .route("/api/bot/v1/{*op}", post(handle))
         .with_state(Gateway {
+            host: addr.ip().to_string(),
             engine: e,
             fails: Default::default(),
         });
@@ -71,7 +90,7 @@ async fn handle(
     Path(op): Path<String>,
     h: HeaderMap,
     Json(frame): Json<Frame>,
-) -> std::result::Result<Json<Frame>, StatusCode> {
+) -> std::result::Result<Response, StatusCode> {
     let ip = addr.ip();
     if g.fails
         .lock()
@@ -89,13 +108,27 @@ async fn handle(
     if op != frame.op || h.get("x-devpulse-protocol").is_none_or(|v| v != "1") {
         return Err(StatusCode::BAD_REQUEST);
     }
+    if !db(&g.engine)
+        .bots()
+        .unwrap_or_default()
+        .iter()
+        .any(|b| b["id"] == frame.bot && b["endpoint"] == g.host && b["space"].is_null())
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
     let r = process(&g.engine, &frame, Some(token)).await;
     let mut fails = g.fails.lock().unwrap();
     fails.retain(|_, (_, t)| *t > now_ms());
     match r {
         Ok(v) => {
             fails.remove(&ip);
-            Ok(Json(v))
+            if matches!(op.as_str(), "commands/stream" | "owner/events/stream") {
+                return stream(g.engine.clone(), frame, v).map_err(|_| StatusCode::FORBIDDEN);
+            }
+            Ok(Json(v).into_response())
+        }
+        Err(err) if err.to_string().starts_with("LoopDetected") => {
+            Err(StatusCode::TOO_MANY_REQUESTS)
         }
         Err(_) => {
             let n = fails.entry(ip).or_insert((0, now_ms() + 60000));
@@ -103,6 +136,50 @@ async fn handle(
             Err(StatusCode::FORBIDDEN)
         }
     }
+}
+fn stream(e: Arc<Engine>, frame: Frame, first: Frame) -> Result<Response> {
+    let key = load(&frame.bot)?;
+    let req = key.open(&frame, &frame.sender, 300000)?;
+    let events = futures_util::stream::unfold(
+        (Some(first), e, frame, key, req),
+        |(first, e, f, key, mut req)| async move {
+            let next = if let Some(first) = first {
+                first
+            } else {
+                if f.sent.abs_diff(now_ms()) > 300000 {
+                    return None;
+                }
+                tokio::time::sleep(Duration::from_millis(if f.op == "commands/stream" {
+                    45
+                } else {
+                    1000
+                }))
+                .await;
+                let binding = db(&e)
+                    .bots()
+                    .ok()?
+                    .into_iter()
+                    .find(|b| b["id"] == f.bot && b["enabled"] == 1 && b["peer"] == f.sender)?;
+                req["wait"] = json!(15000);
+                let result = execute(&e, &binding, &f, &req).await.ok()?;
+                key.seal(
+                    &f.bot,
+                    &f.sender,
+                    "reply",
+                    &json!({"request":f.id,"result":result}),
+                )
+                .ok()?
+            };
+            let event = Event::default().event("sealed").json_data(next).ok()?;
+            Some((
+                Ok::<_, std::convert::Infallible>(event),
+                (None, e, f, key, req),
+            ))
+        },
+    );
+    Ok(Sse::new(events)
+        .keep_alive(Default::default())
+        .into_response())
 }
 pub async fn process(e: &Arc<Engine>, f: &Frame, bearer: Option<&str>) -> Result<Frame> {
     let id = &f.bot;
@@ -126,6 +203,9 @@ pub async fn process(e: &Arc<Engine>, f: &Frame, bearer: Option<&str>) -> Result
         return Err("auth".into());
     }
     let result = if pair {
+        if binding["peer"] == *peer && bearer.is_none() {
+            return Ok(key.seal(id,peer,"reply",&json!({"request":f.id,"result":{"sas":devpulse_core::bot::sas(&key.public(),peer)}}))?);
+        }
         let code = db(e).bot_claim(id, token, peer, field(&req, "token_hash")?, &req["profile"])?;
         json!({"sas":code})
     } else {
@@ -190,9 +270,16 @@ async fn execute(e: &Arc<Engine>, binding: &Value, f: &Frame, v: &Value) -> Resu
                         task_id,
                         turn_id: id.into(),
                         item_id: "bot".into(),
-                        kind: "agent_message".into(),
+                        kind: "agent".into(),
                         delta: clean(field(&ev["payload"], "text")?),
                     });
+                    continue;
+                }
+                let seq = ev["seq"].as_i64().ok_or("seq")?;
+                if seq <= 0 {
+                    return Err("seq".into());
+                }
+                if seq <= db(e).bot_seq(bot, id)? {
                     continue;
                 }
                 let task_id = db(e).bot_event(
@@ -227,5 +314,104 @@ async fn execute(e: &Arc<Engine>, binding: &Value, f: &Frame, v: &Value) -> Resu
         "wake/configure" => wake::configure(e, bot, v),
         op if op.starts_with("owner/") => owner::execute(e, binding, f, v).await,
         _ => Err("unknown".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use devpulse_core::{bot::hash, ids::new_id, model::NewTask};
+    #[tokio::test]
+    async fn signed_gateway_flow() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open_in_memory().unwrap();
+        let project = s.add_project("p", "/tmp/p", None).unwrap().project.id;
+        let other = s.add_project("q", "/tmp/q", None).unwrap().project.id;
+        let id = new_id();
+        let owner = Identity::generate().unwrap();
+        let peer = Identity::generate().unwrap();
+        save(&id, &owner).unwrap();
+        s.bot_invite(
+            &id,
+            "127.0.0.1",
+            None,
+            &owner.public(),
+            "ticket",
+            std::slice::from_ref(&project),
+            true,
+        )
+        .unwrap();
+        let e = Engine::new(
+            Arc::new(Mutex::new(s)),
+            dir.path().to_owned(),
+            Arc::new(|_| {}),
+        );
+        let build = |op: &str, v: Value| peer.seal(&id, &owner.public(), op, &v).unwrap();
+        let call = async |op: &str, mut v: Value| {
+            v["token"] = json!("token");
+            let f = build(op, v);
+            let reply = process(&e, &f, Some("token")).await?;
+            let data = peer.open(&reply, &owner.public(), 300000)?;
+            Result::<Value>::Ok(data["result"].clone())
+        };
+        let pair = build(
+            "pair/claim",
+            json!({"profile":{"name":"Muse"},"token_hash":hash("token"),"token":"ticket"}),
+        );
+        let reply = process(&e, &pair, Some("ticket")).await.unwrap();
+        let confirm = peer.open(&reply, &owner.public(), 300000).unwrap();
+        assert!(call("owner/devices", json!({})).await.is_err());
+        db(&e)
+            .bot_confirm(&id, confirm["result"]["sas"].as_str().unwrap())
+            .unwrap();
+        let devices = call("owner/devices", json!({})).await.unwrap();
+        assert_eq!(devices["projects"].as_array().unwrap().len(), 1);
+        let new = |pid: &str| {
+            serde_json::from_value::<NewTask>(
+                json!({"engine":format!("bot:{id}"),"project_id":pid}),
+            )
+            .unwrap()
+        };
+        assert!(
+            e.create_task(new(&other), "blocked".to_string())
+                .await
+                .is_err()
+        );
+        let t = e
+            .create_task(new(&project), "help".to_owned())
+            .await
+            .unwrap();
+        assert_eq!(t.turns[0].started_at, None);
+        let list = call("commands/pull", json!({})).await.unwrap();
+        let turn = &t.turns[0].id;
+        assert_eq!(list[0]["turn_id"], *turn);
+        call("commands/ack", json!({"seq":list[0]["cmd_seq"]}))
+            .await
+            .unwrap();
+        e.dispatch(&t.task.id, "steer".to_string().into())
+            .await
+            .unwrap();
+        assert_eq!(
+            call("commands/pull", json!({})).await.unwrap()[0]["kind"],
+            "turn.steer"
+        );
+        let ev = json!({"events":[{"turn":turn,"kind":"completed","seq":1,"payload":{"text":"result","usage":{"input":3,"output":5}}}]});
+        for _ in 0..2 {
+            call("events", ev.clone()).await.unwrap();
+        }
+        let d = db(&e).task_detail(&t.task.id).unwrap();
+        assert_eq!(d.usage[0].total, 8);
+        assert_eq!(
+            d.items
+                .iter()
+                .filter(|i| i.payload["text"] == "result")
+                .count(),
+            1
+        );
+        db(&e).set_task_archived(&t.task.id, true).unwrap();
+        assert_eq!(
+            call("commands/pull", json!({})).await.unwrap()[0]["kind"],
+            "task.archive"
+        );
     }
 }
