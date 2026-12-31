@@ -19,6 +19,7 @@ mod migration;
 mod owner;
 mod upgrade;
 mod patch_store;
+mod plugins;
 mod projects;
 mod recovery;
 mod replica;
@@ -562,7 +563,7 @@ fn create_user(hub: &Hub, req: &SetupReq, setup: bool) -> Result<Json<Value>, Ap
 }
 
 /// 本程序具备的可选能力，桌面端据此判断功能是否可用；新增能力时追加。
-const FEATURES: &[&str] = &["private_bots", "owner", "audit", "store", "store_mcp", "store_scan", "store_history", "store_layouts", "replica_backup", "backup_restore", "hub_migration", "feishu_intake_mapping", "dispatch_hold", "agent_readiness_guard", "capsule_subtasks", "password_reset"];
+const FEATURES: &[&str] = &["private_bots", "owner", "audit", "store", "store_mcp", "store_scan", "store_history", "store_layouts", "store_plugins", "replica_backup", "backup_restore", "hub_migration", "feishu_intake_mapping", "dispatch_hold", "agent_readiness_guard", "capsule_subtasks", "password_reset"];
 
 /// 正在运行的程序由哪个提交构建；构建时没有传入则为空。它与部署目录里的源码版本可能不同。
 fn build_commit() -> Option<&'static str> {
@@ -3549,6 +3550,9 @@ fn app(hub: Hub) -> Router {
         .route("/api/store/items/{id}/status/scan", post(store::scan_status))
         .route("/api/store/items/{id}/recommend", post(store::recommend))
         .route("/api/store/moderation", get(store::moderation))
+        .route("/api/store/updates", post(store::updates))
+        .route("/api/plugins/channels/{slug}/intake", post(plugins::http_channel_intake))
+        .route("/api/plugins/channels/{slug}/card-action", post(plugins::http_channel_card_action))
         .route("/api/projects", get(projects::list_projects).post(projects::create_project))
         .route("/api/projects/{id}", axum::routing::put(projects::update_project).delete(projects::delete_project))
         .route("/api/projects/{id}/members", get(projects::list_project_members).post(projects::upsert_project_member))

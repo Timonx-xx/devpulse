@@ -19,14 +19,14 @@ use serde_json::{Value, json};
 
 use crate::{ApiError, ApiResult, Hub, User, audit, bad, projects::is_project_member, push_event, require_admin};
 
-/// 5 MiB 内容经 Base64 后约 6.7 MiB。
-pub const BODY_LIMIT: usize = 8 * 1024 * 1024;
+/// 15 MiB 插件包经 Base64 后约 20 MiB，留足 JSON 清单余量。
+pub const BODY_LIMIT: usize = 22 * 1024 * 1024;
 
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS store_items (
            id TEXT PRIMARY KEY,
-           kind TEXT NOT NULL CHECK (kind IN ('rule','skill','mcp')),
+           kind TEXT NOT NULL CHECK (kind IN ('rule','skill','mcp','plugin')),
            scope TEXT NOT NULL CHECK (scope IN ('general','project')),
            project_id TEXT REFERENCES hub_projects(id),
            slug TEXT NOT NULL, name TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '',
@@ -51,6 +51,63 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
            sha256 TEXT PRIMARY KEY, content BLOB NOT NULL, size INTEGER NOT NULL, created_at INTEGER NOT NULL
          );",
     )?;
+    // Schema v11：将旧版 store_items.kind CHECK ('rule','skill','mcp') 无损扩充为含 'plugin'
+    let old_ddl: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='store_items'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(ddl) = old_ddl
+        && !ddl.contains("'plugin'")
+    {
+        let fk_was_on: bool = conn.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0)).unwrap_or(1) != 0;
+        if fk_was_on {
+            conn.pragma_update(None, "foreign_keys", "OFF")?;
+        }
+        let rebuild_res = (|| -> rusqlite::Result<()> {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE store_items_v11 (
+                   id TEXT PRIMARY KEY,
+                   kind TEXT NOT NULL CHECK (kind IN ('rule','skill','mcp','plugin')),
+                   scope TEXT NOT NULL CHECK (scope IN ('general','project')),
+                   project_id TEXT REFERENCES hub_projects(id),
+                   slug TEXT NOT NULL, name TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '',
+                   author_id TEXT NOT NULL, author_name TEXT NOT NULL,
+                   forked_from TEXT, forked_credit TEXT,
+                   latest_version INTEGER NOT NULL,
+                   status TEXT NOT NULL DEFAULT 'listed' CHECK (status IN ('listed','withdrawn','removed')),
+                   security_flag INTEGER NOT NULL DEFAULT 0, status_reason TEXT,
+                   recommended_at INTEGER, recommended_by TEXT,
+                   created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+                   CHECK ((scope='project') = (project_id IS NOT NULL))
+                 );
+                 INSERT INTO store_items_v11 (
+                   id, kind, scope, project_id, slug, name, summary,
+                   author_id, author_name, forked_from, forked_credit,
+                   latest_version, status, security_flag, status_reason,
+                   recommended_at, recommended_by, created_at, updated_at
+                 )
+                 SELECT
+                   id, kind, scope, project_id, slug, name, summary,
+                   author_id, author_name, forked_from, forked_credit,
+                   latest_version, status, security_flag, status_reason,
+                   recommended_at, recommended_by, created_at, updated_at
+                 FROM store_items;
+                 DROP TABLE store_items;
+                 ALTER TABLE store_items_v11 RENAME TO store_items;
+                 CREATE UNIQUE INDEX IF NOT EXISTS idx_store_items_slug ON store_items(kind, scope, COALESCE(project_id,''), slug);",
+            )?;
+            tx.commit()?;
+            Ok(())
+        })();
+        if fk_was_on {
+            let _ = conn.pragma_update(None, "foreign_keys", "ON");
+        }
+        rebuild_res?;
+    }
     let has: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('store_versions') WHERE name='scan_json')", [], |r| r.get(0))?;
     if !has {
         conn.execute_batch("ALTER TABLE store_versions ADD COLUMN scan_json TEXT")?;
@@ -133,7 +190,8 @@ impl Item {
             "project_id": self.project_id, "project_name": self.project_name, "slug": self.slug, "name": self.name,
             "summary": self.summary, "author_id": self.author_id, "author_name": self.author_name,
             "author_active": self.author_active, "forked_credit": self.forked_credit, "latest_version": self.latest_version,
-            "agents": m.as_ref().map(|m| &m.agents), "has_script": m.is_some_and(|m| m.files.iter().any(|f| f.script)),
+            "agents": m.as_ref().map(|m| &m.agents), "has_script": m.as_ref().is_some_and(|m| m.files.iter().any(|f| f.script)),
+            "plugin": m.as_ref().and_then(|m| m.plugin.as_ref()),
             "status": self.status, "security": self.security, "status_reason": self.status_reason,
             "recommended": self.recommended, "created_at": self.created_at, "updated_at": self.updated_at,
             "can_edit": self.author_id == user.id, "can_moderate": moderate,
@@ -185,7 +243,7 @@ fn enforce_scan(report: &ScanReport, confirmation: Option<&str>) -> Result<(), A
 
 fn slug(kind: &str, raw: Option<&str>, id: &str) -> Result<String, ApiError> {
     let v = raw.unwrap_or("").trim();
-    if v.is_empty() && kind != "skill" {
+    if v.is_empty() && !matches!(kind, "skill" | "plugin") {
         return Ok(format!("{kind}-{}", &store_id_tail(id)));
     }
     let ok = v.len() <= 64 && v.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
@@ -254,6 +312,7 @@ pub struct NewItem {
     name: String,
     #[serde(default)]
     summary: String,
+    #[serde(default)]
     agents: Vec<String>,
     files: Vec<PkgFile>,
     #[serde(default)]
@@ -269,10 +328,27 @@ pub async fn create(State(hub): State<Hub>, headers: HeaderMap, Json(req): Json<
     hub.auth(&headers)?;
     let (name, summary) = (text("名称", &req.name, 64, true)?, text("说明", &req.summary, 200, false)?);
     let id = new_id();
-    let slug = slug(&req.kind, req.slug.as_deref(), &id)?;
-    let metadata = Metadata { name: name.clone(), summary: summary.clone(), slug: req.slug.unwrap_or_default(), ..Metadata::default() };
+    let metadata = Metadata { name: name.clone(), summary: summary.clone(), slug: req.slug.clone().unwrap_or_default(), ..Metadata::default() };
     let (Inspection { manifest: m, report }, blobs) =
         store_scan::inspect_with_mcp(&req.kind, &req.agents, &req.files, &metadata, req.mcp.as_ref()).map_err(|e| bad(&e))?;
+    let effective_raw_slug = if req.kind == "plugin" {
+        let pkg_slug = m
+            .plugin
+            .as_ref()
+            .map(|p| p.slug.as_str())
+            .ok_or_else(|| bad("插件清单缺少 slug"))?;
+        if let Some(explicit) = req.slug.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            && explicit != pkg_slug
+        {
+            return Err(bad(&format!(
+                "上架标识「{explicit}」与 plugin.toml 中的 slug「{pkg_slug}」不一致"
+            )));
+        }
+        Some(pkg_slug)
+    } else {
+        req.slug.as_deref()
+    };
+    let slug = slug(&req.kind, effective_raw_slug, &id)?;
     enforce_scan(&report, req.warning_digest.as_deref())?;
     let mut db = hub.db();
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -409,7 +485,48 @@ pub async fn edit(State(hub): State<Hub>, headers: HeaderMap, Path(id): Path<Str
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct UpdatesReq {
+    #[serde(default)]
+    pub item_ids: Vec<String>,
+}
+
+/// 供客户端按本机已安装条目批量查询最新版本号与安全下架标记（`security_flag = 1`）。
+/// 严格按 `in_scope` 校验项目成员资格：非项目成员查询私有项目条目一律忽略（零侧信道泄露），
+/// 但项目内成员即使在条目被管理员 `security` 下架（`status = 'removed'`）后也能收到 `security: true` 触发本机自动停用。
+pub async fn updates(State(hub): State<Hub>, headers: HeaderMap, Json(req): Json<UpdatesReq>) -> ApiResult {
+    let db = hub.db();
+    let user = hub.auth_db(&db, &headers)?;
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for raw_id in req.item_ids.iter().take(200) {
+        let id = raw_id.trim();
+        if id.is_empty() || !seen.insert(id) {
+            continue;
+        }
+        let Ok(item) = find(&db, id) else {
+            continue;
+        };
+        if !item.in_scope(&db, &user)? {
+            continue;
+        }
+        out.push(json!({
+            "item_id": item.id,
+            "kind": item.kind,
+            "slug": item.slug,
+            "status": item.status,
+            "security": item.security,
+            "status_reason": item.status_reason,
+            "latest_version": item.latest_version,
+            "updated_at": item.updated_at,
+        }));
+    }
+    Ok(Json(json!({ "items": out })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NewVersion {
+    #[serde(default)]
     agents: Vec<String>,
     files: Vec<PkgFile>,
     #[serde(default)]
@@ -421,15 +538,25 @@ pub struct NewVersion {
 }
 
 pub async fn publish(State(hub): State<Hub>, headers: HeaderMap, Path(id): Path<String>, Json(req): Json<NewVersion>) -> ApiResult {
-    let kind = {
+    let (kind, item_slug) = {
         let db = hub.db();
         let user = hub.auth_db(&db, &headers)?;
-        own(&db, &user, &id)?.kind
+        let it = own(&db, &user, &id)?;
+        (it.kind, it.slug)
     };
     let changelog = text("版本说明", &req.changelog, 500, false)?;
     let metadata = Metadata { changelog: changelog.clone(), ..Metadata::default() };
     let (Inspection { manifest: m, report }, blobs) =
         store_scan::inspect_with_mcp(&kind, &req.agents, &req.files, &metadata, req.mcp.as_ref()).map_err(|e| bad(&e))?;
+    if kind == "plugin"
+        && let Some(ref p) = m.plugin
+        && p.slug != item_slug
+    {
+        return Err(bad(&format!(
+            "新版本 plugin.toml 的 slug「{}」与当前条目「{}」不一致",
+            p.slug, item_slug
+        )));
+    }
     enforce_scan(&report, req.warning_digest.as_deref())?;
     let mut db = hub.db();
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -933,5 +1060,149 @@ mod tests {
             "mcp":{"transport":"stdio","command":"npx","env":[{"key":"A","value":"b"}]}})).is_err());
         // 未知字段（如夹带变量值）直接拒绝
         assert!(serde_json::from_value::<NewItem>(json!({"kind":"mcp","name":"x","agents":[],"files":[],"env":{"A":"b"}})).is_err());
+    }
+
+    #[test]
+    fn migrates_v10_store_items_to_v11_plugin_kind_preserving_versions() {
+        let db = Connection::open_in_memory().unwrap();
+        db.pragma_update(None, "foreign_keys", "ON").unwrap();
+        db.execute_batch(
+            "CREATE TABLE hub_projects(id TEXT PRIMARY KEY);
+             CREATE TABLE store_items (
+               id TEXT PRIMARY KEY,
+               kind TEXT NOT NULL CHECK (kind IN ('rule','skill','mcp')),
+               scope TEXT NOT NULL CHECK (scope IN ('general','project')),
+               project_id TEXT REFERENCES hub_projects(id),
+               slug TEXT NOT NULL, name TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '',
+               author_id TEXT NOT NULL, author_name TEXT NOT NULL,
+               forked_from TEXT, forked_credit TEXT,
+               latest_version INTEGER NOT NULL,
+               status TEXT NOT NULL DEFAULT 'listed' CHECK (status IN ('listed','withdrawn','removed')),
+               security_flag INTEGER NOT NULL DEFAULT 0, status_reason TEXT,
+               recommended_at INTEGER, recommended_by TEXT,
+               created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+               CHECK ((scope='project') = (project_id IS NOT NULL))
+             );
+             CREATE TABLE store_versions (
+               item_id TEXT NOT NULL REFERENCES store_items(id), version INTEGER NOT NULL,
+               manifest_json TEXT NOT NULL, digest TEXT NOT NULL, changelog TEXT NOT NULL DEFAULT '',
+               published_by TEXT NOT NULL, published_at INTEGER NOT NULL, withdrawn_at INTEGER,
+               scan_json TEXT,
+               PRIMARY KEY (item_id, version)
+             );
+             INSERT INTO store_items VALUES ('i1','rule','general',NULL,'r1','规则1','','u1','Alice',NULL,NULL,1,'listed',0,NULL,NULL,NULL,10,10);
+             INSERT INTO store_versions VALUES ('i1',1,'{}','d1','','u1',10,NULL,NULL);",
+        )
+        .unwrap();
+
+        migrate(&db).unwrap();
+        // 旧记录与外键表完好无损，且现在支持插入 kind='plugin'
+        let count: i64 = db
+            .query_row("SELECT COUNT(*) FROM store_versions WHERE item_id='i1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+        db.execute(
+            "INSERT INTO store_items VALUES ('p1','plugin','general',NULL,'yuque-kb','语雀','','u1','Alice',NULL,NULL,1,'listed',0,NULL,NULL,NULL,20,20)",
+            [],
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn plugin_publish_enforces_project_isolation_and_propagates_security_flag() {
+        use devpulse_core::crypto::Ed25519Key;
+        use devpulse_core::plugin_pkg::sign_plugin_package;
+
+        let (h, [boss, amy, bob, eve]) = setup();
+        let toml = r#"
+schema_version = 1
+slug = "corp-kb-sync"
+name = "企业知识同步"
+version = "0.1.0"
+plugin_api_version = "1.0"
+author = "bob"
+
+[permissions]
+fs = ["plugin_data"]
+net = ["https://kb.corp.example.com:443"]
+
+[permissions.process]
+runtime = "node"
+entrypoint = "index.mjs"
+
+[[contributes.kb_sources]]
+id = "corp"
+title = "企业文档"
+"#;
+        let key = Ed25519Key::generate().unwrap();
+        let (_, signed_files) = sign_plugin_package(
+            &[
+                PkgFile::new("plugin.toml".into(), toml.as_bytes(), false),
+                PkgFile::new("index.mjs".into(), b"console.log('{}');", false),
+            ],
+            &key,
+        )
+        .unwrap();
+
+        let req = json!({
+            "kind": "plugin",
+            "project_id": "p1",
+            "name": "企业知识同步",
+            "summary": "项目专属插件",
+            "files": signed_files,
+        });
+        let created = create(
+            State(h.clone()),
+            bob.clone(),
+            Json(serde_json::from_value(req).unwrap()),
+        )
+        .await
+        .unwrap()
+        .0;
+        let item_id = created["item"]["id"].as_str().unwrap().to_string();
+        assert_eq!(created["item"]["slug"], json!("corp-kb-sync"));
+        assert_eq!(created["item"]["plugin"]["plugin_version"], json!("0.1.0"));
+
+        // 项目外成员 eve 与未加入项目的超管 boss 均严格 404，且 /api/store/updates 不泄露任何信息
+        for outsider in [&eve, &boss] {
+            assert_eq!(
+                get(State(h.clone()), outsider.clone(), Path(item_id.clone()))
+                    .await
+                    .unwrap_err()
+                    .0,
+                StatusCode::NOT_FOUND
+            );
+            let up = updates(
+                State(h.clone()),
+                outsider.clone(),
+                Json(UpdatesReq {
+                    item_ids: vec![item_id.clone()],
+                }),
+            )
+            .await
+            .unwrap()
+            .0;
+            assert!(up["items"].as_array().unwrap().is_empty());
+        }
+
+        // 项目维护者 amy 标记安全问题下架后，项目内成员 bob 经 /api/store/updates 立即获知 security=true
+        status(&h, &amy, &item_id, "security", "检测到异常外连域名")
+            .await
+            .unwrap();
+        let up_bob = updates(
+            State(h.clone()),
+            bob.clone(),
+            Json(UpdatesReq {
+                item_ids: vec![item_id.clone()],
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(up_bob["items"][0]["security"], json!(true));
+        assert_eq!(
+            up_bob["items"][0]["status_reason"],
+            json!("检测到异常外连域名")
+        );
     }
 }
