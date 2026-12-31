@@ -1,4 +1,3 @@
-import { PrivateBots } from "../components/PrivateBots";
 import { AgentSetup } from "../components/AgentSetup";
 import { AgentProbePanel, defaultPendingStages, formatProbeMs } from "../components/AgentProbeView";
 import { AgentDefaultsRows, askAgentDefaults, saveAgentDefaults, type AgentDefaultsValue } from "../components/AgentDefaults";
@@ -585,7 +584,6 @@ export function AgentsSection({
         />
       )}
 
-      <PrivateBots />
       <Group title="已安装 Agent">
         {!discovered.length && <Row label={scanning ? "正在扫描…" : "暂无 Agent"} />}
         {discovered.length > 0 && installedList.length === 0 && (

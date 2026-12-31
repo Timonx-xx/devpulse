@@ -351,7 +351,7 @@ export function AgentPicker({
                 role="option"
                 aria-selected={a.id === value}
                 onClick={(e) => {
-                  if(denied){setOpen(false);actions.go({kind:"settings",pane:"engine"});return;}
+                  if(denied){setOpen(false);actions.go({kind:"settings",pane:"bot"});return;}
                   if (!bot && e.shiftKey && onAdd) return onAdd(a.id);
                   onChange(a.id, a);
                   setOpen(false);

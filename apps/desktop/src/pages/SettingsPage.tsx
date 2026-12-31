@@ -35,6 +35,7 @@ import { NavLight } from "../components/Status";
 import { useSideSlot } from "../sideSlot";
 import { Toolbar } from "../components/Toolbar";
 import { AgentsSection } from "./AgentsSection";
+import { BotsSection } from "./BotsSection";
 import { ConnectorsSection } from "./ConnectorsSection";
 import { PluginsSection } from "./PluginsSection";
 import { EnvCheckPage } from "./EnvCheckPage";
@@ -44,11 +45,12 @@ import { notifyProjectBindResult } from "../workspaceMode";
 import { FeishuSection } from "./FeishuSection";
 import { SyncSection } from "./SyncSection";
 
-type Pane = "general" | "env_check" | "engine" | "prompt" | "projects" | "storage" | "feishu" | "connectors" | "plugins" | "sync" | "about";
+type Pane = "general" | "env_check" | "engine" | "bot" | "prompt" | "projects" | "storage" | "feishu" | "connectors" | "plugins" | "sync" | "about";
 const PANES: [Pane, string, IconName][] = [
   ["general", "外观与常规", "sliders"],
   ["env_check", "环境自检", "shield"],
   ["engine", "Agent", "spark"],
+  ["bot", "Bot", "bot"],
   ["prompt", "规范与知识库", "book"],
   ["projects", "项目", "folder"],
   ["storage", "数据目录", "archive"],
@@ -61,8 +63,13 @@ const PANES: [Pane, string, IconName][] = [
 /** 导航分组：这些项前留出间隔。 */
 const GAP_BEFORE = new Set<Pane>(["prompt", "feishu", "sync", "about"]);
 const DEFAULT_PANE: Pane = PANES[0][0];
-/** 旧版独立的「飞书文档」已并入「飞书」。 */
-const resolvePane = (initial?: string): Pane => initial === "feishu_docs" ? "feishu" : (PANES.some((p) => p[0] === initial) ? (initial as Pane) : DEFAULT_PANE);
+/** 旧版独立的「飞书文档」已并入「飞书」；兼容 bots / private_bots 跳转别名。 */
+const resolvePane = (initial?: string): Pane =>
+  initial === "feishu_docs"
+    ? "feishu"
+    : initial === "bots" || initial === "private_bots"
+      ? "bot"
+      : (PANES.some((p) => p[0] === initial) ? (initial as Pane) : DEFAULT_PANE);
 
 const NAV = { min: 170, max: 360, def: 210 };
 /** 与 styles.css 中 --set-nav 的百分比上限一致。 */
@@ -116,6 +123,7 @@ export function SettingsPage({
         focusAt={focusAt}
       />
     ),
+    bot: <BotsSection />,
     prompt: s && <Prompt s={s} setS={setS} save={save} />,
     projects: <Projects />,
     storage: <Storage s={s} save={save} onOpenAutoArchive={() => setPane("general")} />,
