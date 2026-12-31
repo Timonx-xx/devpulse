@@ -1,5 +1,19 @@
 # 变更记录
 
+## devpulse：设置拆分 Agent 与 Bot 入口、简化 Bot 权限隔离界面与审批留桌面加固（v0.2.156）（Hub 同步：无需升级 Hub，Schema 仍为 v12）
+
+- **Hub 同步说明（无需升级 Hub · Schema 仍为 v12）**：本次变更全部位于桌面端与本机核心/派活引擎（`devpulse-core`、`devpulse-runner`、`apps/desktop`），不涉及 Hub 代码、通信协议或数据库迁移。
+- **1. 设置拆分 Agent 与 Bot 独立入口（`SettingsPage.tsx`、`AgentsSection.tsx`、`BotsSection.tsx`、`ModelPicker.tsx`、`Icon.tsx`）**：
+  - 设置导航拆分为独立的「Agent」与「Bot」两个入口（新增线性 `bot` 图标，兼容 `bots` / `private_bots` 别名跳转），「设置 → Agent」移除私人 Bot 区块，专注本机与自定义编码 Agent；派活选择器点击未授权 Bot 时直达「设置 → Bot」。
+- **2. Bot 权限隔离界面简化与清晰项目白名单（`PrivateBots.tsx`、`styles.css`）**：
+  - 授权项目改为清晰列表，每行展示项目名、本地路径与勾选框，并提供已选计数与全选/清空；未勾选项目对 Bot 完全不可见。
+  - 默认本机直连不再在主界面暴露 `127.0.0.1`；「允许反向派活」改为人话「允许 Bot 在本机开任务」并明示审批始终留在桌面由你确认；连接方式（局域网 / Tailscale / 团队加密中继）与单条 Bot 的唤醒/测试/重置加密通道全部默认折叠进高级区。
+- **3. 后端 Hermesh 式权限隔离加固（`store/bots.rs`、`engine.rs`、`bot_gateway/owner.rs`、`private_bots.rs`）**：
+  - **项目白名单**：`bot_invite` / `bot_grant` / `bot_permissions` 均校验项目未软删（`deleted_at IS NULL`），移除白名单项目时即时中断受影响的出站回合与活跃本机反向任务。
+  - **审批留桌面**：`Engine::effective_runtime_mode` 在 Codex / ACP / Claude Stream / Grok Stream 全驱动链路上对私人 Bot 反向任务将全局 `FullAccess` 收紧为 `Auto`（绝不自动放行或降级沙箱）；`owner/start` 显式锁定 `worktree`；网关显式拒绝 `owner/approve`、`owner/approval`、`owner/respond_approval`（返回 `ApprovalDesktopOnly`），`owner/watch` 仅提供只读 `pending_approval` 状态。
+  - **即时吊销**：`bot_revoke` 返回被中断的出站回合与活跃反向本机任务清单，桌面命令层即时推送回合状态更新、中断本机任务并取消其待审批项，同时清理系统凭据与中继信箱。
+- **4. 测试与文档同步**：补齐 `devpulse-core` / `devpulse-runner` 权限隔离单测与 `apps/desktop/tests/private_bots_ui.test.tsx` 回归测试，同步更新中英文 README、`docs/private-bots.md`、`docs/getting-started.md`、`docs/overview.md`、`CHANGELOG.md` 与 `gh-pages` 在线图文手册。
+
 ## devpulse：匿名基础统计（默认开启可手动关闭）与阿里云最小匿名统计服务端（v0.2.155）（Hub 同步：无需升级 Hub，Schema 仍为 v12）
 
 - **Hub 同步说明（无需升级 Hub · Schema 仍为 v12）**：匿名统计客户端设置仅存本机 SQLite `meta` 表（不进同步日志）；服务端为独立 Rust 二进制 `miaomo-telemetry`，不改动 `devpulse-hub` 与通信协议。

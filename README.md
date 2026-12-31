@@ -21,7 +21,7 @@
 
 ## 私人绑定 Bot 与轻量标准插件
 
-- **私人绑定 Bot**：在「设置 → Agent」按项目绑定自己的外部 Bot。本机、局域网或 Tailscale 直连无需 Hub。需要跨网时可选 HTTPS 端到端加密中继，**仅启用中继需升级 Hub 至 Schema v11**。可用随版发布的独立 `miaomo-bot` CLI（保留 `devpulse-bot` 旧别名）接单、上报、处理追问与唤醒，也可单独授权 Bot 向本机 Agent 派活。[配对与命令示例](docs/private-bots.md)
+- **私人绑定 Bot**：在「设置 → Bot」独立入口按**项目白名单**（清晰列出项目名与路径）绑定自己的外部 Bot。默认本机直连无需配置地址，跨网连接与唤醒等低频项收进高级折叠区；仅启用跨网 HTTPS 端到端加密中继时需升级 Hub 至 Schema v11。可用随版发布的独立 `miaomo-bot` CLI（保留 `devpulse-bot` 旧别名）接单、上报与处理追问；开启「允许 Bot 在本机开任务」后强制在独立工作区运行，且无论全局权限为何，涉及命令与改动的审批始终留在桌面确认，吊销立即终止全部进行中任务并回收权限。[配对与命令示例](docs/private-bots.md)
 - **轻量标准插件（`.mpkg`）**：在「设置 → 插件」导入签名插件包、填 HTTPS 地址直装，或开启开发者模式挂载本地目录免打包热重载，按需扩展 Agent 驱动、消息渠道（如钉钉/Webhook）、MCP 工具、外部知识库叠加层与任务钩子；Releases 同步提供 `miaomo-plugin` 预编译脚手架 CLI（Linux / Windows / macOS）。**单机使用无需 Hub；仅团队共享中心上架插件、风险联动停用与团队渠道托管需升级 Hub 至 Schema v12。**[10 分钟插件开发指南](docs/plugin-api.md)
 
 ## 下载与快速入口
