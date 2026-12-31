@@ -1,17 +1,18 @@
-//! Private Bot wire v1. The transport only sees the authenticated routing header.
+//! Private Bot wire v1 & v2. The transport only sees the authenticated routing header.
 use crate::ids::{new_id, now_ms};
 use chacha20poly1305::{
     ChaCha20Poly1305, KeyInit,
     aead::{Aead, Payload},
 };
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 type Result<T> = std::result::Result<T, String>;
 
-#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct Identity {
     sign: [u8; 32],
     exchange: [u8; 32],
@@ -19,6 +20,10 @@ pub struct Identity {
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Frame {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
     pub bot: String,
     pub id: String,
     pub sent: i64,
@@ -37,6 +42,98 @@ pub fn random<const N: usize>() -> Result<[u8; N]> {
 pub fn hash(s: &str) -> String {
     hex::encode(Sha256::digest(s.as_bytes()))
 }
+pub fn hmac_sha256_hex(secret: &str, payload: &[u8]) -> String {
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(secret.as_bytes()).expect("hmac key");
+    mac.update(payload);
+    hex::encode(mac.finalize().into_bytes())
+}
+/// 8 位可读公钥短指纹（例如 `ab12 cd34`），用于在多设备一键授权界面核对身份。
+pub fn fingerprint(pub_hex: &str) -> String {
+    let d = hex::encode(Sha256::digest(pub_hex.as_bytes()));
+    format!("{} {}", &d[..4], &d[4..8])
+}
+/// 设备自路由 8 位短标签（用于 `<dtag>:<task_id>` 句柄寻址）。
+pub fn device_tag(device_id: &str) -> String {
+    hex::encode(Sha256::digest(device_id.as_bytes()))[..8].to_string()
+}
+pub fn format_task_handle(device_id: &str, task_id: &str) -> String {
+    format!("{}:{task_id}", device_tag(device_id))
+}
+pub fn parse_task_handle(raw: &str) -> (Option<&str>, &str) {
+    if let Some((tag, rest)) = raw.split_once(':')
+        && tag.len() == 8
+        && tag.bytes().all(|b| b.is_ascii_hexdigit())
+        && !rest.is_empty()
+    {
+        return (Some(tag), rest);
+    }
+    (None, raw)
+}
+pub fn normalize_device_slug(raw: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = true;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash {
+            out.push('-');
+            last_dash = true;
+        }
+        if out.len() >= 48 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "device".into()
+    } else {
+        trimmed
+    }
+}
+/// 使用对称密钥材料（经 HKDF-SHA256 派生）与 ChaCha20-Poly1305 密封任意字节（前 12 字节为随机 nonce）。
+pub fn seal_bytes_with_key(key_material: &[u8], aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
+    let nonce = random::<12>()?;
+    let mut key = Zeroizing::new([0u8; 32]);
+    hkdf::Hkdf::<Sha256>::new(None, key_material)
+        .expand(aad, &mut *key)
+        .map_err(|_| "hkdf")?;
+    let cipher = ChaCha20Poly1305::new((&*key).into());
+    let mut ct = cipher
+        .encrypt(
+            (&nonce).into(),
+            Payload {
+                msg: plaintext,
+                aad,
+            },
+        )
+        .map_err(|_| "seal")?;
+    let mut out = Vec::with_capacity(12 + ct.len());
+    out.extend_from_slice(&nonce);
+    out.append(&mut ct);
+    Ok(out)
+}
+/// 解封 `seal_bytes_with_key` 生成的密文。
+pub fn open_bytes_with_key(key_material: &[u8], aad: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>> {
+    if ciphertext.len() < 12 + 16 {
+        return Err("invalid ciphertext".into());
+    }
+    let (nonce, body) = ciphertext.split_at(12);
+    let mut key = Zeroizing::new([0u8; 32]);
+    hkdf::Hkdf::<Sha256>::new(None, key_material)
+        .expand(aad, &mut *key)
+        .map_err(|_| "hkdf")?;
+    let cipher = ChaCha20Poly1305::new((&*key).into());
+    cipher
+        .decrypt(
+            nonce.into(),
+            Payload {
+                msg: body,
+                aad,
+            },
+        )
+        .map_err(|_| "open".into())
+}
 fn bytes<const N: usize>(s: &str) -> Result<[u8; N]> {
     hex::decode(s)
         .ok()
@@ -51,19 +148,38 @@ pub fn sas(owner: &str, bot: &str) -> String {
     )
 }
 impl Frame {
+    pub fn is_v2(&self) -> bool {
+        self.v == Some(2)
+    }
     fn header(&self) -> Vec<u8> {
-        serde_json::to_vec(&(
-            "devpulse-bot-v1",
-            "POST",
-            &self.bot,
-            &self.id,
-            self.sent,
-            &self.op,
-            &self.sender,
-            &self.recipient,
-            &self.nonce,
-        ))
-        .unwrap()
+        if self.v == Some(2) || self.device.is_some() {
+            serde_json::to_vec(&(
+                "miaomo-bot-v2",
+                "POST",
+                &self.bot,
+                self.device.as_deref().unwrap_or(""),
+                &self.id,
+                self.sent,
+                &self.op,
+                &self.sender,
+                &self.recipient,
+                &self.nonce,
+            ))
+            .unwrap()
+        } else {
+            serde_json::to_vec(&(
+                "devpulse-bot-v1",
+                "POST",
+                &self.bot,
+                &self.id,
+                self.sent,
+                &self.op,
+                &self.sender,
+                &self.recipient,
+                &self.nonce,
+            ))
+            .unwrap()
+        }
     }
     fn signed(&self) -> Vec<u8> {
         [
@@ -134,8 +250,31 @@ impl Identity {
         op: &str,
         value: &serde_json::Value,
     ) -> Result<Frame> {
+        self.seal_inner(None, None, bot, peer, op, value)
+    }
+    pub fn seal_v2(
+        &self,
+        bot: &str,
+        device: &str,
+        peer: &str,
+        op: &str,
+        value: &serde_json::Value,
+    ) -> Result<Frame> {
+        self.seal_inner(Some(2), Some(device.into()), bot, peer, op, value)
+    }
+    fn seal_inner(
+        &self,
+        v: Option<u8>,
+        device: Option<String>,
+        bot: &str,
+        peer: &str,
+        op: &str,
+        value: &serde_json::Value,
+    ) -> Result<Frame> {
         let nonce = random::<12>()?;
         let mut f = Frame {
+            v,
+            device,
             bot: bot.into(),
             id: new_id(),
             sent: now_ms(),
@@ -184,6 +323,18 @@ impl Identity {
         );
         serde_json::from_slice(&raw).map_err(|_| "invalid payload".into())
     }
+    pub fn open_v2(
+        &self,
+        f: &Frame,
+        expected_device: &str,
+        peer: &str,
+        max_age: u64,
+    ) -> Result<serde_json::Value> {
+        if !f.is_v2() || f.device.as_deref() != Some(expected_device) {
+            return Err("wrong device".into());
+        }
+        self.open(f, peer, max_age)
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -199,5 +350,38 @@ mod tests {
         assert!(!serde_json::to_string(&f).unwrap().contains("private"));
         f.op = "claim".into();
         assert!(b.open(&f, &a.public(), 300000).is_err());
+    }
+
+    #[test]
+    fn sealed_v2_binds_device_and_helpers_work() {
+        let dev = Identity::generate().unwrap();
+        let bot = Identity::generate().unwrap();
+        let mut f = dev
+            .seal_v2("bot-1", "dev-mac", &bot.public(), "catalog", &serde_json::json!({"ok":true}))
+            .unwrap();
+        assert!(f.is_v2());
+        assert_eq!(
+            bot.open_v2(&f, "dev-mac", &dev.public(), 300000).unwrap()["ok"],
+            true
+        );
+        assert!(bot.open_v2(&f, "dev-win", &dev.public(), 300000).is_err());
+        f.device = Some("dev-win".into());
+        assert!(bot.open(&f, &dev.public(), 300000).is_err());
+
+        let fp = fingerprint(&bot.public());
+        assert_eq!(fp.len(), 9);
+        let h = format_task_handle("dev-mac", "task-123");
+        let (tag, tid) = parse_task_handle(&h);
+        assert_eq!(tag, Some(device_tag("dev-mac").as_str()));
+        assert_eq!(tid, "task-123");
+        assert_eq!(parse_task_handle("plain-task"), (None, "plain-task"));
+        assert_eq!(normalize_device_slug("Timonx's Mac Mini!"), "timonx-s-mac-mini");
+
+        let ct = seal_bytes_with_key(b"master-secret", b"aad-v2", b"hello-headless").unwrap();
+        assert_eq!(
+            open_bytes_with_key(b"master-secret", b"aad-v2", &ct).unwrap(),
+            b"hello-headless"
+        );
+        assert!(open_bytes_with_key(b"wrong", b"aad-v2", &ct).is_err());
     }
 }

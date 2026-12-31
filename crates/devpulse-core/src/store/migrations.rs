@@ -408,4 +408,6 @@ ALTER TABLE project_checkouts ADD COLUMN worktree_preflight_json TEXT;
     super::plugins::SCHEMA,
     // 0024 —— 接力链与各棒状态，仅本机使用
     super::relay::SCHEMA,
+    // 0025 —— 私人 Bot v2（身份拆分、6 态信箱与租约、Wake 历史、自动事件序号去重），仅本机使用
+    super::bots::SCHEMA_V2,
 ];
