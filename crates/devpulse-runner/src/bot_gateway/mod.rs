@@ -73,6 +73,13 @@ pub async fn listen(
     let l = tokio::net::TcpListener::bind(addr)
         .await
         .map_err(|e| e.to_string())?;
+    serve(e, l)
+}
+fn serve(
+    e: Arc<Engine>,
+    l: tokio::net::TcpListener,
+) -> std::result::Result<tokio::task::JoinHandle<()>, String> {
+    let addr = l.local_addr().map_err(|e| e.to_string())?;
     let app = Router::new()
         .route("/api/bot/v1/{*op}", post(handle))
         .with_state(Gateway {
@@ -408,7 +415,29 @@ mod tests {
             "pair/claim",
             json!({"profile":{"name":"Muse"},"token_hash":hash("token"),"token":"ticket"}),
         );
-        let reply = process(&e, &pair, Some("ticket")).await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/api/bot/v1", listener.local_addr().unwrap());
+        let server = serve(e.clone(), listener).unwrap();
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let request = |f: &Frame, token: &str| {
+            http.post(format!("{url}/{}", f.op))
+                .bearer_auth(token)
+                .header("X-DevPulse-Protocol", "1")
+                .json(f)
+        };
+        let reply: Frame = request(&pair, "ticket")
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
         let confirm = peer.open(&reply, &owner.public(), 300000).unwrap();
         assert!(call("owner/devices", json!({})).await.is_err());
         db(&e)
@@ -435,6 +464,41 @@ mod tests {
         let list = call("commands/pull", json!({})).await.unwrap();
         let turn = &t.turns[0].id;
         assert_eq!(list[0]["turn_id"], *turn);
+        let stream = build("commands/stream", json!({"token":"token"}));
+        let mut res = request(&stream, "token")
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert_eq!(res.headers()["content-type"], "text/event-stream");
+        let mut buf = Vec::new();
+        while !buf.ends_with(b"\n\n") {
+            buf.extend_from_slice(&res.chunk().await.unwrap().unwrap());
+        }
+        let line = std::str::from_utf8(&buf)
+            .unwrap()
+            .lines()
+            .find_map(|s| s.strip_prefix("data:"))
+            .unwrap();
+        let signed: Frame = serde_json::from_str(line).unwrap();
+        assert_eq!(
+            peer.open(&signed, &owner.public(), 300000).unwrap()["result"],
+            list
+        );
+        drop(res);
+        for i in 0..6 {
+            let status = request(&stream, "wrong").send().await.unwrap().status();
+            assert_eq!(
+                status,
+                if i < 5 {
+                    StatusCode::FORBIDDEN
+                } else {
+                    StatusCode::TOO_MANY_REQUESTS
+                }
+            );
+        }
+        server.abort();
         call("commands/ack", json!({"seq":list[0]["cmd_seq"]}))
             .await
             .unwrap();
