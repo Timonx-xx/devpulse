@@ -90,6 +90,12 @@ function shortPubkey(pk?: string | null): string {
   return pk.length <= 16 ? pk : `${pk.slice(0, 10)}…${pk.slice(-6)}`;
 }
 
+/** 规范「本机 + 凭据后端」中英文混排空格（如 `本机 macOS 系统钥匙串` / `本机系统凭据库`）。 */
+function formatLocalBackend(backendLabel: string): string {
+  const clean = backendLabel.trim() || "系统凭据库";
+  return /^[A-Za-z0-9]/.test(clean) ? `本机 ${clean}` : `本机${clean}`;
+}
+
 export function PermissionSummaryBlock({
   permissions,
   diff,
@@ -160,7 +166,7 @@ export function PermissionSummaryBlock({
                     }）`,
                 )
                 .join("；")
-            : `无需密钥（密钥统一由${backendLabel ?? "系统凭据库"}托管）`}
+            : `无需密钥（密钥统一由${/^[A-Za-z0-9]/.test((backendLabel ?? "系统凭据库").trim()) ? ` ${(backendLabel ?? "系统凭据库").trim()} ` : (backendLabel ?? "系统凭据库").trim()}托管）`}
         </dd>
       </dl>
     </div>
@@ -694,7 +700,7 @@ function PluginEditor({
       />
 
       {plugin.secrets_status.length > 0 && (
-        <Group title={`凭据槽位（仅存本机${backendLabel}，不写入数据库与同步日志）`}>
+        <Group title={`凭据槽位（仅存${formatLocalBackend(backendLabel)}，不写入数据库与同步日志）`}>
           {plugin.secrets_status.map((sec) => {
             const markedClear = clearSecrets.includes(sec.key);
             const configured = sec.configured && !markedClear;
@@ -899,7 +905,7 @@ export function PluginsSection() {
   return (
     <div className="plugins-pane">
       <p className="muted small">
-        扩展 Agent 驱动、消息渠道、MCP 工具、外部知识库源与任务钩子。所有第三方插件均在进程外隔离运行，清单只声明权限与凭据槽位，密钥仅保存在本机{backendLabel}。
+        扩展 Agent 驱动、消息渠道、MCP 工具、外部知识库源与任务钩子。所有第三方插件均在进程外隔离运行，清单只声明权限与凭据槽位，密钥仅保存在{formatLocalBackend(backendLabel)}。
       </p>
 
       <div className="team-bar">
@@ -915,13 +921,14 @@ export function PluginsSection() {
           </button>
         )}
         <div className="spacer" />
-        <label className="small" title="允许免签挂载本机开发目录并一键热重载（免签目录禁止上架共享中心）">
+        <label className="plugins-dev-toggle small" title="允许免签挂载本机开发目录并一键热重载（免签目录禁止上架共享中心）">
+          <span>开发者模式</span>
           <input
+            className="switch"
             type="checkbox"
             checked={devMode}
             onChange={(e) => void toggleDevMode(e.target.checked)}
-          />{" "}
-          开发者模式
+          />
         </label>
       </div>
 

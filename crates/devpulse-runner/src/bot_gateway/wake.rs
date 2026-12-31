@@ -2,6 +2,17 @@ use super::*;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
+/// 检查指定私人 Bot 是否已配置唤醒 Webhook（仅探测凭据存在性，不返回密钥内容）。
+pub fn is_configured(bot_id: &str) -> bool {
+    read_secret_compat(&format!("wake-{bot_id}"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&Zeroizing::new(raw)).ok())
+        .is_some_and(|cfg| {
+            cfg["url"].as_str().is_some_and(|u| !u.trim().is_empty())
+                && cfg["secret"].as_str().is_some_and(|s| s.len() >= 32)
+        })
+}
+
 pub(super) fn configure(e: &Engine, bot: &str, v: &Value) -> Result<Value> {
     let url = url::Url::parse(field(v, "url")?)?;
     if url.scheme() != "https"

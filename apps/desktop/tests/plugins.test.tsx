@@ -224,9 +224,12 @@ test("空状态与开发者模式切换：开启开发者模式后展示挂载�
   });
 
   expect(container.textContent).toContain("尚未安装标准插件");
+  expect(container.textContent).toContain("密钥仅保存在本机 macOS 系统钥匙串。");
+  expect(container.textContent).not.toContain("本机macOS");
   expect(container.textContent).not.toContain("挂载本地开发目录");
 
   const devCheckbox = container.querySelector<HTMLInputElement>("input[type=checkbox]")!;
+  expect(devCheckbox.classList.contains("switch")).toBe(true);
   await act(async () => {
     devCheckbox.click();
   });

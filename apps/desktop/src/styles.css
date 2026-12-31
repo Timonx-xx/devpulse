@@ -1248,6 +1248,10 @@ mark.dp-hl.dp-hl-flash { box-shadow: 0 0 0 2px var(--accent), 0 0 0 5px var(--ac
 .team-cmd { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-radius: var(--r-md); background: var(--bg-editor); border: 1px solid var(--border-subtle); }
 .team-cmd code { flex: 1; min-width: 0; font-size: var(--fs-body); line-height: 1.55; color: var(--text-primary); overflow-x: auto; white-space: pre; }
 .team-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 0 2px; } .team-bar .small > span[tabindex] { display: inline-flex; vertical-align: -2px; }
+.plugins-dev-toggle { display: inline-flex; align-items: center; gap: 8px; color: var(--text-secondary); cursor: pointer; user-select: none; }
+.bot-guide-box { display: flex; flex-direction: column; gap: 8px; padding: 12px 16px; border-top: 1px solid var(--border-subtle); }
+.bot-guide-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--text-secondary); }
+.bot-guide-cmd { width: 100%; box-sizing: border-box; padding: 8px 12px; border: 1px solid var(--border-default); border-radius: var(--r-md); background: var(--bg-canvas); color: var(--text-primary); font-family: var(--mono); font-size: var(--fs-caption); line-height: 1.5; resize: vertical; word-break: break-all; }
 .team-conn { flex: none; display: inline-flex; align-items: center; gap: 6px; font-size: var(--fs-caption); color: var(--text-secondary); white-space: nowrap; }
 .team-menu-h { padding: 4px 12px 2px; font-size: var(--fs-body); } .team-menu-h b { display: block; font-weight: var(--fw-medium); } .team-menu-h small { display: block; font-size: var(--fs-caption); color: var(--text-tertiary); overflow-wrap: anywhere; }
 .team-empty-card { padding: 20px 16px; text-align: center; margin-bottom: 0; }

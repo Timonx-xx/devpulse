@@ -8,6 +8,7 @@ import { confirmDialog } from "./Modals";
 
 export type Binding = {
   id: string; space?: string; enabled: number; endpoint: string; sas?: string; seen?: number;
+  wake_configured?: boolean;
   profile: {name?: string; sub_roles?: string[]};
   projects: {id: string; remote: number}[];
 };
@@ -81,7 +82,16 @@ export function PrivateBots(){
   return <Group title="私人绑定 Bot" note="仅本人可用。默认仅监听本机，离线任务会保留在信箱里。">
     {bindings.map(b=><Row key={b.id} label={b.profile.name||"等待配对"} desc={[b.endpoint,b.profile.sub_roles?.join(" · "),b.projects.map(p=>projects.find(x=>x.id===p.id)?.name+(p.remote?"（双向）":"")).join("、"),b.seen?new Date(b.seen).toLocaleString():""].filter(Boolean).join(" · ")}>
       {!b.enabled && b.sas && <button className="btn primary small" disabled={busy} onClick={()=>void run("confirm",b)}>核对并确认 {b.sas}</button>}
-      {!!b.enabled && <><button className="btn small" onClick={()=>{setEditing(b);setSelected(b.projects.map(p=>p.id));setRemote(b.projects.some(p=>!!p.remote));setGuide("")}}>授权</button><button className="btn small" onClick={()=>void run("wake",b)}>配置唤醒</button><button className="btn small" onClick={()=>void run("test",b)}>测试</button></>}
+      {!!b.enabled && <>
+        <button className="btn small" onClick={()=>{setEditing(b);setSelected(b.projects.map(p=>p.id));setRemote(b.projects.some(p=>!!p.remote));setGuide("")}}>授权</button>
+        <button className="btn small" onClick={()=>void run("wake",b)}>配置唤醒</button>
+        <button
+          className="btn small"
+          disabled={busy || b.wake_configured === false}
+          title={b.wake_configured === false ? "尚未配置唤醒 Webhook，请先点击「配置唤醒」" : "发送一次测试唤醒请求"}
+          onClick={()=>void run("test",b)}
+        >测试</button>
+      </>}
       {b.space && !!b.enabled && <button className="btn small" disabled={busy} onClick={()=>void reset(b)}>重置加密通道</button>}
       <button className="btn small" disabled={busy} onClick={()=>void run("revoke",b)}>吊销</button>
     </Row>)}
@@ -101,10 +111,32 @@ export function PrivateBots(){
       {editing && <button className="btn small" onClick={()=>{setEditing(undefined);setSelected([]);setRemote(false)}}>取消</button>}
       <button className="btn primary small" disabled={busy||!selected.length} onClick={()=>void run(editing?"permissions":"invite",editing)}>{editing?"保存授权":"绑定私人 Bot"}</button>
     </Row>
-    {guide && <Row label={guide.includes(" pair ")?"15 分钟内发给 Bot，核对双方显示的六位码":"30 分钟内配置一次"}>
-      <textarea readOnly rows={4} value={guide} onFocus={e=>e.target.select()}/>
-      <button className="btn small" onClick={()=>navigator.clipboard.writeText(guide).then(()=>toast("已复制","","success")).catch(toastError)}>复制</button>
-    </Row>}
+    {guide && (
+      <div className="bot-guide-box" data-testid="bot-guide-box">
+        <div className="bot-guide-head">
+          <span className="small">
+            {guide.includes(" pair ")
+              ? "15 分钟内发给 Bot，核对双方显示的六位码"
+              : "30 分钟内配置一次唤醒 Webhook"}
+          </span>
+          <button
+            type="button"
+            className="btn small"
+            onClick={() => navigator.clipboard.writeText(guide).then(() => toast("已复制", "", "success")).catch(toastError)}
+          >
+            复制命令
+          </button>
+        </div>
+        <textarea
+          className="bot-guide-cmd"
+          readOnly
+          rows={3}
+          aria-label="私人 Bot 配对或唤醒命令"
+          value={guide}
+          onFocus={(e) => e.target.select()}
+        />
+      </div>
+    )}
   </Group>;
 }
 

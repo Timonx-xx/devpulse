@@ -138,6 +138,9 @@ pub async fn private_bot(
                 if let (Some(a), Some(p)) = (b["owner"].as_str(), b["peer"].as_str()) {
                     b["sas"] = json!(sas(a, p));
                 }
+                if let Some(bid) = b["id"].as_str() {
+                    b["wake_configured"] = json!(gw::wake::is_configured(bid));
+                }
             }
             Ok(json!(bots))
         }
@@ -204,7 +207,7 @@ pub async fn private_bot(
                 (format!("http://{endpoint}:17880"), "")
             };
             Ok(json!(format!(
-                "devpulse-bot pair {url}/api/bot/v1 --bot {bot} --ticket {ticket} --peer-key {public}{flags}"
+                "miaomo-bot pair {url}/api/bot/v1 --bot {bot} --ticket {ticket} --peer-key {public}{flags}"
             )))
         }
         "permissions" => {
@@ -233,9 +236,7 @@ pub async fn private_bot(
                 .ok_or("绑定不存在")?;
             store(&st).bot_revoke(id).map_err(err)?;
             for name in [id.to_owned(), format!("wake-{id}")] {
-                if let Ok(k) = gw::entry(&name) {
-                    let _ = k.delete_credential();
-                }
+                gw::delete_secret_compat(&name);
             }
             reconcile(&st.engine).await?;
             if let Some(space) = b["space"].as_str() {
@@ -247,13 +248,18 @@ pub async fn private_bot(
             let ticket = hash(&format!("{:?}", random::<32>()?));
             store(&st).bot_wake_ticket(id, &ticket).map_err(err)?;
             Ok(json!(format!(
-                "devpulse-bot wake --ticket {ticket} --url https://example.com/wake --secret <32字节密钥>"
+                "miaomo-bot wake --ticket {ticket} --url https://example.com/wake --secret <32字节密钥>"
             )))
         }
-        "test" => gw::wake::send(&json!({"bot_id":id,"intent":"test"}))
-            .await
-            .map(|ms| json!(ms))
-            .map_err(|_| "测试唤醒失败，请检查配置".into()),
+        "test" => {
+            if !gw::wake::is_configured(id) {
+                return Err("尚未配置唤醒 Webhook，请先点击「配置唤醒」并按命令完成配置".into());
+            }
+            gw::wake::send(&json!({"bot_id":id,"intent":"test"}))
+                .await
+                .map(|ms| json!(ms))
+                .map_err(|_| "测试唤醒失败，请检查唤醒地址与密钥配置".into())
+        }
         "diff" => {
             let path = {
                 let s = store(&st);
