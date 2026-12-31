@@ -14,7 +14,7 @@
 
 ## 配对与第一条任务
 
-1. 从 [Releases](https://github.com/Timonx-xx/devpulse/releases) 下载匹配的 `devpulse-bot-linux-x86_64-musl`、`devpulse-bot-linux-aarch64-musl`、`devpulse-bot-macos-aarch64` 或 `devpulse-bot-windows-x86_64.exe`。Linux 核对同名 SHA256 文件。重命名为 `devpulse-bot`（Windows 保留 .exe）并加入 PATH，macOS 和 Linux 赋予执行权限。
+1. 从 [Releases](https://github.com/Timonx-xx/devpulse/releases) 下载匹配的 `miaomo-bot-linux-x86_64-musl`、`miaomo-bot-linux-aarch64-musl`、`miaomo-bot-macos-aarch64` 或 `miaomo-bot-windows-x86_64.exe`（同时提供等价的旧别名 `devpulse-bot-*`，环境变量 `MIAOMO_AS` / `DEVPULSE_AS` 与系统凭据槽位均双向兼容）。Linux 核对同名 SHA256 文件。重命名为 `miaomo-bot`（Windows 保留 .exe）并加入 PATH，macOS 和 Linux 赋予执行权限。
 2. 桌面先登记一个项目，勾选授权范围，首次试用保留反向派活关闭。点「绑定私人 Bot」。在 15 分钟内把生成的完整命令交给可信的执行器运行。勿将票据贴入群聊、工单或日志。可在命令末尾追加 `--name Muse --roles ops,plan`。同一账号绑定多个 Bot 时，每次命令均带对应的 `--profile 名称`，避免覆盖默认配置。
 3. 核对 CLI 和桌面两端的六位码，完全相同才点确认。异常时吊销重配。新建任务，选择已授权项目和该 Bot，发一句「请先给出测试计划」。Bot 未认领时任务排队，认领后才开始计时。
 4. 在 Bot 端执行以下命令。用返回的 `cmd_seq` 替换 7，用 `turn_id` 替换 TURN。选择了子角色时可给 pull 追加 `--as ops`。每条新指令都要单独 ACK，只有成功认领的消费者才执行。
@@ -36,7 +36,7 @@ devpulse-bot emit --turn TURN --seq 3 --kind completed --text '已整理两个�
 
 `devpulse-bot daemon --handler /path/to/handler` 持续拉取并认领指令，每条通过标准输入传一份 JSON。处理器按 turn_id 协调并发的启动、回答、补充、停止与归档，负责实际执行和 emit。认领后处理器崩溃不会自动重新执行，请监控处理器并主动报告失败。无需开放 Bot 入站端口。
 
-可选「配置唤醒」生成 30 分钟一次性票据。使用可信的公网 HTTPS 域名、443 端口和至少 32 字节的随机密钥执行生成的 wake 命令。避免将参数留在 shell 历史或日志。接收方用共享密钥对原始正文做 HMAC-SHA256，核对 X-DevPulse-Signature 十六进制值、时间和重复投递。通知只含路由、角色、意图和计数等信息。收到通知后再拉取，Webhook 故障时仍可轮询。
+可选「配置唤醒」生成 30 分钟一次性票据。使用可信的公网 HTTPS 域名、443 端口和至少 32 字节的随机密钥执行生成的 wake 命令。避免将参数留在 shell 历史或日志。接收方用共享密钥对原始正文做 HMAC-SHA256，核对 `X-Miaomo-Signature`（同时随发兼容头 `X-DevPulse-Signature`）十六进制值、时间和重复投递。通知只含路由、角色、意图和计数等信息。收到通知后再拉取，Webhook 故障时仍可轮询。
 
 ## 反向派活
 

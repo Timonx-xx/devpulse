@@ -1,8 +1,8 @@
 # 构建与发布
 
-桌面端已接入 **Tauri v2 Updater（`tauri-plugin-updater`）**：客户端检查 GitHub Release 上的 `latest.json`，校验更新包 Ed25519 数字签名后一键下载、静默安装并自动重启；**整个过程仅替换应用程序本身，不改动本地数据目录（`devpulse.db`、隔离工作区、附件与加密凭据库均原样保留）**。检查、验签或安装失败时，会给出可读中文提示并回退到 GitHub Release 手动下载链接。
+桌面端已接入 **Tauri v2 Updater（`tauri-plugin-updater`）**：客户端检查 GitHub Release 上的 `latest.json`（主端点 `Timonx-xx/devpulse`、备用端点 `Timonx-xx/miaomo`，保证仓库更名前后无缝升级），校验更新包 Ed25519 数字签名后一键下载、静默安装并自动重启；**整个过程仅替换应用程序本身，不改动本地数据目录（`miaomo.db` / 旧版 `devpulse.db`、隔离工作区、附件与加密凭据库均原样保留）**。检查、验签或安装失败时，会给出可读中文提示并回退到 GitHub Release 手动下载链接。
 
-发版前在构建环境设置 `DEVPULSE_RELEASE_TAG` 为完整 Release 标签（例如 `v0.2.29-v2-rust.abc1234`）。关于页显示完整标签，更新检查与 `latest.json` 使用去掉前导 `v` 的 SemVer 版本。未指定时读取 HEAD 精确匹配的标签，无有效版本时回退桌面 Cargo/Tauri 配置版本。
+发版前在构建环境设置 `MIAOMO_RELEASE_TAG`（兼容旧 `DEVPULSE_RELEASE_TAG`）为完整 Release 标签（例如 `v0.2.144`）。关于页显示完整标签，更新检查与 `latest.json` 使用去掉前导 `v` 的 SemVer 版本。未指定时读取 HEAD 精确匹配的标签，无有效版本时回退桌面 Cargo/Tauri 配置版本。
 
 ---
 
@@ -10,7 +10,7 @@
 
 Tauri Updater 使用免费的 **Ed25519（minisign）** 非对称密钥对校验应用内更新包的完整性与来源，**与付费的 Windows Authenticode 代码签名证书完全无关**（Windows 首次手动安装仍可能出现 SmartScreen 提示，但已安装客户端的应用内自动更新会严格校验该签名）。
 
-- **私钥默认存放位置（不进 Git 仓库）**：`~/.tauri/devpulse-updater.key`（建议权限 `chmod 600 ~/.tauri/devpulse-updater.key`）
+- **私钥默认存放位置（不进 Git 仓库）**：`~/.tauri/miaomo-updater.key`（自动回退兼容旧路径 `~/.tauri/devpulse-updater.key`，建议权限 `chmod 600`）
 - **对应公钥文件**：`~/.tauri/devpulse-updater.key.pub`（公钥已内置在 `apps/desktop/src-tauri/tauri.conf.json` 的 `plugins.updater.pubkey`，可公开入库）
 - **务必离线备份私钥**：一旦私钥丢失，旧版本客户端将无法校验新私钥签出的更新包，用户需要手动下载安装一次新包才能恢复自动更新。`.gitignore` 已屏蔽 `*.key` / `*.key.pub` / `*.pem`，严禁将私钥提交到仓库或公开日志。
 
@@ -45,7 +45,7 @@ cd apps/desktop && node scripts/generate-latest-json.mjs --tag v0.2.136 --print-
 - **触发条件**：推送严格 SemVer 2.0.0 标签（如 `git tag v0.2.76 && git push origin v0.2.76`），或在 GitHub Actions 页面手动触发 `workflow_dispatch`（可选 `targets`: `all` / `hub` / `windows` / `macos`）。`prepare` 阶段与 `scripts/generate-latest-json.mjs` 均会前置拦截非法 SemVer 标签。
 - **执行环境与产出资产（同一次 Release 原子发布）**：
   1. **Windows 桌面端（`windows-latest`）**：原生 MSVC 构建 NSIS 安装包（跳过 `cargo-xwin`，不占用 本机 macOS 开发机 磁盘与算力），产出 `.exe`、`.sig` 与合并后的 `latest.json`；
-  2. **macOS 桌面端（`macos-26-intel` 交叉编译 Apple Silicon `aarch64-apple-darwin`）**：使用与 `macos-26` 相同的 macOS 26 SDK（保持 Tahoe 窗口圆角与红绿灯尺寸一致），同时避开 GitHub 标准 macOS arm64 池容量拥堵导致的 15 分钟排队取消问题。产出首次安装用的 `DevPulse_<版本>_aarch64.dmg`，以及应用内更新用的 `.app.tar.gz` 与 `.sig`。打包后重新挂载 dmg，校验 `Applications` 软链、整包 ad-hoc 签名、`arm64` 架构、版本号、非系统动态库依赖及更新包签名一致性（真实启动冒烟由 `ci.yml` 的原生 `macos-26-intel` 任务覆盖）。在 Windows 与 Hub 发布之后单独追加到同一个 Release，并把 `darwin-aarch64` 条目合并进 `latest.json`，不改动 `windows-x86_64` 条目；
+  2. **macOS 桌面端（`macos-26-intel` 交叉编译 Apple Silicon `aarch64-apple-darwin`）**：使用与 `macos-26` 相同的 macOS 26 SDK（保持 Tahoe 窗口圆角与红绿灯尺寸一致），同时避开 GitHub 标准 macOS arm64 池容量拥堵导致的 15 分钟排队取消问题。产出首次安装用的 `Miaomo_<版本>_aarch64.dmg`，以及应用内更新用的 `.app.tar.gz` 与 `.sig`。打包后重新挂载 dmg，校验 `Applications` 软链、整包 ad-hoc 签名、`arm64` 架构、版本号、非系统动态库依赖及更新包签名一致性（真实启动冒烟由 `ci.yml` 的原生 `macos-26-intel` 任务覆盖）。在 Windows 与 Hub 发布之后单独追加到同一个 Release，并把 `darwin-aarch64` 条目合并进 `latest.json`，不改动 `windows-x86_64` 条目；
   3. **Hub Linux 静态二进制（`ubuntu-24.04` + `ubuntu-24.04-arm`）**：分别构建 `x86_64-unknown-linux-musl` 与 `aarch64-unknown-linux-musl` 纯静态二进制（注入完整 40 位 `DEVPULSE_BUILD_COMMIT`），在各自原生 Runner 上执行静态链接核验、实跑 `/api/health` 提交号校验与 `--healthcheck` / `SIGTERM` 冒烟，打包为 `devpulse-hub-linux-x86_64-musl.tar.gz`、`devpulse-hub-linux-aarch64-musl.tar.gz`，并统一生成 `devpulse-hub-manifest.json` 与 `devpulse-hub-SHA256SUMS.txt` 随 Release 发布。
 - **签名私钥配置（Secrets 占位，绝不入库也不经手 Agent）**：
   由仓库管理员在 GitHub 仓库 **Settings → Secrets and variables → Actions** 手动新增：
@@ -78,8 +78,8 @@ pnpm install
 DEVPULSE_RELEASE_TAG=v0.2.29-v2-rust.<short_sha> pnpm release:win
 ```
 产出目录：`apps/desktop/dist-release/<tag>/`
-- `DevPulse_<版本>_x64-setup.exe`（Windows 首次安装器，同时也是 Tauri v2 静默更新包）
-- `DevPulse_<版本>_x64-setup.exe.sig`（更新签名）
+- `Miaomo_<版本>_x64-setup.exe`（Windows 首次安装器，同时也是 Tauri v2 静默更新包）
+- `Miaomo_<版本>_x64-setup.exe.sig`（更新签名）
 - `latest.json`（含 `windows-x86_64` 条目）
 
 ### macOS 安装包（Apple Silicon / Intel）
@@ -90,8 +90,8 @@ DEVPULSE_RELEASE_TAG=v0.2.29-v2-rust.<short_sha> pnpm release:mac               
 DEVPULSE_RELEASE_TAG=v0.2.29-v2-rust.<short_sha> pnpm release:mac --arch x86_64    # 或 aarch64 / universal，需先 rustup target add
 ```
 产出目录：`apps/desktop/dist-release/<tag>/`
-- `DevPulse_<版本>_<arch>.app.tar.gz` 与 `.sig`（Tauri v2 应用内更新包与签名）
-- `DevPulse_<版本>_<arch>.dmg`（首次安装镜像）
+- `Miaomo_<版本>_<arch>.app.tar.gz` 与 `.sig`（Tauri v2 应用内更新包与签名）
+- `Miaomo_<版本>_<arch>.dmg`（首次安装镜像）
 - `latest.json`（自动合并 `darwin-aarch64` / `darwin-x86_64` 条目）
 
 GitHub 的 macOS 机器容量不足时，任务排队约 15 分钟后会被自动取消（提示 `not acquired by Runner`），此时先重跑或用 `targets=macos` 补发，仍不行再在本机打包上传。公开上传前必须重映射源码路径，否则二进制里会带上本机用户名：
@@ -114,9 +114,9 @@ RUSTFLAGS="--remap-path-prefix=$HOME=/build" CFLAGS="-ffile-prefix-map=$HOME=/bu
 ### 发布到 GitHub Release
 将 `apps/desktop/dist-release/<tag>/` 下全部文件（含 `latest.json`、更新包、`.sig` 与 `.dmg`）上传至对应 Release：
 ```bash
-gh release create "$DEVPULSE_RELEASE_TAG" apps/desktop/dist-release/"$DEVPULSE_RELEASE_TAG"/* \
+gh release create "$MIAOMO_RELEASE_TAG" apps/desktop/dist-release/"$MIAOMO_RELEASE_TAG"/* \
   --repo Timonx-xx/devpulse \
-  --title "DevPulse $DEVPULSE_RELEASE_TAG"
+  --title "Miaomo $MIAOMO_RELEASE_TAG"
 ```
 > 客户端更新源固定为 `Timonx-xx/devpulse` 且默认仅检查正式版 Release（去掉 `--prerelease` 即可被默认自动检查到）；若需发布预发布测试包可附加 `--prerelease`，用户需在「设置 → 关于」手动开启「接收预发布版本」后才会接收。
 

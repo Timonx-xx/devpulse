@@ -1,8 +1,10 @@
-# DevPulse Hub 部署与管理教程
+# Miaomo Hub（原 DevPulse Hub）部署与管理教程
 
-> **标准插件与私人 Bot 中继升级**　单机使用本机插件或私人 Bot 直连均无需部署或同步 Hub。若团队需在共享中心上架标准插件（`.mpkg`）、启用风险插件联动停用或托管团队渠道插件，请先备份数据库再升级 Hub 至 **v0.2.143 或更新版本**（启动前自动备份 `hub.db.pre-v12-<毫秒>.bak` 并迁至 **Schema v12**，通信协议仍为 `1`；反向代理请求体建议允许至少 `22 MiB`）。启用私人 Bot 跨网中继需 v0.2.142+（Schema v11+）：反向代理保留 HTTPS、Authorization、X-DevPulse-Protocol 和 X-Bot-Token-Hash，允许 `POST /api/bot/v1/` 下的子路径、`/api/plugins/channels/` 渠道回调和 `/api/stream` 长连接，避免记录请求体及认证头。降级前还原升级前的数据库。详见[插件开发指南](plugin-api.md)与[私人 Bot 说明](private-bots.md)。
+> **更名兼容与升级说明（v0.2.144）**　产品更名为 **Miaomo（喵蘑）** 后，Hub 数据库 Schema 仍为 **v12**（无需改库迁移）、`/api/health` 保留 `"service": "devpulse-hub"` 并追加 `"product": "miaomo-hub"`，同时识别 `X-Miaomo-Protocol` 与 `X-DevPulse-Protocol` 请求头。**旧版 Hub 与新版 Miaomo 客户端双向兼容，无需强制同步升级，推荐择机升级**以启用 `MIAOMO_HUB_*` 环境变量与双域名零停机切换模板。
+>
+> **标准插件与私人 Bot 中继升级**　单机使用本机插件或私人 Bot 直连均无需部署或同步 Hub。若团队需在共享中心上架标准插件（`.mpkg`）、启用风险插件联动停用或托管团队渠道插件，请先备份数据库再升级 Hub 至 **v0.2.143 或更新版本**（启动前自动备份 `hub.db.pre-v12-<毫秒>.bak` 并迁至 **Schema v12**，通信协议仍为 `1`；反向代理请求体建议允许至少 `22 MiB`）。启用私人 Bot 跨网中继需 v0.2.142+（Schema v11+）：反向代理保留 HTTPS、Authorization、X-Miaomo-Protocol / X-DevPulse-Protocol 和 X-Bot-Token-Hash，允许 `POST /api/bot/v1/` 下的子路径、`/api/plugins/channels/` 渠道回调和 `/api/stream` 长连接，避免记录请求体及认证头。降级前还原升级前的数据库。详见[插件开发指南](plugin-api.md)与[私人 Bot 说明](private-bots.md)。
 
-DevPulse Hub 使用 Rust 和 SQLite WAL，提供账号与权限、项目、提单、协作胶囊、共享知识库、共享中心和备份接口。Hub 存储主动分享的内容（包括技能脚本）、团队元数据、加密快照和校验回执。Agent 在成员机器执行，不通过 Hub 代理模型订阅。
+Miaomo Hub（二进制名保持 `devpulse-hub`，容器内同步提供 `/usr/local/bin/miaomo-hub` 软链兼容）使用 Rust 和 SQLite WAL，提供账号与权限、项目、提单、协作胶囊、共享知识库、共享中心和备份接口。Hub 存储主动分享的内容（包括技能脚本）、团队元数据、加密快照和校验回执。Agent 在成员机器执行，不通过 Hub 代理模型订阅。
 
 已有 Docker 部署直接看[面板或 Compose 更新与回滚](#7-多端备份上线与回滚)；**1 核 2G 轻量服务器免 Docker 部署**直接看[第 2 节轻量服务器原生二进制部署](#2-轻量服务器原生二进制部署免-docker推荐-1-核-2g-vps)。首次创建管理员使用的初始化口令和团队备份的恢复口令用途不同。
 
@@ -71,15 +73,18 @@ docker build \
   -t devpulse-hub:local .
 ```
 
-#### 环境变量一览
-| 变量 | 默认值 | 说明 |
-| --- | --- | --- |
-| `DEVPULSE_HUB_LISTEN` | `0.0.0.0:7878` | 监听地址与端口（CLI `--listen` 优先级更高） |
-| `DEVPULSE_HUB_DATA` | `/data`（裸机默认 `./hub-data`） | SQLite 数据目录（CLI `--data` 优先级更高） |
-| `DEVPULSE_HUB_PORT` | `7878` | `docker-compose.yml` 宿主机映射端口 |
-| `TZ` | `Asia/Shanghai` | 容器时区 |
+#### 环境变量一览（`MIAOMO_HUB_*` 优先，完全兼容旧 `DEVPULSE_HUB_*`）
+| 变量 | 兼容旧变量 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `MIAOMO_HUB_LISTEN` | `DEVPULSE_HUB_LISTEN` | `0.0.0.0:7878` | 监听地址与端口（CLI `--listen` 优先级更高） |
+| `MIAOMO_HUB_DATA` | `DEVPULSE_HUB_DATA` | `/data`（裸机默认 `./hub-data`） | SQLite 数据目录（CLI `--data` 优先级更高） |
+| `MIAOMO_HUB_SETUP_TOKEN` | `DEVPULSE_HUB_SETUP_TOKEN` | 无（可选） | 首次初始化/导入迁移包口令 |
+| `MIAOMO_HUB_PORT` | `DEVPULSE_HUB_PORT` | `7878` | `docker-compose.yml` 宿主机映射端口 |
+| `TZ` | — | `Asia/Shanghai` | 容器时区 |
 
-> 团队版飞书配置（App ID / App Secret / Verification Token / Encrypt Key）不再通过环境变量配置，而是由管理员在 DevPulse 客户端 **「设置 → 飞书 → 高级与运维设置」** 在线填写，Hub 以 Encrypt-then-MAC 加密存入 `/data/hub.db`（主密钥位于 `/data/.hub-secret.key`，Unix `0600` 权限），保存后立即生效。
+> 团队版飞书配置（App ID / App Secret / Verification Token / Encrypt Key）不再通过环境变量配置，而是由管理员在 Miaomo 客户端 **「设置 → 飞书 → 高级与运维设置」** 在线填写，Hub 以 Encrypt-then-MAC 加密存入 `/data/hub.db`（主密钥位于 `/data/.hub-secret.key`，Unix `0600` 权限），保存后立即生效。
+>
+> **Hub 域名平滑迁移（零停机）**：如需将旧域名（如 `hub.old-domain.com`）切换为新域名（如 `hub.miaomo.example.com`），无需新建数据库或停服：先在反代（见 [Caddyfile.example](../deploy/hub/native/Caddyfile.example) 双域名模板）中将新旧两个域名同时指向同一个 `127.0.0.1:7878` 实例，通知成员在 Miaomo 客户端「团队菜单 → 更换团队中心地址」切换到新域名（强校验 `team_id`，保留本地仓库与任务），待全部成员切换完成后再下线旧域名。数据目录 `/var/lib/devpulse-hub` 与 Docker 命名卷 `devpulse-hub-data` 可原地继续沿用。
 
 ---
 

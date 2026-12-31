@@ -3,10 +3,12 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="apps/desktop/src/brand/dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="apps/desktop/src/brand/light.svg">
-  <img alt="DevPulse" src="apps/desktop/src/brand/light.svg" width="76" height="76">
+  <img alt="Miaomo" src="apps/desktop/src/brand/light.svg" width="76" height="76">
 </picture>
 
-# DevPulse
+# Miaomo
+
+> Formerly **DevPulse**, officially renamed to **Miaomo（喵蘑）** in v0.2.144. Existing DevPulse users can upgrade seamlessly in-app or via the new installer—existing data directories, OS keychain credentials, and Hub sessions are adopted automatically.
 
 A local-first desktop workbench for dispatching coding agents, picking up tickets, splitting requirements, and handing work over.
 
@@ -26,8 +28,8 @@ A local-first desktop workbench for dispatching coding agents, picking up ticket
 
 | What you need | Link | Notes |
 | --- | --- | --- |
-| **Windows Desktop Installer** | [Download latest x64 setup from Releases](https://github.com/Timonx-xx/devpulse/releases/latest) | Grab `DevPulse_<ver>_x64-setup.exe` (no admin rights needed) |
-| **macOS Desktop Installer** | [Download the Apple Silicon dmg from Releases](https://github.com/Timonx-xx/devpulse/releases/latest) | Grab `DevPulse_<ver>_aarch64.dmg` (M-series chip, macOS 13+); needs a [one-time approval](#install-on-macos) on first launch |
+| **Windows Desktop Installer** | [Download latest x64 setup from Releases](https://github.com/Timonx-xx/devpulse/releases/latest) | Grab `Miaomo_<ver>_x64-setup.exe` (no admin rights needed) |
+| **macOS Desktop Installer** | [Download the Apple Silicon dmg from Releases](https://github.com/Timonx-xx/devpulse/releases/latest) | Grab `Miaomo_<ver>_aarch64.dmg` (M-series chip, macOS 13+); needs a [one-time approval](#install-on-macos) on first launch |
 | **Beginner's Visual Guide** | [Read online guide (Chinese, with screenshots)](https://timonx-xx.github.io/devpulse/) | Step-by-step walkthrough for setup, agents, Feishu 3-path onboarding (personal / member / admin), capsules, requirement splitting & drift detection; also one-click accessible via **Settings → About** |
 | **Team Hub (Optional)** | [Native Linux binaries on Releases](https://github.com/Timonx-xx/devpulse/releases/latest) · [Deploy guide](docs/hub-deploy.md) | Solo use needs no server; teams can run static binaries (`x86_64` / `aarch64`) or Docker / GHCR images |
 | **Changelog** | [Release highlights](CHANGELOG.md) · [Full changelog](docs/CHANGELOG.md) | Check whether a release requires upgrading the Hub before desktop clients |
@@ -103,7 +105,7 @@ A local-first desktop workbench for dispatching coding agents, picking up ticket
 
 ## What it is
 
-DevPulse runs the coding agent CLIs already installed and signed in on your machine (Codex, Claude Code, Gemini CLI, Grok, OpenCode and others) against your local repositories. It adds the parts around them: task isolation, diff review, a project knowledge base, requirement splitting & drift detection, Feishu (Lark) tickets, and handoffs between teammates.
+Miaomo (formerly DevPulse) runs the coding agent CLIs already installed and signed in on your machine (Codex, Claude Code, Gemini CLI, Grok, OpenCode and others) against your local repositories. It adds the parts around them: task isolation, diff review, a project knowledge base, requirement splitting & drift detection, Feishu (Lark) tickets, and handoffs between teammates.
 
 It does not provide models or resell quota. Solo use needs no server. Teams can self-host a small Hub for accounts, tickets, handoffs, shared knowledge, and a Shared Center.
 
@@ -111,9 +113,9 @@ It does not provide models or resell quota. Solo use needs no server. Teams can 
 
 ### Multi-agent dispatch
 
-- 21 built-in agent definitions plus custom ACP or CLI agents. Codex, Claude Code and Grok use native drivers; the others connect through ACP. No default agent (no silent Codex fallback): before creating or dispatching a task, DevPulse reuses local CLI discovery and login probes to verify readiness—if no agent is selected or the selected agent is not enabled/installed/signed in, it clearly prompts you to switch to a ready agent or jump to **Settings → Agent** instead of failing mid-start.
+- 21 built-in agent definitions plus custom ACP or CLI agents. Codex, Claude Code and Grok use native drivers; the others connect through ACP. No default agent (no silent Codex fallback): before creating or dispatching a task, Miaomo reuses local CLI discovery and login probes to verify readiness—if no agent is selected or the selected agent is not enabled/installed/signed in, it clearly prompts you to switch to a ready agent or jump to **Settings → Agent** instead of failing mid-start.
 - For WorkBuddy Code, select **CodeBuddy** (`codebuddy --acp`). Sign in locally and verify that your CLI supports this flag.
-- Run tasks in an isolated Git worktree by default, directly in the project folder, or in a scratch session. Binding a local repository immediately preflights worktree readiness (Git/worktree support, lock files, path permissions, free disk space) to pick the default mode, with a second safeguard check at task creation; if worktrees are unavailable, DevPulse automatically falls back to in-place editing without failing the turn, clearly displays machine, branch, active mode, fallback reason, and branch-protection notice, and lets you re-check to restore worktree isolation once fixed.
+- Run tasks in an isolated Git worktree by default, directly in the project folder, or in a scratch session. Binding a local repository immediately preflights worktree readiness (Git/worktree support, lock files, path permissions, free disk space) to pick the default mode, with a second safeguard check at task creation; if worktrees are unavailable, Miaomo automatically falls back to in-place editing without failing the turn, clearly displays machine, branch, active mode, fallback reason, and branch-protection notice, and lets you re-check to restore worktree isolation once fixed.
 - Send follow-ups, steer a running turn, approve commands, or stop. Switching agents keeps the workspace and starts a fresh agent session.
 - At the end of each turn, the session footer shows a diff summary with a single primary action (View Changes / Commit / Merge); suspected secret files are excluded by default, and pushing is a separate step with force push disabled. You can also scan local Git repositories for one-click import and export any session to redacted Markdown.
 
@@ -121,7 +123,7 @@ It does not provide models or resell quota. Solo use needs no server. Teams can 
 
 - **Split view**: show up to 4 sessions side by side. Press `⌘\` / `Ctrl+\`, `Alt`-click a task in the sidebar, or drag it to an edge of the main area. Closing a pane only hides the view; the task keeps running.
 - **New task home**: pairs a quiet curled-cat centerpiece with a bottom-anchored single-layer composer—pick project, live branch, workspace mode, agent, and model in the fused top collar, and expand race lanes or advanced options (read-only plan first, scratch session, requirement link, and project knowledge bill) inline inside the card.
-- **Race mode** (「同题赛马」 on the new task page): give the same task to 2–4 agents or models. Every lane starts from the same commit in its own worktree. Three lanes sit side by side; four become a 2×2 grid. Compare changes file by file, pick one to merge, and clean up the rest; a merge can be undone and re-picked. DevPulse does not score or recommend. Each lane uses its own quota.
+- **Race mode** (「同题赛马」 on the new task page): give the same task to 2–4 agents or models. Every lane starts from the same commit in its own worktree. Three lanes sit side by side; four become a 2×2 grid. Compare changes file by file, pick one to merge, and clean up the rest; a merge can be undone and re-picked. Miaomo does not score or recommend. Each lane uses its own quota.
 - **Side chat** (「边聊」): press `⌘⇧;` / `Ctrl+Shift+;` to ask about the code while a task runs. It is read-only and never interrupts the task. Bring an answer back to the main chat or turn it into a separate task.
 - **Open folder and terminal**: from the task page, open the project folder or worktree in Finder / File Explorer, or start a terminal in the project root.
 
@@ -130,11 +132,11 @@ It does not provide models or resell quota. Solo use needs no server. Teams can 
 - **One entry point**: everything lives under **Settings → Feishu**. Choose solo or team use first; in a personal space, the sidebar **Feishu Docs** item stays hidden until Feishu is bound (or a pending `@me` mention arrives; `⌘4`/`Ctrl+4` opens Feishu settings directly), and **Local Snapshots** lives under **More**. Team members can switch between the team bot and a personal bot at the top of the page. The guide shows one step at a time, turns green on its own when a step is really done, and can be postponed at any point.
 - **Personal (2 steps)**: scan a QR code with Feishu on your phone, then tap the confirmation card in Feishu. The same bot handles chat tasks and reads your Feishu tables and docs.
 - **Team**: an admin enables one shared bot in 3 steps (scan, open it to colleagues, add it to a group). Members never create their own bot and bind in 2 steps: send the prepared phrase to the bot, then confirm their identity. Feishu nicknames are filled in automatically, falling back to the existing display name.
-- **Linking tables and docs**: add the bot to the document, then paste the link. DevPulse checks access immediately and offers a direct fix when something is missing.
+- **Linking tables and docs**: add the bot to the document, then paste the link. Miaomo checks access immediately and offers a direct fix when something is missing.
 - Mention the bot in a group chat to file a ticket into the Feishu Bitable and the team claim pool without starting any local agent automatically; mention both the bot and a teammate to assign directly.
 - **Split one message across people**: mention the bot plus 2–8 teammates to create one requirement with one subtask per person. Everyone claims and delivers their own part, and the requirement completes once all remaining subtasks are done. The Bitable keeps a single row listing every owner. Write `cc @someone` for people who only need to know. On by default; turn it off per project from the **Team** page. Requires Hub v0.2.130 or later.
 - Claim a ticket on its own or claim and launch read-only analysis immediately; release it back to the pool anytime with full read-back verification. When starting a task from Feishu or claiming a capsule/pool item to work on while the claimer has no ready local agent, both the Feishu card and desktop app prompt to bind/sign in an agent first (preserving the claim with a direct **Settings → Agent** entry and a **Claim only** / **Ready, start analysis** option) instead of starting and failing.
-- Even teammates who have not bound a DevPulse account can supplement details via reply or cancel their own ticket.
+- Even teammates who have not bound a Miaomo account can supplement details via reply or cancel their own ticket.
 
 ### Requirement splitting & drift detection
 
@@ -157,7 +159,7 @@ It does not provide models or resell quota. Solo use needs no server. Teams can 
 
 - Press **Ctrl+K** (**⌘K** on macOS) to search tasks, capsules, pending Feishu items, knowledge docs, and Shared Center listings.
 - Notification center groups updates by time with agent icons and `+/-` line counts, while transient in-app toasts appear uniformly at the top-right below the toolbar across macOS and Windows. Both platforms share the streamlined layout (Workspace sidebar group, In-Progress/Finished task sections, flattened right inspector); Overview adds an execution-device column to the collapsible route graph and running task cards, and personal multi-device sync is now always available in Settings without enabling Expert Mode.
-- **Overview → Usage** counts tokens recorded on this machine, with presets from today to 365 days or a custom range. It covers runs started from DevPulse only and does not estimate cost.
+- **Overview → Usage** counts tokens recorded on this machine, with presets from today to 365 days or a custom range. It covers runs started from Miaomo only and does not estimate cost.
 - Share rules, Skills, MCP templates, and Ed25519-signed `.mpkg` standard plugins across [25 product layouts](crates/devpulse-core/src/agent_layouts.json) with dual-side security scanning and admin risk auto-disable; MCP and plugin secrets stay strictly in the local OS credential store. See [store-install.md](docs/store-install.md) and [plugin-api.md](docs/plugin-api.md).
 
 ## Architecture
@@ -175,8 +177,8 @@ It does not provide models or resell quota. Solo use needs no server. Teams can 
 
 ## Data & Privacy
 
-- **Model providers**: local agent CLIs send prompts and relevant code directly to their configured model providers, identical to using those CLIs in a terminal. DevPulse reuses existing CLI sign-in sessions and never reads or copies CLI credential files.
-- **Local desktop sessions**: regular local tasks, multi-turn thinking traces, intermediate tool logs, Git repositories, and local file paths stay on the executing machine in SQLite (`devpulse.db`) and are not uploaded to the Hub.
+- **Model providers**: local agent CLIs send prompts and relevant code directly to their configured model providers, identical to using those CLIs in a terminal. Miaomo reuses existing CLI sign-in sessions and never reads or copies CLI credential files.
+- **Local desktop sessions**: regular local tasks, multi-turn thinking traces, intermediate tool logs, Git repositories, and local file paths stay on the executing machine in SQLite (`miaomo.db`, automatically reusing legacy `devpulse.db` on upgrade) and are not uploaded to the Hub.
 - **Team Feishu dispatch (what is uploaded, redacted, and stored)**:
   - *Uploaded*: when a turn is triggered via team Feishu dispatch, the desktop client sends the agent's **final reply for that turn** (analysis report, completion message, or error summary) and approval action descriptions to your self-hosted Hub so it can render/split Feishu cards and update linked capsules. Full reasoning traces, intermediate tool logs, source repos, and local absolute paths are not uploaded.
   - *Redacted*: both desktop outbound and Hub ingress run credential redaction (masking PEM private key blocks, URI/DSN credentials, GitHub/AWS/Alibaba Cloud/OpenAI/Anthropic/Slack/JWT/Bearer tokens, and hardcoded KV secret/password assignments). Short summaries written back to capsules and Bitable also strip fenced code blocks and unified diffs (≤300 chars). Ordinary technical text, filenames, or short code snippets remain intact.
@@ -187,7 +189,7 @@ It does not provide models or resell quota. Solo use needs no server. Teams can 
 ### Install on Windows
 
 1. Install Git and at least one agent CLI, then sign in (e.g. `npm install -g @openai/codex && codex login`).
-2. Download `DevPulse_…_x64-setup.exe` from [Releases](https://github.com/Timonx-xx/devpulse/releases/latest).
+2. Download `Miaomo_…_x64-setup.exe` from [Releases](https://github.com/Timonx-xx/devpulse/releases/latest).
 3. Because the installer is not yet code-signed, click **More info → Run anyway** if SmartScreen prompts.
 4. Follow the full-screen first-run guide: pick any detected local agent on Step 1 (selecting an installed agent enables it automatically; macOS ignores the Claude Desktop app binary so only Claude Code CLI is detected), pick or scan local Git repos, then run a read-only sample task (skippable and reopenable from Settings). See the [online visual guide](https://timonx-xx.github.io/devpulse/) or [setup guide](docs/getting-started.md).
 
@@ -196,11 +198,11 @@ It does not provide models or resell quota. Solo use needs no server. Teams can 
 For Apple Silicon (M-series) on macOS 13 or later. There is no prebuilt package for Intel Macs; [run from source](#run-from-source) instead.
 
 1. Install Git (`xcode-select --install`) and at least one agent CLI, then sign in.
-2. Download `DevPulse_…_aarch64.dmg` from [Releases](https://github.com/Timonx-xx/devpulse/releases/latest), open it and drag DevPulse into Applications.
+2. Download `Miaomo_…_aarch64.dmg` from [Releases](https://github.com/Timonx-xx/devpulse/releases/latest), open it and drag Miaomo into Applications.
 3. The app is not signed with an Apple Developer ID or notarized, so macOS blocks the first launch. Once you have confirmed the file came from the page above, approve it once:
    - **macOS 15 or later**: try to open the app, dismiss the alert, then go to **System Settings → Privacy & Security**, scroll down and click **Open Anyway**.
-   - **macOS 13 / 14**: Control-click DevPulse in Applications, choose **Open**, then click **Open**.
-   - **Or remove the quarantine attribute** in Terminal (any version): `xattr -dr com.apple.quarantine /Applications/DevPulse.app`
+   - **macOS 13 / 14**: Control-click Miaomo in Applications, choose **Open**, then click **Open**.
+   - **Or remove the quarantine attribute** in Terminal (any version): `xattr -dr com.apple.quarantine /Applications/Miaomo.app`
 4. Later versions update in-app and need no further approval. When a new version is found, a dialog shows its release notes with **Install and restart** or **Later**.
 
 ### Run from source
@@ -228,7 +230,7 @@ docker compose up -d --build
 curl http://127.0.0.1:7878/api/health
 ```
 
-Native static binaries are also published on [Releases](https://github.com/Timonx-xx/devpulse/releases/latest). `DEVPULSE_HUB_SETUP_TOKEN` is optional: **you may leave it unset for trusted intranet deployments**, and **setting a strong random token is recommended for public-facing deployments or before server migration**. See [Hub deployment](docs/hub-deploy.md).
+Native static binaries are also published on [Releases](https://github.com/Timonx-xx/devpulse/releases/latest). `MIAOMO_HUB_SETUP_TOKEN` (legacy alias `DEVPULSE_HUB_SETUP_TOKEN`) is optional: **you may leave it unset for trusted intranet deployments**, and **setting a strong random token is recommended for public-facing deployments or before server migration**. See [Hub deployment](docs/hub-deploy.md).
 
 ## Documentation & Community
 

@@ -3,10 +3,12 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="apps/desktop/src/brand/dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="apps/desktop/src/brand/light.svg">
-  <img alt="DevPulse" src="apps/desktop/src/brand/light.svg" width="76" height="76">
+  <img alt="Miaomo（喵蘑）" src="apps/desktop/src/brand/light.svg" width="76" height="76">
 </picture>
 
-# DevPulse
+# Miaomo（喵蘑）
+
+> 原 **DevPulse**，v0.2.144 起正式更名为 **Miaomo（喵蘑）**。旧版 DevPulse 用户可直接通过应用内更新或覆盖安装无缝升级，原有数据目录、系统凭据与团队连接自动承接，无需重新配置。
 
 本地优先的桌面研发工作台：给编码 Agent 派活、认领提单、拆解需求、交接工作。
 
@@ -26,8 +28,8 @@
 
 | 你需要什么 | 直达入口 | 说明 |
 | --- | --- | --- |
-| **Windows 桌面安装包** | [前往 Releases 下载最新 x64 安装包](https://github.com/Timonx-xx/devpulse/releases/latest) | 下载 `DevPulse_<版本>_x64-setup.exe`，无需管理员权限 |
-| **macOS 桌面安装包** | [前往 Releases 下载 Apple Silicon 安装包](https://github.com/Timonx-xx/devpulse/releases/latest) | 下载 `DevPulse_<版本>_aarch64.dmg`，需要 M 系列芯片与 macOS 13 以上；首次打开需[手动放行一次](#在-macos-上安装) |
+| **Windows 桌面安装包** | [前往 Releases 下载最新 x64 安装包](https://github.com/Timonx-xx/devpulse/releases/latest) | 下载 `Miaomo_<版本>_x64-setup.exe`，无需管理员权限 |
+| **macOS 桌面安装包** | [前往 Releases 下载 Apple Silicon 安装包](https://github.com/Timonx-xx/devpulse/releases/latest) | 下载 `Miaomo_<版本>_aarch64.dmg`，需要 M 系列芯片与 macOS 13 以上；首次打开需[手动放行一次](#在-macos-上安装) |
 | **新手图文入门手册** | [在线阅读图文手册（含真实截图）](https://timonx-xx.github.io/devpulse/) | 面向零门槛同事：安装向导、连 Agent、飞书个人/成员/管理员三路径绑定、胶囊协作、需求拆解与偏离检测；桌面端「设置 → 关于」也可一键打开 |
 | **团队中心（Hub，可选）** | [Releases 原生二进制](https://github.com/Timonx-xx/devpulse/releases/latest) · [部署指南](docs/hub-deploy.md) | 个人使用无需部署；团队支持免 Docker 静态二进制（`x86_64` / `aarch64`）与 Docker / GHCR 镜像 |
 | **版本更新记录** | [近期版本速览](CHANGELOG.md) · [完整变更明细](docs/CHANGELOG.md) | 团队升级请留意每版是否标注「先升 Hub 再升桌面端」 |
@@ -113,7 +115,7 @@
 
 ## 这是什么
 
-DevPulse 调用你电脑上已安装并登录的编码 Agent 命令行工具（Codex、Claude Code、Gemini CLI、Grok、OpenCode 等），让它们在本地仓库里干活，并补上周边环节：任务隔离、改动审阅、项目知识库、需求拆解与偏离检测、飞书提单和同事间的交接。
+Miaomo（喵蘑，原 DevPulse）调用你电脑上已安装并登录的编码 Agent 命令行工具（Codex、Claude Code、Gemini CLI、Grok、OpenCode 等），让它们在本地仓库里干活，并补上周边环节：任务隔离、改动审阅、项目知识库、需求拆解与偏离检测、飞书提单和同事间的交接。
 
 它不提供模型，也不转售额度。个人使用不需要服务器；团队可以自托管一个轻量的团队中心，用来管理账号、提单、交接、共享知识与共享中心。
 
@@ -140,11 +142,11 @@ DevPulse 调用你电脑上已安装并登录的编码 Agent 命令行工具（C
 - **一个入口**：都在「设置 → 飞书」完成。没有团队时先选「我自己用」或「和团队一起用」；个人空间未绑定飞书时侧栏自动隐藏「飞书文档」（绑定后或有待处理 `@我` 时自动出现，按 `⌘4`/`Ctrl+4` 直达飞书设置），加入团队后可在页顶切换团队飞书与个人独立飞书。向导每次只显示一步，完成后自动变绿进入下一步，可随时点「稍后再说」。
 - **自己用（2 步）**：手机飞书扫码建好机器人，再在飞书点一下「确认收到」。同一个机器人既能聊天派活，也能读飞书表格和文档。
 - **团队用**：管理员 3 步启用（扫码、开放给同事、拉进首个群）；成员不用自己建机器人，2 步绑定（把自动准备好的口令发给机器人、核对身份）。飞书昵称自动补拉，暂未拿到时显示已有名字。
-- **关联表格或文档**：先把机器人加进文档，再粘贴链接，DevPulse 立刻检查能不能读，没加好会直接给出处理按钮。
+- **关联表格或文档**：先把机器人加进文档，再粘贴链接，Miaomo 立刻检查能不能读，没加好会直接给出处理按钮。
 - 在群里 `@机器人` 即可提单并写入飞书多维表、进入待认领池，绝不自动启动任何成员本机 AI；`@机器人 @某成员` 走定向待接手卡。
 - **一条消息分给多人**：`@机器人` 再 @ 2–8 位成员，自动建 1 个需求和每人 1 个子任务，例如 `@机器人 #支付 优惠券支持叠加 @成员甲 前端 @成员乙 后端`。各自接手、各自交付，全部完成后需求自动完成；多维表只占一行，负责人列写入全部成员。只想知会的人写成 `抄送 @某人`。默认开启，可在「团队管理」页的项目菜单里关闭，需要 Hub v0.2.130 或更高版本。
 - 可以只认领，也可以认领后直接打开已填好内容的 Agent 任务；忙时支持一键「释放回待认领池」，状态四端同步回写并回读校验 `open_id`。从飞书直接发起任务、在卡片或桌面端认领胶囊/待认领池并开工时，若本机没有已就绪 Agent，飞书卡片与桌面端会先提示绑定 Agent 并给出入口（胶囊认领态予以保留，支持绑定后点「已就绪，开始分析」或「仅认领，暂不开工」），不再启动后报错。
-- 未绑定 DevPulse 的原提单人也可直接在群里引用补充信息或点击取消提单。
+- 未绑定 Miaomo 的原提单人也可直接在群里引用补充信息或点击取消提单。
 
 ### 需求拆解分发与偏离检测
 
@@ -238,8 +240,8 @@ DevPulse 调用你电脑上已安装并登录的编码 Agent 命令行工具（C
 ### 数据去向
 
 - **模型调用**：Agent 会把提示词和相关代码发给对应的模型服务商，与在终端里直接使用时一样。
-- **凭据隔离**：DevPulse 复用本机 CLI 已有的登录状态，不读取、不复制其凭据文件。
-- **本地任务与对话**：在桌面端直接发起的任务、完整多轮思考与工具调用日志、代码仓库与本机路径仅留在执行设备本机 SQLite（`devpulse.db`），不上传团队中心。
+- **凭据隔离**：Miaomo 复用本机 CLI 已有的登录状态，不读取、不复制其凭据文件。
+- **本地任务与对话**：在桌面端直接发起的任务、完整多轮思考与工具调用日志、代码仓库与本机路径仅留在执行设备本机 SQLite（`miaomo.db`，升级用户自动沿用既有 `devpulse.db`），不上传团队中心。
 - **团队中心（Hub）存储内容**：账号、提单、胶囊、共享知识文档、上架包、加密快照与副本回执。
 - **飞书派活的数据边界（上传什么 / 脱敏什么 / 存哪）**：
   - **上传什么**：仅当任务由**团队飞书派活**触发时，桌面端会把 Agent **本轮最终回复正文**（分析报告、完成回复或报错摘要）与审批操作描述发给 Hub，用于渲染/分片更新飞书卡片与回写协作胶囊；本机完整思考过程、工具中间日志、源码与本地绝对路径不上传。
@@ -255,20 +257,20 @@ DevPulse 调用你电脑上已安装并登录的编码 Agent 命令行工具（C
    npm install -g @openai/codex
    codex login
    ```
-2. 从 [Releases](https://github.com/Timonx-xx/devpulse/releases/latest) 下载 `DevPulse_…_x64-setup.exe`，不需要管理员权限。
+2. 从 [Releases](https://github.com/Timonx-xx/devpulse/releases/latest) 下载 `Miaomo_…_x64-setup.exe`，不需要管理员权限。
 3. 安装包暂无 Windows 代码签名证书，SmartScreen 可能弹出提醒。确认文件来自上述页面后，点 **更多信息 → 仍要运行**。
-4. 打开 DevPulse，按全屏引导第 1 步直接从本机扫描结果点选已安装的 Agent（选中即自动启用），选好或扫描添加本机 Git 仓库，再跑一条只读示例任务（可跳过，之后能在设置里重新打开）；详细图文步骤见 **[新手图文入门手册](https://timonx-xx.github.io/devpulse/)** 或 [首装引导](docs/getting-started.md)。
+4. 打开 Miaomo，按全屏引导第 1 步直接从本机扫描结果点选已安装的 Agent（选中即自动启用），选好或扫描添加本机 Git 仓库，再跑一条只读示例任务（可跳过，之后能在设置里重新打开）；详细图文步骤见 **[新手图文入门手册](https://timonx-xx.github.io/devpulse/)** 或 [首装引导](docs/getting-started.md)。
 
 ### 在 macOS 上安装
 
 适用于 Apple Silicon（M 系列芯片）与 macOS 13 以上。Intel 机型暂无预编译包，可[从源码运行](#从源码运行)。
 
 1. 安装 Git（终端运行 `xcode-select --install`）和至少一个 Agent 命令行工具，并完成登录。
-2. 从 [Releases](https://github.com/Timonx-xx/devpulse/releases/latest) 下载 `DevPulse_…_aarch64.dmg`，打开后把 DevPulse 拖入「应用程序」。
+2. 从 [Releases](https://github.com/Timonx-xx/devpulse/releases/latest) 下载 `Miaomo_…_aarch64.dmg`，打开后把 Miaomo 拖入「应用程序」。
 3. 安装包没有 Apple 开发者签名与公证，首次打开会被拦截。确认文件来自上述页面后放行一次：
    - **macOS 15 及以上**：先双击打开一次并关闭提示，再到 **系统设置 → 隐私与安全性**，向下滚动点 **仍要打开**。
-   - **macOS 13 / 14**：在「应用程序」里按住 Control 点按（或右键）DevPulse，选 **打开**，再点 **打开**。
-   - **或用终端移除隔离属性**（各版本通用）：`xattr -dr com.apple.quarantine /Applications/DevPulse.app`
+   - **macOS 13 / 14**：在「应用程序」里按住 Control 点按（或右键）Miaomo，选 **打开**，再点 **打开**。
+   - **或用终端移除隔离属性**（各版本通用）：`xattr -dr com.apple.quarantine /Applications/Miaomo.app`
 4. 之后的版本在应用内更新，不需要重复放行。更多说明见[首装引导](docs/getting-started.md#macos-首次打开放行)。
 
 ### 从源码运行
@@ -296,12 +298,12 @@ docker compose up -d --build
 curl http://127.0.0.1:7878/api/health
 ```
 
-也支持直接从 [Releases](https://github.com/Timonx-xx/devpulse/releases/latest) 下载免 Docker 的 Linux 静态二进制运行。`DEVPULSE_HUB_SETUP_TOKEN`（初始化口令）为可选项：**团队内网部署可不设**，**公网部署或换机迁移前建议设置**；在可信内网之外使用时请配置 HTTPS，详见 [团队中心部署](docs/hub-deploy.md)。
+也支持直接从 [Releases](https://github.com/Timonx-xx/devpulse/releases/latest) 下载免 Docker 的 Linux 静态二进制运行。`MIAOMO_HUB_SETUP_TOKEN`（兼容旧 `DEVPULSE_HUB_SETUP_TOKEN`，初始化口令）为可选项：**团队内网部署可不设**，**公网部署或换机迁移前建议设置**；在可信内网之外使用时请配置 HTTPS，详见 [团队中心部署](docs/hub-deploy.md)。
 
 ## 当前限制
 
 - 预编译桌面安装包目前发布 Windows x64 与 macOS Apple Silicon，Intel Mac 与 Linux 桌面需从源码运行；两端安装包均未做商业代码签名；25 套产品映射与 WorkBuddy Code 真机派活仍在持续完善验收。
-- Agent 在你的电脑上运行。要接收飞书派活，电脑需开机联网并保持 DevPulse 运行。
+- Agent 在你的电脑上运行。要接收飞书派活，电脑需开机联网并保持 Miaomo 运行。
 - 运行中的会话不能迁移到另一台设备。
 - 没有按 Token 数强制拦截，大任务仍可能消耗较多额度。
 

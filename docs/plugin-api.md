@@ -98,7 +98,7 @@ default = ""
 - **Rust**：`crates/miaomo-plugin-sdk`，提供强类型协议结构（`InitializeParams`、`KbSyncDoc`、`HookInvokeParams`、`HookDecision`、`ChannelIntakePayload`、`OutboundCardPayload`）与 `run_stdio_loop` / `run_oneshot_hook`。
 
 ### 核心 JSON-RPC 2.0 方法速查
-1. `miaomo/initialize`：握手校验 `plugin_api_version`（主版本一致兼容），下发 `data_dir` 与非敏感 `config`。
+1. `miaomo/initialize`（同时向后兼容 `devpulse/initialize`，宿主同步注入 `MIAOMO_PLUGIN_*` 与 `DEVPULSE_PLUGIN_*` 环境变量）：握手校验 `plugin_api_version`（主版本一致兼容），下发 `data_dir` 与非敏感 `config`。
 2. `kb/sync`：返回 `{ docs: [{ path, title, category, tags, markdown }] }`（单篇 ≤ 512 KiB，宿主强制扫描凭据与隐藏双向控制字符后落盘 `@plugin/<slug>/`）。
 3. `hook/invoke`（或 `protocol = "oneshot"` 单次进程，退出码 `0` 放行 / `2` 拦截）：
    - `before_turn_start` → `{ additional_context }`

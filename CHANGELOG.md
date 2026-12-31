@@ -4,6 +4,13 @@
 
 ## 近期重点版本速览
 
+### [v0.2.144](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.144)（正式更名为 Miaomo（喵蘑）与全链路向后兼容 · 无需强制同步 Hub，推荐择机同步 · Schema 仍为 v12）
+- **品牌更名与全套视觉资产**：产品正式由 **DevPulse** 更名为 **Miaomo（喵蘑）**；基于 neon 蜷云精修版重绘并生成全套桌面与文档品牌图标（SVG、Windows `.ico`、macOS HIG 留白 `.icns`、macOS 菜单栏单色模板图标 `tray-template.png` 及新任务首页蜷猫主视觉），应用名、Bundle ID（`dev.miaomo.workbench`）、窗口标题、系统菜单、托盘提示与全端文案统一切换为 Miaomo。
+- **旧版 DevPulse 无缝升级与数据零丢失**：保持原 Ed25519 更新签名密钥不变，客户端保留 `Timonx-xx/devpulse` 主更新源并内置 `Timonx-xx/miaomo` 备用更新源，老用户可直接在应用内升级；首次启动自动承接既有 `dev.devpulse.workbench` 数据目录与 `devpulse.db`（支持 `MIAOMO_DATA_DIR` / `DEVPULSE_DATA_DIR` 双读），自动核验并清理旧更新事务备份、自动迁移开机自启项避免重复拉起，系统凭据库（Hub、连接器、Grafana、私人 Bot）全面双读兼容。
+- **插件与私人 Bot 命名双读兼容**：进程外插件同时兼容 `miaomo/initialize` 与 `devpulse/initialize` 及 `MIAOMO_PLUGIN_*` / `DEVPULSE_PLUGIN_*` 环境变量；私人 Bot 随版双发 `miaomo-bot` 与 `devpulse-bot`（兼容 `MIAOMO_AS` / `DEVPULSE_AS`、`X-Miaomo-Signature` / `X-DevPulse-Signature` 与系统凭据双读）。
+- **Hub 域名迁移模板与双协议兼容**：Hub 新增 `MIAOMO_HUB_*` 环境变量与 `X-Miaomo-Protocol` 协议头支持，`/api/health` 保持 `service: "devpulse-hub"` 并新增 `product: "miaomo-hub"`；`deploy/hub/` 补充双域名零停机切换 Caddy 模板与配置双读脚本。
+- **Hub 同步说明**：**无需强制同步 Hub，推荐择机同步；Schema 仍为 v12**（无数据库变更，旧版 Hub 与新版 Miaomo 客户端双向兼容；升级 Hub 可启用 `MIAOMO_HUB_*` 变量与新品牌健康标识）。
+
 ### [v0.2.143](https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.143)（轻量标准插件基座 Phase 1-2 · 本机插件无需 Hub · 团队共享插件与渠道托管需升级至 Schema v12）
 - **进程外标准插件（`.mpkg`）**：在「设置 → 插件」导入本地 `.mpkg`、通过 HTTPS 地址安装，或开启开发者模式直接挂载本地开发目录免打包热重载；统一承载 Agent 驱动、消息渠道、MCP 工具、外部知识库叠加层（`@plugin/<slug>/*.md`）与任务钩子五类扩展能力。
 - **签名验签、权限沙箱与预算护栏**：强制校验 `plugin.toml` 最小权限清单、RFC 8785 摘要与 Ed25519 数字签名（首次安装钉扎作者公钥，公钥变更阻断升级）；子进程纯净环境隔离，密钥仅存系统凭据库，HTTP MCP 支持宿主网关代注入请求头；单轮全部插件动态注入硬封顶 **≤ 1,200 Token**，协作胶囊仅带无密钥插件指针（整体瘦身预算 ≤ 2 KiB）。

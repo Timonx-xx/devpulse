@@ -1,5 +1,23 @@
 # 变更记录
 
+## devpulse：正式更名为 Miaomo（喵蘑）与全链路平滑升级兼容（v0.2.144）（Hub 同步：无需强制同步，推荐择机同步，Schema 仍为 v12）
+
+- **Hub 同步说明（无需强制同步，推荐择机同步 · Schema 仍为 v12）**：本次升级不涉及 Hub 数据库 Schema 迁移（仍为 v12），`/api/health` 保留 `"service": "devpulse-hub"` 并追加 `"product": "miaomo-hub"`、`"brand": "Miaomo"`；通信协议仍为 `1`，双端均识别 `X-Miaomo-Protocol` 与 `X-DevPulse-Protocol`。已有团队无需停服即可让成员先升级至 Miaomo 桌面端；择机升级 Hub 后可使用 `MIAOMO_HUB_*` 环境变量与新域名零停机切换模板。
+- **1. 品牌视觉与全套图标资产**：
+  - 基于 neon 蜷云精修版落地 `apps/desktop/src/brand/`（`dark.svg` / `light.svg` / `mono.svg` / `mark-white.svg`）、`apps/desktop/public/app-icon.svg` 与 `docs/assets/brand/` 矢量及 1024px PNG 资产。
+  - 重新生成全套桌面端 Tauri 图标资产：Windows `icon.ico` 与 StoreLogo 系列、符合 macOS HIG 圆角留白规范的 `icon.icns`（824×824 居中于 1024×1024 画布并带柔和阴影）以及 44×44 单色透明 `tray-template.png`；同步更新新任务首页 `MiaomoCurlMark` 单路径矢量。
+- **2. 桌面应用标识、Updater 双端点与开机自启平滑迁移**：
+  - `tauri.conf.json`、`tauri.macos.conf.json`、`package.json`、`index.html`、`Info.plist` 与 `Cargo.toml` 更新为 `productName: "Miaomo"`、`identifier: "dev.miaomo.workbench"`、窗口标题 `Miaomo`，菜单栏/托盘/系统通知/诊断反馈/迁移包与全端 UI 文案统一切换为 Miaomo（喵蘑）。
+  - 保留原 Ed25519 更新签名公钥不变，Updater 同时配置 `Timonx-xx/devpulse`（主）与 `Timonx-xx/miaomo`（备）双端点，确保仓库更名前后新旧版本均可在应用内平滑升级；`startup_verify` 自动核验并清理旧 `dev.devpulse.workbench` 的更新事务与备份目录。
+  - Windows / macOS / Linux 开机自启双读旧 `DevPulse` / `dev.devpulse.workbench` 启动项，写入新 `Miaomo` / `dev.miaomo.workbench` 启动项或关闭时自动清理旧项，杜绝重复自启。
+- **3. 本地数据目录、系统凭据与插件/Bot 命名双读兼容**：
+  - 新增 `MIAOMO_DATA_DIR`（回退 `DEVPULSE_DATA_DIR`）、`miaomo.db`（优先读取既有 `devpulse.db`）与 `resolve_data_dir_with_legacy()`：从旧版 DevPulse 升级时自动承接 `dev.devpulse.workbench` 的自定义配置或默认数据目录，零拷贝不丢数据，并在设置页明示旧目录承接状态；目录独占锁同时互斥 `.miaomo.instance.lock` 与 `.devpulse.instance.lock` 防双开损库。
+  - OS 系统凭据库（Hub 会话、连接器密钥、Grafana、私人 Bot 网关与 CLI）全部实现「优先读 Miaomo 槽位 → 回退读旧 DevPulse 槽位 → 写入新槽位 → 删除清双槽位」。
+  - 插件监督器与 Hub 渠道桥接双注入 `MIAOMO_PLUGIN_*` / `DEVPULSE_PLUGIN_*`，Rust/Node SDK 双兼容 `miaomo/initialize` 与 `devpulse/initialize`，Git 钩子双读 `MIAOMO_*` / `DEVPULSE_*`；`devpulse-bot` 拆分双二进制入口，随版同时发布 `miaomo-bot` 与 `devpulse-bot`，支持 `MIAOMO_AS` / `DEVPULSE_AS` 与 `X-Miaomo-Signature` / `X-DevPulse-Signature`。
+- **4. Hub 域名迁移模板、CI/Release 产物与文档同步**：
+  - Hub 服务端、`Dockerfile`（追加 `/usr/local/bin/miaomo-hub` 软链）、`docker-compose.yml` 与 `deploy/hub/` 全面支持 `MIAOMO_HUB_*` / `DEVPULSE_HUB_*` 双读，并在 `Caddyfile.example` 提供旧域名与新域名并存零停机迁移配置。
+  - CI 与 Release 流水线同步校验 `Miaomo.app`、`Miaomo_<ver>_aarch64.dmg` 并双发 `miaomo-bot` / `devpulse-bot`；同步更新中英文 README、工程手册、部署指南与 `gh-pages` 在线图文入门手册。
+
 ## devpulse：轻量标准插件基座 Phase 1-2（v0.2.143）（Hub 同步：本机使用无需 Hub，团队共享插件与渠道托管需升级至 Schema v12）
 
 - **Hub 同步说明（本机使用无需 Hub · 团队共享插件与渠道托管需升级至 Schema v12）**：单人本机安装、挂载开发与运行插件只读写本机 SQLite（迁移 `0023` `local_plugin_installs_v1`，不写入 `change_log`），无需部署或同步 Hub。团队如需在共享中心上架/分发 `.mpkg` 标准插件、同步风险插件自动停用标记或启用 Hub 侧团队消息渠道插件托管，请**先升级 Hub 再升级桌面端**（Hub 启动前自动生成 `hub.db.pre-v12-<毫秒>.bak` 并迁至 Schema v12，新增 `store_plugins` 特性位，`X-DevPulse-Protocol` 通信协议仍为 `1`；若经 Nginx / Caddy 反代上架大体积插件，建议放行请求体至 `22 MiB` 以上）。
