@@ -145,6 +145,7 @@ export function NewTaskPage({
   }, [tasksLoaded, allTasks.length, sampleTasksState]);
 
   const { agentId, selectAgent } = useSelectedAgent();
+  const externalBot=agentId.startsWith("bot:");
   const { choice: modelChoice, setChoice: onChangeModel, prepare: prepareModel, models } = useAgentModel(agentId);
   const [readinessGuard, setReadinessGuard] = useState<AgentReadinessReport | null>(null);
   const [checkingReadiness, setCheckingReadiness] = useState(false);
@@ -539,6 +540,7 @@ export function NewTaskPage({
     const nextProject = projects.find((p) => p.id === nextProjectId) ?? null;
     const nextHasLocalRepo = !!nextProject?.local_path;
     if (!nextPrompt.trim() || busy || noImage || (racing && raceBlocked)) return;
+    if (externalBot && nextScratch) { toast("私人 Bot 需要授权项目","请先选择项目","warn"); return; }
     if (!nextScratch && !nextProjectId) {
       toast("请先选择项目", "或切换为临时会话", "warn");
       return;
@@ -904,12 +906,13 @@ export function NewTaskPage({
           machine={machine}
           agentId={agentId}
           agentName={agentId ? activeName : "未选择 Agent"}
-          ready={agentReady}
-          note={!agentId ? "请先选择或绑定 Agent" : agentProbing ? "检测中" : probeState === "unavailable" ? "状态未确认" : undefined}
+          ready={externalBot?null:agentReady}
+          note={externalBot?"离线可排队":!agentId ? "请先选择或绑定 Agent" : agentProbing ? "检测中" : probeState === "unavailable" ? "状态未确认" : undefined}
         />
       </Toolbar>
       <div className="nt-home-body" ref={scrollRef}>
         <HomeCenterpiece
+          externalBot={externalBot}
           scratch={scratch}
           inTeam={inTeam}
           hasProjects={projects.length > 0}
@@ -1097,7 +1100,7 @@ export function NewTaskPage({
                 </button>
               </div>
             )}
-            {!scratch && hasLocalRepo && !worktreeDegraded && inPlace && (
+            {!externalBot && !scratch && hasLocalRepo && !worktreeDegraded && inPlace && (
               <div className="banner info small ws-mode-banner" data-testid="nt-inplace-branch-banner" role="status">
                 <Icon name="shield" size={14} />
                 <div className="ws-fallback-body">
@@ -1137,12 +1140,12 @@ export function NewTaskPage({
                       <span>{inTeam ? "前往团队项目" : "添加项目…"}</span>
                     </button>
                   )}
-                  {!scratch && hasLocalRepo && currentBranch && (
+                  {!externalBot && !scratch && hasLocalRepo && currentBranch && (
                     <span className="nt-ctx-branch" title={`当前分支：${currentBranch}`}>
                       {currentBranch}
                     </span>
                   )}
-                  {!scratch && hasLocalRepo && !racing && (
+                  {!externalBot && !scratch && hasLocalRepo && !racing && (
                     <>
                       <span className="nt-ctx-sep" aria-hidden="true" />
                       <Select
@@ -1162,6 +1165,7 @@ export function NewTaskPage({
 
                 <div className="nt-ctx-seg">
                   <AgentPicker
+                    projectId={scratch?null:projectId}
                     value={agentId}
                     onChange={onSelectAgent}
                     onAdd={(id) => addLane(newLane(id, id === agentId ? modelChoice : loadChoice(choiceKey(id)) ?? { model: null, effort: null }))}
@@ -1213,7 +1217,7 @@ export function NewTaskPage({
                     <button type="button" className="link" onClick={() => setAdvancedOpen(false)}>收起</button>
                   </div>
                   <div className="nt-adv-grid">
-                    {!scratch && hasLocalRepo && !racing && (
+                    {!externalBot && !scratch && hasLocalRepo && !racing && (
                       <div className="nt-row">
                         <span>工作方式</span>
                         <Select
@@ -1277,7 +1281,7 @@ export function NewTaskPage({
               <AttachStrip list={att.list} onRemove={att.remove} />
               {((!scratch && hasLocalRepo && inPlace) || readOnly || scratch || (!scratch && reqDraft)) && (
                 <div className="nt-active-flags" data-testid="nt-active-flags">
-                  {!scratch && hasLocalRepo && inPlace && (
+                  {!externalBot && !scratch && hasLocalRepo && inPlace && (
                     <span className={"nt-flag-chip" + (worktreeDegraded ? " warn" : "")}>
                       <Icon name="branch" size={12} />
                       <span>{worktreeDegraded ? "直接改原目录（已自动降级）" : "直接改当前目录"}</span>

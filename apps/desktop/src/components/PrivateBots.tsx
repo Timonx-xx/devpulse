@@ -6,13 +6,21 @@ import { actions, toast, toastError, useStore } from "../store";
 import { Group, Row } from "./Form";
 import { confirmDialog } from "./Modals";
 
-type Binding = {
+export type Binding = {
   id: string; enabled: number; endpoint: string; sas?: string; seen?: number;
   profile: {name?: string; sub_roles?: string[]};
   projects: {id: string; remote: number}[];
 };
 type Timing = {task:string; frozen?:number; lease?:number};
 const request = <T,>(action:string,data:object={}) => invoke<T>("private_bot",{ action, data });
+
+export function useBotAccess(open:boolean) {
+  const [bots,setBots]=useState<Binding[]>([]);
+  useEffect(()=>{
+    if(open) void request<Binding[]>("list").then(list=>setBots(list??[])).catch(()=>setBots([]));
+  },[open]);
+  return bots;
+}
 
 export function useBotTimes(active:boolean) {
   const [times,setTimes]=useState<Record<string,Timing>>({});
@@ -30,6 +38,7 @@ export function PrivateBots(){
   const projects=useStore(s=>s.projects) ?? [];
   const spaces=useStore(s=>s.spaces) ?? [];
   const [bindings,setBindings]=useState<Binding[]>([]);
+  const [editing,setEditing]=useState<Binding>();
   const [selected,setSelected]=useState<string[]>([]);
   const [host,setHost]=useState("127.0.0.1");
   const [space,setSpace]=useState("");
@@ -49,6 +58,7 @@ export function PrivateBots(){
       const result=await request<string>(action,{id:b?.id,sas:b?.sas,projects:selected,remote,host,space:space||null});
       if(action==="test") toast("已送达",String(result)+" ms","success");
       else setGuide(["invite","wake"].includes(action)?result:"");
+      if(action==="permissions"){setEditing(undefined);setSelected([]);setRemote(false);}
       await refresh();
       await actions.refreshAgents();
     }catch(e){toastError(e)}finally{setBusy(false)}
@@ -56,15 +66,15 @@ export function PrivateBots(){
   return <Group title="私人绑定 Bot" note="仅本人可用。默认仅监听本机，离线任务会保留在信箱里。">
     {bindings.map(b=><Row key={b.id} label={b.profile.name||"等待配对"} desc={[b.endpoint,b.profile.sub_roles?.join(" · "),b.projects.map(p=>projects.find(x=>x.id===p.id)?.name+(p.remote?"（双向）":"")).join("、"),b.seen?new Date(b.seen).toLocaleString():""].filter(Boolean).join(" · ")}>
       {!b.enabled && b.sas && <button className="btn primary small" disabled={busy} onClick={()=>void run("confirm",b)}>核对并确认 {b.sas}</button>}
-      {!!b.enabled && <><button className="btn small" onClick={()=>void run("wake",b)}>配置唤醒</button><button className="btn small" onClick={()=>void run("test",b)}>测试</button></>}
+      {!!b.enabled && <><button className="btn small" onClick={()=>{setEditing(b);setSelected(b.projects.map(p=>p.id));setRemote(b.projects.some(p=>!!p.remote));setGuide("")}}>授权</button><button className="btn small" onClick={()=>void run("wake",b)}>配置唤醒</button><button className="btn small" onClick={()=>void run("test",b)}>测试</button></>}
       <button className="btn small" disabled={busy} onClick={()=>void run("revoke",b)}>吊销</button>
     </Row>)}
-    <Row label="连接方式">
+    {!editing && <Row label="连接方式">
       <Select label="Bot 通道" value={space} onChange={setSpace}
         options={[{value:"",label:"直连"},...spaces.filter(s=>s.kind==="team").map(s=>({value:s.id,label:s.name+" · 加密中继"}))]} />
       {!space && <input aria-label="本机网卡 IPv4" title="输入本机回环、局域网或 Tailscale 地址" value={host} onChange={e=>setHost(e.target.value)} />}
-    </Row>
-    <Row label="授权项目" desc="只向 Bot 发送任务文本。请先移除不希望共享的内容。">
+    </Row>}
+    <Row label={editing?"修改 "+editing.profile.name+" 的授权":"授权项目"} desc="发送任务文本和去除账号信息的仓库地址。请先移除不希望共享的内容。">
       <div style={{display:"grid",gap:6}}>
         {projects.map(p=><label key={p.id}><input type="checkbox" checked={selected.includes(p.id)} onChange={e=>setSelected(e.target.checked?[...selected,p.id]:selected.filter(id=>id!==p.id))}/> {p.name}</label>)}
         {!projects.length && "请先登记项目"}
@@ -72,7 +82,8 @@ export function PrivateBots(){
     </Row>
     <Row label="允许反向派活" desc="允许此 Bot 在勾选项目中启动本机 Agent。强制独立工作区，审批留在桌面。">
       <input className="switch" type="checkbox" aria-label="允许反向派活" checked={remote} onChange={e=>setRemote(e.target.checked)}/>
-      <button className="btn primary small" disabled={busy||!selected.length} onClick={()=>void run("invite")}>绑定私人 Bot</button>
+      {editing && <button className="btn small" onClick={()=>{setEditing(undefined);setSelected([]);setRemote(false)}}>取消</button>}
+      <button className="btn primary small" disabled={busy||!selected.length} onClick={()=>void run(editing?"permissions":"invite",editing)}>{editing?"保存授权":"绑定私人 Bot"}</button>
     </Row>
     {guide && <Row label={guide.includes(" pair ")?"15 分钟内发给 Bot，核对双方显示的六位码":"30 分钟内配置一次"}>
       <textarea readOnly rows={4} value={guide} onFocus={e=>e.target.select()}/>

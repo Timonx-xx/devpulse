@@ -70,6 +70,7 @@ export function HomeTopStatus({
 
 /** 方案 D 上方静谧主视觉：同心细线 + 蜷猫勋章 + 标题 + 项目路径/工作区摘要。 */
 export function HomeCenterpiece({
+  externalBot,
   scratch,
   inTeam,
   hasProjects,
@@ -85,6 +86,7 @@ export function HomeCenterpiece({
   onBind,
   onOpenDocs,
 }: {
+  externalBot?: boolean;
   scratch: boolean;
   inTeam: boolean;
   hasProjects: boolean;
@@ -145,7 +147,7 @@ export function HomeCenterpiece({
           </>
         ) : (
           <div className="nt-home-meta">
-            {scratch ? (
+            {externalBot ? <span>私人 Bot · 外部执行，不占本机工作区</span> : scratch ? (
               <>
                 <span>{machine}</span>
                 <span className="nt-home-sep" aria-hidden="true">·</span>

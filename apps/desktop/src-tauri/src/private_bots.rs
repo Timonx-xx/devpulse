@@ -83,12 +83,13 @@ async fn poll(e: &Arc<Engine>, hub: &HubClient, b: &Value) -> Result<(), String>
             continue;
         }
         if let Ok(reply) = gw::process(e, &f, None).await {
+            let next = e.store().lock().unwrap().bot_next(&f.bot).map_err(err)?;
             bridge(
                 e,
                 hub,
                 space,
                 "reply",
-                json!({"bot":f.bot,"request":f.id,"frame":reply}),
+                json!({"bot":f.bot,"request":f.id,"frame":reply,"next_hash":next}),
             )
             .await?;
         }
@@ -205,6 +206,17 @@ pub async fn private_bot(
             Ok(json!(format!(
                 "devpulse-bot pair {url}/api/bot/v1 --bot {bot} --ticket {ticket} --peer-key {public}{flags}"
             )))
+        }
+        "permissions" => {
+            let projects: Vec<String> =
+                serde_json::from_value(data["projects"].clone()).map_err(err)?;
+            let stopped = store(&st)
+                .bot_permissions(id, &projects, data["remote"] == true)
+                .map_err(err)?;
+            for turn in stopped {
+                st.engine.emit_bot_turn(&turn);
+            }
+            Ok(json!(true))
         }
         "confirm" => {
             store(&st)

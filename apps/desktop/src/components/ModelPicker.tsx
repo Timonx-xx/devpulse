@@ -1,6 +1,7 @@
+import { useBotAccess } from "./PrivateBots";
 import { Select } from "./Select";
 import { AgentMark } from "./AgentMark";
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import { agentDisplayName } from "../agent";
 import { api, errText, type AgentConfig, type ModelInfo } from "../api";
 import { choiceKey, fitEffort, loadChoice, resolveChoice, saveChoice, type ModelChoice } from "../modelChoice";
@@ -225,6 +226,7 @@ const DRIVER_SHORT: Record<string, string> = {
 
 /** 派活 / 会话内切换执行 Agent 的轻量选择器。 */
 export function AgentPicker({
+  projectId,
   value,
   onChange,
   onAdd,
@@ -232,6 +234,7 @@ export function AgentPicker({
   block,
 }: {
   value: string;
+  projectId?: string | null;
   /** 按住 Shift 点选时调用：加入同题对比，不改变当前选择 */
   onAdd?: (agentId: string) => void;
   onChange: (agentId: string, cfg?: AgentConfig) => void;
@@ -244,6 +247,8 @@ export function AgentPicker({
   const discovered = useStore((s) => s.discoveredAgents) ?? [];
   const probes = useStore((s) => s.agentProbes) ?? {};
   const enabled = agents.filter((a) => a.enabled);
+  const hasBots=enabled.some(a=>a.id.startsWith("bot:"));
+  const access=useBotAccess(open && hasBots);
   const list = enabled.toSorted((a,b)=>Number(a.id.startsWith("bot:"))-Number(b.id.startsWith("bot:")));
   const current = value ? (list.find((a) => a.id === value) ?? agents.find((a) => a.id === value)) : undefined;
   const label = value ? (current?.name ?? agentDisplayName(value, agents)) : "选择 Agent";
@@ -325,16 +330,21 @@ export function AgentPicker({
               </span>
             </button>
           )}
-          {list.map((a) => {
-            const tag = statusTagOf(a.id);
+          {list.map((a,i) => {
+            const bot=a.id.startsWith("bot:");
+            const denied=bot && projectId!==undefined && !access.find(b=>"bot:"+b.id===a.id)?.projects.some(p=>p.id===projectId);
+            const tag = denied?"未授权 · 前往设置":statusTagOf(a.id);
             return (
+              <Fragment key={a.id}>
+              {hasBots && (i===0 || list[i-1].id.startsWith("bot:")!==bot) && <div className="menu-caption" role="presentation">{bot?"私人绑定 Bot":"本机 Agent"}</div>}
               <button
-                key={a.id}
+                style={denied?{opacity:0.6}:undefined}
                 type="button"
                 role="option"
                 aria-selected={a.id === value}
                 onClick={(e) => {
-                  if (e.shiftKey && onAdd) return onAdd(a.id);
+                  if(denied){setOpen(false);actions.go({kind:"settings",pane:"engine"});return;}
+                  if (!bot && e.shiftKey && onAdd) return onAdd(a.id);
                   onChange(a.id, a);
                   setOpen(false);
                 }}
@@ -349,7 +359,7 @@ export function AgentPicker({
                     {a.default_model ? ` · 默认 ${a.default_model}` : ""}
                   </small>
                 </span>
-              </button>
+              </button></Fragment>
             );
           })}
           {!list.some((a) => a.id === value) && value && (
