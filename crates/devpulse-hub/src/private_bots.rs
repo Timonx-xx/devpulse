@@ -6,7 +6,7 @@ use devpulse_core::bot::Frame;
 pub const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS hub_private_bots(
  id TEXT PRIMARY KEY,owner_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
- owner_key TEXT NOT NULL,peer TEXT,ticket_hash TEXT UNIQUE,expires INTEGER NOT NULL,token_hash TEXT UNIQUE);
+ owner_key TEXT NOT NULL,peer TEXT,ticket_hash TEXT UNIQUE,expires INTEGER NOT NULL,token_hash TEXT UNIQUE,next_hash TEXT);
 CREATE INDEX IF NOT EXISTS private_owner ON hub_private_bots(owner_user_id);
 CREATE TABLE IF NOT EXISTS hub_bot_envelopes(
  seq INTEGER PRIMARY KEY AUTOINCREMENT,bot_id TEXT NOT NULL REFERENCES hub_private_bots(id) ON DELETE CASCADE,
@@ -89,6 +89,13 @@ pub async fn route(
                         serde_json::from_value(v["frame"].clone()).map_err(|_| hidden())?;
                     f.verify(&key, 300000).map_err(|_| hidden())?;
                     check(f.bot == bot && f.op == "reply" && Some(&f.recipient) == peer.as_ref())?;
+                    if let Some(d) = v["next_hash"].as_str() {
+                        check(valid(d, 64))?;
+                        tx.execute(
+                            "UPDATE hub_private_bots SET next_hash=? WHERE id=?",
+                            params![d, bot],
+                        )?;
+                    }
                     let request = field(&v, "request")?;
                     check(tx.execute("INSERT OR IGNORE INTO hub_bot_envelopes(bot_id,request,direction,e2ee_sealed,expires) SELECT bot_id,request,'to_bot',?,expires FROM hub_bot_envelopes WHERE bot_id=? AND request=? AND direction='from_bot' AND expires>?",params![serde_json::to_vec(&f).unwrap(),bot,request,now]).map_err(|_|hidden())?==1)?;
                     json!({})
@@ -125,7 +132,10 @@ pub async fn route(
                 )
                 .map_err(|_| hidden())?;
             } else {
-                check(action == "rpc" && digest == Some(sha(token)))?;
+                check(action == "rpc")?;
+                if digest != Some(sha(token)) {
+                    check(tx.execute("UPDATE hub_private_bots SET token_hash=next_hash,next_hash=NULL WHERE id=? AND next_hash=?",params![bot,sha(token)])?==1)?;
+                }
                 f.verify(&peer.ok_or_else(hidden)?, 300000)
                     .map_err(|_| hidden())?;
             }
@@ -244,7 +254,7 @@ async fn private_mailbox() {
     call(
         "bridge/reply",
         &own,
-        json!({"bot":id,"request":f.id,"frame":reply}),
+        json!({"bot":id,"request":f.id,"frame":reply,"next_hash":sha("rotated")}),
     )
     .await
     .unwrap();
@@ -254,6 +264,24 @@ async fn private_mailbox() {
             .unwrap()
             .status(),
         StatusCode::OK
+    );
+    let rpc = peer
+        .seal(&id, &key.public(), "rpc", &json!({"text":"secret phrase"}))
+        .unwrap();
+    assert_eq!(
+        call("rpc", "rotated", json!(rpc)).await.unwrap().status(),
+        StatusCode::ACCEPTED
+    );
+    assert_eq!(
+        call("rpc", "rotated", json!(rpc)).await.unwrap_err().0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        call("result", "bot", json!({"bot":id,"request":f.id}))
+            .await
+            .unwrap_err()
+            .0,
+        StatusCode::NOT_FOUND
     );
     call("bridge/revoke", &own, json!({"bot":id}))
         .await

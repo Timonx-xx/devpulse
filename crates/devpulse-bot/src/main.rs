@@ -139,7 +139,7 @@ async fn main() -> Result<()> {
     let cmd = env::args().nth(1).unwrap_or_default();
     if cmd.is_empty() || cmd == "--help" {
         println!(
-            "devpulse-bot pair ENDPOINT --bot ID --peer-key KEY --ticket T [--name Muse] [--roles a,b] [--relay]\npull [--wait 25s] [--as ROLE] | ack --seq N | emit --turn ID --seq N --kind KIND --text TEXT | daemon --handler FILE | remote devices|start|watch|steer|answer|stop|archive --json JSON | wake --ticket T --url URL --secret KEY\n使用 --profile NAME 隔离多个绑定"
+            "devpulse-bot pair ENDPOINT --bot ID --peer-key KEY --ticket T [--name Muse] [--roles a,b] [--relay]\npull [--wait 25s] [--as ROLE] | ack --seq N | emit --turn ID --seq N --kind KIND --text TEXT | daemon --handler FILE | rotate | endpoint URL | remote devices|start|watch|steer|answer|stop|archive --json JSON | wake --ticket T --url URL --secret KEY\n使用 --profile NAME 隔离多个绑定"
         );
         return Ok(());
     }
@@ -177,7 +177,27 @@ async fn main() -> Result<()> {
         println!("{v}");
         return Ok(());
     }
-    let p: Profile = serde_json::from_str(&Zeroizing::new(vault.get_password()?))?;
+    let mut p: Profile = serde_json::from_str(&Zeroizing::new(vault.get_password()?))?;
+    if cmd == "rotate" {
+        let token = format!("dpb_{}", hex::encode(random::<32>()?));
+        p.call("rotate", json!({"next_hash":hash(&token)})).await?;
+        p.token.zeroize();
+        p.token = token;
+        vault.set_password(&Zeroizing::new(serde_json::to_string(&p)?))?;
+        p.pull(0).await?;
+        println!("令牌已轮换");
+        return Ok(());
+    }
+    if cmd == "endpoint" && p.relay {
+        let url = reqwest::Url::parse(&env::args().nth(2).ok_or("endpoint")?)?;
+        if url.scheme() != "https" || url.password().is_some() {
+            return Err("HTTPS required".into());
+        }
+        p.endpoint = url.to_string().trim_end_matches('/').into();
+        p.pull(0).await?;
+        vault.set_password(&Zeroizing::new(serde_json::to_string(&p)?))?;
+        return Ok(());
+    }
     let mut payload: Value = serde_json::from_str(&arg("--json").unwrap_or_else(|| "{}".into()))?;
     if !payload.is_object() {
         return Err("需要 JSON 对象".into());

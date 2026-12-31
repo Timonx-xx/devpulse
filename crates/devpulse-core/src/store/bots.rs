@@ -6,7 +6,7 @@ pub const SCHEMA: &str = r#"
 CREATE TABLE external_bots(
  id TEXT PRIMARY KEY, endpoint TEXT NOT NULL, hub_space TEXT,
  owner_key TEXT NOT NULL, peer TEXT, ticket_hash TEXT UNIQUE, expires INTEGER NOT NULL,
- token_hash TEXT UNIQUE, profile TEXT NOT NULL DEFAULT '{}', enabled INTEGER NOT NULL DEFAULT 0,
+ token_hash TEXT UNIQUE,next_hash TEXT, profile TEXT NOT NULL DEFAULT '{}', enabled INTEGER NOT NULL DEFAULT 0,
  last_seen INTEGER,wake_ticket TEXT,wake_expires INTEGER);
 CREATE TABLE external_bot_projects(bot TEXT REFERENCES external_bots(id) ON DELETE CASCADE,
  project TEXT REFERENCES projects(id), remote INTEGER NOT NULL DEFAULT 0, slot TEXT UNIQUE NOT NULL,PRIMARY KEY(bot,project));
@@ -15,6 +15,15 @@ CREATE TABLE bot_turn_state(turn TEXT PRIMARY KEY,task TEXT NOT NULL,bot TEXT NO
  event_seq INTEGER NOT NULL DEFAULT 0,lease INTEGER,frozen INTEGER,terminal INTEGER NOT NULL DEFAULT 0,readonly INTEGER NOT NULL);
 CREATE TABLE bot_inbox(seq INTEGER PRIMARY KEY AUTOINCREMENT,bot TEXT NOT NULL,turn TEXT NOT NULL,
  role TEXT,slot TEXT NOT NULL,kind TEXT NOT NULL,body TEXT NOT NULL,acked INTEGER DEFAULT 0,woken INTEGER DEFAULT 0);
+CREATE TRIGGER bot_owner_status AFTER UPDATE OF status ON turns
+WHEN NEW.status!=OLD.status AND NEW.status IN ('waiting_input','completed','failed','interrupted')
+BEGIN
+ INSERT INTO bot_inbox(bot,turn,slot,kind,body)
+ SELECT t.bot,NEW.id,p.slot,'owner.'||NEW.status,json_object('task_id',t.task)
+ FROM sessions s JOIN bot_tasks t ON t.task=s.task_id AND t.remote
+ JOIN tasks k ON k.id=t.task JOIN external_bot_projects p ON p.bot=t.bot AND p.project=k.project_id AND p.remote
+ WHERE s.id=NEW.session_id;
+END;
 CREATE INDEX bot_pending ON bot_inbox(bot,acked,seq);
 CREATE TABLE bot_receipts(id TEXT PRIMARY KEY,expires INTEGER NOT NULL,response TEXT);
 "#;
@@ -119,7 +128,25 @@ impl Store {
             .execute("UPDATE external_bots SET enabled=1 WHERE id=?", [id])?;
         Ok(())
     }
+    pub fn bot_rotate(&self, id: &str, digest: &str) -> Result<()> {
+        if digest.len() != 64 || !digest.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return Err(denied());
+        }
+        self.conn.execute(
+            "UPDATE external_bots SET next_hash=? WHERE id=? AND enabled",
+            params![digest, id],
+        )?;
+        Ok(())
+    }
+    pub fn bot_next(&self, id: &str) -> Result<Option<String>> {
+        Ok(self.conn.query_row(
+            "SELECT next_hash FROM external_bots WHERE id=?",
+            [id],
+            |r| r.get(0),
+        )?)
+    }
     pub fn bot_auth(&self, id: &str, token: &str) -> Result<String> {
+        self.conn.execute("UPDATE external_bots SET token_hash=next_hash,next_hash=NULL WHERE id=? AND enabled AND next_hash=?",params![id,hash(token)])?;
         self.conn
             .query_row(
                 "SELECT peer FROM external_bots WHERE id=? AND enabled AND token_hash=?",
@@ -173,6 +200,51 @@ impl Store {
                 r.get(0)
             })
             .optional()?)
+    }
+    pub fn bot_permissions(
+        &mut self,
+        id: &str,
+        projects: &[String],
+        remote: bool,
+    ) -> Result<Vec<String>> {
+        if projects.is_empty() {
+            return Err(denied());
+        }
+        for pid in projects {
+            self.get_project(pid)?;
+        }
+        let tx = self.conn.transaction()?;
+        let old = tx
+            .prepare("SELECT project FROM external_bot_projects WHERE bot=?")?
+            .query_map([id], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut stopped = Vec::new();
+        for project in old {
+            if projects.contains(&project) {
+                continue;
+            }
+            let turns=tx.prepare("SELECT turn FROM bot_turn_state b JOIN tasks t ON t.id=b.task WHERE bot=? AND NOT terminal AND project_id=?")?.query_map(params![id,project],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            for turn in turns {
+                state(&tx, &turn, "interrupted", now_ms())?;
+                stopped.push(turn);
+            }
+            tx.execute("DELETE FROM bot_inbox WHERE slot IN (SELECT slot FROM external_bot_projects WHERE bot=? AND project=?)",params![id,project])?;
+            tx.execute(
+                "DELETE FROM external_bot_projects WHERE bot=? AND project=?",
+                params![id, project],
+            )?;
+        }
+        if !remote {
+            tx.execute(
+                "DELETE FROM bot_inbox WHERE bot=? AND kind LIKE 'owner.%'",
+                [id],
+            )?;
+        }
+        for project in projects {
+            tx.execute("INSERT INTO external_bot_projects VALUES(?,?,?,?) ON CONFLICT(bot,project) DO UPDATE SET remote=excluded.remote",params![id,project,remote,new_id()])?;
+        }
+        tx.commit()?;
+        Ok(stopped)
     }
     pub fn bot_mark_remote(&self, task: &str, bot: &str, trace: &str) -> Result<()> {
         self.conn.execute(
@@ -231,7 +303,11 @@ impl Store {
         }
         if self.is_task_busy(task)? {
             let (turn,role):(String,Option<String>)=self.conn.query_row("SELECT turn,role FROM bot_turn_state WHERE task=? AND bot=? AND NOT terminal AND frozen IS NULL",params![task,bot],|r|Ok((r.get(0)?,r.get(1)?))).map_err(|_|denied())?;
-            let answer = self.get_turn(&turn)?.status == TurnStatus::WaitingInput;
+            let status = self.get_turn(&turn)?.status;
+            if status == TurnStatus::Queued {
+                return Err(StoreError::Invalid("请等待 Bot 认领后再纠偏".into()));
+            }
+            let answer = status == TurnStatus::WaitingInput;
             let tx = self.conn.transaction()?;
             let kind = if answer { "turn.answer" } else { "turn.steer" };
             tx.execute(
@@ -287,6 +363,14 @@ impl Store {
         )?;
         tx.execute("INSERT INTO bot_inbox(bot,turn,role,slot,kind,body) VALUES(?,?,?,?,?,?)",params![bot,turn,role,slot,format!("turn.{intent}"),json!({"text":text,"task_id":task,"read_only":readonly,"remote_url":remote,"origin_trace_id":turn,"dispatch_chain":[bot],"hop_count":1}).to_string()])?;
         tx.commit()?;
+        if readonly {
+            self.append_item(
+                &turn,
+                ItemKind::Notice,
+                None,
+                &json!({"type":"phase","read_only":true}),
+            )?;
+        }
         self.append_item(&turn, ItemKind::UserMessage, None, &json!({"text":text}))?;
         self.get_turn(&turn)
     }
@@ -300,7 +384,7 @@ impl Store {
     pub fn bot_ack(&mut self, bot: &str, seq: i64) -> Result<String> {
         let tx = self.conn.transaction()?;
         let (turn, kind): (String, String) = tx.query_row(
-            "UPDATE bot_inbox SET acked=1 WHERE bot=? AND seq=? RETURNING turn,kind",
+            "UPDATE bot_inbox SET acked=1 WHERE bot=? AND seq=? AND acked=0 RETURNING turn,kind",
             params![bot, seq],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
@@ -524,6 +608,12 @@ mod tests {
             .bot_dispatch(&task, &bot, "hi /Users/alice/x", Some("ops"), false, false)
             .unwrap();
         assert_eq!(t.started_at, None);
+        let wakes = s.bot_wakes().unwrap();
+        assert_eq!(wakes.len(), 1);
+        assert!(!json!(wakes).to_string().contains(&pid));
+        assert!(!json!(wakes).to_string().contains("alice"));
+        s.bot_woken(&wakes[0]).unwrap();
+        assert!(s.bot_wakes().unwrap().is_empty());
         let inbox = s.bot_pull(&bot, Some("ops"), 0).unwrap();
         assert!(!json!(inbox).to_string().contains("alice"));
         s.bot_ack(&bot, inbox[0]["cmd_seq"].as_i64().unwrap())
@@ -552,6 +642,21 @@ mod tests {
                 .unwrap()
                 .contains(&task)
         );
+        s.bot_rotate(&bot, &hash("next")).unwrap();
+        assert!(s.bot_auth(&bot, "token").is_ok());
+        assert!(s.bot_auth(&bot, "next").is_ok());
+        assert!(s.bot_auth(&bot, "token").is_err());
+        let pending = s
+            .bot_dispatch(&task, &bot, "another", None, false, false)
+            .unwrap();
+        assert!(s.unfinished_local_turns().unwrap().is_empty());
+        let other = s.add_project("q", "/tmp/q", None).unwrap().project.id;
+        s.bot_permissions(&bot, &[other], false).unwrap();
+        assert!(s.bot_pull(&bot, None, 0).unwrap().is_empty());
+        assert_eq!(
+            s.get_turn(&pending.id).unwrap().status,
+            TurnStatus::Interrupted
+        );
         s.bot_revoke(&bot).unwrap();
         assert!(s.bot_auth(&bot, "token").is_err());
     }
@@ -573,7 +678,7 @@ impl Store {
         Ok(())
     }
     pub fn bot_wakes(&self) -> Result<Vec<Value>> {
-        rows(&mut self.conn.prepare("SELECT json_object('bot_id',bot,'route_slot',slot,'as_role',role,'target_kind','bot','intent',kind,'latest_seq',max(seq),'pending_count',count(*)) FROM bot_inbox WHERE NOT acked AND NOT woken GROUP BY bot,slot,role,kind")?,[])
+        rows(&mut self.conn.prepare("SELECT json_object('bot_id',bot,'route_slot',slot,'as_role',role,'target_kind',CASE WHEN kind LIKE 'owner.%' THEN 'owner' ELSE 'bot' END,'intent',kind,'latest_seq',max(seq),'pending_count',count(*)) FROM bot_inbox WHERE NOT acked AND NOT woken GROUP BY bot,slot,role,kind")?,[])
     }
     pub fn bot_woken(&self, v: &Value) -> Result<()> {
         self.conn.execute("UPDATE bot_inbox SET woken=1 WHERE bot=? AND slot=? AND role IS ? AND kind=? AND seq<=?",params![v["bot_id"].as_str(),v["route_slot"].as_str(),v["as_role"].as_str(),v["intent"].as_str(),v["latest_seq"].as_i64()])?;

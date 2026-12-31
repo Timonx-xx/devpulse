@@ -75,9 +75,9 @@ impl Frame {
     pub fn verify(&self, peer: &str, max_age: u64) -> Result<()> {
         if self.sender != peer
             || peer.len() != 128
-            || !peer.is_ascii()
+            || !peer.bytes().all(|b| b.is_ascii_hexdigit())
             || self.recipient.len() != 128
-            || !self.recipient.is_ascii()
+            || !self.recipient.bytes().all(|b| b.is_ascii_hexdigit())
             || self.sent.abs_diff(now_ms()) > max_age
             || self.sealed.len() < 32
             || self.sealed.len() > 1_000_000

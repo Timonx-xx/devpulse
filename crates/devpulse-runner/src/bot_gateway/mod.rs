@@ -212,7 +212,8 @@ pub async fn process(e: &Arc<Engine>, f: &Frame, bearer: Option<&str>) -> Result
         if db(e).bot_auth(id, token)? != peer {
             return Err("auth".into());
         }
-        let cached = db(e).bot_receipt(&f.id, f.sent + age as i64)?;
+        let receipt = format!("{id}:{}", f.id);
+        let cached = db(e).bot_receipt(&receipt, f.sent + age as i64)?;
         if let Some(result) = cached {
             result
         } else {
@@ -226,7 +227,7 @@ pub async fn process(e: &Arc<Engine>, f: &Frame, bearer: Option<&str>) -> Result
                 }
             };
             if bearer.is_none() {
-                db(e).bot_reply(&f.id, &result)?;
+                db(e).bot_reply(&receipt, &result)?;
             }
             result
         }
@@ -253,7 +254,9 @@ async fn execute(e: &Arc<Engine>, binding: &Value, f: &Frame, v: &Value) -> Resu
         }
         "commands/ack" | "commands/claim" => {
             let id = db(e).bot_ack(bot, v["seq"].as_i64().ok_or("seq")?)?;
-            e.emit_bot_turn(&id);
+            if db(e).bot_seq(bot, &id).is_ok() {
+                e.emit_bot_turn(&id);
+            }
             Ok(json!({"turn_id":id}))
         }
         "events" => {
@@ -310,6 +313,10 @@ async fn execute(e: &Arc<Engine>, binding: &Value, f: &Frame, v: &Value) -> Resu
                 }
             }
             Ok(json!({"acked":events.len()}))
+        }
+        "rotate" => {
+            db(e).bot_rotate(bot, field(v, "next_hash")?)?;
+            Ok(json!({"ok":true}))
         }
         "wake/configure" => wake::configure(e, bot, v),
         op if op.starts_with("owner/") => owner::execute(e, binding, f, v).await,

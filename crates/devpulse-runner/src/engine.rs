@@ -2127,7 +2127,10 @@ impl Engine {
                 db.bot_limit(bot)?;
                 input.title.get_or_insert_with(|| auto_title(&first.text));
                 let id = db.create_task(&input)?.task.id;
-                let turn = db.bot_dispatch(&id, bot, &first.text, first.model.as_deref(), false, first.read_only)?;
+                let turn = match db.bot_dispatch(&id, bot, &first.text, first.model.as_deref(), false, first.read_only) {
+                    Ok(turn) => turn,
+                    Err(err) => { let _ = db.delete_task(&id); return Err(err.into()); }
+                };
                 (id, turn)
             };
             self.emit_bot_turn(&turn.id);

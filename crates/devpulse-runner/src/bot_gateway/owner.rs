@@ -154,3 +154,160 @@ fn loop_limit() {
     assert!(check_chain("a", &json!({"dispatch_chain":["a"]}), now_ms()).is_err());
     assert!(check_chain("a", &json!({}), now_ms() - 300001).is_err());
 }
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn reverse_and_handoff_use_real_worktrees() {
+    use crate::{agents::AgentConfig, git};
+    use devpulse_core::{bot::hash, model::WorkspaceMode};
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let repo = root.join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    for args in [
+        vec!["init", "-q", "-b", "main"],
+        vec![
+            "-c",
+            "user.name=Bot",
+            "-c",
+            "user.email=b@example.org",
+            "commit",
+            "-qm",
+            "init",
+            "--allow-empty",
+        ],
+    ] {
+        git::run(&repo, &args).unwrap();
+    }
+    let script = root.join("mock.py");
+    std::fs::write(&script,r#"#!/usr/bin/env python3
+import json,sys
+for line in sys.stdin:
+    m=json.loads(line)
+    if "id" not in m: continue
+    result={"initialize":{"protocolVersion":1,"agentCapabilities":{}},"session/new":{"sessionId":"s"},"session/prompt":{"stopReason":"end_turn"}}.get(m["method"],{})
+    print(json.dumps({"jsonrpc":"2.0","id":m["id"],"result":result}),flush=True)
+"#).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let e = Engine::new(
+        Arc::new(Mutex::new(Store::open_in_memory().unwrap())),
+        root.join("data"),
+        Arc::new(|_| {}),
+    );
+    let cfg: AgentConfig = serde_json::from_value(
+        json!({"id":"antigravity","name":"test","driver":"acp","command":script,"enabled":true}),
+    )
+    .unwrap();
+    e.agents_save(cfg).unwrap();
+    let project = db(&e)
+        .add_project("p", repo.to_str().unwrap(), None)
+        .unwrap()
+        .project
+        .id;
+    let bot = new_id();
+    let owner = Identity::generate().unwrap();
+    let peer = Identity::generate().unwrap();
+    let binding = {
+        let s = db(&e);
+        s.bot_invite(
+            &bot,
+            "127.0.0.1",
+            None,
+            &owner.public(),
+            "ticket",
+            std::slice::from_ref(&project),
+            true,
+        )
+        .unwrap();
+        let code = s
+            .bot_claim(
+                &bot,
+                "ticket",
+                &peer.public(),
+                &hash("token"),
+                &json!({"name":"Muse"}),
+            )
+            .unwrap();
+        s.bot_confirm(&bot, &code).unwrap();
+        s.bots().unwrap().remove(0)
+    };
+    let f = peer
+        .seal(&bot, &owner.public(), "owner/start", &json!({}))
+        .unwrap();
+    let remote = execute(
+        &e,
+        &binding,
+        &f,
+        &json!({"project_id":project,"local_agent":"antigravity","text":"run"}),
+    )
+    .await
+    .unwrap();
+    let id = remote["task_id"].as_str().unwrap();
+    assert!(
+        e.dispatch(
+            id,
+            DispatchInput {
+                agent: Some(format!("bot:{bot}")),
+                text: "loop".into(),
+                ..Default::default()
+            }
+        )
+        .await
+        .is_err()
+    );
+    let external = e
+        .create_task(
+            NewTask {
+                engine: Some(format!("bot:{bot}")),
+                project_id: Some(project),
+                ..Default::default()
+            },
+            "plan".to_owned(),
+        )
+        .await
+        .unwrap();
+    assert!(external.sessions[0].cwd.is_none());
+    let seq = db(&e)
+        .bot_pull(&bot, None, 0)
+        .unwrap()
+        .into_iter()
+        .find(|c| c["kind"] == "turn.start")
+        .unwrap()["cmd_seq"]
+        .as_i64()
+        .unwrap();
+    let turn = db(&e).bot_ack(&bot, seq).unwrap();
+    db(&e)
+        .bot_event(&bot, &turn, 1, "completed", &json!({"text":"plan"}))
+        .unwrap();
+    e.dispatch(
+        &external.task.id,
+        DispatchInput {
+            text: "apply".into(),
+            agent: Some("antigravity".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    for task in [id, &external.task.id] {
+        let session = db(&e).current_session(task).unwrap();
+        assert_eq!(session.workspace_mode, WorkspaceMode::Worktree);
+        assert_ne!(session.cwd.as_deref(), repo.to_str());
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while db(&e).is_task_busy(task).unwrap() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    assert!(
+        db(&e)
+            .bot_wakes()
+            .unwrap()
+            .iter()
+            .any(|w| w["target_kind"] == "owner")
+    );
+    e.shutdown().await;
+}

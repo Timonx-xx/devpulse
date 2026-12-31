@@ -1517,7 +1517,7 @@ impl Store {
     pub fn unfinished_local_turns(&self) -> Result<Vec<(String, String, String)>> {
         let mut st = self.conn.prepare(
             "SELECT s.task_id, s.id, t.id FROM turns t JOIN sessions s ON s.id=t.session_id
-             WHERE t.status IN ('queued','running','waiting_input') AND s.exec_device=?1 ORDER BY t.created_at",
+             WHERE t.status IN ('queued','running','waiting_input') AND s.exec_device=?1 AND s.engine NOT LIKE 'bot:%' ORDER BY t.created_at",
         )?;
         let rows = st.query_map([&self.device_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
