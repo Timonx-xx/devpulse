@@ -819,6 +819,10 @@ pub async fn recovery_import_events(
     }
 
     for l2c in &req.materialized_l2_capsules {
+        if l2c["kind"] == "l2_private_bot" {
+            crate::private_bots::restore(&tx, l2c)?;
+            continue;
+        }
         if let Some(cap) = l2c.get("capsule").filter(|v| v.is_object()) {
             let cevs = l2c["capsule_events"].as_array().map(Vec::as_slice).unwrap_or(&[]);
             restored_capsules += materialize_capsules(&tx, std::slice::from_ref(cap), cevs)?;

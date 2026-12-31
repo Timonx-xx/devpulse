@@ -215,7 +215,18 @@ async fn private_mailbox() {
             );
         }
     }
-    let bytes: Vec<u8> = h
+    let backup = snapshots(&h.db()).unwrap();
+    assert_eq!(backup[0].1, vec!["owner"]);
+    let recovered = Hub::open(std::path::Path::new(":memory:")).unwrap();
+    recovered
+        .db()
+        .execute(
+            "INSERT INTO users VALUES('owner','owner','owner','hash','member',0,NULL)",
+            [],
+        )
+        .unwrap();
+    restore(&recovered.db(), &backup[0].2).unwrap();
+    let bytes: Vec<u8> = recovered
         .db()
         .query_row("SELECT e2ee_sealed FROM hub_bot_envelopes", [], |r| {
             r.get(0)
@@ -254,4 +265,74 @@ async fn private_mailbox() {
             .0,
         StatusCode::NOT_FOUND
     );
+}
+
+// Reuse per-device CEK wrapping for the owner's devices. Even after disaster
+// recovery the inner frames still need the original endpoint keychain.
+pub fn snapshots(db: &Connection) -> Result<Vec<(String, Vec<String>, Value)>, ApiError> {
+    let mut out = Vec::new();
+    let mut st=db.prepare("SELECT id,owner_user_id,owner_key,peer,token_hash FROM hub_private_bots WHERE peer IS NOT NULL ORDER BY id")?;
+    for row in st.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+        ))
+    })? {
+        let (bot, owner, key, peer, digest) = row?;
+        let mut pending = Vec::new();
+        let mut q=db.prepare("SELECT request,direction,e2ee_sealed,expires FROM hub_bot_envelopes WHERE bot_id=? AND expires>? ORDER BY seq")?;
+        for record in q.query_map(params![bot, now_ms()], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Vec<u8>>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        })? {
+            let (request, direction, bytes, expires) = record?;
+            let frame = serde_json::from_slice::<Frame>(&bytes).map_err(|_| hidden())?;
+            pending.push(
+                json!({"request":request,"direction":direction,"frame":frame,"expires":expires}),
+            );
+        }
+        out.push((format!("bot:{bot}"),vec![owner.clone()],json!({"kind":"l2_private_bot","bot":bot,"owner":owner,"key":key,"peer":peer,"digest":digest,"pending":pending})));
+    }
+    Ok(out)
+}
+pub fn restore(db: &Connection, v: &Value) -> Result<(), ApiError> {
+    let bot = field(v, "bot")?;
+    let owner = field(v, "owner")?;
+    let key = field(v, "key")?;
+    let peer = field(v, "peer")?;
+    let digest = field(v, "digest")?;
+    check(
+        uuid::Uuid::parse_str(bot).is_ok()
+            && valid(key, 128)
+            && valid(peer, 128)
+            && valid(digest, 64),
+    )?;
+    db.execute("INSERT INTO hub_private_bots(id,owner_user_id,owner_key,peer,token_hash,expires) VALUES(?,?,?,?,?,0)",params![bot,owner,key,peer,digest])?;
+    for item in v["pending"].as_array().ok_or_else(hidden)? {
+        let expires = item["expires"].as_i64().ok_or_else(hidden)?;
+        if expires <= now_ms() {
+            continue;
+        }
+        let f: Frame = serde_json::from_value(item["frame"].clone()).map_err(|_| hidden())?;
+        let direction = field(item, "direction")?;
+        let req = field(item, "request")?;
+        let (from, to) = if direction == "from_bot" {
+            check(f.id == req && matches!(f.op.as_str(), "pair/claim" | "rpc"))?;
+            (peer, key)
+        } else {
+            check(direction == "to_bot" && f.op == "reply")?;
+            (key, peer)
+        };
+        check(f.bot == bot && f.recipient == to)?;
+        f.verify(from, 86_700_000).map_err(|_| hidden())?;
+        db.execute("INSERT INTO hub_bot_envelopes(bot_id,request,direction,e2ee_sealed,expires) VALUES(?,?,?,?,?)",params![bot,req,direction,serde_json::to_vec(&f).unwrap(),expires])?;
+    }
+    Ok(())
 }
