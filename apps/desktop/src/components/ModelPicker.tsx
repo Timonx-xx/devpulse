@@ -1,3 +1,4 @@
+import { Select } from "./Select";
 import { AgentMark } from "./AgentMark";
 import { useEffect, useRef, useState } from "react";
 import { agentDisplayName } from "../agent";
@@ -397,9 +398,8 @@ export function ModelPicker({
   if (!agentId?.trim()) return null;
   if (agentId.startsWith("bot:")) {
     const roles=agents.find(a=>a.id===agentId)?.custom_models ?? [];
-    return roles.length ? <select aria-label="子角色" value={value.model??roles[0]} onChange={e=>onChange({model:e.target.value,effort:null})}>
-      {roles.map(role=><option key={role}>{role}</option>)}
-    </select> : null;
+    return roles.length ? <Select label="子角色" value={value.model??roles[0]} onChange={model=>onChange({model,effort:null})}
+      options={roles.map(role=>({value:role,label:role}))} /> : null;
   }
   const def = models?.find((m) => m.is_default);
   const cur = value.model ? models?.find((m) => m.id === value.model) : def;

@@ -92,6 +92,7 @@ export async function syncCompletedTurnToCapsule(
   inFlightTurns.add(turn.id);
   try {
     const detail = detailOverride ?? (await api.taskDetail(taskId).catch(() => null));
+    if (detail?.sessions?.some(s=>s.engine?.startsWith("bot:")) || detail?.source?.kind==="private_bot") return null;
     const src = detail?.source;
     const capsuleId = src?.capsule_id?.trim();
     const spaceId = src?.space_id?.trim();

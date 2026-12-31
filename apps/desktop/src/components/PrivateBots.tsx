@@ -1,3 +1,4 @@
+import { Select } from "./Select";
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { api, type TaskDetail } from "../api";
@@ -59,9 +60,8 @@ export function PrivateBots(){
       <button className="btn small" disabled={busy} onClick={()=>void run("revoke",b)}>吊销</button>
     </Row>)}
     <Row label="连接方式">
-      <select aria-label="Bot 通道" value={space} onChange={e=>setSpace(e.target.value)}>
-        <option value="">直连</option>{spaces.filter(s=>s.kind==="team").map(s=><option key={s.id} value={s.id}>{s.name} · 加密中继</option>)}
-      </select>
+      <Select label="Bot 通道" value={space} onChange={setSpace}
+        options={[{value:"",label:"直连"},...spaces.filter(s=>s.kind==="team").map(s=>({value:s.id,label:s.name+" · 加密中继"}))]} />
       {!space && <input aria-label="本机网卡 IPv4" title="输入本机回环、局域网或 Tailscale 地址" value={host} onChange={e=>setHost(e.target.value)} />}
     </Row>
     <Row label="授权项目" desc="只向 Bot 发送任务文本。请先移除不希望共享的内容。">
@@ -81,7 +81,7 @@ export function PrivateBots(){
   </Group>;
 }
 
-export function BotFeedback({detail}:{detail:TaskDetail}){
+export function BotFeedback({detail,handoff}:{detail:TaskDetail;handoff:()=>void}){
   const last=detail.turns.at(-1);
   const items=detail.items.filter(i=>i.turn_id===last?.id);
   const q=last?.status==="waiting_input"?items.filter(i=>i.payload?.type==="bot_question").at(-1)?.payload:null;
@@ -111,7 +111,7 @@ export function BotFeedback({detail}:{detail:TaskDetail}){
     <input value={extra} placeholder="补充回答" onChange={e=>setExtra(e.target.value)}/>
     <button className="btn primary small" disabled={!text||busy} onClick={()=>{setBusy(true);void api.dispatch(detail.task.id,text,"auto").then(()=>{setPicked([]);setExtra("")}).catch(toastError).finally(()=>setBusy(false))}}>回答</button>
   </div>;
-  if(!pointer)return null;
-  return <div><button className="btn small" onClick={()=>request<string>("diff",{...pointer,id:detail.task.id}).then(setDiff).catch(toastError)}>拉取远端分支审阅 Diff</button>
+  if(last?.status!=="completed")return null;
+  return <div><button className="btn small" onClick={handoff}>审阅并生成交接胶囊</button>{pointer && <button className="btn small" onClick={()=>request<string>("diff",{...pointer,commit_sha:pointer.commit_sha??pointer.commit,id:detail.task.id}).then(setDiff).catch(toastError)}>拉取远端分支审阅 Diff</button>}
     {diff&&<pre style={{maxHeight:260,overflow:"auto"}}>{diff}</pre>}</div>;
 }

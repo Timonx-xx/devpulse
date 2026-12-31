@@ -37,7 +37,7 @@ import { liveRace, openRace } from "../race";
 import { AttachStrip, useAttachments } from "../components/Attach";
 import { DriftPreActionDialog, TaskRequirementBar, VERDICT_META } from "../components/DriftWidgets";
 import { KbContextBill, type L2ExpandedItem } from "../components/KbContextBill";
-import { BotFeedback } from "../components/PrivateBots";
+import { BotFeedback, useBotTimes } from "../components/PrivateBots";
 import { AgentPicker, ModelPicker, useAgentModel } from "../components/ModelPicker";
 import { AgentReadyGuardBanner, checkLocalAgentReadiness } from "../components/AgentReadyGuard";
 import { clock, fmtTok, useNow } from "../time";
@@ -747,7 +747,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
             )}
           </div>
         </div>
-        {!foreign && session.engine.startsWith("bot:") && <BotFeedback key={lastTurn?.id} detail={detail} />}
+        {!foreign && session.engine.startsWith("bot:") && <BotFeedback key={lastTurn?.id} detail={detail} handoff={()=>startCapsuleFromTask(detail, projects.find(p=>p.id===task.project_id)?.remote_url??null)} />}
         {!foreign && (
           <Composer
             taskId={task.id}
@@ -943,6 +943,7 @@ const STAGE_LABEL: Record<string, string> = {
 const fmtIdle = (ms: number) => (ms >= 60_000 ? `${Math.floor(ms / 60_000)} 分钟` : `${Math.floor(ms / 1000)} 秒`);
 
 export function LiveStatusCard({
+  external = false,
   taskId,
   agentName,
   startedAt,
@@ -968,9 +969,12 @@ export function LiveStatusCard({
   stopping?: boolean;
   waitingInput?: boolean;
   stallThresholdMs?: number;
+  external?: boolean;
 }) {
   const progress = live.progress;
-  const isStopping = stopping || progress?.stage === "stopping";
+  const timing = useBotTimes(external)[taskId];
+  const disconnected = !!timing?.lease && timing.lease < Date.now();
+  const isStopping = !!timing?.frozen || stopping || progress?.stage === "stopping";
   const localFrozenRef = useRef<number | null>(null);
   if (isStopping && localFrozenRef.current == null) {
     localFrozenRef.current = progress?.frozenAt ?? Date.now();
@@ -979,7 +983,7 @@ export function LiveStatusCard({
   }
   const now = useNow(!isStopping);
   const [acting, setActing] = useState<"retry" | "cancel" | null>(null);
-  const effectiveNow = isStopping ? (progress?.frozenAt ?? localFrozenRef.current ?? now) : now;
+  const effectiveNow = timing?.frozen ?? (disconnected && timing?.lease ? timing.lease-180000 : isStopping ? (progress?.frozenAt ?? localFrozenRef.current ?? now) : now);
   const effectiveStarted = startedAt ?? progress?.startedAt ?? effectiveNow;
   const elapsedMs = Math.max(0, effectiveNow - effectiveStarted);
   const lastActivity = progress?.lastActivityAt ?? effectiveStarted;
@@ -990,7 +994,7 @@ export function LiveStatusCard({
   const activeModel = progress?.model || usage?.model || null;
   const activeEffort = progress?.effort || usage?.effort || null;
   const activeStage = progress?.stage ?? "streaming";
-  const activeLabel = isStopping
+  const activeLabel = external && isStopping ? "正在终止…" : disconnected ? "连接中断，等待心跳" : external && waitingInput ? "等待回答" : isStopping
     ? (progress?.stage === "stopping" && progress?.label ? progress.label : "正在终止并回收子进程…")
     : waitingInput
       ? "等待你的审批确认…"
@@ -1439,6 +1443,7 @@ function TurnView({
       {isLive && turn.status === "queued" && <div className="turn-foot">待唤醒 · 已入队</div>}
       {isLive && turn.status !== "queued" && (
         <LiveStatusCard
+          external={agentId.startsWith("bot:")}
           taskId={taskId}
           agentName={agentDisplayName(agentId, getState().agents)}
           startedAt={turn.started_at}
