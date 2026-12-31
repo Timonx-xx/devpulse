@@ -21,7 +21,7 @@
 
 ## 私人绑定 Bot 与轻量标准插件
 
-- **私人绑定 Bot**：在「设置 → Bot」独立入口按**项目白名单**（清晰列出项目名与路径）绑定自己的外部 Bot。默认本机直连无需配置地址，跨网连接与唤醒等低频项收进高级折叠区；仅启用跨网 HTTPS 端到端加密中继时需升级 Hub 至 Schema v11。可用随版发布的独立 `miaomo-bot` CLI（保留 `devpulse-bot` 旧别名）接单、上报与处理追问；开启「允许 Bot 在本机开任务」后强制在独立工作区运行，且无论全局权限为何，涉及命令与改动的审批始终留在桌面确认，吊销立即终止全部进行中任务并回收权限。[配对与命令示例](docs/private-bots.md)
+- **私人绑定 Bot（一 Bot 控多设备 + 双向 E2EE 邮局 v2）**：在「设置 → Bot」按**项目白名单**绑定外部 Bot。单人默认本机直连零 Hub（多台局域网/Tailscale 设备可用 `miaomo-bot pair --join` 复用同一 `bot_key` 聚合）；登录 Hub 启用**双向加密邮局 v2** 后，**首台电脑配对 1 次、其余电脑在设置页核对指纹后点「允许控制本机」即可免 CLI 一键接入**，支持 `<device>/<project>` 寻址、离线查看全网设备项目与离线排队投递（`outbox`）、6 态幂等 `ack/nack`、富上下文 `SessionNews`（含 `approval_needed` 桌面审批提醒）、Wake 2.0（支持本机/Tailscale 与 `Authorization` 头及 Hub 离线代响铃）与无头环境 `0600` 文件凭据回退（配对前先做写读预检不浪费票据）。开启「允许 Bot 在本机开任务」后仍强制独立 worktree 且审批留桌面；支持「停用本机」与「全局吊销（跨设备即时中断）」。**启用账号级多设备与双向邮局 v2 需先升级 Hub 至 Schema v13（存量 v1 单机绑定向下兼容）。**[配对与命令示例](docs/private-bots.md)
 - **轻量标准插件（`.mpkg`）**：在「设置 → 插件」导入签名插件包、填 HTTPS 地址直装，或开启开发者模式挂载本地目录免打包热重载，按需扩展 Agent 驱动、消息渠道（如钉钉/Webhook）、MCP 工具、外部知识库叠加层与任务钩子；Releases 同步提供 `miaomo-plugin` 预编译脚手架 CLI（Linux / Windows / macOS）。**单机使用无需 Hub；仅团队共享中心上架插件、风险联动停用与团队渠道托管需升级 Hub 至 Schema v12。**[10 分钟插件开发指南](docs/plugin-api.md)
 
 ## 下载与快速入口

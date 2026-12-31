@@ -4,6 +4,14 @@
 
 ## 近期重点版本速览
 
+### [v0.2.158](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.158)（私人 Bot 一 Bot 控多设备、一键授权、真双向 E2EE 邮局 v2、Wake 2.0 与无头凭据回退 · **需先升级 Hub 至 Schema v13**）
+
+- **Bot 身份拆分（一 Bot 控多设备）与首台配对其余一键授权**：将私人 Bot 拆分为账号级 `BotIdentity` × 本机固定 `DeviceIdentity` × 每机本地自决授权与加密目录卡（`sealed_catalog`）。首台电脑完成一次 `miaomo-bot pair` 后，其余电脑打开「设置 → Bot」即可看到同账号 Bot（附公钥短指纹与各设备在线状态），勾选本地项目点一次「允许控制本机」即刻接入（0 次 CLI 操作）；零 Hub 局域网/Tailscale 场景亦支持 `miaomo-bot pair --join` 复用同一 `bot_key` 聚合多机。支持单机「停用本机」与「全局吊销（SSE 广播跨设备即时中断）」。
+- **真双向 E2EE 邮局 v2、离线投递与 6 态幂等 ACK**：Hub 新增 `/api/bot/v2/*` 独立 `to_bot` / `to_device` 持久化信箱与离线设备目录卡（1 RTT 解密看到在线与休眠设备全部 `<device>/<project>`，支持 `<dtag>:<task_id>` 自路由句柄）；桌面推送后合盖休眠 Bot 仍可随时拉取，Bot 给离线设备派活立即返回 `queued_offline: true` 并支持 `outbox list/cancel` 与 `status` 查态；信箱升级为 6 态（`waiting/taken/handled/held/refused/expired`）+ 60 秒租约，`daemon` 修复为先执行等退出码再 ACK/NACK，`emit` 支持可选 `--seq` 自动递增序号与 `event_id` 去重。
+- **富上下文事件通知与 Wake 2.0**：反向派活回合结束自动投递富上下文 `SessionNews`（摘要/分支/Diff/改动文件），触发桌面审批时即时推送 `news.approval_needed` 提醒回桌面确认（审批仍严格留桌面）；Wake 2.0 桌面端支持图形直配、可选 `Authorization` 头、显式允许本机回环/LAN/Tailscale 与自定义端口、响铃历史留痕及 Hub 离线代响铃。
+- **无头环境 `0600` 密封文件凭据回退**：`miaomo-bot` 配对前先做写读删预检（绝不误消费 15 分钟一次性票据，且同公钥重试幂等），SSH / 无头 Linux 自动回退至 `0700/0600` 原子落盘凭据文件（支持 `MIAOMO_BOT_MASTER_KEY` 加密密封），新增 `miaomo-bot auth status` 语义自检。
+- **Hub 同步说明**：**需要同步升级 Hub（Schema v12 → v13，须先升级 Hub 再启用多设备一键授权与双向邮局 v2；纯本机直连与存量 v1 绑定向下兼容）**。
+
 ### [v0.2.157](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.157)（猫尾抛接与 Agent 品牌毛线球 · 无需升级 Hub）
 
 - **认出正在工作的 Agent**　毛线球显示 21 个内置 Agent 的品牌标志，自定义引擎显示缩写。猫尾会托球、挑起和接住，待审批、失败与完成未读各有姿态和角标。

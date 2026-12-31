@@ -1,5 +1,22 @@
 # 变更记录
 
+## devpulse：私人 Bot 一 Bot 控多设备、首台配对其余一键授权、真双向 E2EE 邮局 v2、Wake 2.0 与无头凭据回退（v0.2.158）（Hub 同步：需先升级 Hub 至 Schema v13）
+
+- **Hub 同步说明（需先升级 Hub · Schema v12 → v13）**：本次为 Hub 新增 `hub_owner_devices`、`hub_account_bots`、`hub_bot_device_grants`、`hub_bot_mailbox`、`hub_bot_wakes` 五张零知识表及 `/api/bot/v2/{*action}` 接口（`FEATURES` 新增 `private_bots_v2`），请**先升级 Hub 再启用多设备账号级 Bot 与双向邮局 v2**；纯本机直连、零 Hub `--join` 及存量 `/api/bot/v1/*` 单机绑定保持向下兼容。
+- **1. 核心协议与 6 态信箱（`crates/devpulse-core/src/bot.rs`、`store/bots.rs`、`store/migrations.rs`）**：
+  - `Frame` 升级支持 `miaomo-bot-v2`（将 `device_id` 纳入 AEAD AAD 与 Ed25519 签名防跨机重放），新增公钥短指纹（`fingerprint`）、8 位设备自路由标签与 `<dtag>:<task_id>` 句柄、设备可读名归一化、HMAC-SHA256 与 ChaCha20-Poly1305 密钥密封工具。
+  - 本机 SQLite 追加迁移 0025：`external_bots` 支持固定设备绑定、同公钥幂等 `claim`、`grant_version`、`all_projects`、`allowed_agents`、`max_runtime_mode` 与第 2..N 台设备免 CLI 一键授权（`bot_authorize_existing`）；`bot_inbox` 升级为 6 态（`waiting/taken/handled/held/refused/expired`）+ 可见性租约 + Hub 推送标记；新增 `bot_wake_history` 与 `bot_event_dedup`（支持可选 `seq` 自动递增序号）。
+- **2. Hub 账号级单 Bot、多设备目录卡、双向 E2EE 邮局 v2 与 Hub 门铃唤醒（`crates/devpulse-hub/src/private_bots.rs`、`upgrade.rs`、`stream.rs`、`main.rs`）**：
+  - Schema 升至 v13；支持首台注册（`bridge/bot/register`）、同公钥幂等 `pair/claim`、第 2..N 台设备免 CLI 一键授权并上传加密目录卡（`bridge/bot/grant`）、单机停用（`bridge/bot/ungrant`）与全局吊销（`bridge/bot/revoke` + SSE `private_bot.revoked` 广播）。
+  - 废除 v2 下的 `202` 伪同步轮询：`catalog` 1 RTT 返回在线与离线全量加密目录卡；桌面主动推送 `to_bot` 触发 `StreamBus` 唤醒 Bot 长轮询与 Hub 托管 Wake 门铃；Bot `mail/send` 给离线设备立即返回 `queued_offline: true`，配套 `outbox/list`、`outbox/cancel`、`mail/status` 与批量幂等 `mail/ack` / `mail/nack`；L2 备份快照/恢复同步覆盖 v2 账号级 Bot 与多设备目录卡。
+- **3. Runner 固定设备密钥、富上下文 SessionNews、审批通知与 Wake 2.0（`crates/devpulse-runner/src/bot_gateway/*`、`engine.rs`）**：
+  - 引入本机固定 `DeviceIdentity`（系统凭据库不可用时自动回退 `0600` 文件）、`build_sealed_catalog` 与 `process_mailbox_frame`；反向派活支持 `<device>/<project>` 寻址与 `<dtag>:<task_id>` 句柄，严守 worktree 与审批留桌面红线。
+  - 回合结束自动投递富上下文 `SessionNews`（摘要/分支/Diff/改动文件），触发桌面审批时即时投递 `news.approval_needed`；Wake 2.0 支持 IPv4/IPv6、自定义端口、桌面显式允许本机/LAN/Tailscale 开关、可选 `Authorization` 头、防重放头与最近响铃历史留痕；修复 `owner/devices` 锁重入死锁并为全部异步 `bot_gateway` 单测加显式超时保护。
+- **4. `miaomo-bot` CLI 无头凭据回退、多设备聚合与先执行后 ACK（`crates/devpulse-bot/src/lib.rs`）**：
+  - `CredentialStore`（`--store auto|file|keyring` / `MIAOMO_BOT_STORE` / `MIAOMO_BOT_MASTER_KEY`）在 `pair` 消费票据前先做写读删预检，SSH / 无头 Linux 自动回退 `0700/0600` 原子落盘密封文件并校验权限；支持 `auth status` 语义退出码（0/3/4）、Hub v2 多机目录与零 Hub `--join` 多机聚合、`outbox list/cancel`、`ack/nack/status`、`emit` 可选 `--seq`；修复 `daemon` 先 ACK 丢消息问题，改为等待 handler 退出码后再决定 `handled`/`refused`/`nack`。
+- **5. 桌面端一键授权 UI 与 Wake 2.0 图形配置（`apps/desktop/src-tauri/src/{private_bots,hub}.rs`、`apps/desktop/src/components/PrivateBots.tsx`）**：
+  - Tauri 后台接管 Hub v2 双向邮局同步与 `private_bot.revoked` SSE 即时收敛；「设置 → Bot」自动展示同账号其他设备已绑定的 Bot（附公钥短指纹与各设备在线状态）支持 1 键「允许控制本机」、展示本机寻址标识、区分「停用本机」与「全局吊销」，并在高级区提供 Wake 2.0 图形直配与响铃历史。
+
 ## devpulse：桌面小组件猫尾抛接与品牌毛线球（v0.2.157）（无需升级 Hub，Schema 仍为 v12）
 
 - 猫尾和球共用动作时间轴，支持 1–3 球抛接、悬停暂停与恢复。单独待审批时举球，执行失败时下沉，完成未读时收球。隐藏窗口、静息和系统减弱动态效果下停止持续抛接。
