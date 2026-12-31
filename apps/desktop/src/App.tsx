@@ -3,7 +3,9 @@ import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, formatBytes, onEngineEvent, onHubEvent, type AutoArchiveReport, type RollbackNotice, type StorageInfo, type UpdateConfig, type UpdateProgress, type WorktreeQuotaCleanReport } from "./api";
 import { startAutoUpdateScheduler } from "./autoUpdate";
-import { actions, dismissToast, feishuEntryVisible, getState, toast, useStore, pulse } from "./store";
+import { actions, dismissToast, feishuEntryVisible, getState, subscribeStore, toast, useStore, pulse } from "./store";
+import { getThemePref, subscribeTheme } from "./theme";
+import { startWidgetBridge } from "./widget/widgetBridge";
 import { type CanvasView } from "./splitLayout";
 import { RaceArena } from "./components/RaceArenaBar";
 import { BackToSplit, SplitCanvas, SplitDropLayer } from "./components/SplitCanvas";
@@ -236,6 +238,28 @@ export default function App() {
           break;
       }
     });
+    const unWidgetOpen = listen<{ task_id?: string | null; action?: string | null }>("dp-widget-open-task", (ev) => {
+      if (gateRef.current) return;
+      const { task_id: taskId, action } = ev.payload ?? {};
+      if (action === "new_task") {
+        actions.go({ kind: "new" });
+        return;
+      }
+      if (taskId) {
+        const cur = getState();
+        const found = cur.tasks.find((t) => t.id === taskId);
+        if (found && found.space_id && found.space_id !== cur.activeSpaceId) {
+          actions.selectSpace(found.space_id, { kind: "task", id: taskId });
+        } else {
+          actions.go({ kind: "task", id: taskId });
+        }
+      }
+    });
+    const stopWidgetBridge = startWidgetBridge({
+      subscribeStore,
+      subscribeTheme,
+      getTheme: getThemePref,
+    });
     const unSync = listen("dp-sync", () => { pulse({ kind: "sync" }); return actions.onSynced().catch(() => {}); });
     const refreshMentions = () => { void actions.refreshFeishuMentions(); };
     const refreshLinked = () => { void actions.refreshFeishuLinked(); };
@@ -322,6 +346,8 @@ export default function App() {
       un.then((f) => f());
       unClose.then((f) => f());
       unTrayAction.then((f) => f());
+      unWidgetOpen.then((f) => f());
+      stopWidgetBridge();
       unSync.then((f) => f());
       unFeishu.then((f) => f());
       unFeishuBot.then((f) => f());
@@ -389,6 +415,7 @@ export default function App() {
           onExit={(next) => {
             setGate(null);
             if (next) actions.go(next);
+            api.widgetOnboardingCompleted?.().catch(() => {});
           }}
         />
       ) : (

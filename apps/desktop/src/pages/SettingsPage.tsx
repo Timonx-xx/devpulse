@@ -17,6 +17,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 
 export const BEGINNER_MANUAL_URL = "https://timonx-xx.github.io/miaomo/";
 import { api, errText, formatBytes, timeAgo, type AppInfo, type AutoArchiveCandidate, type AutoArchivePreview, type AutostartState, type CloseBehavior, type DesktopCapabilities, type EngineSettings, type MigrationReport, type ProjectHookStatus, type StorageInfo, type UpdateConfig, type WorktreeQuotaStatus } from "../api";
+import type { WidgetConfig, WidgetConfigPatch, WidgetPopoverStyle, WidgetSize, WidgetStatePayload } from "../widget/widgetModel";
 import { displayVersion } from "../version";
 import { actions, toast, toastError, useStore } from "../store";
 import { groupProjectHooks, normLocalPath } from "../projects";
@@ -324,6 +325,8 @@ function DesktopExperienceSection({ children }: { children: ReactNode }) {
   const [savingAuto, setSavingAuto] = useState(false);
   const [savingNotify, setSavingNotify] = useState(false);
   const [testingNotify, setTestingNotify] = useState(false);
+  const [widgetCfg, setWidgetCfg] = useState<WidgetConfig | null>(null);
+  const [savingWidget, setSavingWidget] = useState(false);
 
   useEffect(() => {
     api.desktopCapabilities?.().then((c) => {
@@ -333,11 +336,46 @@ function DesktopExperienceSection({ children }: { children: ReactNode }) {
     }).catch(() => {});
     api.getAutostart?.().then((a) => setAutostart((prev) => prev ?? a)).catch(() => {});
     api.getNotificationsEnabled?.().then(setNotifyEnabled).catch(() => {});
+    api.widgetGetState?.().then((st) => setWidgetCfg(st.config)).catch(() => {});
     const un = listen<AutostartState>("dp-autostart-changed", (ev) => {
       setAutostart(ev.payload);
     });
-    return () => { un.then((f) => f()); };
+    const unWidget = listen<WidgetStatePayload>("dp-widget-config", (ev) => {
+      if (ev.payload?.config) setWidgetCfg(ev.payload.config);
+    });
+    return () => {
+      un.then((f) => f());
+      unWidget.then((f) => f());
+    };
   }, []);
+
+  const updateWidget = async (patch: WidgetConfigPatch, notice?: string) => {
+    if (!api.widgetSaveConfig || savingWidget) return;
+    setSavingWidget(true);
+    try {
+      const next = await api.widgetSaveConfig(patch);
+      setWidgetCfg(next.config);
+      if (notice) toast(notice, undefined, "success");
+    } catch (e) {
+      toastError(e, "更新桌面小组件设置失败");
+    } finally {
+      setSavingWidget(false);
+    }
+  };
+
+  const resetWidgetPosition = async () => {
+    if (!api.widgetResetPosition || savingWidget) return;
+    setSavingWidget(true);
+    try {
+      const next = await api.widgetResetPosition();
+      setWidgetCfg(next.config);
+      toast("已重置小组件位置", "小组件已回到屏幕右下角", "success");
+    } catch (e) {
+      toastError(e, "重置小组件位置失败");
+    } finally {
+      setSavingWidget(false);
+    }
+  };
 
   const toggleAutostart = async (nextEnabled: boolean, startMinimized = autostart?.start_minimized ?? true) => {
     if (!api.setAutostart || savingAuto) return;
@@ -409,6 +447,65 @@ function DesktopExperienceSection({ children }: { children: ReactNode }) {
           onChange={(e) => toggleAutostart(e.target.checked, autostart?.start_minimized ?? true)}
         />
       </label>
+      <label className="fr">
+        <div className="fr-t">
+          桌面状态小组件
+          <small>异形透明蜷猫浮窗：尾巴抛接运行中 Agent 毛线球，悬停展开云泡/吊牌，空闲自动 0 FPS 停帧</small>
+        </div>
+        <input
+          type="checkbox"
+          className="switch"
+          aria-label="桌面状态小组件"
+          disabled={savingWidget}
+          checked={widgetCfg?.enabled ?? true}
+          onChange={(e) =>
+            updateWidget(
+              { enabled: e.target.checked },
+              e.target.checked ? "已开启桌面状态小组件" : "已隐藏桌面状态小组件",
+            )
+          }
+        />
+      </label>
+      {(widgetCfg?.enabled ?? true) && (
+        <>
+          <Row label="悬停浮窗形态" desc="鼠标悬停毛线球时由同色毛线牵出的缩略浮窗样式，右键猫身也可随时切换">
+            <Select
+              label="悬停浮窗形态"
+              value={widgetCfg?.popover_style ?? "cloud"}
+              onChange={(v) => updateWidget({ popover_style: v as WidgetPopoverStyle }, "已切换悬停浮窗形态")}
+              options={[
+                { value: "cloud", label: "有机云泡（默认）", hint: "蓬松手绘云轮廓，呼应蜷云猫气质" },
+                { value: "hangtag", label: "手作毛线吊牌", hint: "穿绳孔眼微倾吊牌，干练克制" },
+              ]}
+            />
+          </Row>
+          <Row label="小组件尺寸与位置" desc="三档纯等比缩放；拖拽猫身可自由摆放，靠屏幕左侧时自动向右展开云泡">
+            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+              <Select
+                label="小组件尺寸"
+                value={widgetCfg?.size ?? "md"}
+                onChange={(v) => updateWidget({ size: v as WidgetSize }, "已调整小组件尺寸")}
+                options={[
+                  { value: "sm", label: "小（72px）" },
+                  { value: "md", label: "中（96px · 默认）" },
+                  { value: "lg", label: "大（124px）" },
+                ]}
+              />
+              <button
+                type="button"
+                className="btn small"
+                disabled={savingWidget}
+                onClick={() => updateWidget({ always_on_top: !(widgetCfg?.always_on_top ?? true) })}
+              >
+                {(widgetCfg?.always_on_top ?? true) ? "始终置顶：开" : "始终置顶：关"}
+              </button>
+              <button type="button" className="btn small" disabled={savingWidget} onClick={resetWidgetPosition}>
+                重置位置
+              </button>
+            </div>
+          </Row>
+        </>
+      )}
       <label className="fr">
         <div className="fr-t">
           系统横幅通知
