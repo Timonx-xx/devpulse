@@ -213,11 +213,14 @@ pub async fn private_bot(
         "permissions" => {
             let projects: Vec<String> =
                 serde_json::from_value(data["projects"].clone()).map_err(err)?;
-            let stopped = store(&st)
+            let targets = store(&st)
                 .bot_permissions(id, &projects, data["remote"] == true)
                 .map_err(err)?;
-            for turn in stopped {
+            for turn in targets.stopped_turns {
                 st.engine.emit_bot_turn(&turn);
+            }
+            for task_id in targets.active_remote_tasks {
+                let _ = st.engine.interrupt(&task_id).await;
             }
             Ok(json!(true))
         }
@@ -234,7 +237,13 @@ pub async fn private_bot(
                 .into_iter()
                 .find(|b| b["id"] == id)
                 .ok_or("绑定不存在")?;
-            store(&st).bot_revoke(id).map_err(err)?;
+            let targets = store(&st).bot_revoke(id).map_err(err)?;
+            for turn in targets.stopped_turns {
+                st.engine.emit_bot_turn(&turn);
+            }
+            for task_id in targets.active_remote_tasks {
+                let _ = st.engine.interrupt(&task_id).await;
+            }
             for name in [id.to_owned(), format!("wake-{id}")] {
                 gw::delete_secret_compat(&name);
             }

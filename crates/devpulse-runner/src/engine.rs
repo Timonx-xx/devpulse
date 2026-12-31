@@ -3147,8 +3147,9 @@ impl Engine {
             return Ok(tid.clone());
         }
         let settings = self.settings_for_agent(agent_cfg).await;
-        let approval_policy = if read_only { "never" } else { settings.mode.approval() };
-        let sandbox_mode = if read_only { "read-only" } else { settings.mode.sandbox() };
+        let runtime_mode = self.effective_runtime_mode(&task.id);
+        let approval_policy = if read_only { "never" } else { runtime_mode.approval() };
+        let sandbox_mode = if read_only { "read-only" } else { runtime_mode.sandbox() };
         let explicit = settings.model.as_deref().is_some_and(|m| !m.is_empty());
         let build_codex_params = |plan: &agents::mcp_merge::MergedMcpPlan| -> Value {
             let mut p = json!({
@@ -3753,14 +3754,14 @@ impl Engine {
         self.emit_task(task_id);
 
         self.record_attachments(task_id, &turn.id, &files);
-        let settings = self.settings();
+        let runtime_mode = self.effective_runtime_mode(task_id);
         let mut params = json!({"threadId": tid, "input": inputs, "clientUserMessageId": turn.id});
         if read_only {
             params["approvalPolicy"] = json!("never");
             params["sandboxPolicy"] = json!({"type": "readOnly"});
         } else if was_prev_read_only || thread_was_read_only {
-            params["approvalPolicy"] = json!(settings.mode.approval());
-            params["sandboxPolicy"] = settings.mode.sandbox_policy();
+            params["approvalPolicy"] = json!(runtime_mode.approval());
+            params["sandboxPolicy"] = runtime_mode.sandbox_policy();
         }
         if let Some(m) = &model {
             params["model"] = json!(m);
@@ -3963,7 +3964,7 @@ impl Engine {
 
         // 若 ACP 服务端宣称支持 mode 配置（如 OpenCode build/plan、Antigravity default/accept-edits/auto/plan），按当前阶段热切
         if let Some(ref mode_cfg_id) = handle.mode_config_id {
-            let runtime_mode = self.settings().mode;
+            let runtime_mode = self.effective_runtime_mode(&task_id);
             if let Some(target_mode) = pick_acp_mode(&handle.available_modes, read_only, runtime_mode) {
                 let cur_mode = lock(&handle.current_mode).clone();
                 if cur_mode.as_deref() != Some(target_mode.as_str()) {
@@ -4941,8 +4942,8 @@ impl Engine {
             }
             crate::plugins::protocol::ApprovalTightenDecision::Pass => {}
         }
-        // 完全放开模式下自动批准（仅在通过只读白名单、停用拦截且未被插件要求强制人工确认之后）
-        if self.settings().mode == RuntimeMode::FullAccess && !force_human_by_plugin {
+        // 完全放开模式下自动批准（仅在通过只读白名单、停用拦截且未被插件要求强制人工确认，且非私人 Bot 反向派活任务时生效）
+        if self.effective_runtime_mode(&h.task_id) == RuntimeMode::FullAccess && !force_human_by_plugin {
             let _ = h.client.respond(id, acp::permission_response(&params, "acceptForSession")).await;
             return;
         }
@@ -5373,6 +5374,7 @@ impl Engine {
 
         let disabled_mcp_servers_vec: Vec<String> = disabled_mcp_servers.into_iter().collect();
         let stable_system_fp_text = self.instructions_for_agent(project_id, Some(agent_cfg), model.as_deref());
+        let runtime_mode = self.effective_runtime_mode(&task_id);
         let req = stream_cli::StreamCliRequest {
             driver: agent_cfg.driver,
             binary: bin,
@@ -5383,7 +5385,7 @@ impl Engine {
             resume_session_id,
             model: model.clone(),
             effort: effort.clone(),
-            mode: self.settings().mode,
+            mode: runtime_mode,
             read_only,
             mcp_config_json,
             disabled_mcp_servers: disabled_mcp_servers_vec.clone(),
@@ -5397,7 +5399,7 @@ impl Engine {
         };
         let claude_policy = stream_cli::ClaudeTurnPermissionPolicy {
             read_only,
-            mode: self.settings().mode,
+            mode: runtime_mode,
             readonly_blocked_mcps,
             disabled_native_mcps: disabled_mcp_servers_vec,
             readonly_allowed_mcps: claude_readonly_allowed_mcps,
@@ -6893,6 +6895,25 @@ impl Engine {
     /// 该审批是否仍在等待回应。
     pub fn approval_pending(&self, approval_id: &str) -> bool {
         lock(&self.rt).approvals.contains_key(approval_id)
+    }
+
+    pub fn has_pending_approval_for_task(&self, task_id: &str) -> bool {
+        lock(&self.rt)
+            .approvals
+            .values()
+            .any(|a| a.task_id == task_id)
+    }
+
+    /// 私人 Bot 反向派活任务权限收紧：绝不继承全局 `FullAccess`，强制保留桌面审批（审批留桌面）。
+    pub(crate) fn effective_runtime_mode(&self, task_id: &str) -> RuntimeMode {
+        let mode = self.settings().mode;
+        if mode == RuntimeMode::FullAccess
+            && lock(&self.store).bot_remote(task_id).ok().flatten().is_some()
+        {
+            RuntimeMode::Auto
+        } else {
+            mode
+        }
     }
 
     async fn send_approval(self: &Arc<Self>, pending: &PendingApproval, decision: &str) -> Result<()> {

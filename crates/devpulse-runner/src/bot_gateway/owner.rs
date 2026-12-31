@@ -89,7 +89,7 @@ pub(super) async fn execute(
                 return Err("LoopDetected".into());
             }
             let input: NewTask = serde_json::from_value(
-                json!({"project_id":project,"engine":agent,"title":crate::engine::auto_title(&prompt),"source":{"kind":"private_bot","name":binding["profile"]["name"]}}),
+                json!({"project_id":project,"engine":agent,"workspace_mode":"worktree","title":crate::engine::auto_title(&prompt),"source":{"kind":"private_bot","name":binding["profile"]["name"]}}),
             )?;
             let t = s.create_task(&input)?.task;
             s.bot_mark_remote(&t.id, bot, &trace)?;
@@ -120,8 +120,11 @@ pub(super) async fn execute(
             let items:Vec<_>=detail.items.iter().filter(|i|i.seq>after).take(50).map(|i|json!({"seq":i.seq,"kind":i.kind,"text":clean(i.payload["text"].as_str().unwrap_or("")).chars().take(2000).collect::<String>()})).collect();
             let stat = e.diff_stat(id).unwrap_or_default();
             return Ok(
-                json!({"status":detail.task.status,"items":items,"files":stat.len(),"additions":stat.iter().map(|i|i.additions).sum::<i64>(),"deletions":stat.iter().map(|i|i.deletions).sum::<i64>()}),
+                json!({"status":detail.task.status,"pending_approval":e.has_pending_approval_for_task(id),"items":items,"files":stat.len(),"additions":stat.iter().map(|i|i.additions).sum::<i64>(),"deletions":stat.iter().map(|i|i.deletions).sum::<i64>()}),
             );
+        }
+        "approve" | "approval" | "approvals" | "respond_approval" => {
+            return Err("ApprovalDesktopOnly: 审批仅允许在桌面端处理".into());
         }
         "stop" => e.interrupt(id).await?,
         "archive" => {
@@ -153,6 +156,103 @@ fn loop_limit() {
     assert!(check_chain("a", &json!({"hop_count":3}), now_ms()).is_err());
     assert!(check_chain("a", &json!({"dispatch_chain":["a"]}), now_ms()).is_err());
     assert!(check_chain("a", &json!({}), now_ms() - 300001).is_err());
+}
+
+#[tokio::test]
+async fn bot_isolation_enforces_whitelist_remote_switch_and_desktop_approval() {
+    use crate::RuntimeMode;
+    use devpulse_core::bot::hash;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Store::open_in_memory().unwrap();
+    let allowed = s.add_project("allowed", "/tmp/allowed", None).unwrap().project.id;
+    let blocked = s.add_project("blocked", "/tmp/blocked", None).unwrap().project.id;
+    let bot = new_id();
+    let owner = Identity::generate().unwrap();
+    let peer = Identity::generate().unwrap();
+    s.bot_invite(
+        &bot,
+        "127.0.0.1",
+        None,
+        &owner.public(),
+        "ticket",
+        std::slice::from_ref(&allowed),
+        false,
+    )
+    .unwrap();
+    let code = s
+        .bot_claim(
+            &bot,
+            "ticket",
+            &peer.public(),
+            &hash("token"),
+            &json!({"name":"HermeshBot"}),
+        )
+        .unwrap();
+    s.bot_confirm(&bot, &code).unwrap();
+    let binding_no_remote = s.bots().unwrap().remove(0);
+
+    let e = Engine::new(
+        Arc::new(Mutex::new(s)),
+        dir.path().to_owned(),
+        Arc::new(|_| {}),
+    );
+    let mut settings = e.settings();
+    settings.mode = RuntimeMode::FullAccess;
+    e.save_settings(&settings).unwrap();
+
+    // 1. 未开启「允许 Bot 在本机开任务」时，owner/devices 与 owner/start 均被拒绝
+    let f_dev = peer.seal(&bot, &owner.public(), "owner/devices", &json!({})).unwrap();
+    assert!(execute(&e, &binding_no_remote, &f_dev, &json!({})).await.is_err());
+
+    // 2. 开启反向派活后，仅返回白名单项目，且绝不暴露非白名单项目
+    db(&e).bot_permissions(&bot, std::slice::from_ref(&allowed), true).unwrap();
+    let binding_remote = db(&e).bots().unwrap().remove(0);
+    let devices = execute(&e, &binding_remote, &f_dev, &json!({})).await.unwrap();
+    let proj_ids: Vec<_> = devices["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["id"].as_str())
+        .collect();
+    assert_eq!(proj_ids, vec![allowed.as_str()]);
+    assert!(!proj_ids.contains(&blocked.as_str()));
+
+    // 3. 反向派活任务收紧全局 FullAccess → Auto（审批留桌面），且禁止远程审批 RPC
+    let local_task = db(&e)
+        .create_task(&serde_json::from_value(json!({"project_id":allowed,"engine":"codex"})).unwrap())
+        .unwrap()
+        .task
+        .id;
+    let remote_task = db(&e)
+        .create_task(&serde_json::from_value(json!({"project_id":allowed,"engine":"codex"})).unwrap())
+        .unwrap()
+        .task
+        .id;
+    db(&e).bot_mark_remote(&remote_task, &bot, "trace-approve-guard").unwrap();
+    assert_eq!(e.effective_runtime_mode(&local_task), RuntimeMode::FullAccess);
+    assert_eq!(e.effective_runtime_mode(&remote_task), RuntimeMode::Auto);
+
+    for bad_op in ["owner/approve", "owner/approval", "owner/respond_approval"] {
+        let f = peer.seal(&bot, &owner.public(), bad_op, &json!({})).unwrap();
+        let err = execute(
+            &e,
+            &binding_remote,
+            &f,
+            &json!({"task_id":remote_task,"decision":"accept"}),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("ApprovalDesktopOnly"), "unexpected err for {bad_op}: {err}");
+    }
+
+    // 4. watch 仅提供只读 pending_approval 状态
+    let f_watch = peer.seal(&bot, &owner.public(), "owner/watch", &json!({})).unwrap();
+    let watch = execute(&e, &binding_remote, &f_watch, &json!({"task_id":remote_task}))
+        .await
+        .unwrap();
+    assert_eq!(watch["pending_approval"], json!(false));
 }
 
 #[cfg(all(test, unix))]

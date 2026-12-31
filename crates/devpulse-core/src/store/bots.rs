@@ -27,6 +27,15 @@ END;
 CREATE INDEX bot_pending ON bot_inbox(bot,acked,seq);
 CREATE TABLE bot_receipts(id TEXT PRIMARY KEY,expires INTEGER NOT NULL,response TEXT);
 "#;
+/// 权限收紧或吊销后需要引擎即时收敛的对象。
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct BotStopTargets {
+    /// 已被数据库置为 interrupted 的外部 Bot 出站回合 ID（需推送 UI 事件）。
+    pub stopped_turns: Vec<String>,
+    /// 该 Bot 反向发起、仍在运行或等待审批的本机任务 ID（需调用引擎中断并取消待审批项）。
+    pub active_remote_tasks: Vec<String>,
+}
+
 fn denied() -> StoreError {
     StoreError::Invalid("私人 Bot 未授权或请求已失效".into())
 }
@@ -58,6 +67,16 @@ impl Store {
         };
         Ok(self.conn.prepare(sql)?.exists([id])?)
     }
+    fn ensure_active_project(&self, id: &str) -> Result<()> {
+        if !self
+            .conn
+            .prepare("SELECT 1 FROM projects WHERE id=? AND deleted_at IS NULL")?
+            .exists([id])?
+        {
+            return Err(denied());
+        }
+        Ok(())
+    }
     pub fn bot_invite(
         &self,
         id: &str,
@@ -74,7 +93,7 @@ impl Store {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute("INSERT INTO external_bots(id,endpoint,hub_space,owner_key,ticket_hash,expires) VALUES(?,?,?,?,?,?)",params![id,endpoint,space,owner,hash(ticket),now_ms()+900000])?;
         for p in projects {
-            self.get_project(p)?;
+            self.ensure_active_project(p)?;
             tx.execute(
                 "INSERT INTO external_bot_projects VALUES(?,?,?,?)",
                 params![id, p, remote, new_id()],
@@ -180,7 +199,7 @@ impl Store {
         Ok(())
     }
     pub fn bot_grant(&self, bot: &str, project: &str, remote: bool) -> Result<String> {
-        self.get_project(project)?;
+        self.ensure_active_project(project)?;
         self.conn.query_row("SELECT slot FROM external_bot_projects JOIN external_bots ON bot=id WHERE enabled AND bot=? AND project=? AND remote>=?",params![bot,project,remote],|r|r.get(0)).map_err(|_|denied())
     }
     pub fn bot_remote(&self, task: &str) -> Result<Option<String>> {
@@ -206,20 +225,28 @@ impl Store {
         id: &str,
         projects: &[String],
         remote: bool,
-    ) -> Result<Vec<String>> {
+    ) -> Result<BotStopTargets> {
         if projects.is_empty() {
             return Err(denied());
         }
         for pid in projects {
-            self.get_project(pid)?;
+            self.ensure_active_project(pid)?;
         }
         let tx = self.conn.transaction()?;
         tx.execute("UPDATE bot_receipts SET response=json_object('error','permission changed') WHERE id LIKE ? || ':%'",[id])?;
+        let active_remote_tasks = tx
+            .prepare("SELECT bt.task, t.project_id FROM bot_tasks bt JOIN tasks t ON t.id=bt.task WHERE bt.bot=? AND bt.remote=1 AND t.deleted_at IS NULL AND t.archived_at IS NULL AND t.status IN ('active','attention')")?
+            .query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .filter(|(_, pid)| !remote || pid.as_deref().is_none_or(|p| !projects.iter().any(|x| x == p)))
+            .map(|(tid, _)| tid)
+            .collect();
         let old = tx
             .prepare("SELECT project FROM external_bot_projects WHERE bot=?")?
             .query_map([id], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut stopped = Vec::new();
+        let mut stopped_turns = Vec::new();
         for project in old {
             if projects.contains(&project) {
                 continue;
@@ -227,7 +254,7 @@ impl Store {
             let turns=tx.prepare("SELECT turn FROM bot_turn_state b JOIN tasks t ON t.id=b.task WHERE bot=? AND NOT terminal AND project_id=?")?.query_map(params![id,project],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
             for turn in turns {
                 state(&tx, &turn, "interrupted", now_ms())?;
-                stopped.push(turn);
+                stopped_turns.push(turn);
             }
             tx.execute("DELETE FROM bot_inbox WHERE slot IN (SELECT slot FROM external_bot_projects WHERE bot=? AND project=?)",params![id,project])?;
             tx.execute(
@@ -245,7 +272,10 @@ impl Store {
             tx.execute("INSERT INTO external_bot_projects VALUES(?,?,?,?) ON CONFLICT(bot,project) DO UPDATE SET remote=excluded.remote",params![id,project,remote,new_id()])?;
         }
         tx.commit()?;
-        Ok(stopped)
+        Ok(BotStopTargets {
+            stopped_turns,
+            active_remote_tasks,
+        })
     }
     pub fn bot_mark_remote(&self, task: &str, bot: &str, trace: &str) -> Result<()> {
         self.conn.execute(
@@ -538,20 +568,27 @@ impl Store {
         self.conn.execute("INSERT INTO bot_inbox(bot,turn,role,slot,kind,body) SELECT bot,turn,role,slot,'task.archive',json_object('task_id',?1) FROM bot_inbox WHERE turn IN (SELECT turn FROM bot_turn_state WHERE task=?1 AND terminal) ORDER BY seq DESC LIMIT 1",[task])?;
         Ok(())
     }
-    pub fn bot_revoke(&mut self, id: &str) -> Result<()> {
+    pub fn bot_revoke(&mut self, id: &str) -> Result<BotStopTargets> {
         let tx = self.conn.transaction()?;
-        let turns = tx
+        let active_remote_tasks = tx
+            .prepare("SELECT bt.task FROM bot_tasks bt JOIN tasks t ON t.id=bt.task WHERE bt.bot=? AND bt.remote=1 AND t.deleted_at IS NULL AND t.archived_at IS NULL AND t.status IN ('active','attention')")?
+            .query_map([id], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let stopped_turns = tx
             .prepare("SELECT turn FROM bot_turn_state WHERE bot=? AND NOT terminal")?
             .query_map([id], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        for turn in turns {
-            state(&tx, &turn, "interrupted", now_ms())?;
+        for turn in &stopped_turns {
+            state(&tx, turn, "interrupted", now_ms())?;
         }
         tx.execute("DELETE FROM bot_receipts WHERE id LIKE ? || ':%'", [id])?;
         tx.execute("DELETE FROM bot_inbox WHERE bot=?", [id])?;
         tx.execute("DELETE FROM external_bots WHERE id=?", [id])?;
         tx.commit()?;
-        Ok(())
+        Ok(BotStopTargets {
+            stopped_turns,
+            active_remote_tasks,
+        })
     }
 }
 fn state(tx: &Transaction, turn: &str, status: &str, now: i64) -> Result<()> {
@@ -685,13 +722,38 @@ mod tests {
             .unwrap();
         assert!(s.unfinished_local_turns().unwrap().is_empty());
         let other = s.add_project("q", "/tmp/q", None).unwrap().project.id;
-        s.bot_permissions(&bot, &[other], false).unwrap();
+        let perm_targets = s.bot_permissions(&bot, &[other.clone()], false).unwrap();
+        assert_eq!(perm_targets.stopped_turns, vec![pending.id.clone()]);
         assert!(s.bot_pull(&bot, None, 0).unwrap().is_empty());
         assert_eq!(
             s.get_turn(&pending.id).unwrap().status,
             TurnStatus::Interrupted
         );
-        s.bot_revoke(&bot).unwrap();
+        // 反向派活任务在权限收紧和吊销时都会被识别以便立即收敛
+        s.bot_permissions(&bot, &[other.clone()], true).unwrap();
+        let remote_task = s
+            .create_task(&serde_json::from_value(json!({"project_id":other,"engine":"codex"})).unwrap())
+            .unwrap()
+            .task
+            .id;
+        s.set_task_status(&remote_task, TaskStatus::Active).unwrap();
+        s.bot_mark_remote(&remote_task, &bot, "trace-remote-1").unwrap();
+        let off_targets = s.bot_permissions(&bot, &[other.clone()], false).unwrap();
+        assert_eq!(off_targets.active_remote_tasks, vec![remote_task.clone()]);
+        assert!(s.bot_grant(&bot, &other, true).is_err());
+
+        // 已软删项目不可授权，也不可继续通过白名单校验
+        s.conn
+            .execute(
+                "UPDATE projects SET deleted_at=? WHERE id=?",
+                params![now_ms(), other],
+            )
+            .unwrap();
+        assert!(s.bot_grant(&bot, &other, false).is_err());
+        assert!(s.bot_permissions(&bot, &[other], false).is_err());
+
+        let revoke_targets = s.bot_revoke(&bot).unwrap();
+        assert_eq!(revoke_targets.active_remote_tasks, vec![remote_task]);
         assert!(s.bot_auth(&bot, "token").is_err());
     }
 }
