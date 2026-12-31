@@ -42,8 +42,8 @@
 <table>
   <tr>
     <td colspan="2">
-      <img src="docs/assets/desktop-widget.png" alt="Miaomo 桌面状态小组件（有机云泡与手作毛线吊牌）" />
-      <br /><sub><strong>桌面状态小组件（macOS + Windows）</strong>：异形透明圆润蜷猫以尾巴抛接运行中 Agent 毛线球（支持多任务杂耍与待审批/失败/完成离轨提醒），悬停毛球瞬间定格并牵出有机云泡或手作毛线吊牌，点击直达对应任务；空闲平时严格 0 FPS 停帧，悬停猫身轻抬头摆尾并浮现空闲提示云泡。</sub>
+      <img src="docs/assets/desktop-widget.png" alt="猫尾抛接品牌毛线球，浮云与吊牌分别显示任务进度、待审批、失败和完成未读" />
+      <br /><sub><strong>桌面状态小组件（macOS + Windows）</strong>　看球上的标志就知道哪个 Agent 在工作。猫尾抛接运行中的球，举起待审批的球，收拢已完成的球。悬停定格，用「浮云」或「吊牌」查看进度，点击直达任务。</sub>
     </td>
   </tr>
   <tr>
