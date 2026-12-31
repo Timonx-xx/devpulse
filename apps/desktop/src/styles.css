@@ -928,7 +928,7 @@ mark.dp-hl.dp-hl-flash { box-shadow: 0 0 0 2px var(--accent), 0 0 0 5px var(--ac
 .us-x { display: flex; margin: 6px 42px 0 0; height: 15px; font-size: var(--fs-micro); color: var(--text-tertiary); font-variant-numeric: tabular-nums; }
 .us-x span { flex: 1; min-width: 0; text-align: center; white-space: nowrap; }
 .us-x span.now { color: var(--text-primary); font-weight: var(--fw-medium); }
-.us-over { padding: 16px 20px; } .us-over small { display: block; margin-top: 12px; color: var(--text-secondary); } .us-over .us-facts { gap: 12px 32px; padding-top: 0; }
+.us-over { padding: 16px 20px; } .us-over small { display: block; margin-top: 12px; color: var(--text-secondary); } html[data-os] .us-over .us-facts { gap: 12px 32px; padding-top: 0; }
 .us-models { padding: 16px 20px; overflow-x: auto; }
 .us-models table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
 .us-models th, .us-models td { padding: 6px 0 6px 12px; text-align: right; font-weight: var(--fw-regular); white-space: nowrap; }
@@ -952,9 +952,9 @@ mark.dp-hl.dp-hl-flash { box-shadow: 0 0 0 2px var(--accent), 0 0 0 5px var(--ac
 .us-cells .l2, .us-scale .l2 { background: color-mix(in srgb, var(--accent) 46%, transparent); }
 .us-cells .l3, .us-scale .l3 { background: color-mix(in srgb, var(--accent) 70%, transparent); }
 .us-cells .l4, .us-scale .l4 { background: var(--accent); }
-.us-months { display: grid; grid-template-columns: repeat(var(--weeks, 53), minmax(0, 1fr)); gap: 4px; margin-top: 6px; height: 15px; font-size: var(--fs-micro); color: var(--text-tertiary); }
+.us-months { display: grid; grid-template-columns: repeat(var(--weeks, 53), minmax(0, 1fr)); gap: 4px; margin-top: 6px; height: 15px; font-size: var(--fs-caption); color: var(--text-tertiary); }
 .us-months span { width: 0; white-space: nowrap; }
-.us-scale { display: flex; align-items: center; justify-content: flex-end; gap: 4px; margin-top: 8px; font-size: var(--fs-micro); color: var(--text-tertiary); }
+.us-scale { display: flex; align-items: center; justify-content: flex-end; gap: 4px; margin-top: 8px; font-size: var(--fs-caption); color: var(--text-tertiary); }
 .us-scale div { width: 11px; height: 11px; border-radius: var(--r-bar); }
 .us-scale div:first-child { margin-left: 4px; }
 .us-scale div:last-child { margin-right: 4px; }
