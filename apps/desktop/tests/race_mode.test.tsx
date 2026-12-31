@@ -91,7 +91,7 @@ test("按住 Shift 点模型加入对比，强制独立副本，同一份需求�
   await click(btn("直接改当前目录", ".menu") ?? [...document.querySelectorAll<HTMLElement>("[role=option]")].find((o) => o.textContent?.includes("直接改当前目录")));
   expect(el.textContent).toContain("当前工作方式：直接改原项目目录");
 
-  await click($(".nt-bar .select.model"));
+  await click($(".nt-card .select.model"));
   await click(btn("codex B", ".menu"), { shiftKey: true });
   await click(btn("跟随 Codex 默认", ".menu"), { shiftKey: true });
   expect(document.querySelectorAll(".race-lane")).toHaveLength(3);

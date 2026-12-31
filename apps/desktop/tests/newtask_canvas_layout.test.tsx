@@ -131,6 +131,7 @@ describe("NewTaskPage progressive disclosure & continuable tasks", () => {
     vi.spyOn(api, "kbPlan").mockResolvedValue(null as never);
     vi.spyOn(api, "agentModels").mockResolvedValue([]);
     vi.spyOn(api, "gitOverview").mockResolvedValue({ status: { branch: "main" } } as never);
+    vi.spyOn(api, "gitCurrentBranch").mockResolvedValue("main");
     vi.spyOn(api, "taskGlance").mockResolvedValue(null);
   });
 
@@ -284,9 +285,10 @@ describe("NewTaskPage progressive disclosure & continuable tasks", () => {
     });
   });
 
-  it("shows at most 3 continuable tasks (confirm / uncommitted / just_done) with clear next steps", async () => {
+  it("omits continuable task list even when confirm/uncommitted/just_done tasks exist and renders Miaomo centerpiece + bottom monolith composer", async () => {
     const now = Date.now();
     const old = now - 3 * 3600_000;
+    const glanceSpy = vi.spyOn(api, "taskGlance");
     const root = await mountWithTasks(
       [
         makeTask("t-old-done", "早已完成无改动", old),
@@ -294,7 +296,6 @@ describe("NewTaskPage progressive disclosure & continuable tasks", () => {
         makeTask("t-confirm", "待确认接口重构方案", now - 40_000, null, "attention"),
         makeTask("t-dirty", "登录页样式调整", old, null, "done"),
         makeTask("t-fresh-1", "刚完成的性能分析", now - 60_000, null, "done"),
-        makeTask("t-fresh-2", "第四条应被截断", now - 120_000, null, "done"),
       ],
       {
         glances: {
@@ -302,19 +303,31 @@ describe("NewTaskPage progressive disclosure & continuable tasks", () => {
         },
       },
     );
-    const recent = host.querySelector('[data-testid="nt-recent-tasks"]');
-    expect(recent).not.toBeNull();
-    const items = host.querySelectorAll(".nt-recent-item");
-    expect(items.length).toBe(3);
-    expect(recent!.textContent).toContain("待确认接口重构方案");
-    expect(recent!.textContent).toContain("等待你确认方案，点击继续处理");
-    expect(recent!.textContent).toContain("登录页样式调整");
-    expect(recent!.textContent).toContain("有 3 个文件未提交，点击查看并提交");
-    expect(recent!.textContent).toContain("刚完成的性能分析");
-    expect(recent!.textContent).toContain("结果已生成，点击查看详情");
-    expect(recent!.textContent).not.toContain("早已完成无改动");
-    expect(recent!.textContent).not.toContain("已归档任务");
-    expect(recent!.textContent).not.toContain("第四条应被截断");
+    // 方案 D 彻底移除可继续列表，也不再触发 taskGlance 轮询
+    expect(host.querySelector('[data-testid="nt-recent-tasks"]')).toBeNull();
+    expect(host.querySelectorAll(".nt-recent-item")).toHaveLength(0);
+    expect(glanceSpy).not.toHaveBeenCalled();
+
+    // 上半区蜷猫主视觉与顶栏就绪态
+    const centerpiece = host.querySelector('[data-testid="nt-home-centerpiece"]');
+    expect(centerpiece).not.toBeNull();
+    expect(centerpiece!.querySelector(".nt-home-medal svg")).not.toBeNull();
+    expect(centerpiece!.textContent).toContain("MIAOMO");
+    expect(centerpiece!.textContent).toContain("蜷在静处，随时开工");
+    expect(host.querySelector('[data-testid="nt-home-status"]')).not.toBeNull();
+
+    // 下半区单层沉底输入舱：一体式顶栏槽（项目/分支/工作区 + Agent/模型）与底栏（附件/赛马/高级/发送）
+    const composer = host.querySelector('[data-testid="nt-composer"]');
+    expect(composer).not.toBeNull();
+    expect(composer!.querySelector(".nt-ctx-deck")).not.toBeNull();
+    expect(composer!.querySelector('[aria-label^="项目："]')).not.toBeNull();
+    expect(composer!.querySelector(".nt-ctx-branch")?.textContent).toBe("main");
+    expect(composer!.querySelector('[aria-label^="工作区模式："]')).not.toBeNull();
+    expect(composer!.querySelector(".nt-ctx-deck .select.agent")).not.toBeNull();
+    expect(composer!.querySelector(".nt-bar .attach")).not.toBeNull();
+    expect(composer!.querySelector('[data-testid="nt-advanced-toggle"]')).not.toBeNull();
+    expect(composer!.querySelector("button.send")).not.toBeNull();
+
     await act(async () => {
       root.unmount();
     });
@@ -391,6 +404,71 @@ describe("NewTaskPage progressive disclosure & continuable tasks", () => {
     expect(panel!.textContent).toContain("随便聊聊");
     expect(panel!.textContent).toContain("已参考 1 篇项目资料");
     expect(panel!.textContent).not.toMatch(/token/i);
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it("supports top-collar workspace mode switching, scratch mode, and reference summary toggle", async () => {
+    const manifest: KnowledgeManifest = {
+      total_kb_entries: 4,
+      l0_count: 2,
+      l0_tokens: 600,
+      l0_degraded_count: 0,
+      l1_count: 0,
+      l1_tokens: 0,
+      guardrail_count: 0,
+      injected_count: 2,
+      injected_tokens: 600,
+      full_corpus_tokens: 1800,
+      saved_percent: 67,
+      l0_budget: 800,
+      l1_budget: 400,
+      total_budget: 1200,
+      skipped_low_relevance: 2,
+      items: [],
+      task_profile: "standard_edit",
+      system_prompt_tokens: 300,
+      mcp_schema_tokens: 0,
+    };
+
+    const root = await mountWithTasks([], { kbPlan: manifest });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 300));
+    });
+
+    // 底栏右侧参考资料摘要点击可展开高级面板
+    const summaryBtn = host.querySelector<HTMLButtonElement>(".nt-ctx-summary");
+    expect(summaryBtn?.textContent).toBe("参考资料 2 篇");
+    await act(async () => {
+      summaryBtn!.click();
+    });
+    expect(host.querySelector('[data-testid="nt-advanced-panel"]')).not.toBeNull();
+
+    // 顶栏槽可直接切换工作区模式到「直接改当前目录」，并在输入舱内出现可移除标签
+    const modeSelect = host.querySelector<HTMLButtonElement>('[aria-label^="工作区模式："]')!;
+    await act(async () => {
+      modeSelect.click();
+    });
+    const inPlaceOpt = [...document.querySelectorAll<HTMLButtonElement>('[role="option"]')].find((b) =>
+      b.textContent?.includes("直接改当前目录"),
+    )!;
+    await act(async () => {
+      inPlaceOpt.click();
+    });
+    expect(host.querySelector('[data-testid="nt-active-flags"]')?.textContent).toContain("直接改当前目录");
+    expect(host.querySelector('[data-testid="nt-home-centerpiece"]')?.textContent).toContain("直接改原目录（分支保护）");
+
+    // 切换为临时会话时主视觉文案随之变化，且仍保留清除入口
+    const scratchSwitch = [...host.querySelectorAll<HTMLLabelElement>(".nt-row")]
+      .find((r) => r.textContent?.includes("随便聊聊"))!
+      .querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    await act(async () => {
+      scratchSwitch.click();
+    });
+    expect(host.querySelector('[data-testid="nt-home-centerpiece"]')?.textContent).toContain("随手一记，不惊动代码库");
+    expect(host.querySelector(".nt-ctx-summary")?.textContent).toBe("临时会话");
 
     await act(async () => {
       root.unmount();
