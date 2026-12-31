@@ -526,13 +526,32 @@ jobs:
           overwrite: true
 
   release-macos:
-    name: Build macOS Desktop (Apple Silicon)
+    name: Build macOS Desktop (${{ matrix.label }})
     needs: prepare
     if: needs.prepare.outputs.build_macos == 'true'
     # 固定 macOS 26 SDK 镜像（与 ci.yml 一致，决定窗口圆角与红绿灯尺寸）；
-    # 改用 macos-26-intel 交叉编译 aarch64-apple-darwin，避开 GitHub macOS arm64 池容量拥堵
+    # 并行构建 Apple Silicon（交叉编译 aarch64-apple-darwin）与 Intel（原生 x86_64-apple-darwin），
+    # 既避开 GitHub macOS arm64 池容量拥堵，又避免 Universal 包翻倍下载体积与单任务超时
     runs-on: macos-26-intel
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: aarch64
+            target: aarch64-apple-darwin
+            label: Apple Silicon
+            updater_platform: darwin-aarch64
+            file_arch: aarch64
+            lipo_arch: arm64
+            cache_key: devpulse-mac-release-26-intel
+          - arch: x86_64
+            target: x86_64-apple-darwin
+            label: Intel
+            updater_platform: darwin-x86_64
+            file_arch: x64
+            lipo_arch: x86_64
+            cache_key: devpulse-mac-release-26-intel-x86_64
     env:
       TAG: ${{ needs.prepare.outputs.tag }}
       VERSION: ${{ needs.prepare.outputs.version }}
@@ -568,12 +587,12 @@ jobs:
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-darwin
+          targets: ${{ matrix.target }}
 
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: devpulse-mac-release-26-intel
+          shared-key: ${{ matrix.cache_key }}
 
       - name: Install frontend dependencies
         working-directory: apps/desktop
@@ -590,34 +609,38 @@ jobs:
           NOTES: ${{ inputs.notes }}
         run: |
           set -euo pipefail
-          node scripts/release-build.mjs --target mac --arch aarch64 --repo "${{ github.repository }}" --notes "${NOTES}"
+          node scripts/release-build.mjs --target mac --arch "${{ matrix.arch }}" --repo "${{ github.repository }}" --notes "${NOTES}"
 
       - name: Verify dmg and updater package contents
+        env:
+          UPDATER_PLATFORM: ${{ matrix.updater_platform }}
+          FILE_ARCH: ${{ matrix.file_arch }}
+          LIPO_ARCH: ${{ matrix.lipo_arch }}
         run: |
           set -euo pipefail
           OUT="apps/desktop/dist-release/${TAG}"
           ls -lh "$OUT"
-          jq -e '.platforms["darwin-aarch64"] | .signature and .url' "$OUT/latest.json"
-          SIG_IN_FILE="$(tr -d '\r\n' < "$OUT/Miaomo_${VERSION}_aarch64.app.tar.gz.sig")"
-          jq -e --arg sig "$SIG_IN_FILE" '.platforms["darwin-aarch64"].signature == $sig' "$OUT/latest.json"
+          jq -e --arg p "$UPDATER_PLATFORM" '.platforms[$p] | .signature and .url' "$OUT/latest.json"
+          SIG_IN_FILE="$(tr -d '\r\n' < "$OUT/Miaomo_${VERSION}_${FILE_ARCH}.app.tar.gz.sig")"
+          jq -e --arg p "$UPDATER_PLATFORM" --arg sig "$SIG_IN_FILE" '.platforms[$p].signature == $sig' "$OUT/latest.json"
 
           MNT="$(mktemp -d)"
-          hdiutil attach "$OUT/Miaomo_${VERSION}_aarch64.dmg" -nobrowse -readonly -mountpoint "$MNT"
+          hdiutil attach "$OUT/Miaomo_${VERSION}_${FILE_ARCH}.dmg" -nobrowse -readonly -mountpoint "$MNT"
           test -L "$MNT/Applications"
           ditto "$MNT/Miaomo.app" "$RUNNER_TEMP/dmg/Miaomo.app"
           hdiutil detach "$MNT" -force
 
-          if [ "$(uname -m)" = "arm64" ]; then
-            ./scripts/verify-macos-app.sh "$RUNNER_TEMP/dmg/Miaomo.app" arm64 "$VERSION"
+          if [ "$(uname -m)" = "$LIPO_ARCH" ]; then
+            ./scripts/verify-macos-app.sh "$RUNNER_TEMP/dmg/Miaomo.app" "$LIPO_ARCH" "$VERSION"
           elif grep -q -- '--no-launch' scripts/verify-macos-app.sh; then
-            ./scripts/verify-macos-app.sh --no-launch "$RUNNER_TEMP/dmg/Miaomo.app" arm64 "$VERSION"
+            ./scripts/verify-macos-app.sh --no-launch "$RUNNER_TEMP/dmg/Miaomo.app" "$LIPO_ARCH" "$VERSION"
           else
             # 兼容对历史 tag（如 v0.2.133）执行 workflow_dispatch targets=macos 补发
             APP="$RUNNER_TEMP/dmg/Miaomo.app"
             PLIST="$APP/Contents/Info.plist"
             BIN="$APP/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$PLIST")"
             codesign --verify --deep --strict --verbose=2 "$APP"
-            lipo -archs "$BIN" | tr ' ' '\n' | grep -qx "arm64"
+            lipo -archs "$BIN" | tr ' ' '\n' | grep -qx "$LIPO_ARCH"
             if otool -L "$BIN" | grep -E '^[[:space:]]+/(opt/homebrew|usr/local)/'; then
               echo "::error::二进制意外依赖非系统动态库"
               exit 1
@@ -627,19 +650,19 @@ jobs:
           fi
 
           mkdir -p "$RUNNER_TEMP/updater"
-          tar -xzf "$OUT/Miaomo_${VERSION}_aarch64.app.tar.gz" -C "$RUNNER_TEMP/updater"
+          tar -xzf "$OUT/Miaomo_${VERSION}_${FILE_ARCH}.app.tar.gz" -C "$RUNNER_TEMP/updater"
           codesign --verify --deep --strict "$RUNNER_TEMP/updater/Miaomo.app"
           UPD_BIN="$RUNNER_TEMP/updater/Miaomo.app/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$RUNNER_TEMP/updater/Miaomo.app/Contents/Info.plist")"
-          lipo -archs "$UPD_BIN" | tr ' ' '\n' | grep -qx "arm64"
+          lipo -archs "$UPD_BIN" | tr ' ' '\n' | grep -qx "$LIPO_ARCH"
 
       - name: Stage macOS Bot & Plugin CLI
         run: |
-          cargo build --locked --release --target aarch64-apple-darwin -p devpulse-bot --bins
-          cargo build --locked --release --target aarch64-apple-darwin -p devpulse-runner --bin miaomo-plugin
+          cargo build --locked --release --target "${{ matrix.target }}" -p devpulse-bot --bins
+          cargo build --locked --release --target "${{ matrix.target }}" -p devpulse-runner --bin miaomo-plugin
           for bin_name in miaomo-bot devpulse-bot miaomo-plugin; do
-            BIN="target/aarch64-apple-darwin/release/${bin_name}"
+            BIN="target/${{ matrix.target }}/release/${bin_name}"
             codesign --force --sign - "$BIN"
-            cp "$BIN" "apps/desktop/dist-release/$TAG/${bin_name}-macos-aarch64"
+            cp "$BIN" "apps/desktop/dist-release/$TAG/${bin_name}-macos-${{ matrix.arch }}"
           done
 
       - name: Upload macOS release artifacts (attempt 1)
@@ -647,7 +670,7 @@ jobs:
         continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
-          name: desktop-macos
+          name: desktop-macos-${{ matrix.arch }}
           path: apps/desktop/dist-release/${{ needs.prepare.outputs.tag }}/*
           retention-days: 1
 
@@ -661,7 +684,7 @@ jobs:
         continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
-          name: desktop-macos
+          name: desktop-macos-${{ matrix.arch }}
           path: apps/desktop/dist-release/${{ needs.prepare.outputs.tag }}/*
           retention-days: 1
           overwrite: true
@@ -674,7 +697,7 @@ jobs:
         if: steps.upload_mac_1.outcome == 'failure' && steps.upload_mac_2.outcome == 'failure'
         uses: actions/upload-artifact@v4
         with:
-          name: desktop-macos
+          name: desktop-macos-${{ matrix.arch }}
           path: apps/desktop/dist-release/${{ needs.prepare.outputs.tag }}/*
           retention-days: 1
           overwrite: true
@@ -827,8 +850,8 @@ jobs:
             SHOULD_LATEST="$(printf '%s' "$DECISION_JSON" | jq -r '.shouldMarkLatest')"
             HIGHEST_EXISTING="$(printf '%s' "$DECISION_JSON" | jq -r '.highestExistingStableTag // ""')"
             # 本次包含 macOS 桌面构建时，先以 --latest=false 上传 Windows/Hub 产物，
-            # 延后至 publish-macos 合并 darwin-aarch64 并校验双平台 latest.json 齐全后再提升为 Latest，
-            # 彻底避免 macOS 客户端在构建窗口或 macOS 偶发失败时读到缺 darwin-aarch64 的残缺 Latest。
+            # 延后至 publish-macos 合并 darwin-aarch64 与 darwin-x86_64 并校验全平台 latest.json 齐全后再提升为 Latest，
+            # 彻底避免 macOS 客户端在构建窗口或 macOS 偶发失败时读到缺 darwin-* 条目的残缺 Latest。
             if [ "$BUILD_MACOS" = "true" ]; then
               SHOULD_LATEST="false"
             fi
@@ -894,11 +917,17 @@ jobs:
           ref: ${{ needs.prepare.outputs.commit }}
           persist-credentials: false
 
-      - name: Download macOS desktop artifacts
+      - name: Download macOS Apple Silicon artifacts
         uses: actions/download-artifact@v4
         with:
-          name: desktop-macos
-          path: macos-staged
+          name: desktop-macos-aarch64
+          path: macos-aarch64-staged
+
+      - name: Download macOS Intel artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: desktop-macos-x86_64
+          path: macos-x86_64-staged
 
       - name: Merge latest.json and upload macOS assets
         env:
@@ -935,13 +964,16 @@ jobs:
             fi
             gh "${ARGS[@]}"
           fi
-          # 以线上清单为底，只增改 darwin 条目
+          # 以线上清单为底，合并 Apple Silicon 与 Intel 双架构 darwin 条目
           if gh release view "$TAG" --json assets --jq '.assets[].name' | grep -qx latest.json; then
             gh release download "$TAG" --pattern latest.json --dir published --clobber
           fi
-          mv macos-staged/latest.json macos-latest.json
-          node apps/desktop/scripts/merge-latest-json.mjs latest.json published/latest.json macos-latest.json
+          mv macos-aarch64-staged/latest.json macos-aarch64-latest.json
+          mv macos-x86_64-staged/latest.json macos-x86_64-latest.json
+          node apps/desktop/scripts/merge-latest-json.mjs latest.json published/latest.json macos-aarch64-latest.json macos-x86_64-latest.json
           jq -e '.platforms["darwin-aarch64"] | .signature and .url' latest.json
+          jq -e '.platforms["darwin-x86_64"] | .signature and .url' latest.json
+          jq -e '.platforms["darwin-aarch64"].url != .platforms["darwin-x86_64"].url' latest.json
           if [ -f published/latest.json ] && jq -e '.platforms["windows-x86_64"]' published/latest.json >/dev/null; then
             jq -e --slurpfile old published/latest.json \
               '.platforms["windows-x86_64"] == $old[0].platforms["windows-x86_64"]' latest.json
@@ -950,12 +982,12 @@ jobs:
             jq -e '.platforms["windows-x86_64"] | .signature and .url' latest.json
           fi
           # 先传安装包再换清单，避免客户端读到尚不存在的下载地址
-          upload_with_retry macos-staged/*
+          upload_with_retry macos-aarch64-staged/* macos-x86_64-staged/*
           upload_with_retry latest.json
           echo "[release] latest.json 已包含平台："
           jq -r '.platforms | keys[]' latest.json
 
-          # 双平台产物与 latest.json 均已就绪后，再按 SemVer 决定是否提升为 Latest（绝不提前暴露残缺清单，也不倒退覆盖更高正式版）
+          # Windows 与 macOS（Apple Silicon + Intel）产物与 latest.json 均已就绪后，再按 SemVer 决定是否提升为 Latest（绝不提前暴露残缺清单，也不倒退覆盖更高正式版）
           if [ "$IS_PRE" != "true" ]; then
             gh release list --limit 100 --json tagName,isDraft,isPrerelease,isLatest > releases-after.json
             AFTER_ARGS=(apps/desktop/scripts/generate-latest-json.mjs --check-latest --tag "$TAG" --releases-file releases-after.json)
@@ -963,7 +995,7 @@ jobs:
             SHOULD_PROMOTE="$(printf '%s' "$AFTER_JSON" | jq -r '.shouldPromoteTarget')"
             CUR_LATEST="$(printf '%s' "$AFTER_JSON" | jq -r '.currentLatestTag // ""')"
             if [ "$SHOULD_PROMOTE" = "true" ] && [ "$CUR_LATEST" != "$TAG" ]; then
-              echo "[release] 双平台 latest.json 校验通过，提升 ${TAG} 为 Latest（原 Latest=${CUR_LATEST:-none}）"
+              echo "[release] 全平台 latest.json（windows-x86_64 / darwin-aarch64 / darwin-x86_64）校验通过，提升 ${TAG} 为 Latest（原 Latest=${CUR_LATEST:-none}）"
               gh release edit "$TAG" --latest
             else
               echo "[release] 保留当前 Latest=${CUR_LATEST:-none}（target=${TAG}, shouldPromoteTarget=${SHOULD_PROMOTE}）"

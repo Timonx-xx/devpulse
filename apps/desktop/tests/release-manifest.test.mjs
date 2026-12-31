@@ -144,21 +144,29 @@ test("macOS 按架构收集产物，忽略其他架构与旧版本 dmg，通用�
   expect(arm.platforms.map((p) => p.platform)).toEqual(["darwin-aarch64"]);
   expect(arm.extraFiles.map((f) => f.uploadName)).toEqual(["DevPulse_0.3.0_aarch64.dmg"]);
 
+  const x64 = discoverUpdaterArtifacts(targetDir, "0.3.0", "mac", "x86_64");
+  expect(x64.platforms.map((p) => p.platform)).toEqual(["darwin-x86_64"]);
+  expect(x64.platforms[0].uploadName).toBe("DevPulse_0.3.0_x64.app.tar.gz");
+  expect(x64.extraFiles.map((f) => f.uploadName)).toEqual(["DevPulse_0.3.0_x64.dmg"]);
+
   const uni = discoverUpdaterArtifacts(targetDir, "0.3.0", "mac", "universal");
   expect(uni.platforms.map((p) => p.platform)).toEqual(["darwin-aarch64", "darwin-x86_64"]);
   expect(new Set(uni.platforms.map((p) => p.uploadName))).toEqual(new Set(["DevPulse_0.3.0_universal.app.tar.gz"]));
   expect(uni.extraFiles).toHaveLength(1);
 });
 
-test("合并各平台 latest.json 保留 Windows 条目，版本不一致时拒绝", () => {
+test("合并各平台 latest.json 保留 Windows 与 macOS 双架构条目，版本不一致时拒绝", () => {
   const win = { version: "0.3.0", notes: "n", pub_date: "2026-01-01T00:00:00Z", platforms: { "windows-x86_64": { signature: "w", url: "u1" } } };
-  const mac = { version: "0.3.0", notes: "n", pub_date: "2026-01-01T00:05:00Z", platforms: { "darwin-aarch64": { signature: "m", url: "u2" } } };
-  const merged = mergeLatestManifests([win, mac]);
-  expect(Object.keys(merged.platforms)).toEqual(["windows-x86_64", "darwin-aarch64"]);
+  const macArm = { version: "0.3.0", notes: "n", pub_date: "2026-01-01T00:05:00Z", platforms: { "darwin-aarch64": { signature: "m-arm", url: "u2" } } };
+  const macX64 = { version: "0.3.0", notes: "n", pub_date: "2026-01-01T00:06:00Z", platforms: { "darwin-x86_64": { signature: "m-x64", url: "u3" } } };
+  const merged = mergeLatestManifests([win, macArm, macX64]);
+  expect(Object.keys(merged.platforms)).toEqual(["windows-x86_64", "darwin-aarch64", "darwin-x86_64"]);
   expect(merged.platforms["windows-x86_64"]).toEqual(win.platforms["windows-x86_64"]);
-  expect(merged.pub_date).toBe(mac.pub_date);
+  expect(merged.platforms["darwin-aarch64"]).toEqual(macArm.platforms["darwin-aarch64"]);
+  expect(merged.platforms["darwin-x86_64"]).toEqual(macX64.platforms["darwin-x86_64"]);
+  expect(merged.pub_date).toBe(macX64.pub_date);
   expect(mergeLatestManifests([win])).toEqual(win);
-  expect(() => mergeLatestManifests([win, { ...mac, version: "0.2.9" }])).toThrow(/版本不一致/);
+  expect(() => mergeLatestManifests([win, { ...macArm, version: "0.2.9" }])).toThrow(/版本不一致/);
   expect(() => mergeLatestManifests([])).toThrow(/没有可合并/);
 });
 
