@@ -42,3 +42,4 @@ pub mod sync;
 pub mod win_longpath;
 
 pub use engine::{DispatchInput, Engine, EngineEvent, EngineSettings, EventSink, RuntimeMode};
+pub mod bot_gateway;

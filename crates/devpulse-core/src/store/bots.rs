@@ -504,3 +504,33 @@ mod tests {
         assert!(s.bot_auth(&bot, "token").is_err());
     }
 }
+
+impl Store {
+    pub fn bot_wake_ticket(&self, bot: &str, ticket: &str) -> Result<()> {
+        if self.conn.execute(
+            "UPDATE external_bots SET wake_ticket=?,wake_expires=? WHERE id=? AND enabled",
+            params![hash(ticket), now_ms() + 1800000, bot],
+        )? != 1
+        {
+            return Err(denied());
+        }
+        Ok(())
+    }
+    pub fn bot_use_ticket(&self, bot: &str, ticket: &str) -> Result<()> {
+        if self.conn.execute("UPDATE external_bots SET wake_ticket=NULL WHERE id=? AND wake_ticket=? AND wake_expires>?",params![bot,hash(ticket),now_ms()])?!=1{return Err(denied())}
+        Ok(())
+    }
+    pub fn bot_wakes(&self) -> Result<Vec<Value>> {
+        rows(&mut self.conn.prepare("SELECT json_object('bot_id',bot,'route_slot',slot,'as_role',role,'target_kind','bot','intent',kind,'latest_seq',max(seq),'pending_count',count(*)) FROM bot_inbox WHERE NOT acked AND NOT woken GROUP BY bot,slot,role,kind")?,[])
+    }
+    pub fn bot_woken(&self, v: &Value) -> Result<()> {
+        self.conn.execute("UPDATE bot_inbox SET woken=1 WHERE bot=? AND slot=? AND role IS ? AND kind=? AND seq<=?",params![v["bot_id"].as_str(),v["route_slot"].as_str(),v["as_role"].as_str(),v["intent"].as_str(),v["latest_seq"].as_i64()])?;
+        Ok(())
+    }
+    pub fn bot_live(&self, bot: &str, turn: &str) -> Result<String> {
+        Ok(self.conn.query_row("SELECT task FROM bot_turn_state WHERE bot=? AND turn=? AND NOT terminal AND frozen IS NULL",params![bot,turn],|r|r.get(0))?)
+    }
+    pub fn bot_times(&self) -> Result<Vec<Value>> {
+        rows(&mut self.conn.prepare("SELECT json_object('task',task,'frozen',frozen,'lease',lease) FROM bot_turn_state WHERE NOT terminal")?,[])
+    }
+}

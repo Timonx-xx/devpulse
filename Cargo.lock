@@ -935,6 +935,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "devpulse-bot"
+version = "0.1.0"
+dependencies = [
+ "devpulse-core",
+ "hex",
+ "keyring",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "devpulse-core"
 version = "0.1.0"
 dependencies = [
@@ -1050,7 +1064,9 @@ dependencies = [
  "devpulse-feishu",
  "getrandom 0.3.4",
  "hex",
+ "hmac",
  "jsonc-parser",
+ "keyring",
  "regex",
  "reqwest 0.12.28",
  "serde",
