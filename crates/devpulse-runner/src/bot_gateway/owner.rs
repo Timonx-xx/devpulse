@@ -32,37 +32,80 @@ pub(super) async fn execute(
         .unwrap_or(&f.op)
         .trim_start_matches("owner/");
     if op == "devices" {
-        let projects: Vec<_> = db(e)
-            .list_projects()?
-            .into_iter()
-            .filter(|p| {
-                p.local_path.is_some()
-                    && binding["projects"].as_array().is_some_and(|ps| {
-                        ps.iter()
-                            .any(|a| a["remote"] == 1 && a["id"] == p.project.id)
+        let all_projects = binding["all_projects"].as_i64().unwrap_or(0) == 1;
+        let remote_default = binding["remote_default"].as_i64().unwrap_or(0) == 1;
+        let allowed_agents: Option<Vec<String>> = binding["allowed_agents"]
+            .as_array()
+            .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect());
+        let (device_id, device_slug, projects) = {
+            let s = db(e);
+            let device_id = s.device_id().to_string();
+            let device_slug = s.device_slug();
+            let projects: Vec<_> = s
+                .list_projects()?
+                .into_iter()
+                .filter(|p| {
+                    p.local_path.is_some()
+                        && (all_projects && remote_default
+                            || binding["projects"].as_array().is_some_and(|ps| {
+                                ps.iter()
+                                    .any(|a| a["remote"] == 1 && a["id"] == p.project.id)
+                            }))
+                })
+                .map(|p| {
+                    let pslug = normalize_device_slug(&p.project.name);
+                    json!({
+                        "id": p.project.id,
+                        "name": p.project.name,
+                        "slug": pslug,
+                        "address": format!("{device_slug}/{pslug}"),
+                        "repo_key": p.project.remote_url.as_deref().map(devpulse_core::remote::sanitize_remote).filter(|s| !s.is_empty()),
                     })
-            })
-            .map(|p| json!({"id":p.project.id,"name":p.project.name}))
-            .collect();
+                })
+                .collect();
+            (device_id, device_slug, projects)
+        };
         if projects.is_empty() {
             return Err("disabled".into());
         }
         let agents: Vec<_> = e
             .agents_list()
             .into_iter()
-            .filter(|a| a.enabled && a.builtin)
+            .filter(|a| {
+                a.enabled
+                    && a.builtin
+                    && allowed_agents
+                        .as_ref()
+                        .is_none_or(|allow| allow.iter().any(|x| x == &a.id))
+            })
             .map(|a| a.id)
             .collect();
-        return Ok(json!({"device_id":db(e).device_id(),"projects":projects,"agents":agents}));
+        return Ok(json!({
+            "device_id": device_id,
+            "device_slug": device_slug,
+            "device_tag": device_tag(&device_id),
+            "os": std::env::consts::OS,
+            "projects": projects,
+            "agents": agents
+        }));
     }
     if op == "tasks" || op == "start" {
         check_chain(bot, v, f.sent)?;
-        let project = field(v, "project_id")?;
+        let project_ref = v["project_id"]
+            .as_str()
+            .or_else(|| v["project"].as_str())
+            .ok_or("missing project_id")?;
         let agent = field(v, "local_agent")?.trim().to_lowercase();
+        let allowed_agents: Option<Vec<String>> = binding["allowed_agents"]
+            .as_array()
+            .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect());
         if !e
             .agents_list()
             .iter()
             .any(|a| a.id == agent && a.enabled && a.builtin && !agent.starts_with("bot:"))
+            || allowed_agents
+                .as_ref()
+                .is_some_and(|allow| !allow.iter().any(|x| x == &agent))
         {
             return Err("agent".into());
         }
@@ -70,30 +113,63 @@ pub(super) async fn execute(
         if prompt.trim().is_empty() {
             return Err("empty".into());
         }
-        let task = {
+        let (task, device_id, device_slug) = {
             let mut s = db(e);
-            s.bot_grant(bot, project, true)?;
+            let dev_id = s.device_id().to_string();
+            let dev_slug = s.device_slug();
+            // 支持直接传 project_id、项目名或 `<device_slug>/<project>` 可读编址
+            let resolved_project = if let Some((pref_dev, pref_proj)) = project_ref.split_once('/') {
+                if normalize_device_slug(pref_dev) != dev_slug && pref_dev != dev_id {
+                    return Err("device".into());
+                }
+                let want = normalize_device_slug(pref_proj);
+                s.list_projects()?
+                    .into_iter()
+                    .find(|p| p.project.id == pref_proj || normalize_device_slug(&p.project.name) == want)
+                    .map(|p| p.project.id)
+                    .ok_or("project")?
+            } else if s.get_project(project_ref).is_ok() {
+                project_ref.to_string()
+            } else {
+                let want = normalize_device_slug(project_ref);
+                s.list_projects()?
+                    .into_iter()
+                    .find(|p| normalize_device_slug(&p.project.name) == want)
+                    .map(|p| p.project.id)
+                    .ok_or("project")?
+            };
+            s.bot_grant(bot, &resolved_project, true)?;
             s.bot_limit(bot)?;
             if v["target_device_id"]
                 .as_str()
-                .is_some_and(|t| t != s.device_id())
-                || s.get_project(project)?.local_path.is_none()
+                .is_some_and(|t| t != dev_id)
+                || s.get_project(&resolved_project)?.local_path.is_none()
             {
                 return Err("device".into());
             }
             let trace = v["origin_trace_id"]
                 .as_str()
+                .or_else(|| v["idempotency_key"].as_str())
                 .map(str::to_owned)
                 .unwrap_or_else(new_id);
-            if s.bot_trace(&trace)?.is_some() {
+            if let Some(existing_task) = s.bot_trace(&trace)? {
+                if v["idempotency_key"].is_string() {
+                    return Ok(json!({
+                        "task_id": existing_task,
+                        "handle": format_task_handle(&dev_id, &existing_task),
+                        "device_id": dev_id,
+                        "device_slug": dev_slug,
+                        "deduplicated": true
+                    }));
+                }
                 return Err("LoopDetected".into());
             }
             let input: NewTask = serde_json::from_value(
-                json!({"project_id":project,"engine":agent,"workspace_mode":"worktree","title":crate::engine::auto_title(&prompt),"source":{"kind":"private_bot","name":binding["profile"]["name"]}}),
+                json!({"project_id":resolved_project,"engine":agent,"workspace_mode":"worktree","title":crate::engine::auto_title(&prompt),"source":{"kind":"private_bot","name":binding["profile"]["name"]}}),
             )?;
             let t = s.create_task(&input)?.task;
-            s.bot_mark_remote(&t.id, bot, &trace)?;
-            t
+            s.bot_mark_remote_with_as(&t.id, bot, &trace, v["as"].as_str())?;
+            (t, dev_id, dev_slug)
         };
         let input = DispatchInput {
             text: prompt,
@@ -102,9 +178,15 @@ pub(super) async fn execute(
             ..Default::default()
         };
         e.dispatch(&task.id, input).await?;
-        return Ok(json!({"task_id":task.id}));
+        return Ok(json!({
+            "task_id": task.id,
+            "handle": format_task_handle(&device_id, &task.id),
+            "device_id": device_id,
+            "device_slug": device_slug
+        }));
     }
-    let id = field(v, "task_id")?;
+    let raw_id = field(v, "task_id")?;
+    let (_, id) = parse_task_handle(raw_id);
     let detail = {
         let s = db(e);
         if s.bot_remote(id)?.as_deref() != Some(bot) {
@@ -117,11 +199,40 @@ pub(super) async fn execute(
     match op.rsplit('/').next().unwrap_or("") {
         "watch" | "events" | "stream" => {
             let after = v["after"].as_i64().unwrap_or_default();
-            let items:Vec<_>=detail.items.iter().filter(|i|i.seq>after).take(50).map(|i|json!({"seq":i.seq,"kind":i.kind,"text":clean(i.payload["text"].as_str().unwrap_or("")).chars().take(2000).collect::<String>()})).collect();
+            let compact = v["compact"].as_bool().unwrap_or(false);
+            let max_chars = if compact { 400 } else { 2000 };
+            let items: Vec<_> = detail
+                .items
+                .iter()
+                .filter(|i| i.seq > after)
+                .take(50)
+                .map(|i| {
+                    json!({
+                        "seq": i.seq,
+                        "kind": i.kind,
+                        "text": clean(i.payload["text"].as_str().unwrap_or("")).chars().take(max_chars).collect::<String>()
+                    })
+                })
+                .collect();
             let stat = e.diff_stat(id).unwrap_or_default();
-            return Ok(
-                json!({"status":detail.task.status,"pending_approval":e.has_pending_approval_for_task(id),"items":items,"files":stat.len(),"additions":stat.iter().map(|i|i.additions).sum::<i64>(),"deletions":stat.iter().map(|i|i.deletions).sum::<i64>()}),
-            );
+            return Ok(json!({
+                "status": detail.task.status,
+                "pending_approval": e.has_pending_approval_for_task(id),
+                "items": items,
+                "files": stat.len(),
+                "additions": stat.iter().map(|i| i.additions).sum::<i64>(),
+                "deletions": stat.iter().map(|i| i.deletions).sum::<i64>()
+            }));
+        }
+        "diff" => {
+            let stat = e.diff_stat(id).unwrap_or_default();
+            let changed_files: Vec<_> = stat.iter().take(50).map(|f| clean(&f.path)).collect();
+            return Ok(json!({
+                "files": stat.len(),
+                "additions": stat.iter().map(|i| i.additions).sum::<i64>(),
+                "deletions": stat.iter().map(|i| i.deletions).sum::<i64>(),
+                "changed_files": changed_files
+            }));
         }
         "approve" | "approval" | "approvals" | "respond_approval" => {
             return Err("ApprovalDesktopOnly: 审批仅允许在桌面端处理".into());
@@ -160,6 +271,15 @@ fn loop_limit() {
 
 #[tokio::test]
 async fn bot_isolation_enforces_whitelist_remote_switch_and_desktop_approval() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        bot_isolation_enforces_whitelist_remote_switch_and_desktop_approval_inner().await;
+    })
+    .await
+    .expect("bot_isolation_enforces_whitelist_remote_switch_and_desktop_approval timed out");
+}
+
+#[cfg(test)]
+async fn bot_isolation_enforces_whitelist_remote_switch_and_desktop_approval_inner() {
     use crate::RuntimeMode;
     use devpulse_core::bot::hash;
 
@@ -258,6 +378,15 @@ async fn bot_isolation_enforces_whitelist_remote_switch_and_desktop_approval() {
 #[cfg(all(test, unix))]
 #[tokio::test]
 async fn reverse_and_handoff_use_real_worktrees() {
+    tokio::time::timeout(Duration::from_secs(45), async {
+        reverse_and_handoff_use_real_worktrees_inner().await;
+    })
+    .await
+    .expect("reverse_and_handoff_use_real_worktrees timed out");
+}
+
+#[cfg(all(test, unix))]
+async fn reverse_and_handoff_use_real_worktrees_inner() {
     use crate::{agents::AgentConfig, git};
     use devpulse_core::{bot::hash, model::WorkspaceMode};
     use std::os::unix::fs::PermissionsExt;

@@ -2178,7 +2178,10 @@ impl Engine {
                 input.title.get_or_insert_with(|| auto_title(&first.text));
                 let id = db.create_task(&input)?.task.id;
                 let turn = match db.bot_dispatch(&id, bot, &first.text, first.model.as_deref(), false, first.read_only) {
-                    Ok(turn) => turn,
+                    Ok(turn) => {
+                        crate::bot_gateway::notify_inbox();
+                        turn
+                    }
                     Err(err) => { let _ = db.delete_task(&id); return Err(err.into()); }
                 };
                 (id, turn)
@@ -3377,6 +3380,7 @@ impl Engine {
         if let Some(bot) = target_agent.strip_prefix("bot:") {
             if !input.attachments.is_empty() { return Err(EngineError::Invalid("私人 Bot 不支持本机附件".into())); }
             let turn = lock(&self.store).bot_dispatch(task_id, bot, &text, input.model.as_deref(), input.intent.as_deref()==Some("fresh_context"), input.read_only)?;
+            crate::bot_gateway::notify_inbox();
             self.emit_bot_turn(&turn.id);
             return Ok(turn);
         }
@@ -4976,6 +4980,7 @@ impl Engine {
         if let Ok(Some(it)) = lock(&self.store).append_item(&turn_id, ItemKind::ApprovalRequest, None, &payload) {
             self.emit(EngineEvent::ItemAppended { task_id: h.task_id.clone(), item: it });
         }
+        self.notify_bot_approval_needed(&h.task_id, &turn_id, title, "acp");
         if let Ok(s) = lock(&self.store).set_session_status(&h.session_id, SessionStatus::WaitingInput) {
             self.emit(EngineEvent::SessionUpdated { task_id: h.task_id.clone(), session: s });
         }
@@ -5731,6 +5736,7 @@ impl Engine {
                     if let Ok(Some(it)) = lock(&engine.store).append_item(&turn_id, ItemKind::ApprovalRequest, None, &payload) {
                         engine.emit(EngineEvent::ItemAppended { task_id: task_id.clone(), item: it });
                     }
+                    engine.notify_bot_approval_needed(&task_id, &turn_id, &title, "claude_tool");
                     if let Ok(s) = lock(&engine.store).set_session_status(&sess_id, SessionStatus::WaitingInput) {
                         engine.emit(EngineEvent::SessionUpdated { task_id: task_id.clone(), session: s });
                     }
@@ -6620,6 +6626,9 @@ impl Engine {
 
     pub(crate) async fn interrupt_with_grace(self: &Arc<Self>, task_id: &str, grace: Duration) -> Result<()> {
         let stopped = lock(&self.store).bot_stop(task_id)?;
+        if stopped.is_some() {
+            crate::bot_gateway::notify_inbox();
+        }
         if let Some(turn) = stopped {
             self.emit_bot_turn(&turn);
             return Ok(());
@@ -8221,6 +8230,15 @@ impl Engine {
             let _ = lock(&self.store).save_task_diff_totals(task_id, totals);
         }
         let session_engine = session.engine.clone();
+        // 反向派活回合结束自动投递富上下文 SessionNews（免轮询，带摘要/分支/Diff/改动文件）
+        self.enqueue_bot_turn_news(
+            task_id,
+            turn_id,
+            &session,
+            &task,
+            effective_status,
+            effective_failure,
+        );
         // 先拍棒后快照再放行后续操作，快照里不会混进别的改动
         let relay = self.relay_turn_settled(task_id, Some(turn_id), effective_status, effective_failure);
         // 接力会自己往下走：任务仍算进行中，不逐棒打扰
@@ -8341,14 +8359,114 @@ impl Engine {
             "请求额外权限".to_string()
         };
         self.emit(EngineEvent::Notify {
-            task_id,
+            task_id: task_id.clone(),
             title: "等待你的审批".into(),
-            body: what,
+            body: what.clone(),
             level: "warn".into(),
             engine: Some("codex".into()),
             additions: None,
             deletions: None,
         });
+        self.notify_bot_approval_needed(&task_id, &turn_id, &what, "codex");
+    }
+
+    /// 反向派活任务触发桌面审批时，即时向关联私人 Bot 投递 `news.approval_needed`（仅通知，审批仍严格留桌面）。
+    fn notify_bot_approval_needed(&self, task_id: &str, turn_id: &str, summary: &str, tool_category: &str) {
+        let s = lock(&self.store);
+        let Ok(Some(bot_id)) = s.bot_remote(task_id) else {
+            return;
+        };
+        let device_id = s.device_id().to_string();
+        let device_slug = s.device_slug();
+        let body = json!({
+            "kind": "approval_needed",
+            "task_id": task_id,
+            "handle": devpulse_core::bot::format_task_handle(&device_id, task_id),
+            "turn_id": turn_id,
+            "device_id": device_id,
+            "device_slug": device_slug,
+            "tool_category": tool_category,
+            "summary": summary,
+            "approval_location": "desktop_only",
+        });
+        if s.bot_enqueue_news(&bot_id, task_id, turn_id, "news.approval_needed", &body).is_ok() {
+            crate::bot_gateway::notify_inbox();
+        }
+    }
+
+    /// 反向派活回合收敛后自动投递富上下文 `SessionNews`（`news.turn_done` / `news.turn_failed` / `news.turn_interrupted`）。
+    fn enqueue_bot_turn_news(
+        &self,
+        task_id: &str,
+        turn_id: &str,
+        session: &Session,
+        task: &Task,
+        status: TurnStatus,
+        failure: Option<(&str, &str)>,
+    ) {
+        let bot_id = {
+            let s = lock(&self.store);
+            match s.bot_remote(task_id) {
+                Ok(Some(b)) => b,
+                _ => return,
+            }
+        };
+        let stat = self.diff_stat(task_id).unwrap_or_default();
+        let additions: i64 = stat.iter().map(|i| i.additions).sum();
+        let deletions: i64 = stat.iter().map(|i| i.deletions).sum();
+        let changed_files: Vec<String> = stat.iter().take(15).map(|i| i.path.clone()).collect();
+        let s = lock(&self.store);
+        let device_id = s.device_id().to_string();
+        let device_slug = s.device_slug();
+        let project_name = task
+            .project_id
+            .as_deref()
+            .and_then(|pid| s.get_project(pid).ok())
+            .map(|p| p.project.name)
+            .unwrap_or_default();
+        let last_text = s
+            .task_detail(task_id)
+            .ok()
+            .and_then(|d| {
+                d.items
+                    .into_iter()
+                    .rev()
+                    .find(|it| it.turn_id == turn_id && it.kind == ItemKind::AgentMessage)
+                    .and_then(|it| it.payload["text"].as_str().map(str::to_owned))
+            })
+            .unwrap_or_default();
+        let truncated = last_text.chars().count() > 2000;
+        let excerpt: String = last_text.chars().take(2000).collect();
+        let (news_kind, short_kind) = match status {
+            TurnStatus::Completed => ("news.turn_done", "turn_done"),
+            TurnStatus::Failed => ("news.turn_failed", "turn_failed"),
+            _ => ("news.turn_interrupted", "turn_interrupted"),
+        };
+        let body = json!({
+            "kind": short_kind,
+            "task_id": task_id,
+            "handle": devpulse_core::bot::format_task_handle(&device_id, task_id),
+            "turn_id": turn_id,
+            "device_id": device_id,
+            "device_slug": device_slug,
+            "project_id": task.project_id,
+            "project_name": project_name,
+            "agent": session.engine,
+            "title": task.title,
+            "branch": session.branch,
+            "result_excerpt": excerpt,
+            "result_truncated": truncated,
+            "diff_stat": {
+                "files": stat.len(),
+                "additions": additions,
+                "deletions": deletions,
+            },
+            "changed_files": changed_files,
+            "failure": failure.map(|(k, m)| json!({"code": k, "message": m})),
+        });
+        if s.bot_enqueue_news(&bot_id, task_id, turn_id, news_kind, &body).is_ok() {
+            crate::bot_gateway::notify_inbox();
+        }
     }
 
     /// 辅助调用的用量记入台账；失败只留日志。

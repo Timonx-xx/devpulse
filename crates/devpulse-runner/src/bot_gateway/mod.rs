@@ -11,7 +11,7 @@ use axum::{
 };
 use devpulse_core::{
     Store,
-    bot::{Frame, Identity},
+    bot::{Frame, Identity, device_tag, format_task_handle, normalize_device_slug, parse_task_handle},
     ids::now_ms,
     store::bots::clean,
 };
@@ -19,12 +19,19 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     net::{IpAddr, SocketAddr},
+    path::PathBuf,
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
+use tokio::sync::Notify;
 use zeroize::Zeroizing;
 type Error = Box<dyn std::error::Error + Send + Sync>;
 type Result<T> = std::result::Result<T, Error>;
+
+pub static INBOX_NOTIFY: Notify = Notify::const_new();
+pub fn notify_inbox() {
+    INBOX_NOTIFY.notify_waiters();
+}
 fn db(e: &Engine) -> MutexGuard<'_, Store> {
     e.store().lock().unwrap_or_else(|p| p.into_inner())
 }
@@ -81,8 +88,188 @@ pub fn save(id: &str, key: &Identity) -> std::result::Result<(), String> {
         .set_password(&Zeroizing::new(serde_json::to_string(key).unwrap()))
         .map_err(|_| "无法保存 Bot 身份".into())
 }
+fn device_identity_file(data_dir: &std::path::Path) -> PathBuf {
+    data_dir.join("bot-device-identity.key")
+}
+/// 读取或生成本机唯一的 `DeviceIdentity`（优先系统凭据库，不可用时自动回退 0600 文件）。
+pub fn device_identity(e: &Engine) -> std::result::Result<Identity, String> {
+    let device_id = db(e).device_id().to_string();
+    let slot = format!("device-{device_id}");
+    if let Ok(raw) = read_secret_compat(&slot)
+        && let Ok(id) = serde_json::from_str::<Identity>(&Zeroizing::new(raw))
+    {
+        return Ok(id);
+    }
+    let path = device_identity_file(&e.data_dir());
+    if let Ok(raw) = std::fs::read_to_string(&path)
+        && let Ok(id) = serde_json::from_str::<Identity>(&Zeroizing::new(raw))
+    {
+        return Ok(id);
+    }
+    let generated = Identity::generate()?;
+    let serialized = Zeroizing::new(serde_json::to_string(&generated).map_err(|e| e.to_string())?);
+    if entry(&slot)
+        .and_then(|ent| ent.set_password(&serialized).map_err(|_| "keyring".into()))
+        .is_ok()
+    {
+        return Ok(generated);
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let tmp = path.with_extension("key.tmp");
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|err| format!("保存设备密钥失败：{err}"))?;
+        f.write_all(serialized.as_bytes())
+            .map_err(|err| format!("写入设备密钥失败：{err}"))?;
+        std::fs::rename(&tmp, &path).map_err(|err| format!("落盘设备密钥失败：{err}"))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&path, serialized.as_bytes())
+            .map_err(|err| format!("保存设备密钥失败：{err}"))?;
+    }
+    Ok(generated)
+}
 fn load(id: &str) -> Result<Identity> {
     Ok(serde_json::from_str(&Zeroizing::new(read_secret_compat(id)?))?)
+}
+fn load_for_engine(e: &Engine, bot_id: &str) -> Result<Identity> {
+    if let Ok(id) = load(bot_id) {
+        return Ok(id);
+    }
+    device_identity(e).map_err(Into::into)
+}
+/// 为指定私人 Bot 构造端到端加密的本机设备能力目录卡（`sealed_catalog`），供 Hub 离线展示全网 `<device>/<project>`。
+pub fn build_sealed_catalog(e: &Arc<Engine>, bot_id: &str) -> Result<Frame> {
+    let binding = db(e)
+        .bots()?
+        .into_iter()
+        .find(|b| b["id"] == bot_id)
+        .ok_or("unknown bot")?;
+    let peer = field(&binding, "peer")?;
+    let device_id = db(e).device_id().to_string();
+    let device_slug = db(e).device_slug();
+    let all_projects = binding["all_projects"].as_i64().unwrap_or(0) == 1;
+    let remote_default = binding["remote_default"].as_i64().unwrap_or(0) == 1;
+    let allowed_agents: Option<Vec<String>> = binding["allowed_agents"]
+        .as_array()
+        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect());
+    let projects: Vec<Value> = db(e)
+        .list_projects()?
+        .into_iter()
+        .filter_map(|p| {
+            let entry = binding["projects"]
+                .as_array()
+                .and_then(|ps| ps.iter().find(|a| a["id"] == p.project.id));
+            if !all_projects && entry.is_none() {
+                return None;
+            }
+            let can_remote = if let Some(ent) = entry {
+                ent["remote"] == 1
+            } else {
+                remote_default
+            };
+            let proj_slug = normalize_device_slug(&p.project.name);
+            Some(json!({
+                "id": p.project.id,
+                "name": p.project.name,
+                "slug": proj_slug,
+                "address": format!("{device_slug}/{proj_slug}"),
+                "repo_key": p.project.remote_url.as_deref().map(devpulse_core::remote::sanitize_remote).filter(|s| !s.is_empty()),
+                "has_local_path": p.local_path.is_some(),
+                "remote": can_remote && p.local_path.is_some(),
+            }))
+        })
+        .collect();
+    let agents: Vec<String> = e
+        .agents_list()
+        .into_iter()
+        .filter(|a| {
+            a.enabled
+                && a.builtin
+                && allowed_agents
+                    .as_ref()
+                    .is_none_or(|allow| allow.iter().any(|x| x == &a.id))
+        })
+        .map(|a| a.id)
+        .collect();
+    let catalog = json!({
+        "device_id": device_id,
+        "device_slug": device_slug,
+        "device_tag": device_tag(&device_id),
+        "os": std::env::consts::OS,
+        "grant_version": binding["grant_version"].as_i64().unwrap_or(1),
+        "max_runtime_mode": binding["max_runtime_mode"].as_str().unwrap_or("auto"),
+        "projects": projects,
+        "agents": agents,
+    });
+    let key = device_identity(e)?;
+    Ok(key.seal_v2(bot_id, &device_id, peer, "catalog", &catalog)?)
+}
+/// 处理来自 Hub v2 `to_device` 邮局的入站 E2EE 帧（使用本机固定 `DeviceIdentity` 解密验签）。
+pub async fn process_mailbox_frame(e: &Arc<Engine>, f: &Frame) -> Result<Option<Frame>> {
+    let id = &f.bot;
+    let device_id = db(e).device_id().to_string();
+    let key = device_identity(e)?;
+    let pair = f.op == "pair/claim";
+    let binding = db(e)
+        .bots()?
+        .into_iter()
+        .find(|b| b["id"] == *id)
+        .ok_or("unknown")?;
+    let peer = if pair {
+        &f.sender
+    } else {
+        field(&binding, "peer")?
+    };
+    let req = if f.is_v2() {
+        key.open_v2(f, &device_id, peer, 86_400_000)?
+    } else {
+        key.open(f, peer, 86_400_000)?
+    };
+    if pair {
+        let token = field(&req, "token")?;
+        let token_hash = field(&req, "token_hash")?;
+        let code = db(e).bot_claim(id, token, peer, token_hash, &req["profile"])?;
+        let reply = key.seal_v2(
+            id,
+            &device_id,
+            peer,
+            "reply",
+            &json!({"request": f.id, "result": {"sas": code}}),
+        )?;
+        return Ok(Some(reply));
+    }
+    let receipt = format!("{id}:{}", f.id);
+    let cached = db(e).bot_receipt(&receipt, f.sent + 86_400_000)?;
+    let result = if let Some(prev) = cached {
+        prev
+    } else {
+        let out = match execute(e, &binding, f, &req).await {
+            Ok(v) => v,
+            Err(err) => json!({"error": clean(&err.to_string())}),
+        };
+        let _ = db(e).bot_reply(&receipt, &out);
+        out
+    };
+    let reply = key.seal_v2(
+        id,
+        &device_id,
+        peer,
+        "reply",
+        &json!({"request": f.id, "result": result}),
+    )?;
+    Ok(Some(reply))
 }
 #[derive(Clone)]
 struct Gateway {
@@ -106,6 +293,7 @@ fn serve(
     let addr = l.local_addr().map_err(|e| e.to_string())?;
     let app = Router::new()
         .route("/api/bot/v1/{*op}", post(handle))
+        .route("/api/bot/v2/{*op}", post(handle))
         .with_state(Gateway {
             host: addr.ip().to_string(),
             engine: e,
@@ -173,7 +361,7 @@ async fn handle(
     }
 }
 fn stream(e: Arc<Engine>, frame: Frame, first: Frame) -> Result<Response> {
-    let key = load(&frame.bot)?;
+    let key = load_for_engine(&e, &frame.bot)?;
     let req = key.open(&frame, &frame.sender, 300000)?;
     let events = futures_util::stream::unfold(
         (Some(first), e, frame, key, req),
@@ -184,12 +372,11 @@ fn stream(e: Arc<Engine>, frame: Frame, first: Frame) -> Result<Response> {
                 if f.sent.abs_diff(now_ms()) > 300000 {
                     return None;
                 }
-                tokio::time::sleep(Duration::from_millis(if f.op == "commands/stream" {
-                    45
+                if f.op == "commands/stream" {
+                    let _ = tokio::time::timeout(Duration::from_secs(15), INBOX_NOTIFY.notified()).await;
                 } else {
-                    1000
-                }))
-                .await;
+                    tokio::time::sleep(Duration::from_millis(1000)).await;
+                }
                 let binding = db(&e)
                     .bots()
                     .ok()?
@@ -234,7 +421,7 @@ pub async fn process(e: &Arc<Engine>, f: &Frame, bearer: Option<&str>) -> Result
     };
     let age = if bearer.is_some() { 300000 } else { 86400000 };
     f.verify(peer, age)?;
-    let key = load(id)?;
+    let key = load_for_engine(e, id)?;
     let req = key.open(f, peer, age)?;
     let token = field(&req, "token")?;
     if bearer.is_some_and(|b| b != token) {
@@ -328,21 +515,68 @@ async fn execute(e: &Arc<Engine>, binding: &Value, f: &Frame, v: &Value) -> Resu
     } {
         "commands/pull" | "commands/stream" => {
             let until = now_ms() + v["wait"].as_i64().unwrap_or(0).clamp(0, 25000);
+            let limit = v["limit"].as_i64().unwrap_or(20);
+            let peek = v["peek"].as_bool().unwrap_or(false);
+            let take = v["take"].as_bool().unwrap_or(false);
+            let lease_ms = v["lease_ms"].as_i64().unwrap_or(60_000);
             loop {
-                let list =
-                    db(e).bot_pull(bot, v["as"].as_str(), v["after"].as_i64().unwrap_or(0))?;
-                if !list.is_empty() || now_ms() >= until || !binding["space"].is_null() {
+                let notified = INBOX_NOTIFY.notified();
+                let list = db(e).bot_pull_ex(
+                    bot,
+                    v["as"].as_str(),
+                    v["after"].as_i64().unwrap_or(0),
+                    limit,
+                    peek,
+                    take,
+                    lease_ms,
+                )?;
+                let remain = until - now_ms();
+                if !list.is_empty() || remain <= 0 || !binding["space"].is_null() {
                     return Ok(json!(list));
                 }
-                tokio::time::sleep(Duration::from_millis(45)).await;
+                let _ = tokio::time::timeout(Duration::from_millis(remain.min(500) as u64), notified).await;
             }
         }
         "commands/ack" | "commands/claim" => {
-            let id = db(e).bot_ack(bot, v["seq"].as_i64().ok_or("seq")?)?;
-            if db(e).bot_seq(bot, &id).is_ok() {
-                e.emit_bot_turn(&id);
+            let seqs: Vec<i64> = if let Some(arr) = v["seqs"].as_array() {
+                arr.iter().filter_map(|x| x.as_i64()).collect()
+            } else if let Some(seq) = v["seq"].as_i64() {
+                vec![seq]
+            } else {
+                return Err("seq".into());
+            };
+            let final_state = v["state"].as_str().unwrap_or("handled");
+            let note = v["note"].as_str();
+            let turns = db(e).bot_ack_ex(bot, &seqs, final_state, note)?;
+            for id in &turns {
+                if db(e).bot_seq(bot, id).is_ok() {
+                    e.emit_bot_turn(id);
+                }
             }
-            Ok(json!({"turn_id":id}))
+            let first = turns.first().cloned().unwrap_or_default();
+            Ok(json!({"turn_id": first, "turns": turns, "acked": seqs.len(), "state": final_state}))
+        }
+        "commands/nack" => {
+            let seqs: Vec<i64> = if let Some(arr) = v["seqs"].as_array() {
+                arr.iter().filter_map(|x| x.as_i64()).collect()
+            } else if let Some(seq) = v["seq"].as_i64() {
+                vec![seq]
+            } else {
+                return Err("seq".into());
+            };
+            let released = db(e).bot_nack(bot, &seqs)?;
+            notify_inbox();
+            Ok(json!({"released": released}))
+        }
+        "commands/status" => {
+            let seqs: Vec<i64> = v["seqs"]
+                .as_array()
+                .ok_or("seqs")?
+                .iter()
+                .filter_map(|x| x.as_i64())
+                .collect();
+            let items = db(e).bot_inbox_status(bot, &seqs)?;
+            Ok(json!({"items": items}))
         }
         "events" => {
             let events = v["events"].as_array().ok_or("events")?;
@@ -356,17 +590,18 @@ async fn execute(e: &Arc<Engine>, binding: &Value, f: &Frame, v: &Value) -> Resu
                     queue_delta(e, bot, id, field(&ev["payload"], "text")?)?;
                     continue;
                 }
-                let seq = ev["seq"].as_i64().ok_or("seq")?;
-                if seq <= 0 {
-                    return Err("seq".into());
-                }
-                if seq <= db(e).bot_seq(bot, id)? {
+                let req_seq = ev["seq"].as_i64().filter(|&n| n > 0);
+                let event_id = ev["event_id"].as_str();
+                if let Some(seq) = req_seq
+                    && seq <= db(e).bot_seq(bot, id)?
+                {
                     continue;
                 }
-                let task_id = db(e).bot_event(
+                let (task_id, _assigned) = db(e).bot_event_ex(
                     bot,
                     id,
-                    ev["seq"].as_i64().ok_or("seq")?,
+                    req_seq,
+                    event_id,
                     kind,
                     &ev["payload"],
                 )?;
@@ -408,6 +643,12 @@ mod tests {
     use devpulse_core::{bot::hash, ids::new_id, model::NewTask};
     #[tokio::test]
     async fn signed_gateway_flow() {
+        tokio::time::timeout(Duration::from_secs(30), signed_gateway_flow_inner())
+            .await
+            .expect("signed_gateway_flow timed out");
+    }
+
+    async fn signed_gateway_flow_inner() {
         let dir = tempfile::tempdir().unwrap();
         let mut s = Store::open_in_memory().unwrap();
         let project = s.add_project("p", "/tmp/p", None).unwrap().project.id;
@@ -543,11 +784,10 @@ mod tests {
         call("commands/ack", json!({"seq":list[0]["cmd_seq"]}))
             .await
             .unwrap();
-        assert!(
-            call("commands/ack", json!({"seq":list[0]["cmd_seq"]}))
-                .await
-                .is_err()
-        );
+        // 幂等 ACK：重复确认同一终态恒返回成功，不报错
+        call("commands/ack", json!({"seq":list[0]["cmd_seq"]}))
+            .await
+            .unwrap();
         let delta = build(
             "events",
             json!({"token":"token","events":[{"turn":turn,"kind":"delta","payload":{"text":"live"}}]}),
