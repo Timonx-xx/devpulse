@@ -347,13 +347,13 @@ beforeEach(() => {
     arch: "x86_64",
   });
   mockApi.updateConfig.mockResolvedValue({
-    repo: "Timonx-xx/devpulse",
-    default_repo: "Timonx-xx/devpulse",
+    repo: "Timonx-xx/miaomo",
+    default_repo: "Timonx-xx/miaomo",
     include_prerelease: false,
     auto_check: true,
     check_interval_hours: 6,
     dismissed_tag: null,
-    manual_download_url: "https://github.com/Timonx-xx/devpulse/releases/latest",
+    manual_download_url: "https://github.com/Timonx-xx/miaomo/releases/latest",
   });
   mockApi.pilotEnvCheck.mockResolvedValue(sampleEnv);
   mockApi.collectDiagnosticsSnapshot.mockResolvedValue(sampleSnapshot);
@@ -581,7 +581,7 @@ test("ErrorBoundary 崩溃兜底页使用脱敏 Markdown 复制并通过 Tauri o
   });
   expect(openUrl).toHaveBeenCalledTimes(1);
   const issueUrl = String(vi.mocked(openUrl).mock.calls[0][0]);
-  expect(issueUrl).toContain("https://github.com/Timonx-xx/devpulse/issues/new?");
+  expect(issueUrl).toContain("https://github.com/Timonx-xx/miaomo/issues/new?");
   expect(decodeURIComponent(issueUrl)).not.toContain("alice");
 });
 

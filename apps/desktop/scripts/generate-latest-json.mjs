@@ -5,7 +5,7 @@
  * 用法示例：
  *   node scripts/generate-latest-json.mjs \
  *     --tag v0.2.29-v2-rust.abc1234 \
- *     --repo Timonx-xx/devpulse \
+ *     --repo Timonx-xx/miaomo \
  *     --target-dir ../../target \
  *     --out-dir dist-release/v0.2.29-v2-rust.abc1234 \
  *     --notes "修复若干问题并支持应用内静默更新"
@@ -15,7 +15,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-export const DEFAULT_REPO = "Timonx-xx/devpulse";
+export const DEFAULT_REPO = "Timonx-xx/miaomo";
 
 const SEMVER_CORE_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 const SEMVER_IDENT_RE = /^[0-9A-Za-z-]+$/;

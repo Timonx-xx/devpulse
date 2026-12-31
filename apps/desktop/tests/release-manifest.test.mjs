@@ -41,9 +41,9 @@ test("规范化版本号与 GitHub Release 下载链接", () => {
   expect(() => normalizeVersion("v0.2.75-v2-rust..abc")).toThrow(/预发布段/);
   expect(() => normalizeVersion("v0.2.75+")).toThrow(/构建元数据不能为空/);
   expect(
-    buildReleaseAssetUrl("Timonx-xx/devpulse", "v0.2.29-v2-rust.abc1234", "DevPulse_0.2.29_x64-setup.exe"),
+    buildReleaseAssetUrl("Timonx-xx/miaomo", "v0.2.29-v2-rust.abc1234", "DevPulse_0.2.29_x64-setup.exe"),
   ).toBe(
-    "https://github.com/Timonx-xx/devpulse/releases/download/v0.2.29-v2-rust.abc1234/DevPulse_0.2.29_x64-setup.exe",
+    "https://github.com/Timonx-xx/miaomo/releases/download/v0.2.29-v2-rust.abc1234/DevPulse_0.2.29_x64-setup.exe",
   );
 });
 
@@ -65,7 +65,7 @@ test("分步构建 Windows 与 macOS 产物可合并生成统一 latest.json 且
   expect(winDiscovered.platforms).toHaveLength(1);
   const winStaged = stageReleaseDirectory({
     tag,
-    repo: "Timonx-xx/devpulse",
+    repo: "Timonx-xx/miaomo",
     notes: "支持静默更新",
     pubDate: "2026-12-24T08:00:00Z",
     artifacts: winDiscovered.platforms,
@@ -91,7 +91,7 @@ test("分步构建 Windows 与 macOS 产物可合并生成统一 latest.json 且
 
   const merged = stageReleaseDirectory({
     tag,
-    repo: "Timonx-xx/devpulse",
+    repo: "Timonx-xx/miaomo",
     notes: "支持静默更新",
     pubDate: "2026-12-24T08:00:00Z",
     artifacts: macDiscovered.platforms,
@@ -103,11 +103,11 @@ test("分步构建 Windows 与 macOS 产物可合并生成统一 latest.json 且
   expect(merged.manifest.version).toBe(version);
   expect(merged.manifest.platforms["windows-x86_64"]).toEqual({
     signature: "WIN_BASE64_SIGNATURE",
-    url: `https://github.com/Timonx-xx/devpulse/releases/download/${tag}/DevPulse_${version}_x64-setup.exe`,
+    url: `https://github.com/Timonx-xx/miaomo/releases/download/${tag}/DevPulse_${version}_x64-setup.exe`,
   });
   expect(merged.manifest.platforms["darwin-aarch64"]).toEqual({
     signature: "MAC_BASE64_SIGNATURE",
-    url: `https://github.com/Timonx-xx/devpulse/releases/download/${tag}/DevPulse_${version}_aarch64.app.tar.gz`,
+    url: `https://github.com/Timonx-xx/miaomo/releases/download/${tag}/DevPulse_${version}_aarch64.app.tar.gz`,
   });
   expect(fs.existsSync(path.join(outDir, `DevPulse_${version}_aarch64.dmg`))).toBe(true);
   expect(fs.existsSync(path.join(outDir, `DevPulse_${version}_aarch64.app.tar.gz.sig`))).toBe(true);
@@ -117,7 +117,7 @@ test("分步构建 Windows 与 macOS 产物可合并生成统一 latest.json 且
   expect(() =>
     stageReleaseDirectory({
       tag,
-      repo: "Timonx-xx/devpulse",
+      repo: "Timonx-xx/miaomo",
       artifacts: winDiscovered.platforms,
       outDir: path.join(root, "out-missing-sig"),
       mergeExisting: false,

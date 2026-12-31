@@ -111,7 +111,7 @@ export function HomeCenterpiece({
       <div className="nt-home-centerpiece" data-testid="nt-home-centerpiece">
         <div className="nt-home-orbit" aria-hidden="true">
           <span className="nt-home-axis" />
-          <div className="nt-home-medal" title="Miaomo（喵蘑）">
+          <div className="nt-home-medal" title="Miaomo">
             <MiaomoCurlMark size={60} />
           </div>
         </div>

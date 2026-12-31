@@ -22,7 +22,7 @@ vi.mock("../src/api", () => ({
     updateCheck: vi.fn(() => Promise.resolve(null)),
     updateConfig: vi.fn(() =>
       Promise.resolve({
-        repo: "Timonx-xx/devpulse",
+        repo: "Timonx-xx/miaomo",
         include_prerelease: false,
         auto_check_enabled: true,
         auto_check_interval_hours: 6,
@@ -77,5 +77,5 @@ test("设置 → 关于页提供一键打开新手入门手册按钮，点击调
 
   expect(openUrl).toHaveBeenCalledTimes(1);
   expect(openUrl).toHaveBeenCalledWith(BEGINNER_MANUAL_URL);
-  expect(BEGINNER_MANUAL_URL).toBe("https://timonx-xx.github.io/devpulse/");
+  expect(BEGINNER_MANUAL_URL).toBe("https://timonx-xx.github.io/miaomo/");
 });

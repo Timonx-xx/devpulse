@@ -4,8 +4,8 @@
 
 ## 反馈问题与提需求
 
-- **报 Bug**：请使用 [Bug 反馈模板](https://github.com/Timonx-xx/devpulse/issues/new?template=bug_report.yml)。强烈建议在应用内通过「空间菜单 / 设置 → 关于 → 反馈与诊断」点击 **一键复制诊断信息**（已自动脱敏，不含源码、对话、路径用户名与密钥）粘贴到 Issue 中。
-- **功能建议**：请使用 [功能建议模板](https://github.com/Timonx-xx/devpulse/issues/new?template=feature_request.yml)，尽量写清实际工作流与期望结果。
+- **报 Bug**：请使用 [Bug 反馈模板](https://github.com/Timonx-xx/miaomo/issues/new?template=bug_report.yml)。强烈建议在应用内通过「空间菜单 / 设置 → 关于 → 反馈与诊断」点击 **一键复制诊断信息**（已自动脱敏，不含源码、对话、路径用户名与密钥）粘贴到 Issue 中。
+- **功能建议**：请使用 [功能建议模板](https://github.com/Timonx-xx/miaomo/issues/new?template=feature_request.yml)，尽量写清实际工作流与期望结果。
 - **安全漏洞**：请勿在公开 Issue 中披露，参阅 [SECURITY.md](SECURITY.md) 私密上报。
 
 ## 开发环境要求

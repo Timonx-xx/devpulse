@@ -18,9 +18,9 @@ use url::Url;
 
 use crate::AppState;
 
-pub const DEFAULT_UPDATE_REPO: &str = "Timonx-xx/devpulse";
-/// 仓库更名后的目标更新源，作为备用端点保留，确保仓库更名前后旧版与新版均可平滑更新。
-pub const ALT_UPDATE_REPO: &str = "Timonx-xx/miaomo";
+pub const DEFAULT_UPDATE_REPO: &str = "Timonx-xx/miaomo";
+/// 兼容旧版仓库名重定向的备用端点，确保仓库更名前后旧版与新版均可平滑更新。
+pub const LEGACY_UPDATE_REPO: &str = "Timonx-xx/devpulse";
 pub const DEFAULT_AUTO_CHECK_INTERVAL_HOURS: u32 = 6;
 const META_REPO_LEGACY: &str = "update_repo";
 const META_PRERELEASE_LEGACY: &str = "update_include_prerelease";
@@ -848,7 +848,7 @@ pub fn stable_latest_json_url(github_base: &str, repo: &str) -> Result<Url, Stri
 }
 
 /// 清理旧版残留配置：
-/// - 更新源固定为 `Timonx-xx/devpulse`，移除旧版自定义 `update_repo`；
+/// - 更新源固定为 `Timonx-xx/miaomo`，移除旧版自定义 `update_repo`；
 /// - 旧版默认开启的 `update_include_prerelease` 不再沿用，重置为默认关闭，
 ///   仅在新版由用户手动开启并写入 `update_include_prerelease_v2` 后才生效。
 pub fn migrate_legacy_config(store: &mut Store) {
@@ -1291,7 +1291,7 @@ async fn resolve_manifest_sources(
         endpoints.push(stable_url);
     }
     if cfg.repo.eq_ignore_ascii_case(DEFAULT_UPDATE_REPO)
-        && let Ok(alt_url) = stable_latest_json_url(github_base, ALT_UPDATE_REPO)
+        && let Ok(alt_url) = stable_latest_json_url(github_base, LEGACY_UPDATE_REPO)
         && !endpoints.iter().any(|u| u == &alt_url)
     {
         endpoints.push(alt_url);
@@ -2015,14 +2015,14 @@ mod tests {
     fn config_locks_repo_and_defaults_prerelease_off_with_legacy_reset() {
         let mut store = Store::open_in_memory().unwrap();
 
-        // 1. 全新安装：固定仓库 Timonx-xx/devpulse，默认关闭预发布，手动下载指向 releases/latest
+        // 1. 全新安装：固定仓库 Timonx-xx/miaomo，默认关闭预发布，手动下载指向 releases/latest
         let fresh = load_config(&store);
         assert_eq!(fresh.repo, DEFAULT_UPDATE_REPO);
         assert_eq!(fresh.default_repo, DEFAULT_UPDATE_REPO);
         assert!(!fresh.include_prerelease);
         assert_eq!(
             fresh.manual_download_url,
-            "https://github.com/Timonx-xx/devpulse/releases/latest"
+            "https://github.com/Timonx-xx/miaomo/releases/latest"
         );
 
         // 2. 老配置曾开启预发布并改过自定义仓库：读取即强制回正且迁移清理旧键
@@ -2051,7 +2051,7 @@ mod tests {
         assert!(saved_on.include_prerelease);
         assert_eq!(
             saved_on.manual_download_url,
-            "https://github.com/Timonx-xx/devpulse/releases"
+            "https://github.com/Timonx-xx/miaomo/releases"
         );
 
         // 重启后再次执行迁移与读取：用户手动开启的状态必须保留
@@ -2456,7 +2456,7 @@ mod tests {
                 let mut buf = [0u8; 2048];
                 let n = sock.read(&mut buf).await.unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]);
-                let (status, body) = if req.contains("/repos/Timonx-xx/devpulse/releases/latest") {
+                let (status, body) = if req.contains("/repos/Timonx-xx/miaomo/releases/latest") {
                     ("200 OK", latest_stable_with_manifest.as_str())
                 } else if req.contains("/repos/stable/nomanifest/releases/latest") {
                     ("200 OK", latest_stable_without_manifest.as_str())
@@ -2498,11 +2498,11 @@ mod tests {
         assert_eq!(res_stable.endpoints[0].as_str(), stable_manifest_url);
         assert_eq!(
             res_stable.endpoints[1].as_str(),
-            "https://github.com/Timonx-xx/devpulse/releases/latest/download/latest.json"
+            "https://github.com/Timonx-xx/miaomo/releases/latest/download/latest.json"
         );
         assert_eq!(
             res_stable.endpoints[2].as_str(),
-            "https://github.com/Timonx-xx/miaomo/releases/latest/download/latest.json"
+            "https://github.com/Timonx-xx/devpulse/releases/latest/download/latest.json"
         );
         let hint = res_stable.manifest_hint.expect("stable manifest hint");
         assert_eq!(hint.tag_name, "v0.2.36-v2-rust.726173c0");

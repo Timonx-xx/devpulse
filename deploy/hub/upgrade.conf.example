@@ -13,7 +13,7 @@ HEALTH_URL=http://127.0.0.1:7878/api/health
 #   build：仅限 ARM64 或离线自建等必须本机编译的场景，须同时显式设置 ALLOW_SOURCE_BUILD=true
 UPGRADE_MODE=image
 ALLOW_SOURCE_BUILD=false
-IMAGE_REPO=ghcr.io/timonx-xx/devpulse-hub
+IMAGE_REPO=ghcr.io/timonx-xx/miaomo-hub
 PULL_TIMEOUT=300
 
 # 秒，需 GNU timeout 与 flock

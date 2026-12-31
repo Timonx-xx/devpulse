@@ -654,7 +654,7 @@ export const actions = {
         state.updateManualUrl ??
         state.updateConfig?.manual_download_url ??
         (await api.updateConfig().then((c) => c.manual_download_url).catch(() => null)) ??
-        "https://github.com/Timonx-xx/devpulse/releases/latest";
+        "https://github.com/Timonx-xx/miaomo/releases/latest";
       if (!silent) recordClientDiagnosticEvent("error", "ui", `检查更新失败: ${msg}`);
       set({
         updateChecking: false,
@@ -712,7 +712,7 @@ export const actions = {
         state.updateCheck?.manual_download_url ??
         state.updateManualUrl ??
         (await api.updateConfig().then((c) => c.manual_download_url).catch(() => null)) ??
-        "https://github.com/Timonx-xx/devpulse/releases/latest";
+        "https://github.com/Timonx-xx/miaomo/releases/latest";
       if (state.updateDialog) recordClientDiagnosticEvent("error", "ui", `应用内更新失败: ${msg}`);
       else toastError(e, "应用内更新失败");
       set({

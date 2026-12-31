@@ -199,11 +199,11 @@ beforeEach(() => {
   });
   mockApi.pilotEnvCheck.mockResolvedValue(sampleEnv);
   mockApi.updateConfig.mockResolvedValue({
-    repo: "Timonx-xx/devpulse",
-    default_repo: "Timonx-xx/devpulse",
+    repo: "Timonx-xx/miaomo",
+    default_repo: "Timonx-xx/miaomo",
     include_prerelease: false,
     dismissed_tag: null,
-    manual_download_url: "https://github.com/Timonx-xx/devpulse/releases/latest",
+    manual_download_url: "https://github.com/Timonx-xx/miaomo/releases/latest",
   });
   mockApi.codexProbe.mockResolvedValue({
     found: true,
@@ -431,7 +431,7 @@ test("脱敏诊断信息与 GitHub Issue 预填链接严格隐藏密钥、路径
   expect(report.markdown).not.toContain("sk-proj-");
 
   const { url } = buildGitHubIssueUrl(report, { title: "首装无法派活", category: "onboarding" });
-  expect(url.startsWith("https://github.com/Timonx-xx/devpulse/issues/new?")).toBe(true);
+  expect(url.startsWith("https://github.com/Timonx-xx/miaomo/issues/new?")).toBe(true);
   const parsed = new URL(url);
   expect(parsed.searchParams.get("title")).toBe("首装无法派活");
   expect(parsed.searchParams.get("labels")).toBe("bug");
@@ -507,7 +507,7 @@ test("FeedbackDialog 支持一键复制脱敏诊断信息与打开预填版本�
   });
   expect(openUrl).toHaveBeenCalledTimes(1);
   const issueUrl = String(vi.mocked(openUrl).mock.calls[0][0]);
-  expect(issueUrl).toContain("https://github.com/Timonx-xx/devpulse/issues/new?");
+  expect(issueUrl).toContain("https://github.com/Timonx-xx/miaomo/issues/new?");
   expect(decodeURIComponent(issueUrl)).toContain("macOS");
   expect(decodeURIComponent(issueUrl)).not.toContain("alice");
 });

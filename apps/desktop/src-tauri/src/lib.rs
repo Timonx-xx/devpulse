@@ -1,4 +1,4 @@
-//! Miaomo（喵蘑）桌面壳：Tauri 命令层，把 UI 请求转发给 core（本地 SQLite）与 runner（派活引擎 / git）。
+//! Miaomo 桌面壳：Tauri 命令层，把 UI 请求转发给 core（本地 SQLite）与 runner（派活引擎 / git）。
 
 #[cfg(target_os = "macos")]
 mod app_menu;
@@ -3890,7 +3890,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<CheckMenuItem<tauri::Wry>> {
     )?;
 
     let mut builder = TrayIconBuilder::with_id("main-tray")
-        .tooltip("Miaomo（喵蘑）")
+        .tooltip("Miaomo")
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {

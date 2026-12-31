@@ -89,7 +89,7 @@ pub fn build_linux_desktop_entry(exe_path: &str, start_minimized: bool) -> Strin
         format!("\"{}\"", exe_path.trim_matches('"'))
     };
     format!(
-        "[Desktop Entry]\nType=Application\nVersion=1.0\nName={APP_NAME}\nComment=Miaomo（喵蘑）AI 研发工作台\nExec={exec}\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
+        "[Desktop Entry]\nType=Application\nVersion=1.0\nName={APP_NAME}\nComment=Miaomo AI 研发工作台\nExec={exec}\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
     )
 }
 

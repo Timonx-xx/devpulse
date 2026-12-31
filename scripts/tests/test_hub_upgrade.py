@@ -138,7 +138,7 @@ esac'''
         self.assertEqual(self.git(self.dep, "branch", "--show-current"), "main")
         self.assertIn(old, self.git(self.dep, "for-each-ref", "refs/devpulse-upgrade"))
         dlog = (self.root / "docker.log").read_text()
-        self.assertIn(f"pull ghcr.io/timonx-xx/devpulse-hub:sha-{new_rev}", dlog)
+        self.assertIn(f"pull ghcr.io/timonx-xx/miaomo-hub:sha-{new_rev}", dlog)
         self.assertNotIn("compose build", dlog)
         self.assertIn("compose up -d --no-build --pull never", dlog)
         self.assertEqual(self.run_cmd("check")[1]["status"], "up_to_date")

@@ -10,7 +10,7 @@
 
 [Unit]
 Description=Miaomo (DevPulse) Team Hub (Self-hosted SQLite team server)
-Documentation=https://github.com/Timonx-xx/devpulse/blob/main/docs/hub-deploy.md
+Documentation=https://github.com/Timonx-xx/miaomo/blob/main/docs/hub-deploy.md
 After=network-online.target
 Wants=network-online.target
 StartLimitIntervalSec=300

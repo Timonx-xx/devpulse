@@ -651,32 +651,32 @@ function buildBridgeScript(controlUrl, cfg) {
           return DEMO_KB_DOCS;
 
         case "update_config":
-          return { repo: "Timonx-xx/devpulse", include_prerelease: false, dismissed_tag: null };
+          return { repo: "Timonx-xx/miaomo", include_prerelease: false, dismissed_tag: null };
         case "update_check":
           if (CFG.updateMode === "available") {
             return {
               current_version: "0.2.90",
               current_tag: "v0.2.90",
               current_commit: "e05c0e1",
-              repo: "Timonx-xx/devpulse",
+              repo: "Timonx-xx/miaomo",
               include_prerelease: false,
               has_update: true,
               dismissed: false,
               checked_at: tnow,
-              manual_download_url: "https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.99",
+              manual_download_url: "https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.99",
               latest: {
                 tag_name: "v0.2.99",
                 version: "0.2.99",
                 name: "DevPulse v0.2.99 稳定版",
                 prerelease: false,
                 published_at: "2026-12-27T01:00:00Z",
-                html_url: "https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.99",
+                html_url: "https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.99",
                 body: "### 更新亮点\\n- 飞书断网 Outbox 恢复后自动自愈群卡片状态\\n- 协作胶囊支持加密附件去重与限时 Patch 安全红线\\n- 多端加密备份支持离线只读演练与换服迁移向导",
                 asset: {
                   name: "DevPulse_0.2.99_aarch64.app.tar.gz",
                   size: 18_432_000,
                   signed: true,
-                  download_url: "https://github.com/Timonx-xx/devpulse/releases/download/v0.2.99/DevPulse_0.2.99_aarch64.app.tar.gz",
+                  download_url: "https://github.com/Timonx-xx/miaomo/releases/download/v0.2.99/DevPulse_0.2.99_aarch64.app.tar.gz",
                 },
               },
             };
@@ -685,12 +685,12 @@ function buildBridgeScript(controlUrl, cfg) {
             current_version: "0.2.90",
             current_tag: "v0.2.90",
             current_commit: "e05c0e1",
-            repo: "Timonx-xx/devpulse",
+            repo: "Timonx-xx/miaomo",
             include_prerelease: false,
             has_update: false,
             dismissed: false,
             checked_at: tnow,
-            manual_download_url: "https://github.com/Timonx-xx/devpulse/releases",
+            manual_download_url: "https://github.com/Timonx-xx/miaomo/releases",
             latest: null,
           };
         case "update_rollback_status":
@@ -703,7 +703,7 @@ function buildBridgeScript(controlUrl, cfg) {
               restored: true,
               reason: "安装包 Ed25519 签名校验失败，已自动保留并回滚至上一稳定版本 v0.2.90（本地数据与配置完好无损）。",
               rolled_back_at: tnow - 30_000,
-              manual_download_url: "https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.99",
+              manual_download_url: "https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.99",
             };
           }
           return null;

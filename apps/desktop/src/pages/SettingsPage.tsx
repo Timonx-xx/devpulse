@@ -15,7 +15,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { isMacUi, trayName } from "../macos";
 import { openUrl } from "@tauri-apps/plugin-opener";
 
-export const BEGINNER_MANUAL_URL = "https://timonx-xx.github.io/devpulse/";
+export const BEGINNER_MANUAL_URL = "https://timonx-xx.github.io/miaomo/";
 import { api, errText, formatBytes, timeAgo, type AppInfo, type AutoArchiveCandidate, type AutoArchivePreview, type AutostartState, type CloseBehavior, type DesktopCapabilities, type EngineSettings, type MigrationReport, type ProjectHookStatus, type StorageInfo, type UpdateConfig, type WorktreeQuotaStatus } from "../api";
 import { displayVersion } from "../version";
 import { actions, toast, toastError, useStore } from "../store";
@@ -1772,7 +1772,7 @@ export function About({ onOpenStorage }: { onOpenStorage: () => void }) {
     check?.manual_download_url ??
     manualUrlState ??
     cfg?.manual_download_url ??
-    "https://github.com/Timonx-xx/devpulse/releases/latest";
+    "https://github.com/Timonx-xx/miaomo/releases/latest";
   const versionLabel = info
     ? `Miaomo ${displayVersion(info.build_tag ?? info.version)}${info.build_commit ? ` (${info.build_commit})` : ""}`
     : "—";
@@ -1898,7 +1898,7 @@ export function About({ onOpenStorage }: { onOpenStorage: () => void }) {
           {statusText}
         </Row>
         <Row label="更新源" desc="仅使用官方发布源">
-          <code>{cfg?.repo ?? "Timonx-xx/devpulse"}</code>
+          <code>{cfg?.repo ?? "Timonx-xx/miaomo"}</code>
         </Row>
         <label className="fr">
           <div className="fr-t">

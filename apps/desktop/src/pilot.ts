@@ -13,7 +13,7 @@ import type {
 import { agentState, codexState } from "./agentProbe";
 import { sanitizeDiagnosticText as sanitizeDiagnosticTextCore } from "./diagnostics";
 
-export const DEFAULT_FEEDBACK_REPO = "Timonx-xx/devpulse";
+export const DEFAULT_FEEDBACK_REPO = "Timonx-xx/miaomo";
 export const MAX_GITHUB_ISSUE_URL_LEN = 3800;
 
 export type PilotStage = "git" | "agent" | "project" | "dispatch" | "team" | "update";

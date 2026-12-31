@@ -70,12 +70,12 @@ afterEach(async () => {
 });
 
 test("发现签名更新时一键触发静默安装；失败时显示可读中文报错并回退手动下载链接", async () => {
-  const releaseUrl = "https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.29-v2-rust.abc1234";
+  const releaseUrl = "https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.29-v2-rust.abc1234";
   vi.mocked(api.updateCheck).mockResolvedValueOnce({
     current_version: "0.2.28-v2-rust.0000000",
     current_tag: "v0.2.28-v2-rust.0000000",
     current_commit: "0000000",
-    repo: "Timonx-xx/devpulse",
+    repo: "Timonx-xx/miaomo",
     include_prerelease: true,
     has_update: true,
     dismissed: false,
@@ -132,27 +132,27 @@ test("发现签名更新时一键触发静默安装；失败时显示可读中�
   expect(openUrl).toHaveBeenCalledWith(releaseUrl);
 });
 
-test("关于页固定只读展示更新源 Timonx-xx/devpulse（无仓库输入框与保存按钮），默认关闭预发布并仅在手动开启后切换", async () => {
-  const formalUrl = "https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.36-v2-rust.726173c0";
+test("关于页固定只读展示更新源 Timonx-xx/miaomo（无仓库输入框与保存按钮），默认关闭预发布并仅在手动开启后切换", async () => {
+  const formalUrl = "https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.36-v2-rust.726173c0";
   vi.mocked(api.updateConfig).mockResolvedValueOnce({
-    repo: "Timonx-xx/devpulse",
-    default_repo: "Timonx-xx/devpulse",
+    repo: "Timonx-xx/miaomo",
+    default_repo: "Timonx-xx/miaomo",
     include_prerelease: false,
     dismissed_tag: null,
-    manual_download_url: "https://github.com/Timonx-xx/devpulse/releases/latest",
+    manual_download_url: "https://github.com/Timonx-xx/miaomo/releases/latest",
   });
   vi.mocked(api.updateSaveConfig).mockResolvedValueOnce({
-    repo: "Timonx-xx/devpulse",
-    default_repo: "Timonx-xx/devpulse",
+    repo: "Timonx-xx/miaomo",
+    default_repo: "Timonx-xx/miaomo",
     include_prerelease: true,
     dismissed_tag: null,
-    manual_download_url: "https://github.com/Timonx-xx/devpulse/releases",
+    manual_download_url: "https://github.com/Timonx-xx/miaomo/releases",
   });
   vi.mocked(api.updateCheck).mockResolvedValue({
     current_version: "0.2.35-v2-rust.3dd0566f",
     current_tag: "v0.2.35-v2-rust.3dd0566f",
     current_commit: "3dd0566",
-    repo: "Timonx-xx/devpulse",
+    repo: "Timonx-xx/miaomo",
     include_prerelease: false,
     has_update: true,
     dismissed: false,
@@ -182,7 +182,7 @@ test("关于页固定只读展示更新源 Timonx-xx/devpulse（无仓库输入�
   });
 
   // 1. 固定展示官方更新源，移除仓库输入框与保存/恢复默认按钮
-  expect(container.textContent).toContain("Timonx-xx/devpulse");
+  expect(container.textContent).toContain("Timonx-xx/miaomo");
   expect(container.querySelector('input[aria-label="GitHub Release 仓库"]')).toBeNull();
   expect(container.querySelector('input:not([type="checkbox"])')).toBeNull();
   const buttonTexts = [...container.querySelectorAll("button")].map((b) => b.textContent?.trim());
@@ -212,12 +212,12 @@ test("关于页固定只读展示更新源 Timonx-xx/devpulse（无仓库输入�
 });
 
 test("Release 暂未包含当前平台签名包时直接展示手动下载入口", async () => {
-  const releaseUrl = "https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.30-v2-rust.def5678";
+  const releaseUrl = "https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.30-v2-rust.def5678";
   vi.mocked(api.updateCheck).mockResolvedValueOnce({
     current_version: "0.2.29-v2-rust.abc1234",
     current_tag: "v0.2.29-v2-rust.abc1234",
     current_commit: "abc1234",
-    repo: "Timonx-xx/devpulse",
+    repo: "Timonx-xx/miaomo",
     include_prerelease: true,
     has_update: true,
     dismissed: false,
@@ -250,27 +250,27 @@ test("Release 暂未包含当前平台签名包时直接展示手动下载入口
   expect(openUrl).toHaveBeenCalledWith(releaseUrl);
 });
 
-test("关于页固定只读展示更新源 Timonx-xx/devpulse（无仓库输入框与保存按钮），默认关闭预发布并仅在手动开启后切换", async () => {
-  const formalUrl = "https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.36-v2-rust.726173c0";
+test("关于页固定只读展示更新源 Timonx-xx/miaomo（无仓库输入框与保存按钮），默认关闭预发布并仅在手动开启后切换", async () => {
+  const formalUrl = "https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.36-v2-rust.726173c0";
   vi.mocked(api.updateConfig).mockResolvedValueOnce({
-    repo: "Timonx-xx/devpulse",
-    default_repo: "Timonx-xx/devpulse",
+    repo: "Timonx-xx/miaomo",
+    default_repo: "Timonx-xx/miaomo",
     include_prerelease: false,
     dismissed_tag: null,
-    manual_download_url: "https://github.com/Timonx-xx/devpulse/releases/latest",
+    manual_download_url: "https://github.com/Timonx-xx/miaomo/releases/latest",
   });
   vi.mocked(api.updateSaveConfig).mockResolvedValueOnce({
-    repo: "Timonx-xx/devpulse",
-    default_repo: "Timonx-xx/devpulse",
+    repo: "Timonx-xx/miaomo",
+    default_repo: "Timonx-xx/miaomo",
     include_prerelease: true,
     dismissed_tag: null,
-    manual_download_url: "https://github.com/Timonx-xx/devpulse/releases",
+    manual_download_url: "https://github.com/Timonx-xx/miaomo/releases",
   });
   vi.mocked(api.updateCheck).mockResolvedValue({
     current_version: "0.2.35-v2-rust.3dd0566f",
     current_tag: "v0.2.35-v2-rust.3dd0566f",
     current_commit: "3dd0566",
-    repo: "Timonx-xx/devpulse",
+    repo: "Timonx-xx/miaomo",
     include_prerelease: false,
     has_update: true,
     dismissed: false,
@@ -300,7 +300,7 @@ test("关于页固定只读展示更新源 Timonx-xx/devpulse（无仓库输入�
   });
 
   // 1. 固定展示官方更新源，移除仓库输入框与保存/恢复默认按钮
-  expect(container.textContent).toContain("Timonx-xx/devpulse");
+  expect(container.textContent).toContain("Timonx-xx/miaomo");
   expect(container.querySelector('input[aria-label="GitHub Release 仓库"]')).toBeNull();
   expect(container.querySelector('input:not([type="checkbox"])')).toBeNull();
   const buttonTexts = [...container.querySelectorAll("button")].map((b) => b.textContent?.trim());
@@ -356,7 +356,7 @@ test("显示用版本号去掉旧分支后缀，整段文字与文件名同样�
 });
 
 test("更新失败自动回滚后横幅展示回滚版本、原因、手动下载与确认关闭", async () => {
-  const manualUrl = "https://github.com/Timonx-xx/devpulse/releases/tag/v0.2.47";
+  const manualUrl = "https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.47";
   await act(async () => {
     actions.setUpdateRollback({
       from_version: "0.2.46",
@@ -423,32 +423,32 @@ test("有任务运行时先询问：可等任务结束后更新或仍要更新�
 
 test("关于页支持开关自动检查更新并广播配置变更事件，关闭时不主动检查", async () => {
   vi.mocked(api.updateConfig).mockResolvedValueOnce({
-    repo: "Timonx-xx/devpulse",
-    default_repo: "Timonx-xx/devpulse",
+    repo: "Timonx-xx/miaomo",
+    default_repo: "Timonx-xx/miaomo",
     include_prerelease: false,
     auto_check: true,
     check_interval_hours: 6,
     dismissed_tag: null,
-    manual_download_url: "https://github.com/Timonx-xx/devpulse/releases/latest",
+    manual_download_url: "https://github.com/Timonx-xx/miaomo/releases/latest",
   });
   vi.mocked(api.updateSaveConfig)
     .mockResolvedValueOnce({
-      repo: "Timonx-xx/devpulse",
-      default_repo: "Timonx-xx/devpulse",
+      repo: "Timonx-xx/miaomo",
+      default_repo: "Timonx-xx/miaomo",
       include_prerelease: false,
       auto_check: false,
       check_interval_hours: 6,
       dismissed_tag: null,
-      manual_download_url: "https://github.com/Timonx-xx/devpulse/releases/latest",
+      manual_download_url: "https://github.com/Timonx-xx/miaomo/releases/latest",
     })
     .mockResolvedValueOnce({
-      repo: "Timonx-xx/devpulse",
-      default_repo: "Timonx-xx/devpulse",
+      repo: "Timonx-xx/miaomo",
+      default_repo: "Timonx-xx/miaomo",
       include_prerelease: false,
       auto_check: true,
       check_interval_hours: 6,
       dismissed_tag: null,
-      manual_download_url: "https://github.com/Timonx-xx/devpulse/releases/latest",
+      manual_download_url: "https://github.com/Timonx-xx/miaomo/releases/latest",
     });
 
   const events: boolean[] = [];
@@ -495,13 +495,13 @@ test("定时更新调度器：启动时与每 6 小时自动静默检查、支�
     const checkSilent = vi.fn(() => Promise.resolve(null));
     const scheduler = startAutoUpdateScheduler({
       loadConfig: async () => ({
-        repo: "Timonx-xx/devpulse",
-        default_repo: "Timonx-xx/devpulse",
+        repo: "Timonx-xx/miaomo",
+        default_repo: "Timonx-xx/miaomo",
         include_prerelease: false,
         auto_check: true,
         check_interval_hours: 6,
         dismissed_tag: null,
-        manual_download_url: "https://github.com/Timonx-xx/devpulse/releases/latest",
+        manual_download_url: "https://github.com/Timonx-xx/miaomo/releases/latest",
       }),
       checkSilent,
       now: () => nowMs,
@@ -535,13 +535,13 @@ test("定时更新调度器：启动时与每 6 小时自动静默检查、支�
 
     // 5. 在设置关闭自动检查后，即使再过 12 小时或聚焦也不会再触发
     scheduler.applyConfig({
-      repo: "Timonx-xx/devpulse",
-      default_repo: "Timonx-xx/devpulse",
+      repo: "Timonx-xx/miaomo",
+      default_repo: "Timonx-xx/miaomo",
       include_prerelease: false,
       auto_check: false,
       check_interval_hours: 6,
       dismissed_tag: null,
-      manual_download_url: "https://github.com/Timonx-xx/devpulse/releases/latest",
+      manual_download_url: "https://github.com/Timonx-xx/miaomo/releases/latest",
     });
     nowMs += 12 * 60 * 60 * 1000;
     await vi.advanceTimersByTimeAsync(12 * 60 * 60 * 1000);
@@ -551,13 +551,13 @@ test("定时更新调度器：启动时与每 6 小时自动静默检查、支�
 
     // 6. 重新开启自动检查后恢复定时调度
     scheduler.applyConfig({
-      repo: "Timonx-xx/devpulse",
-      default_repo: "Timonx-xx/devpulse",
+      repo: "Timonx-xx/miaomo",
+      default_repo: "Timonx-xx/miaomo",
       include_prerelease: false,
       auto_check: true,
       check_interval_hours: 6,
       dismissed_tag: null,
-      manual_download_url: "https://github.com/Timonx-xx/devpulse/releases/latest",
+      manual_download_url: "https://github.com/Timonx-xx/miaomo/releases/latest",
     });
     nowMs += STARTUP_UPDATE_CHECK_DELAY_MS;
     await vi.advanceTimersByTimeAsync(STARTUP_UPDATE_CHECK_DELAY_MS);
@@ -575,13 +575,13 @@ test("关闭自动检查启动时完全不发起启动检查与定时检查", as
     const checkSilent = vi.fn(() => Promise.resolve(null));
     const scheduler = startAutoUpdateScheduler({
       loadConfig: async () => ({
-        repo: "Timonx-xx/devpulse",
-        default_repo: "Timonx-xx/devpulse",
+        repo: "Timonx-xx/miaomo",
+        default_repo: "Timonx-xx/miaomo",
         include_prerelease: false,
         auto_check: false,
         check_interval_hours: 6,
         dismissed_tag: null,
-        manual_download_url: "https://github.com/Timonx-xx/devpulse/releases/latest",
+        manual_download_url: "https://github.com/Timonx-xx/miaomo/releases/latest",
       }),
       checkSilent,
     });
@@ -602,24 +602,24 @@ test("后台检查发现新版自动弹窗；点稍后不再重复弹，出现�
     current_version: "0.2.84",
     current_tag: "v0.2.84",
     current_commit: "df14110",
-    repo: "Timonx-xx/devpulse",
+    repo: "Timonx-xx/miaomo",
     include_prerelease: false,
     has_update: true,
     dismissed: false,
     checked_at: Date.now(),
-    manual_download_url: `https://github.com/Timonx-xx/devpulse/releases/tag/${tag}`,
+    manual_download_url: `https://github.com/Timonx-xx/miaomo/releases/tag/${tag}`,
     latest: {
       tag_name: tag,
       version: ver,
       name: `DevPulse ${tag}`,
       body: "新版特性",
-      html_url: `https://github.com/Timonx-xx/devpulse/releases/tag/${tag}`,
+      html_url: `https://github.com/Timonx-xx/miaomo/releases/tag/${tag}`,
       published_at: "2026-12-27T00:00:00Z",
       prerelease: false,
       asset: {
         name: `DevPulse_${ver}_x64-setup.exe`,
         size: 5_000_000,
-        download_url: `https://github.com/Timonx-xx/devpulse/releases/download/${tag}/DevPulse_${ver}_x64-setup.exe`,
+        download_url: `https://github.com/Timonx-xx/miaomo/releases/download/${tag}/DevPulse_${ver}_x64-setup.exe`,
         target: "windows",
         signed: true,
       },
@@ -664,13 +664,13 @@ test("启动自动检查失败时按退避重试并在网络恢复后立即补�
 
     const scheduler = startAutoUpdateScheduler({
       loadConfig: async () => ({
-        repo: "Timonx-xx/devpulse",
-        default_repo: "Timonx-xx/devpulse",
+        repo: "Timonx-xx/miaomo",
+        default_repo: "Timonx-xx/miaomo",
         include_prerelease: false,
         auto_check: true,
         check_interval_hours: 6,
         dismissed_tag: null,
-        manual_download_url: "https://github.com/Timonx-xx/devpulse/releases/latest",
+        manual_download_url: "https://github.com/Timonx-xx/miaomo/releases/latest",
       }),
       checkSilent,
       now: () => nowMs,
@@ -708,7 +708,7 @@ test("启动自动检查失败时按退避重试并在网络恢复后立即补�
 });
 
 const checkResult = (o: Record<string, unknown> = {}) => ({
-  current_version: "0.2.134", current_tag: "v0.2.134", current_commit: null, repo: "Timonx-xx/devpulse", include_prerelease: false,
+  current_version: "0.2.134", current_tag: "v0.2.134", current_commit: null, repo: "Timonx-xx/miaomo", include_prerelease: false,
   has_update: false, dismissed: false, checked_at: 1, manual_download_url: "https://example.com/releases", latest: null, ...o,
 }) as never;
 const release = (tag: string) => ({

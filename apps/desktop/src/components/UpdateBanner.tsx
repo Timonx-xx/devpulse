@@ -4,7 +4,7 @@ import { actions, toastError, useStore } from "../store";
 import { Icon } from "./Icon";
 import { UpdateProgressLine } from "./UpdateDialog";
 
-const FALLBACK_RELEASES_URL = "https://github.com/Timonx-xx/devpulse/releases";
+const FALLBACK_RELEASES_URL = "https://github.com/Timonx-xx/miaomo/releases";
 
 /** 顶部更新条：只承接弹窗收起后的安装进度、安装失败，以及更新失败后的自动回滚说明。 */
 export function UpdateBanner() {

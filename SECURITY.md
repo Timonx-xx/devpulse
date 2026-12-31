@@ -15,7 +15,7 @@ DevPulse 目前处于快速迭代阶段，我们持续为当前最新正式版�
 
 请通过以下私密渠道提交报告：
 
-1. **GitHub Private Vulnerability Reporting（推荐）**：前往 [提交私密安全报告](https://github.com/Timonx-xx/devpulse/security/advisories/new)。
+1. **GitHub Private Vulnerability Reporting（推荐）**：前往 [提交私密安全报告](https://github.com/Timonx-xx/miaomo/security/advisories/new)。
 2. 报告中请尽量包含：
    - 影响组件与版本号（桌面端或 `devpulse-hub`）；
    - 复现步骤或最小验证用例（请使用虚拟/脱敏数据，勿附真实凭据）；

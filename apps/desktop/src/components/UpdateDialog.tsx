@@ -6,7 +6,7 @@ import { Dialog } from "./Dialog";
 import { Icon } from "./Icon";
 import { Markdown } from "./Markdown";
 
-const RELEASES_URL = "https://github.com/Timonx-xx/devpulse/releases";
+const RELEASES_URL = "https://github.com/Timonx-xx/miaomo/releases";
 const BUSY_LIST_MAX = 5;
 
 /**

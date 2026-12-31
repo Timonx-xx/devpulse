@@ -2,7 +2,7 @@
 # 只按 KEY=VALUE 解析，不会作为 shell 脚本执行；切勿写入任何密钥或凭据。
 
 # 发布源仓库（默认官方开源仓库）
-REPO=Timonx-xx/devpulse
+REPO=Timonx-xx/miaomo
 
 # 目标发布标签：latest 跟踪最新正式版 Release，也可固定为具体标签（例如 v0.2.68-v2-rust.abcd1234）
 TARGET_TAG=latest

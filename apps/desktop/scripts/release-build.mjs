@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Miaomo（喵蘑）桌面端签名打包与 `latest.json` 一键产出脚本。
+ * Miaomo 桌面端签名打包与 `latest.json` 一键产出脚本。
  *
  * 1. 自动读取 `MIAOMO_RELEASE_TAG` / `DEVPULSE_RELEASE_TAG`（未传时读取 HEAD 精确标签，或回退 `tauri.conf.json` 版本）；
  * 2. 自动加载本机更新签名私钥（`TAURI_SIGNING_PRIVATE_KEY` / `TAURI_SIGNING_PRIVATE_KEY_PATH` / `~/.tauri/miaomo-updater.key` 或 `~/.tauri/devpulse-updater.key`）；

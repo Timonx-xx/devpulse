@@ -20,7 +20,7 @@
 #   --no-restart             仅下载校验并安装二进制，不重启服务也不做 /api/health 校验（配合 --install 首次布署用）
 #   --force                  即使运行提交已一致也强制重新下载并替换
 #   --arch <x86_64|aarch64>  覆盖自动检测架构
-#   --repo <owner/repo>      发布仓库（默认 Timonx-xx/devpulse）
+#   --repo <owner/repo>      发布仓库（默认 Timonx-xx/miaomo）
 #   --download-base <url>    GitHub 下载加速前缀（默认 https://github.com）
 #   --release-base <url>     直接指向包含资产的目录 URL（内网镜像或离线测试用）
 #   --bin <path>             二进制路径（默认 /usr/local/bin/devpulse-hub）
@@ -44,7 +44,7 @@ elif [ -f /etc/miaomo-hub/update.conf ]; then
 else
   CONF="/etc/devpulse-hub/update.conf"
 fi
-REPO="Timonx-xx/devpulse"
+REPO="Timonx-xx/miaomo"
 TARGET_TAG="latest"
 DOWNLOAD_BASE_URL="https://github.com"
 RELEASE_BASE_URL=""

@@ -5,7 +5,7 @@
 #   devpulse-upgrade.sh upgrade   拉取目标分支、按镜像优先模式（默认）更新容器并等待健康检查
 #
 # 升级策略：
-#   - 默认 UPGRADE_MODE=image + IMAGE_REPO=ghcr.io/timonx-xx/devpulse-hub，拉取或校验失败
+#   - 默认 UPGRADE_MODE=image + IMAGE_REPO=ghcr.io/timonx-xx/miaomo-hub，拉取或校验失败
 #     绝不自动回退本机 cargo 编译（避免小内存业务机 OOM/SIGKILL）；
 #   - 仅当配置同时显式指定 UPGRADE_MODE=build 且 ALLOW_SOURCE_BUILD=true 时才允许本机编译，
 #     且编译前强制做可用内存预检（MIN_BUILD_MEM_MB）并限制 CARGO_BUILD_JOBS / CARGO_CODEGEN_UNITS；
@@ -39,7 +39,7 @@ HEALTH_URL=http://127.0.0.1:7878/api/health
 HEALTH_TRIES=60
 GIT_TIMEOUT=30
 BUILD_TIMEOUT=1800
-DEFAULT_IMAGE_REPO="ghcr.io/timonx-xx/devpulse-hub"
+DEFAULT_IMAGE_REPO="ghcr.io/timonx-xx/miaomo-hub"
 UPGRADE_MODE=image
 ALLOW_SOURCE_BUILD=false
 IMAGE_REPO="$DEFAULT_IMAGE_REPO"
