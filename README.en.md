@@ -17,6 +17,10 @@ A local-first desktop workbench for dispatching coding agents, picking up ticket
 
 </div>
 
+## Private bots
+
+Bind a bot to selected projects under Settings → Agent. Local, LAN and Tailscale connections work without a Hub. Only the optional end-to-end encrypted relay requires Hub schema v11. Use the standalone CLI to claim work, report progress, answer follow-ups and configure wake notifications. Dispatch back to local agents requires separate permission. [Pairing and CLI examples (Chinese)](docs/private-bots.md)
+
 ## Downloads & Quick Links
 
 | What you need | Link | Notes |

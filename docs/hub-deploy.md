@@ -1,5 +1,7 @@
 # DevPulse Hub 部署与管理教程
 
+> **私人 Bot 中继升级**　直连无需部署或同步 Hub。启用中继前先备份数据库，再升级到 v0.2.141 或更新版本，启动后自动迁至 Schema v11，协议仍为 1。反向代理保留 HTTPS、Authorization、X-DevPulse-Protocol 和 X-Bot-Token-Hash，允许 POST /api/bot/v1/ 下的子路径和 /api/stream 长连接。避免记录请求体及认证头。降级前还原升级前的数据库。详见[配对、备份和换服说明](private-bots.md)。
+
 DevPulse Hub 使用 Rust 和 SQLite WAL，提供账号与权限、项目、提单、协作胶囊、共享知识库、共享中心和备份接口。Hub 存储主动分享的内容（包括技能脚本）、团队元数据、加密快照和校验回执。Agent 在成员机器执行，不通过 Hub 代理模型订阅。
 
 已有 Docker 部署直接看[面板或 Compose 更新与回滚](#7-多端备份上线与回滚)；**1 核 2G 轻量服务器免 Docker 部署**直接看[第 2 节轻量服务器原生二进制部署](#2-轻量服务器原生二进制部署免-docker推荐-1-核-2g-vps)。首次创建管理员使用的初始化口令和团队备份的恢复口令用途不同。

@@ -17,6 +17,10 @@
 
 </div>
 
+## 私人绑定 Bot
+
+在「设置 → Agent」按项目绑定自己的外部 Bot。本机、局域网或 Tailscale 直连无需 Hub。需要跨网时可选 HTTPS 端到端加密中继，**仅启用中继需升级 Hub 至 Schema v11**。可用独立 CLI 接单、上报、处理追问与唤醒，也可单独授权 Bot 向本机 Agent 派活。[配对与命令示例](docs/private-bots.md)
+
 ## 下载与快速入口
 
 | 你需要什么 | 直达入口 | 说明 |
