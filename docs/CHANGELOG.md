@@ -1,5 +1,16 @@
 # 变更记录
 
+## devpulse：匿名基础统计（默认开启可手动关闭）与阿里云最小匿名统计服务端（v0.2.155）（Hub 同步：无需升级 Hub，Schema 仍为 v12）
+
+- **Hub 同步说明（无需升级 Hub · Schema 仍为 v12）**：匿名统计客户端设置仅存本机 SQLite `meta` 表（不进同步日志）；服务端为独立 Rust 二进制 `miaomo-telemetry`，不改动 `devpulse-hub` 与通信协议。
+- **1. 桌面端匿名基础统计客户端与设置页开关（`apps/desktop/src-tauri/src/telemetry.rs`、`api.ts`、`SettingsPage.tsx`）**：
+  - 默认开启，在「设置 → 关于 → 匿名使用统计」提供一键开关与「查看上报内容」实时预览，并支持 `MIAOMO_TELEMETRY_DISABLED=1` 环境变量禁用。
+  - 严格仅发送 4 个字段：`install_id`（本机随机 UUIDv4，与 `device_id` 隔离）、`device_model`（macOS `sysctl hw.model` / Windows BIOS 注册表 / Linux DMI，过滤通用 OEM 占位，不含主机名与序列号）、`os_version`（系统版本与架构）、`app_version`（应用版本）。启动 15 秒后及每 15 分钟静默异步发送，短超时、失败静默忽略、不阻塞主流程。
+- **2. 独立最小统计服务端与部署模板（`crates/miaomo-telemetry`、`deploy/telemetry/`）**：
+  - `POST /v1/ping` 以 `#[serde(deny_unknown_fields)]` 强制拒绝任何额外字段、限制请求体 ≤ 2 KiB，配合 Nginx `limit_req` 与应用内随机盐单向哈希内存滑动窗口实现双层限流；Nginx 配置 `access_log off;` 且 SQLite `telemetry.db` 无任何 IP 或 User-Agent 字段，确保零 IP 明细落盘。
+  - 内置管理员口令 + `HttpOnly; SameSite=Strict` 会话 Cookie 保护的统计后台（`/admin` 与 `/admin/api/summary`），展示实时在线（20 分钟心跳窗）、DAU/WAU/MAU、累计匿名安装、近 30 天新增/日活趋势、平台/系统版本/机型/应用版本分布及 GitHub Releases 安装包下载统计（10 分钟缓存）。
+- **3. 文档与在线手册同步**：中英文 README 写明上报字段、收集目的（方便后续优化安排）与手动关闭方式；新增 `docs/telemetry.md`，同步 `docs/overview.md`、`docs/getting-started.md`、`CHANGELOG.md` 与 `gh-pages` 在线图文手册至 `v0.2.155`。
+
 ## devpulse：桌面小组件吊牌与云泡圆润精修、猫 1:1 还原 v5 比例色值与不穿猫自然毛线定位（v0.2.154）（Hub 同步：无需升级 Hub，Schema 仍为 v12）
 
 - **Hub 同步说明（无需升级 Hub · Schema 仍为 v12）**：本次为纯桌面端小组件矢量精修、比例色值校准与毛线/浮窗定位优化，无 Hub 代码或数据库变更。

@@ -8,6 +8,7 @@ Miaomo（原 DevPulse）在本机 Git 仓库中调用已安装的 Agent CLI。�
 | core | `crates/devpulse-core` | 领域模型（空间/项目/任务/会话/回合/步骤条目）、插件清单与 Ed25519 验签、SQLite WAL 存储、变更日志游标 |
 | runner | `crates/devpulse-runner` | 原生 CLI 与 ACP 驱动、进程外插件监督器与 `miaomo-plugin` CLI、派活引擎（多轮/纠偏/审批/步骤流）、git 操作、内置提示词与合并前钩子 |
 | hub | `crates/devpulse-hub` | 自托管团队中心：成员、项目、共享知识、胶囊、共享中心（含标准插件与风险停用同步）、团队渠道插件托管、备份回执 |
+| telemetry | `crates/miaomo-telemetry` | 独立最小匿名统计服务端（HTTPS 限流、零 IP 落盘、内置下载/在线/机型系统分布后台） |
 | plugin-sdk | `crates/miaomo-plugin-sdk`、`packages/plugin-sdk` | Rust 与零依赖 Node/TS（`@miaomo/plugin-sdk`）进程外标准插件薄 SDK 及示例 |
 | desktop | `apps/desktop` | Tauri 2 壳（命令层、系统通知）+ React/TS 工作台 UI |
 
@@ -46,6 +47,7 @@ Miaomo（原 DevPulse）在本机 Git 仓库中调用已安装的 Agent CLI。�
 - 首次引导：首次打开时全屏显示 3 步引导（选 Agent → 选项目 → 只读示例任务），完成或跳过后才进入主界面，期间快捷键与菜单不能切换页面；「设置 → 外观与常规」、环境自检与侧栏菜单可重新打开，关闭后回到原页面。
 - App 内更新：基于 `tauri-plugin-updater` 检查官方仓库 `Timonx-xx/miaomo`（保留 `Timonx-xx/devpulse` 备用端点与 GitHub 301 重定向，确保旧版 DevPulse 与新版 Miaomo 均可无缝升级）的 GitHub Release `latest.json`（更新源固定不可改；默认开启启动时及每 6 小时后台自动检查，休眠唤醒/前台恢复满周期自动补检，可在「设置 → 关于」随时关闭；默认关闭「接收预发布版本」，仅检查正式版 Release，可按需手动开启），发现新版时弹窗展示版本号与更新内容，可「安装并重启」「稍后」或「忽略此版本」；手动检查时，检查中、已是最新、检查失败也都在同一弹窗内反馈。安装时校验自生成 Ed25519 数字签名、静默安装并自动重启（数据目录保持不动，并自动清理旧版 `dev.devpulse.workbench` 更新事务备份）；更新失败时给出可读中文提示并回退到 GitHub Release 手动下载链接。
 - App 内诊断与反馈：侧栏菜单、任务页更多操作/卡死横幅/失败错误卡、系统托盘与「设置 → 关于」均提供「反馈与环境诊断」入口；填写「现象 / 期望结果 / 复现步骤」后自动采集 App 版本与提交号、OS、Agent 与模型、任务/会话 ID、原始报错、有界滚动脱敏日志尾部、Hub 健康与版本、飞书连接状态、配置自检结果与最近状态流转；支持复制前直接预览编辑、前后端自动脱敏（密钥/令牌/路径用户名/内网地址打码）、一键复制结构化 Markdown 贴飞书/私聊，以及导出 `.json` / `.md` 诊断包文件；崩溃兜底页亦输出脱敏诊断信息。
+- 匿名基础统计：默认开启、可在「设置 → 关于 → 匿名使用统计」随时一键关闭（或通过 `MIAOMO_TELEMETRY_DISABLED=1` 禁用），严格仅上报机型、系统版本、应用版本与本机随机匿名安装 ID 共 4 项（支持页面透明预览），绝不收集代码、对话、项目或个人数据；阿里云独立统计服务通过 HTTPS 限流接收且不保存客户端 IP 明细，详见 [telemetry.md](telemetry.md)。
 - Agent 版本与一键升级：「设置 → Agent」自动扫描本机已安装 Agent 的当前版本、并发查询上游最新版本与更新状态，并按本机实际安装方式（npm / pnpm / bun / Homebrew / uv / pip / CLI 自更新）支持一键升级与升级日志查看。
 - 内置提示词：git 规范 + 文档规范 + 工作方式，派活时注入（可在设置追加团队规范）。
 

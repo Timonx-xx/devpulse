@@ -190,6 +190,7 @@ It does not provide models or resell quota. Solo use needs no server. Teams can 
 | `crates/devpulse-feishu` | Feishu protocol, interactive cards and long connection |
 | `crates/devpulse-bot` | Standalone CLI for private bound bots |
 | `crates/devpulse-hub` | Self-hosted Team Hub server |
+| `crates/miaomo-telemetry` | Minimal anonymous telemetry service (HTTPS rate-limited, no IP logs/storage, built-in admin dashboard) |
 | `crates/miaomo-plugin-sdk` | Thin Rust SDK for out-of-process standard plugins |
 | `packages/plugin-sdk` | Zero-dependency Node/TS plugin SDK (`@miaomo/plugin-sdk`) and webhook channel sample |
 | `apps/desktop` | Tauri 2 shell and React/TS workbench UI |
@@ -198,6 +199,10 @@ It does not provide models or resell quota. Solo use needs no server. Teams can 
 
 - **Model providers**: local agent CLIs send prompts and relevant code directly to their configured model providers, identical to using those CLIs in a terminal. Miaomo reuses existing CLI sign-in sessions and never reads or copies CLI credential files.
 - **Local desktop sessions**: regular local tasks, multi-turn thinking traces, intermediate tool logs, Git repositories, and local file paths stay on the executing machine in SQLite (`miaomo.db`, automatically reusing legacy `devpulse.db` on upgrade) and are not uploaded to the Hub.
+- **Anonymous basic telemetry (enabled by default, opt-out anytime)**:
+  - *What is reported*: strictly 4 fields only—**device model** (e.g., `Mac15,12`, never hostname or serial number), **OS version & arch** (e.g., `macOS 15.3 (aarch64)` or `Windows 11 24H2 (x86_64)`), **Miaomo app version**, and a **locally generated random anonymous install ID** (UUIDv4, strictly separate from sync/Hub `device_id`). **Never collected**: code, prompts, chats, project names, local paths, usernames, agents/models, or any personal data. The HTTPS collector enforces rate limiting and **never stores IP details** (access logs disabled and no IP column in SQLite).
+  - *Why it is collected*: to understand overall installs, active usage, and OS/device/version distribution so we can **prioritize future platform support and optimization work**.
+  - *How to disable*: toggle off **Settings → About → Anonymous Usage Statistics** at any time (where you can also preview the exact 4 values from your machine), or set `MIAOMO_TELEMETRY_DISABLED=1`. See [docs/telemetry.md](docs/telemetry.md).
 - **Team Feishu dispatch (what is uploaded, redacted, and stored)**:
   - *Uploaded*: when a turn is triggered via team Feishu dispatch, the desktop client sends the agent's **final reply for that turn** (analysis report, completion message, or error summary) and approval action descriptions to your self-hosted Hub so it can render/split Feishu cards and update linked capsules. Full reasoning traces, intermediate tool logs, source repos, and local absolute paths are not uploaded.
   - *Redacted*: both desktop outbound and Hub ingress run credential redaction (masking PEM private key blocks, URI/DSN credentials, GitHub/AWS/Alibaba Cloud/OpenAI/Anthropic/Slack/JWT/Bearer tokens, and hardcoded KV secret/password assignments). Short summaries written back to capsules and Bitable also strip fenced code blocks and unified diffs (≤300 chars). Ordinary technical text, filenames, or short code snippets remain intact.

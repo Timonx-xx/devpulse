@@ -252,6 +252,7 @@ Miaomo（原 DevPulse）调用你电脑上已安装并登录的编码 Agent 命�
 | `crates/devpulse-feishu` | 飞书协议、卡片与长连接 |
 | `crates/devpulse-bot` | 私人绑定 Bot 独立 CLI |
 | `crates/devpulse-hub` | 团队中心服务端 |
+| `crates/miaomo-telemetry` | 最小匿名统计服务（HTTPS 限流、不存 IP 明细、内置管理后台） |
 | `crates/miaomo-plugin-sdk` | Rust 标准插件薄 SDK |
 | `packages/plugin-sdk` | 零依赖 Node/TS 标准插件 SDK（`@miaomo/plugin-sdk`）与渠道示例 |
 | `apps/desktop` | Tauri 壳与 React 界面 |
@@ -262,6 +263,10 @@ Miaomo（原 DevPulse）调用你电脑上已安装并登录的编码 Agent 命�
 - **凭据隔离**：Miaomo 复用本机 CLI 已有的登录状态，不读取、不复制其凭据文件。
 - **本地任务与对话**：在桌面端直接发起的任务、完整多轮思考与工具调用日志、代码仓库与本机路径仅留在执行设备本机 SQLite（`miaomo.db`，升级用户自动沿用既有 `devpulse.db`），不上传团队中心。
 - **团队中心（Hub）存储内容**：账号、提单、胶囊、共享知识文档、上架包、加密快照与副本回执。
+- **匿名基础统计（默认开启，可随时手动关闭）**：
+  - **上报什么**：仅上报 4 项匿名基础信息——**机型**（如 `Mac15,12`，不含主机名与序列号）、**系统版本与架构**（如 `macOS 15.3 (aarch64)`、`Windows 11 24H2 (x86_64)`）、**Miaomo 应用版本**、**本机随机生成的匿名安装 ID**（UUIDv4，与团队/同步设备 ID 严格隔离）。**绝不收集**代码、提示词、对话、项目名、本机路径、用户名、Agent/模型用量或任何个人数据；统计服务端通过 HTTPS 限流接收，**不保存客户端 IP 明细**（关闭访问日志且数据库无 IP 列）。
+  - **为什么收集**：了解整体下载安装量、活跃情况及各操作系统/机型/版本的分布，**方便后续安排跨平台适配与功能优化优先级**。
+  - **如何手动关闭**：在桌面端 **「设置 → 关于 → 匿名使用统计」** 中一键关闭（同一处可点击「查看上报内容」实时核对本机上报的 4 项值），关闭后立即停止一切统计请求；也可通过环境变量 `MIAOMO_TELEMETRY_DISABLED=1` 禁用。详见 [匿名基础统计说明](docs/telemetry.md)。
 - **飞书派活的数据边界（上传什么 / 脱敏什么 / 存哪）**：
   - **上传什么**：仅当任务由**团队飞书派活**触发时，桌面端会把 Agent **本轮最终回复正文**（分析报告、完成回复或报错摘要）与审批操作描述发给 Hub，用于渲染/分片更新飞书卡片与回写协作胶囊；本机完整思考过程、工具中间日志、源码与本地绝对路径不上传。
   - **脱敏什么**：桌面端出站前与 Hub 入库前双重经过凭据脱敏（掩码 PEM 私钥块、URI/DSN 连接串密码、GitHub / AWS / 阿里云 / OpenAI / Anthropic / Slack / JWT / Bearer 令牌及硬编码 `api_key=` / `password=` 等 KV 赋值）；写回胶囊与多维表的短结论还会剥离代码块和 diff 并截断至 ≤300 字。普通技术说明、文件名或少量代码片段会保留。
@@ -338,6 +343,7 @@ curl http://127.0.0.1:7878/api/health
 - [飞书集成](docs/feishu-docs.md)
 - [多设备同步](docs/github-sync.md)
 - [用量与额度](docs/usage-and-quota.md)
+- [匿名基础统计](docs/telemetry.md)
 - [构建与发布](docs/build-and-release.md)
 - [仓库协作规范](AGENTS.md)
 
