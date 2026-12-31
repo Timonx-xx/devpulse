@@ -5,7 +5,7 @@
 
 use std::sync::atomic::Ordering;
 
-use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu, WINDOW_SUBMENU_ID};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu, WINDOW_SUBMENU_ID};
 use tauri::{Emitter, Manager};
 
 /// 菜单项 ID、对应的前端动作（经 `dp-tray-action` 下发）。
@@ -76,6 +76,10 @@ pub fn install(app: &tauri::App) -> tauri::Result<()> {
             &PredefinedMenuItem::select_all(h, Some("全选"))?,
         ],
     )?;
+    let widget_toggle = CheckMenuItem::with_id(h, "app_toggle_widget", "显示桌面小组件", true, true, None::<&str>)?;
+    if let Some(rt) = app.try_state::<crate::widget::WidgetRuntime>() {
+        rt.bind_menu_item(widget_toggle.clone());
+    }
     let view = Submenu::with_items(
         h,
         "显示",
@@ -83,6 +87,7 @@ pub fn install(app: &tauri::App) -> tauri::Result<()> {
         &[
             &item("app_search", "全局搜索", Some("Cmd+K"))?,
             &item("app_toggle_side", "显示或隐藏侧栏", Some("Cmd+B"))?,
+            &widget_toggle,
             &sep()?,
             &PredefinedMenuItem::fullscreen(h, Some("进入或退出全屏"))?,
         ],
@@ -112,6 +117,9 @@ pub fn install(app: &tauri::App) -> tauri::Result<()> {
 
     app.on_menu_event(|app, event| {
         let id = event.id().as_ref();
+        if crate::widget::handle_menu_event(app, id) {
+            return;
+        }
         if id == QUIT_ID {
             if let Some(st) = app.try_state::<crate::AppState>() {
                 st.allow_close.store(true, Ordering::SeqCst);

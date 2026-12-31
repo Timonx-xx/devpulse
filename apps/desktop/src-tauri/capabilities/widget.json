@@ -1,0 +1,15 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "widget",
+  "description": "桌面状态小组件异形透明窗权限",
+  "windows": ["widget"],
+  "permissions": [
+    "core:default",
+    "core:event:default",
+    "core:window:allow-start-dragging",
+    "core:window:allow-outer-position",
+    "core:window:allow-set-position",
+    "core:window:allow-current-monitor",
+    "core:window:allow-set-ignore-cursor-events"
+  ]
+}

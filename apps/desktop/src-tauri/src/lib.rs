@@ -25,6 +25,7 @@ mod store_pkg;
 mod sync;
 mod updater;
 mod usage;
+mod widget;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -3864,6 +3865,10 @@ fn on_engine_event(app: &tauri::AppHandle, e: EngineEvent) {
 fn setup_tray(app: &tauri::App) -> tauri::Result<CheckMenuItem<tauri::Wry>> {
     let show_item = MenuItem::with_id(app, "tray_show", "显示 Miaomo", true, None::<&str>)?;
     let new_task_item = MenuItem::with_id(app, "tray_new_task", "新建任务", true, None::<&str>)?;
+    let widget_item = CheckMenuItem::with_id(app, "tray_widget", "显示桌面小组件", true, true, None::<&str>)?;
+    if let Some(rt) = app.try_state::<widget::WidgetRuntime>() {
+        rt.bind_tray_item(widget_item.clone());
+    }
     let sep1 = PredefinedMenuItem::separator(app)?;
     let autostart_state = autostart::get_state();
     let autostart_item = CheckMenuItem::with_id(
@@ -3884,6 +3889,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<CheckMenuItem<tauri::Wry>> {
         &[
             &show_item,
             &new_task_item,
+            &widget_item,
             &sep1,
             &autostart_item,
             &shortcuts_item,
@@ -3904,6 +3910,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<CheckMenuItem<tauri::Wry>> {
                 show_main_window(app);
                 let _ = app.emit("dp-tray-action", "new_task");
             }
+            "tray_widget" => widget::toggle_enabled_from_menu(app),
             "tray_autostart" => {
                 let cur = autostart::get_state();
                 match autostart::set_state(!cur.enabled, cur.start_minimized) {
@@ -3957,14 +3964,24 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<CheckMenuItem<tauri::Wry>> {
             } => show_main_window(tray.app_handle()),
             _ => {}
         });
-    // macOS 菜单栏使用单色模板图标，随深浅菜单栏自动反色
+    // macOS 菜单栏使用单色模板蜷猫图标，随深浅菜单栏自动反色
     #[cfg(target_os = "macos")]
     {
         builder = builder.icon_templated(tauri::include_image!("icons/tray-template.png"));
     }
-    #[cfg(not(target_os = "macos"))]
-    if let Some(icon) = app.default_window_icon().cloned() {
-        builder = builder.icon(icon);
+    // Windows 托盘根据系统任务栏深浅主题选用高对比纯蜷猫剪影
+    #[cfg(windows)]
+    {
+        let tray_img = if widget::windows_taskbar_uses_light_theme() {
+            tauri::include_image!("icons/tray-win-light.png")
+        } else {
+            tauri::include_image!("icons/tray-win-dark.png")
+        };
+        builder = builder.icon(tray_img);
+    }
+    #[cfg(all(not(target_os = "macos"), not(windows)))]
+    {
+        builder = builder.icon(tauri::include_image!("icons/tray-win-dark.png"));
     }
     let _ = builder.build(app)?;
     Ok(autostart_item)
@@ -4066,10 +4083,15 @@ pub fn run() {
                 });
             }
             notify::init(app.handle(), &config_dir);
+            app.manage(widget::WidgetRuntime::new());
             #[cfg(target_os = "macos")]
             if let Err(e) = app_menu::install(app) {
                 devpulse_runner::oplog::warn("menu", &format!("初始化菜单栏失败：{e}"));
             }
+            #[cfg(not(target_os = "macos"))]
+            app.on_menu_event(|app, event| {
+                let _ = widget::handle_menu_event(app, event.id().as_ref());
+            });
             let (tray_ready, tray_autostart) = match setup_tray(app) {
                 Ok(item) => (true, Some(item)),
                 Err(e) => {
@@ -4095,7 +4117,7 @@ pub fn run() {
                 )
             });
             // 启动时即定下首装标记：老用户在此补记，新用户之后添加项目不会被误判为老用户
-            let _ = store.onboarding_done();
+            let onboarding_completed = store.onboarding_done().unwrap_or(false);
             if let Ok(Some(raw)) = store.meta_get(META_NOTIFICATIONS_ENABLED) {
                 notify::set_enabled(raw != "0" && !raw.eq_ignore_ascii_case("false"));
             }
@@ -4117,6 +4139,7 @@ pub fn run() {
                     if let Some(bridge) = bridge_slot_ev.get() {
                         bridge.on_engine_event(&e);
                     }
+                    widget::on_engine_event_fallback(&handle, &e);
                     on_engine_event(&handle, e);
                 }),
             );
@@ -4194,6 +4217,7 @@ pub fn run() {
             let qa_svc = Arc::new(kb_qa::KbQaService::new(engine.clone()));
             app.manage(qa_svc);
             app.manage(updater::UpdaterState::new());
+            let engine_for_widget = engine.clone();
             app.manage(AppState {
                 engine,
                 config_dir,
@@ -4211,9 +4235,24 @@ pub fn run() {
                 tray_ready: Arc::new(AtomicBool::new(tray_ready)),
                 tray_autostart: Mutex::new(tray_autostart),
             });
+            {
+                let s = engine_for_widget.store().lock().unwrap_or_else(|e| e.into_inner());
+                widget::init_on_startup(app.handle(), &s, onboarding_completed);
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
+            if window.label() == widget::WIDGET_LABEL {
+                match event {
+                    tauri::WindowEvent::Moved(pos) => widget::handle_window_moved(window.app_handle(), *pos),
+                    tauri::WindowEvent::CloseRequested { api, .. } => {
+                        api.prevent_close();
+                        widget::toggle_enabled_from_menu(window.app_handle());
+                    }
+                    _ => {}
+                }
+                return;
+            }
             if window.label() != "main" {
                 return;
             }
@@ -4551,6 +4590,16 @@ pub fn run() {
             updater::update_busy_resolve,
             updater::update_rollback_status,
             updater::update_rollback_ack,
+            widget::widget_get_state,
+            widget::widget_save_config,
+            widget::widget_reset_position,
+            widget::widget_ready,
+            widget::widget_get_snapshot,
+            widget::widget_publish_snapshot,
+            widget::widget_set_hit_regions,
+            widget::widget_open_task,
+            widget::widget_onboarding_completed,
+            widget::widget_show_context_menu,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Miaomo")
@@ -4560,6 +4609,7 @@ pub fn run() {
                 show_main_window(app);
             }
             if let tauri::RunEvent::Exit = event {
+                widget::shutdown_widget(app);
                 if let Some(bot) = app.try_state::<feishu::BotHandle>() {
                     bot.shutdown();
                 }
