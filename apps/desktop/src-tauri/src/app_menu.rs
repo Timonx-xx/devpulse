@@ -33,22 +33,22 @@ pub fn install(app: &tauri::App) -> tauri::Result<()> {
 
     let app_menu = Submenu::with_items(
         h,
-        "DevPulse",
+        "Miaomo",
         true,
         &[
-            &PredefinedMenuItem::about(h, Some("关于 DevPulse"), None)?,
+            &PredefinedMenuItem::about(h, Some("关于 Miaomo"), None)?,
             &item("app_check_update", "检查更新…", None)?,
             &sep()?,
             &item("app_settings", "设置…", Some("Cmd+,"))?,
             &sep()?,
             &PredefinedMenuItem::services(h, Some("服务"))?,
             &sep()?,
-            &PredefinedMenuItem::hide(h, Some("隐藏 DevPulse"))?,
+            &PredefinedMenuItem::hide(h, Some("隐藏 Miaomo"))?,
             &PredefinedMenuItem::hide_others(h, Some("隐藏其他"))?,
             &PredefinedMenuItem::show_all(h, Some("全部显示"))?,
             &sep()?,
             // 与托盘「退出」走同一条路径，确保子进程与数据库正常收尾
-            &item(QUIT_ID, "退出 DevPulse", Some("Cmd+Q"))?,
+            &item(QUIT_ID, "退出 Miaomo", Some("Cmd+Q"))?,
         ],
     )?;
     let file = Submenu::with_items(

@@ -173,5 +173,5 @@ test("未手填更新说明时取 CHANGELOG.md 对应版本，旧占位文字不
   const existingManifest = { version: "0.2.134", notes: "DevPulse v0.2.134", platforms: {} };
   expect(buildLatestManifest({ tag: "v0.2.134", artifacts, existingManifest }).notes).toContain("侧栏恢复文字");
   expect(buildLatestManifest({ tag: "v0.2.134", artifacts, notes: "手填" }).notes).toBe("手填");
-  expect(buildLatestManifest({ tag: "v9.9.9", artifacts }).notes).toBe("DevPulse v9.9.9");
+  expect(buildLatestManifest({ tag: "v9.9.9", artifacts }).notes).toBe("Miaomo v9.9.9");
 });

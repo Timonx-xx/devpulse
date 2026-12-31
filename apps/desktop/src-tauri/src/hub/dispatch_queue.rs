@@ -216,7 +216,7 @@ impl HubDispatchBridge {
                 continue;
             }
             let fail = |why: &str| json!({"status":"failed","task_id":l.task_id,"project_name":l.project_name,"summary":why});
-            const NOT_STARTED: &str = "DevPulse 在启动任务时退出，任务没有开始执行，请重新派发。";
+            const NOT_STARTED: &str = "Miaomo 在启动任务时退出，任务没有开始执行，请重新派发。";
             let Some(tid) = l.task_id.clone() else {
                 self.report(&l.space_id, &l.dispatch_id, "result", fail(NOT_STARTED), true);
                 continue;

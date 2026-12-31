@@ -1741,7 +1741,7 @@ function AgentResourcesInspector({
       const prof = await api.agentProfileInspect(agent.id, scopeProjectId || null, false);
       setProfile(prof);
       if (!scopeProjectId) onGlobalProfile(prof);
-      toast(okMsg, "仅保存在 DevPulse 本机，对新会话生效", "success");
+      toast(okMsg, "仅保存在 Miaomo 本机，对新会话生效", "success");
     } catch (e) {
       toastError(e, "保存扩展覆盖失败");
     } finally {
@@ -1944,7 +1944,7 @@ function AgentResourcesInspector({
               options={[
                 { value: "", label: "冲突策略：跟随全局" },
                 { value: "trust_native", label: "信任本机规则" },
-                { value: "devpulse_first", label: "DevPulse 优先" },
+                { value: "devpulse_first", label: "Miaomo 优先" },
                 { value: "granular", label: "逐项自定义" },
               ]}
             />
@@ -2201,7 +2201,7 @@ function AgentResourcesInspector({
       )}
 
       <div className="agent-inspector-note">
-        <span>规则正文仅支持只读预览与外部打开，不直接编辑；Skills 与 MCP 启停按全局/项目保存在 DevPulse 本机，绝不写回原生配置，对新会话生效。</span>
+        <span>规则正文仅支持只读预览与外部打开，不直接编辑；Skills 与 MCP 启停按全局/项目保存在 Miaomo 本机，绝不写回原生配置，对新会话生效。</span>
       </div>
     </div>
   );

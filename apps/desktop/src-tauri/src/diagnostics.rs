@@ -1985,7 +1985,7 @@ fn write_bundle_to_path(
 
 fn render_fallback_markdown(snapshot: &DiagnosticSnapshot, feedback: Option<&FeedbackPayload>) -> String {
     let mut lines = vec![
-        "## DevPulse 诊断反馈".to_string(),
+        "## Miaomo 诊断反馈".to_string(),
         String::new(),
     ];
     if let Some(fb) = feedback {
@@ -2070,9 +2070,9 @@ pub async fn export_diagnostics_bundle(
     let want_md = req.format.as_deref().is_some_and(|f| f.eq_ignore_ascii_case("markdown") || f.eq_ignore_ascii_case("md"));
     let ts = now_ms();
     let default_name = if want_md {
-        format!("devpulse-diagnostics-{ts}.md")
+        format!("miaomo-diagnostics-{ts}.md")
     } else {
-        format!("devpulse-diagnostics-{ts}.json")
+        format!("miaomo-diagnostics-{ts}.json")
     };
 
     let target_path = if req.save_with_dialog {
@@ -2083,10 +2083,10 @@ pub async fn export_diagnostics_bundle(
             dialog = if want_md {
                 dialog
                     .add_filter("Markdown 诊断报告", &["md"])
-                    .add_filter("DevPulse 诊断包 (JSON)", &["json"])
+                    .add_filter("Miaomo 诊断包 (JSON)", &["json"])
             } else {
                 dialog
-                    .add_filter("DevPulse 诊断包 (JSON)", &["json"])
+                    .add_filter("Miaomo 诊断包 (JSON)", &["json"])
                     .add_filter("Markdown 诊断报告", &["md"])
             };
             dialog

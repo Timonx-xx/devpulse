@@ -142,10 +142,10 @@ function buildInviteShareText(url: string | null, inv: HubInvite): string {
   const addr = url || "（请填写团队中心地址）";
   const roleName = inv.role === "admin" ? "管理员" : "普通成员";
   return [
-    "邀请你加入 DevPulse 团队中心：",
+    "邀请你加入 Miaomo 团队中心：",
     `中心地址：${addr}`,
     `邀请码：${inv.code}（${roleName}，最多可用 ${inv.max_uses} 次，有效至 ${formatDateTime(inv.expires_at)}）`,
-    "加入方法：打开 DevPulse 左下角空间切换器 → 点「加入或部署团队」→ 选择「用邀请码加入」，粘贴地址和邀请码即可注册。",
+    "加入方法：打开 Miaomo 左下角空间切换器 → 点「加入或部署团队」→ 选择「用邀请码加入」，粘贴地址和邀请码即可注册。",
   ].join("\n");
 }
 
@@ -852,7 +852,7 @@ function Connect({
                         <small className="team-field-err" role="alert">{setupTokenErr}</small>
                       ) : (
                         <small className="team-field-hint">
-                          请向部署此服务器的运维/管理员获取 <code>DEVPULSE_HUB_SETUP_TOKEN</code>；它与团队备份恢复口令不同。
+                          请向部署此服务器的运维/管理员获取 <code>MIAOMO_HUB_SETUP_TOKEN</code>（兼容旧 <code>DEVPULSE_HUB_SETUP_TOKEN</code>）；它与团队备份恢复口令不同。
                         </small>
                       )}
                     </label>
@@ -2842,7 +2842,7 @@ export function ProjectFeishuBindingsDialog({
   };
 
   const intakeGuide = [
-    `【${project.name} 非开发提单指引（无需 DevPulse 账号）】`,
+    `【${project.name} 非开发提单指引（无需 Miaomo 账号）】`,
     `1. 飞书群内直接发送：@机器人 #${project.slug} 提单 <问题描述>（支持带版本标记如 v1.1 自动写入分组/版本列；同时 @某研发 可直接指派，未 @ 则进入项目待认领池）`,
     ...bindings
       .filter((b) => b.intake_form_url)

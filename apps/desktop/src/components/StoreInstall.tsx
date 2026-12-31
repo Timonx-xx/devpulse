@@ -245,7 +245,7 @@ export function InstallRecords({ space, list, plugins = [], error, items, open, 
         <div className="contact-t"><div className="contact-name"><b>{r.name}</b><span className="pill">{KIND[r.kind]}</span>
           {unavailable ? <span className="pill team-pill-danger">{item?.security ? "存在安全问题，建议卸载" : "已下架或不可见"}</span>
             : update && <span className="pill team-st-warn">有新版 · 第 {item.latest_version} 版</span>}</div>
-          <span className="small muted">{agentNames([r.agent])} · 第 {r.version} 版{r.pinned && " · 已钉住"} · {r.path || "DevPulse"}</span></div>
+          <span className="small muted">{agentNames([r.agent])} · 第 {r.version} 版{r.pinned && " · 已钉住"} · {r.path || "Miaomo"}</span></div>
         {item && !unavailable && <button className="btn small" onClick={() => open(r.item, r.agent)}>{update ? "查看更新" : "查看版本"}</button>}
         <button className="link small" disabled={busy} onClick={() => change(r, "pin")}>{r.pinned ? "取消钉住" : "钉住"}</button>
         <button className="link small danger" disabled={busy} onClick={() => change(r, "remove")}>卸载</button>

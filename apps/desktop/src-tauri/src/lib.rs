@@ -1,4 +1,4 @@
-//! DevPulse 桌面壳：Tauri 命令层，把 UI 请求转发给 core（本地 SQLite）与 runner（派活引擎 / git）。
+//! Miaomo（喵蘑）桌面壳：Tauri 命令层，把 UI 请求转发给 core（本地 SQLite）与 runner（派活引擎 / git）。
 
 #[cfg(target_os = "macos")]
 mod app_menu;
@@ -3857,7 +3857,7 @@ fn on_engine_event(app: &tauri::AppHandle, e: EngineEvent) {
 }
 
 fn setup_tray(app: &tauri::App) -> tauri::Result<CheckMenuItem<tauri::Wry>> {
-    let show_item = MenuItem::with_id(app, "tray_show", "显示 DevPulse", true, None::<&str>)?;
+    let show_item = MenuItem::with_id(app, "tray_show", "显示 Miaomo", true, None::<&str>)?;
     let new_task_item = MenuItem::with_id(app, "tray_new_task", "新建任务", true, None::<&str>)?;
     let sep1 = PredefinedMenuItem::separator(app)?;
     let autostart_state = autostart::get_state();
@@ -3873,7 +3873,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<CheckMenuItem<tauri::Wry>> {
     let feedback_item = MenuItem::with_id(app, "tray_feedback", "反馈与诊断…", true, None::<&str>)?;
     let update_item = MenuItem::with_id(app, "tray_check_update", "检查更新", true, None::<&str>)?;
     let sep2 = PredefinedMenuItem::separator(app)?;
-    let quit_item = MenuItem::with_id(app, "tray_quit", "退出 DevPulse", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "tray_quit", "退出 Miaomo", true, None::<&str>)?;
     let menu = Menu::with_items(
         app,
         &[
@@ -3890,7 +3890,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<CheckMenuItem<tauri::Wry>> {
     )?;
 
     let mut builder = TrayIconBuilder::with_id("main-tray")
-        .tooltip("DevPulse 研发工作台")
+        .tooltip("Miaomo（喵蘑）")
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
@@ -4003,7 +4003,7 @@ pub fn run() {
             }
             let resolved = storage::resolve_data_dir(&config_dir, &default_data_dir);
             if let Some(msg) = storage::startup_problem(&config_dir, &resolved) {
-                startup_abort("DevPulse 无法启动", &msg);
+                startup_abort("Miaomo 无法启动", &msg);
             }
             let data_dir = resolved.active_dir.clone();
             let fresh_install = storage::is_fresh_install(&config_dir, &data_dir, resolved.from_env);
@@ -4017,8 +4017,8 @@ pub fn run() {
                     // 先释放单实例标记，弹窗期间再次打开才不会被转发给这个即将退出的进程
                     tauri_plugin_single_instance::destroy(app);
                     let title = match &err {
-                        instance_lock::InstanceLockError::AlreadyRunning { .. } => "DevPulse 已在运行",
-                        instance_lock::InstanceLockError::Io { .. } => "DevPulse 无法启动",
+                        instance_lock::InstanceLockError::AlreadyRunning { .. } => "Miaomo 已在运行",
+                        instance_lock::InstanceLockError::Io { .. } => "Miaomo 无法启动",
                     };
                     startup_abort(title, &err.user_message())
                 }
@@ -4029,7 +4029,7 @@ pub fn run() {
                 "info",
                 "startup",
                 &format!(
-                    "DevPulse {} ({}) on {}/{}",
+                    "Miaomo {} ({}) on {}/{}",
                     env!("DEVPULSE_VERSION"),
                     updater::build_commit().unwrap_or("dev"),
                     std::env::consts::OS,
@@ -4547,7 +4547,7 @@ pub fn run() {
             updater::update_rollback_ack,
         ])
         .build(tauri::generate_context!())
-        .expect("error while building DevPulse")
+        .expect("error while building Miaomo")
         .run(|app, event| {
             #[cfg(target_os = "macos")]
             if let tauri::RunEvent::Reopen { has_visible_windows: false, .. } = event {

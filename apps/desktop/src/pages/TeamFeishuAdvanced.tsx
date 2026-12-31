@@ -104,7 +104,7 @@ export function TeamFeishuAdvanced({ hubUrl, cfg, caps, manualGuide, dispatches,
               onChange={(e) => void patchConfig({ ws_enabled: e.target.checked }, e.target.checked ? "已启用团队飞书机器人" : "已关闭团队飞书机器人")}
             />
           </label>
-          <Row stack label="显示名称" desc="只改 DevPulse 里显示的名称，飞书里的机器人名不变">
+          <Row stack label="显示名称" desc="只改 Miaomo 里显示的名称，飞书里的机器人名不变">
             <div className="feishu-secret-row">
               <input className="input" aria-label="团队飞书显示名称" value={displayName} onChange={(e) => setDisplayName(e.target.value)} placeholder="例如：研发部派活机器人" />
               <button type="button" className="btn small" disabled={busy || displayName.trim() === (cfg.app_display_name ?? "")} onClick={() => void patchConfig({ app_display_name: displayName.trim() }, "已更新显示名称", "飞书里的机器人名不变")}>

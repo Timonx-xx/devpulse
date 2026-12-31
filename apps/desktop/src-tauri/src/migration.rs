@@ -266,7 +266,7 @@ pub async fn hub_migration_export(
         (u, t, tid)
     };
     let short_tid = &team_id[..team_id.len().min(8)];
-    let default_name = format!("devpulse-migration-{short_tid}-{}.dpmig", now_ms());
+    let default_name = format!("miaomo-migration-{short_tid}-{}.dpmig", now_ms());
 
     let save_path: PathBuf = if pick_save_path.unwrap_or(true) {
         let app_clone = app.clone();
@@ -275,7 +275,7 @@ pub async fn hub_migration_export(
             let p = app_clone
                 .dialog()
                 .file()
-                .add_filter("DevPulse 迁移包", &["dpmig"])
+                .add_filter("Miaomo 迁移包", &["dpmig"])
                 .set_file_name(&name_clone)
                 .blocking_save_file()
                 .ok_or_else(|| "已取消保存迁移包".to_string())?
@@ -359,7 +359,7 @@ pub async fn hub_migration_pick_file(app: tauri::AppHandle) -> CmdResult<Migrati
         let path = app
             .dialog()
             .file()
-            .add_filter("DevPulse 迁移包", &["dpmig"])
+            .add_filter("Miaomo 迁移包", &["dpmig"])
             .blocking_pick_file()
             .ok_or_else(|| "已取消选择迁移包".to_string())?
             .into_path()

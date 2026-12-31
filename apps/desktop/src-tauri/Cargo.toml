@@ -4,7 +4,7 @@ version = "0.2.0"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "DevPulse 研发工作台"
+description = "Miaomo（喵蘑）AI 研发工作台"
 
 [lib]
 name = "devpulse_desktop_lib"

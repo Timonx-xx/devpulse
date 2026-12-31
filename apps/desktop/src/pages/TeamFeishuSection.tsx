@@ -212,14 +212,14 @@ export function TeamFeishuSection({
   }
 
   const brand = cfg?.brand === "lark" || caps?.brand === "lark" ? "lark" as const : "feishu" as const;
-  // 飞书里只能按机器人真名搜到，DevPulse 内的显示名可能被改过
+  // 飞书里只能按机器人真名搜到，Miaomo 内的显示名可能被改过
   const realName = (bot?.bot_name || onboarding?.bot_name || "").trim();
   const botName = realName || (cfg?.app_display_name || caps?.app_display_name || "").trim() || "团队机器人";
   const myName = realFeishuName(identity?.real_feishu_name) || realFeishuName(binding?.feishu_name) || hub?.user?.display_name?.trim() || "已绑定";
   const myTail = binding ? identity?.open_id_tail || binding.open_id.trim().slice(-4) : "";
   const wrongAccount = Boolean(binding && identity?.name_mismatch);
   const problem = botProblemText(bot);
-  const groupNotice = `团队飞书机器人「${botName}」已启用。绑定只要 2 步：\n1. 打开 DevPulse「设置 → 飞书」，点「复制口令」\n2. 在飞书私聊「${botName}」，把口令发给它\n绑好后，在群里 @${botName} 就能提单。`;
+  const groupNotice = `团队飞书机器人「${botName}」已启用。绑定只要 2 步：\n1. 打开 Miaomo「设置 → 飞书」，点「复制口令」\n2. 在飞书私聊「${botName}」，把口令发给它\n绑好后，在群里 @${botName} 就能提单。`;
   const remind = (
     <button type="button" className="btn small" onClick={() => copyFeishuText(FEISHU_REMIND_ADMIN_TEXT, "发给团队管理员即可")}>
       <Icon name="copy" size={13} />复制提醒发给管理员
@@ -434,7 +434,7 @@ export function TeamFeishuSection({
   };
   const qr = (
     <FeishuQrStep<QrPollResult>
-      defaultName="DevPulse 团队派活助手"
+      defaultName="Miaomo 团队派活助手"
       replace={replacing}
       denied={
         <FeishuManualKeys scopesJson={scopesJson} onSave={async (app_id, app_secret) => { if (await patchConfig({ app_id, app_secret, ws_enabled: true }, "已保存，正在接通")) await adopt(); }} />

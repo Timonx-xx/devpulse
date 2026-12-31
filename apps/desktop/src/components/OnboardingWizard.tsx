@@ -162,15 +162,15 @@ export function OnboardingWizard({
       <section
         className="pilot-card onboarding-wizard ob-welcome"
         data-testid="onboarding-wizard"
-        aria-label="欢迎使用 DevPulse"
+        aria-label="欢迎使用 Miaomo"
       >
         <div className="ob-welcome-inner" data-testid="onboarding-welcome">
           <div className="ob-welcome-visual" aria-hidden="true">
             <div className="ob-welcome-halo" />
             <div className="ob-welcome-mark" />
           </div>
-          <span className="ob-welcome-brand">DevPulse</span>
-          <h1 className="ob-welcome-title">欢迎使用 DevPulse</h1>
+          <span className="ob-welcome-brand">Miaomo</span>
+          <h1 className="ob-welcome-title">欢迎使用 Miaomo</h1>
           <p className="ob-welcome-desc">
             在本机代码仓库中统一调度多个 AI Agent，隔离开发、清晰审阅并持续沉淀项目知识。
           </p>
@@ -278,7 +278,7 @@ export function OnboardingWizard({
           <div className="ob-subhead">
             <div>
               <b>第 1 步：选择要使用的 AI Agent</b>
-              <p className="muted small">DevPulse 直接复用你本机已登录的官方 CLI，不读取也不保存你的账号凭据。</p>
+              <p className="muted small">Miaomo 直接复用你本机已登录的官方 CLI，不读取也不保存你的账号凭据。</p>
             </div>
             <div className="ob-subhead-acts">
               <span className={agentStatusBadge.cls}>{agentStatusBadge.text}</span>

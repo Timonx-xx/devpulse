@@ -386,7 +386,7 @@ export function Sidebar() {
       )}
       <div className="side-drag" data-tauri-drag-region>
         <SideToggle />
-        <span className="side-brand">DevPulse</span>
+        <span className="side-brand">Miaomo</span>
         <div className="side-head-acts">
           <NotificationBell />
           <button className="btn icon ghost side-search" title={`搜索（${hint("K")}）`} aria-label="搜索" onClick={() => openSearch()}><Icon name="search" /></button>

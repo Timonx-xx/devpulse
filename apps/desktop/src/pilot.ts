@@ -206,7 +206,7 @@ export function humanizePilotError(
       summary: "本机 Codex 的 config.toml 中存在开关项类型错误（例如把布尔开关写成了表/map），导致启动或连通失败。下方已直接定位报错行与具体开关。",
       steps: [
         "核对下方展示的报错行原文、上下文与具体开关名，直接点击「设为 true」或「设为 false」",
-        "DevPulse 会先自动生成 .bak 备份、改写并通过校验（失败自动回滚），随后自动重跑 AI 连通测试",
+        "Miaomo 会先自动生成 .bak 备份、改写并通过校验（失败自动回滚），随后自动重跑 AI 连通测试",
       ],
       action: "repair_codex_config",
       raw: cleanRaw,
@@ -221,7 +221,7 @@ export function humanizePilotError(
       summary: "系统里的 git 只是占位入口，需要先安装 Apple 命令行工具。",
       steps: [
         "在终端运行 xcode-select --install 并点「安装」",
-        "安装完成后回到 DevPulse 点「重新检测」",
+        "安装完成后回到 Miaomo 点「重新检测」",
       ],
       command: "xcode-select --install",
       action: "recheck",
@@ -240,11 +240,11 @@ export function humanizePilotError(
     return {
       category: "git_missing",
       title: "本机还没有安装 Git（或未加入 PATH）",
-      summary: "DevPulse 需要用本机 Git 来读取分支和创建隔离工作区，避免直接弄乱你的代码目录。",
+      summary: "Miaomo 需要用本机 Git 来读取分支和创建隔离工作区，避免直接弄乱你的代码目录。",
       steps: isWin
         ? [
             "从 git-scm.com 下载并安装 Git for Windows（安装过程保持默认勾选加入 PATH）",
-            "装完后重新打开一个终端验证 git --version，再点「重新检测」或重启 DevPulse",
+            "装完后重新打开一个终端验证 git --version，再点「重新检测」或重启 Miaomo",
           ]
         : isMac
           ? [
@@ -253,7 +253,7 @@ export function humanizePilotError(
             ]
           : [
               "安装 Git 并确认新开的终端能直接运行 git --version",
-              "安装完成后回到 DevPulse 点「重新检测」",
+              "安装完成后回到 Miaomo 点「重新检测」",
             ],
       command: isMac ? "xcode-select --install" : "git --version",
       action: "recheck",
@@ -500,12 +500,12 @@ export function humanizePilotError(
     return {
       category: "agent_missing",
       title: `本机未找到 ${agentName} 命令行工具`,
-      summary: "DevPulse 会直接调用你本机已装好的 CLI，当前在系统 PATH 和常见安装目录里还没找到它。",
+      summary: "Miaomo 会直接调用你本机已装好的 CLI，当前在系统 PATH 和常见安装目录里还没找到它。",
       steps: [
         `先在终端安装：${installHint}`,
         `装完后执行登录：${loginHint}`,
         isWin
-          ? "若终端刚装完仍扫不到，请重启 DevPulse 让新版用户 PATH 生效，或到「设置 → Agent」手动指定路径"
+          ? "若终端刚装完仍扫不到，请重启 Miaomo 让新版用户 PATH 生效，或到「设置 → Agent」手动指定路径"
           : "装完后点「重新检测」，或到「设置 → Agent」换一个本机已装好的 Agent（支持 Codex / Claude / Gemini / Grok / OpenCode 等）",
       ],
       command: installHint,
@@ -529,10 +529,10 @@ export function humanizePilotError(
     return {
       category: "agent_not_logged_in",
       title: `${agentName} 还没有完成登录（或登录态已过期）`,
-      summary: "DevPulse 不保存模型密钥，完全复用本机 CLI 的官方登录状态。",
+      summary: "Miaomo 不保存模型密钥，完全复用本机 CLI 的官方登录状态。",
       steps: [
         `打开系统终端，运行 ${loginHint} 按提示完成浏览器/账号登录`,
-        "确认在终端里单独能跑通一次提问后，回到 DevPulse 点「重新检测」",
+        "确认在终端里单独能跑通一次提问后，回到 Miaomo 点「重新检测」",
       ],
       command: loginHint,
       action: "open_agents",
@@ -625,7 +625,7 @@ export function humanizePilotError(
       summary: "当前目录或命令行程序被系统安全策略拦截。",
       steps: isWin
         ? [
-            "确认杀毒软件/Windows Defender 未拦截 DevPulse 或 Agent CLI",
+            "确认杀毒软件/Windows Defender 未拦截 Miaomo 或 Agent CLI",
             "检查目标项目目录和数据目录是否具有当前用户读写权限",
           ]
         : [
@@ -697,8 +697,8 @@ export function buildPilotFunnel(input: PilotFunnelInput): PilotFunnelState {
       category: "git_longpaths_disabled",
       title: "Windows Git 尚未开启长路径支持（core.longpaths）",
       summary: explicitlyOff
-        ? "检测到你的全局 Git 配置显式设置了 core.longpaths=false，DevPulse 尊重原有配置未自动改写；建议开启以避免深层仓库路径或隔离工作区触发 260 字符限制。"
-        : "DevPulse 启动时未能自动写入全局 Git 长路径配置（可能是 .gitconfig 权限受限），建议一键开启或在终端手动启用。",
+        ? "检测到你的全局 Git 配置显式设置了 core.longpaths=false，Miaomo 尊重原有配置未自动改写；建议开启以避免深层仓库路径或隔离工作区触发 260 字符限制。"
+        : "Miaomo 启动时未能自动写入全局 Git 长路径配置（可能是 .gitconfig 权限受限），建议一键开启或在终端手动启用。",
       steps: [
         "点击下方「一键开启 core.longpaths」（执行 git config --global core.longpaths true）",
         "若权限受限，请复制下方命令在终端执行后点击「重新检测」",
@@ -1138,7 +1138,7 @@ export function buildDiagnosticReport(input: DiagnosticReportInput): DiagnosticR
 
   const sections: string[] = [
     "### 环境与诊断信息（已自动脱敏）",
-    `- **DevPulse 版本**：\`${versionLabel}\``,
+    `- **Miaomo 版本**：\`${versionLabel}\``,
     `- **操作系统**：${osArchLabel}`,
     `- **Git 环境**：${gitLine}`,
     `- **数据目录**：${dataDirLine}`,
@@ -1173,7 +1173,7 @@ export function buildDiagnosticReport(input: DiagnosticReportInput): DiagnosticR
     cleanSummary || "（请补充现象与操作步骤）",
     "",
     "### 环境信息（自动预填，已脱敏）",
-    `- DevPulse: \`${versionLabel}\``,
+    `- Miaomo: \`${versionLabel}\``,
     `- OS: ${osArchLabel}`,
     `- Git: ${gitLine}`,
     `- 首装漏斗: ${funnelLine}`,

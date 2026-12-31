@@ -234,4 +234,4 @@ jobs:
         run: pnpm tauri build --debug --bundles app --config '{"bundle":{"createUpdaterArtifacts":false}}'
 
       - name: Verify signature seal, architecture and launch
-        run: ./scripts/verify-macos-app.sh target/debug/bundle/macos/DevPulse.app x86_64
+        run: ./scripts/verify-macos-app.sh target/debug/bundle/macos/Miaomo.app x86_64

@@ -93,7 +93,7 @@ function GraphCell({ row, width, head, merge }: { row: GraphRow; width: number; 
   );
 }
 
-const SESSION: [string, string][] = [["hermesh/", "Hermesh 会话"], ["devpulse/", "DevPulse 任务"], ["codex/", "Codex 会话"], ["claude/", "Claude 会话"]];
+const SESSION: [string, string][] = [["hermesh/", "Hermesh 会话"], ["miaomo/", "Miaomo 任务"], ["devpulse/", "Miaomo 任务"], ["codex/", "Codex 会话"], ["claude/", "Claude 会话"]];
 const bare = (b: BranchInfo) => (b.remote ? b.name.slice(b.name.indexOf("/") + 1) : b.name);
 const sessionOf = (name: string) => SESSION.find(([p]) => name.startsWith(p))?.[0];
 interface Group { id: string; name: string; list: BranchInfo[]; session?: boolean; closed?: boolean }

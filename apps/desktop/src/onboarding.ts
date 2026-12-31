@@ -94,7 +94,7 @@ const FREE_SAMPLES: SampleTaskTemplate[] = [
     id: "free-intro",
     title: "快速试跑对话",
     desc: "用通俗语言了解隔离副本与直接改目录的区别",
-    prompt: "请用通俗易懂的语言解释一下 DevPulse 里「隔离工作区（独立副本）」和「直接改项目目录」的区别，并给出适用场景。",
+    prompt: "请用通俗易懂的语言解释一下 Miaomo 里「隔离工作区（独立副本）」和「直接改项目目录」的区别，并给出适用场景。",
     badge: "零风险 · 随便聊聊",
     readOnly: true,
     scratchOnly: true,

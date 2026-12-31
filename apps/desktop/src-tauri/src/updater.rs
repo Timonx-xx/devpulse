@@ -19,6 +19,8 @@ use url::Url;
 use crate::AppState;
 
 pub const DEFAULT_UPDATE_REPO: &str = "Timonx-xx/devpulse";
+/// 仓库更名后的目标更新源，作为备用端点保留，确保仓库更名前后旧版与新版均可平滑更新。
+pub const ALT_UPDATE_REPO: &str = "Timonx-xx/miaomo";
 pub const DEFAULT_AUTO_CHECK_INTERVAL_HOURS: u32 = 6;
 const META_REPO_LEGACY: &str = "update_repo";
 const META_PRERELEASE_LEGACY: &str = "update_include_prerelease";
@@ -139,7 +141,7 @@ fn build_http_client(allow_loopback: bool, proxy: Option<&Url>) -> Result<reqwes
         attempt.follow()
     });
     let mut builder = reqwest::Client::builder()
-        .user_agent(format!("DevPulse/{}", env!("DEVPULSE_VERSION")))
+        .user_agent(format!("Miaomo/{}", env!("DEVPULSE_VERSION")))
         .connect_timeout(Duration::from_secs(10))
         .redirect(policy);
     if let Some(proxy_url) = proxy
@@ -360,7 +362,7 @@ fn blocked_install_location(exe_path: &Path) -> Option<String> {
             }
         });
     (translocated || on_readonly_volume).then(|| {
-        "DevPulse 还没有安装到「应用程序」文件夹，无法自动更新。请退出后把 DevPulse 拖入「应用程序」，再从那里打开并重试；也可点击「手动下载」。".to_string()
+        "Miaomo 还没有安装到「应用程序」文件夹，无法自动更新。请退出后把 Miaomo 拖入「应用程序」，再从那里打开并重试；也可点击「手动下载」。".to_string()
     })
 }
 
@@ -698,7 +700,7 @@ fn running_at(tx: &UpdateTransaction, version: &str, tag: Option<&str>) -> Runni
 ///   事务常停在 `Installing`，不能据此认定安装中断；
 /// - 仍是更新前版本：安装没有生效，返回提示；
 /// - 两者都不是：用户已自行安装其他版本，旧事务作废。
-pub fn startup_verify(
+fn startup_verify_single(
     config_dir: &Path,
     running_version: &str,
     running_tag: Option<&str>,
@@ -731,6 +733,24 @@ pub fn startup_verify(
         cleanup_backup_dir(config_dir);
     }
     (!tx.acknowledged).then(|| notice_from_tx(&tx))
+}
+
+pub fn startup_verify(
+    config_dir: &Path,
+    running_version: &str,
+    running_tag: Option<&str>,
+) -> Option<RollbackNotice> {
+    let notice = startup_verify_single(config_dir, running_version, running_tag);
+    // 兼容从旧版 DevPulse（dev.devpulse.workbench）跨标识符更新到 Miaomo（dev.miaomo.workbench）：
+    // 自动将旧配置目录中的更新事务标为 Verified 并清理上一版本备份目录。
+    if let Some(legacy_dir) = devpulse_runner::storage::legacy_sibling_dir(config_dir)
+        && legacy_dir != config_dir
+        && tx_path(&legacy_dir).exists()
+    {
+        let legacy_notice = startup_verify_single(&legacy_dir, running_version, running_tag);
+        return notice.or(legacy_notice);
+    }
+    notice
 }
 
 /// 未确认的回滚提示；只有当前确实运行在更新前版本时才返回。
@@ -1145,7 +1165,7 @@ fn filename_from_url(url: &Url) -> String {
         .and_then(|mut s| s.next_back())
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .unwrap_or_else(|| "DevPulse 更新包".to_string())
+        .unwrap_or_else(|| "Miaomo 更新包".to_string())
 }
 
 // ---------------------------------------------------------------- latest.json 端点解析与报错翻译
@@ -1270,6 +1290,12 @@ async fn resolve_manifest_sources(
     if !endpoints.iter().any(|u| u == &stable_url) {
         endpoints.push(stable_url);
     }
+    if cfg.repo.eq_ignore_ascii_case(DEFAULT_UPDATE_REPO)
+        && let Ok(alt_url) = stable_latest_json_url(github_base, ALT_UPDATE_REPO)
+        && !endpoints.iter().any(|u| u == &alt_url)
+    {
+        endpoints.push(alt_url);
+    }
 
     Ok(ResolvedSources {
         endpoints,
@@ -1353,10 +1379,11 @@ fn resolve_prerelease_flag(matched_hint: Option<&ReleaseHint>) -> bool {
 }
 
 /// 更新内容优先取 GitHub Release 正文（发布后仍可能补充），取不到时用 `latest.json` 的 `notes`；
-/// 打包脚本写入的「DevPulse <版本>」只是占位，不算更新内容。
+/// 打包脚本写入的「Miaomo <版本>」或旧版「DevPulse <版本>」只是占位，不算更新内容。
 fn pick_release_notes(manifest_notes: Option<&str>, release_body: Option<&str>) -> String {
     let is_placeholder = |s: &str| {
-        s.strip_prefix("DevPulse ")
+        s.strip_prefix("Miaomo ")
+            .or_else(|| s.strip_prefix("DevPulse "))
             .is_some_and(|v| parse_semver(v.trim()).is_some())
     };
     [release_body, manifest_notes]
@@ -1385,7 +1412,7 @@ fn build_release_info(update: &Update, repo: &str, hint: Option<&ReleaseHint>) -
         .unwrap_or(derived_html);
     let name = matched_hint
         .map(|h| h.name.clone())
-        .unwrap_or_else(|| format!("DevPulse {tag_name}"));
+        .unwrap_or_else(|| format!("Miaomo {tag_name}"));
     let body = pick_release_notes(update.body.as_deref(), matched_hint.map(|h| h.body.as_str()));
     let published_at = update
         .date
@@ -1937,7 +1964,7 @@ pub async fn update_download_install(
         let _ = mark_install_pending_verify(&config_dir, &mut tx);
     }
 
-    let message = "更新已静默安装，正在自动重启 DevPulse…".to_string();
+    let message = "更新已静默安装，正在自动重启 Miaomo…".to_string();
     emit_progress(UpdateProgress {
         stage: "relaunching".into(),
         downloaded: total_bytes,
@@ -1976,6 +2003,8 @@ mod tests {
     #[test]
     fn release_notes_prefer_release_body_and_skip_placeholder() {
         assert_eq!(pick_release_notes(Some("DevPulse v0.2.134"), Some("- 引导改为全屏")), "- 引导改为全屏");
+        assert_eq!(pick_release_notes(Some("Miaomo v0.2.144"), Some("- 品牌更名为 Miaomo")), "- 品牌更名为 Miaomo");
+        assert_eq!(pick_release_notes(Some("Miaomo v0.2.144"), None), "");
         assert_eq!(pick_release_notes(Some("- 清单里的说明"), None), "- 清单里的说明");
         assert_eq!(pick_release_notes(Some("- 清单里的说明"), Some("  ")), "- 清单里的说明");
         assert_eq!(pick_release_notes(Some("DevPulse v0.2.76-v2-rust.g03623308"), None), "");
@@ -2465,11 +2494,15 @@ mod tests {
         let res_stable = resolve_manifest_sources(&http, &format!("http://{addr}"), GITHUB_BASE, &cfg_stable, true)
             .await
             .unwrap();
-        assert_eq!(res_stable.endpoints.len(), 2);
+        assert_eq!(res_stable.endpoints.len(), 3);
         assert_eq!(res_stable.endpoints[0].as_str(), stable_manifest_url);
         assert_eq!(
             res_stable.endpoints[1].as_str(),
             "https://github.com/Timonx-xx/devpulse/releases/latest/download/latest.json"
+        );
+        assert_eq!(
+            res_stable.endpoints[2].as_str(),
+            "https://github.com/Timonx-xx/miaomo/releases/latest/download/latest.json"
         );
         let hint = res_stable.manifest_hint.expect("stable manifest hint");
         assert_eq!(hint.tag_name, "v0.2.36-v2-rust.726173c0");
@@ -2864,6 +2897,30 @@ mod tests {
         assert_eq!(status(&cfg), UpdateTxStatus::Verified);
 
         assert!(version_eq("v0.2.53", TO) && !version_eq("0.2.53-v2-rust.ccccccc3", TO) && !version_eq(FROM, TO));
+
+        // 跨标识符升级：旧版 DevPulse 写入 dev.devpulse.workbench 事务后，新版 Miaomo 在 dev.miaomo.workbench 启动应自动验证并清理旧备份
+        let root = base.join("cross-id");
+        let legacy_cfg = root.join(devpulse_runner::storage::LEGACY_APP_ID);
+        let new_cfg = root.join(devpulse_runner::storage::CURRENT_APP_ID);
+        std::fs::create_dir_all(&new_cfg).unwrap();
+        let legacy_bin = root.join("DevPulse.exe");
+        std::fs::write(&legacy_bin, b"OLD_DP").unwrap();
+        begin_update_transaction(
+            &legacy_cfg,
+            &legacy_bin,
+            false,
+            "0.2.143",
+            Some("v0.2.143"),
+            "0.2.144",
+            "v0.2.144",
+            "https://example.com",
+        )
+        .unwrap();
+        assert!(legacy_cfg.join(UPDATE_BACKUP_DIR).join(UPDATE_PREV_SUBDIR).exists());
+        assert_eq!(startup_verify(&new_cfg, "0.2.144", Some("v0.2.144")), None);
+        assert_eq!(status(&legacy_cfg), UpdateTxStatus::Verified);
+        assert!(!legacy_cfg.join(UPDATE_BACKUP_DIR).join(UPDATE_PREV_SUBDIR).exists());
+
         let _ = std::fs::remove_dir_all(&base);
     }
 

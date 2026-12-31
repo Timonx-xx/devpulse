@@ -108,7 +108,7 @@ export function ResetPasswordResultDialog({ result, onClose }: { result: ResetPa
     const text =
       kind === "pw"
         ? result.temporary_password
-        : `DevPulse 团队账号已重置\n用户名：${result.username}\n临时密码：${result.temporary_password}\n请登录后在「团队 → 通讯录」点击本人行「改密码」及时修改为个人密码。`;
+        : `Miaomo 团队账号已重置\n用户名：${result.username}\n临时密码：${result.temporary_password}\n请登录后在「团队 → 通讯录」点击本人行「改密码」及时修改为个人密码。`;
     try {
       await navigator.clipboard.writeText(text);
       setCopied(kind);

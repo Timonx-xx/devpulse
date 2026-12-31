@@ -37,7 +37,7 @@ pub fn init(app: &tauri::AppHandle, config_dir: &Path) {
             .config()
             .product_name
             .clone()
-            .unwrap_or_else(|| "DevPulse".to_string());
+            .unwrap_or_else(|| "Miaomo".to_string());
         match register_windows_aumid(&identifier, &display_name, config_dir) {
             Ok(()) => AUMID_REGISTERED.store(true, Ordering::SeqCst),
             Err(e) => {
@@ -83,14 +83,14 @@ pub fn send_system_notification(app: &tauri::AppHandle, title: &str, body: &str)
 pub fn send_test_notification(app: &tauri::AppHandle) -> Result<(), String> {
     show_notification_raw(
         app,
-        "DevPulse 系统通知测试",
+        "Miaomo 系统通知测试",
         "系统通知已就绪；任务完成、等待审批或收到协作消息时将及时提醒。",
     )
 }
 
 fn show_notification_raw(app: &tauri::AppHandle, title: &str, body: &str) -> Result<(), String> {
     let clean_title = title.trim();
-    let title_str = if clean_title.is_empty() { "DevPulse" } else { clean_title };
+    let title_str = if clean_title.is_empty() { "Miaomo" } else { clean_title };
     let clean_body = body.trim();
 
     let mut builder = app.notification().builder().title(title_str);
@@ -129,7 +129,7 @@ fn register_windows_aumid(identifier: &str, display_name: &str, config_dir: &Pat
     use windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 
     let _ = std::fs::create_dir_all(config_dir);
-    let icon_path = config_dir.join("devpulse-notify-icon.png");
+    let icon_path = config_dir.join("miaomo-notify-icon.png");
     let need_write = std::fs::metadata(&icon_path)
         .map(|m| m.len() != APP_ICON_PNG.len() as u64)
         .unwrap_or(true);

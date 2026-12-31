@@ -202,7 +202,7 @@ export function discoverUpdaterArtifacts(targetDir, version, onlyTarget = null, 
 }
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
-const isPlaceholderNotes = (notes) => /^DevPulse v?\d\S*$/i.test(String(notes ?? "").trim());
+const isPlaceholderNotes = (notes) => /^(Miaomo|DevPulse) v?\d\S*$/i.test(String(notes ?? "").trim());
 
 /**
  * 从根目录 CHANGELOG.md 取出某个版本的更新内容，供应用内更新弹窗与 Release 正文使用；没有该版本时返回空串。
@@ -257,7 +257,7 @@ export function buildLatestManifest({
       notes ||
       (isPlaceholderNotes(existingManifest?.notes) ? "" : existingManifest?.notes) ||
       changelogNotes(tag, { repo }) ||
-      `DevPulse ${tag}`,
+      `Miaomo ${tag}`,
     pub_date: pubDate,
     platforms: mergedPlatforms,
   };
@@ -332,8 +332,8 @@ export function stageReleaseDirectory({
 
 function parseCliArgs(argv) {
   const opts = {
-    tag: process.env.DEVPULSE_RELEASE_TAG ?? "",
-    repo: process.env.DEVPULSE_UPDATE_REPO ?? DEFAULT_REPO,
+    tag: process.env.MIAOMO_RELEASE_TAG ?? process.env.DEVPULSE_RELEASE_TAG ?? "",
+    repo: process.env.MIAOMO_UPDATE_REPO ?? process.env.DEVPULSE_UPDATE_REPO ?? DEFAULT_REPO,
     targetDir: path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "target"),
     outDir: "",
     notes: "",

@@ -367,7 +367,7 @@ fn is_valid_hub_service(service: Option<&str>) -> bool {
         let v = parse(resp).await?;
         let number = |k: &str| v[k].as_u64().and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
         protocol::check(protocol::CURRENT, number("protocol_min"), number("protocol_max"))?;
-        if !is_valid_hub_service(v["service"].as_str()) { return Err("请检查团队中心地址".into()); }
+        if !Self::is_valid_hub_service(v["service"].as_str()) { return Err("请检查团队中心地址".into()); }
         self.checked.lock().unwrap().insert(base.into(), Instant::now());
         Ok(())
     }
@@ -405,7 +405,7 @@ fn is_valid_hub_service(service: Option<&str>) -> bool {
             return Err("目标地址缺少 /api/health 接口，请检查地址或先升级 Hub".into());
         }
         let v = parse(resp).await?;
-        if !is_valid_hub_service(v["service"].as_str()) {
+        if !Self::is_valid_hub_service(v["service"].as_str()) {
             return Err("目标地址不是有效的 Miaomo / DevPulse 团队中心（service 不匹配）".into());
         }
         let number = |k: &str| v[k].as_u64().and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
@@ -1172,7 +1172,7 @@ impl HubClient {
                             &mut stream,
                             400,
                             "校验失败",
-                            "OAuth state 不匹配，请回到 DevPulse 重新发起授权",
+                            "OAuth state 不匹配，请回到 Miaomo 重新发起授权",
                         )
                         .await;
                         if let Some(cb) = &on_done {
@@ -1200,7 +1200,7 @@ impl HubClient {
                                 &mut stream,
                                 200,
                                 "绑定成功",
-                                &format!("已绑定团队飞书身份：{}，现在可以关闭此页面返回 DevPulse。", oauth_html_escape(name)),
+                                &format!("已绑定团队飞书身份：{}，现在可以关闭此页面返回 Miaomo。", oauth_html_escape(name)),
                             )
                             .await;
                             if let Some(cb) = &on_done {
@@ -1395,7 +1395,7 @@ async fn write_oauth_http_html(
         _ => "Internal Server Error",
     };
     let body = format!(
-        "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><title>{title} - DevPulse</title>\
+        "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><title>{title} - Miaomo</title>\
 <style>body{{font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#f8fafc;color:#0f172a;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}}main{{background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:28px 32px;max-width:460px;box-shadow:0 6px 24px rgba(15,23,42,.08)}}h1{{margin:0 0 10px;font-size:18px}}p{{margin:0;color:#475569;line-height:1.6}}</style></head>\
 <body><main><h1>{title}</h1><p>{message}</p></main></body></html>"
     );
@@ -2397,7 +2397,7 @@ impl HubDispatchBridge {
             "task_id": task_id,
             "task_title": task_title,
             "project_name": project_name,
-            "summary": "已在 DevPulse 桌面端手动停止该任务。",
+            "summary": "已在 Miaomo 桌面端手动停止该任务。",
         });
         self.report(&space_id, &dispatch_id, "result", body, true);
     }

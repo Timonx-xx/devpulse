@@ -86,7 +86,7 @@ function LatestDialog() {
       <div className="update-state" role="status">
         <Icon name="checkCircle" size={28} className="ok" />
         <strong>已是最新版本</strong>
-        <p className="muted">当前版本 DevPulse {current}</p>
+        <p className="muted">当前版本 Miaomo {current}</p>
       </div>
     </Dialog>
   );

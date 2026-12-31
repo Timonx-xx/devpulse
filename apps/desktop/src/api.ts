@@ -2279,6 +2279,8 @@ export interface StorageInfo {
   default_dir: string;
   configured_dir: string | null;
   from_env: boolean;
+  /** 是否正承接旧版 DevPulse 默认数据目录 */
+  legacy_data_dir?: boolean;
   on_c_drive: boolean;
   should_prompt_location: boolean;
   suggested_dir: string | null;

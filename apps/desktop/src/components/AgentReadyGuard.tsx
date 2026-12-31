@@ -57,7 +57,7 @@ export function buildFallbackReadinessReport(
       const p = probes[d.id];
       const state: ProbeState = !d.enabled ? (p ? agentState(p) : "unavailable") : p ? agentState(p) : "unavailable";
       const reason = !d.enabled
-        ? `${d.name} 已安装，但尚未在 DevPulse 中启用`
+        ? `${d.name} 已安装，但尚未在 Miaomo 中启用`
         : state === "not_logged_in"
           ? p?.error || `${d.name} 尚未登录（${d.login_hint}）`
           : p?.error || `${d.name} 登录状态未确认，请先检测`;
@@ -101,7 +101,7 @@ export function buildFallbackReadinessReport(
     if (selDisc && !selDisc.found) {
       summary = `当前所选 ${selName} 尚未安装，请先安装或切换其他已就绪 Agent${alt}`;
     } else if (selDisc && !selDisc.enabled) {
-      summary = `当前所选 ${selName} 尚未在 DevPulse 中启用，请前往「设置 → Agent」启用${alt}`;
+      summary = `当前所选 ${selName} 尚未在 Miaomo 中启用，请前往「设置 → Agent」启用${alt}`;
     } else if (selState === "not_logged_in") {
       summary = `当前所选 ${selName} 尚未登录，请先完成登录或切换其他已就绪 Agent${alt}`;
     } else {

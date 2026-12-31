@@ -107,7 +107,7 @@ export function buildMigrationReportMarkdown(params: {
     .map((item) => `- **${item.label}**：${item.reason}`)
     .join("\n");
   return [
-    `# DevPulse 团队中心换服务器迁移报告`,
+    `# Miaomo 团队中心换服务器迁移报告`,
     ``,
     `- **团队名称**：${imported.team_name}`,
     `- **团队标识（team_id）**：\`${imported.team_id}\``,
@@ -144,12 +144,12 @@ export function buildMigrationReportMarkdown(params: {
 
 export function buildMemberSwitchNotice(teamName: string, teamId: string, newUrl: string): string {
   return [
-    `【DevPulse 团队中心迁移通知】`,
+    `【Miaomo 团队中心迁移通知】`,
     `团队「${teamName}」已迁至新服务器地址：`,
     `新中心地址：${newUrl}`,
     `团队标识（team_id）：${teamId}`,
     ``,
-    `请各位同事在 DevPulse 客户端完成地址切换（10 秒搞定，本机仓库绑定与历史任务不会丢失）：`,
+    `请各位同事在 Miaomo 客户端完成地址切换（10 秒搞定，本机仓库绑定与历史任务不会丢失）：`,
     `1. 打开左侧「团队」页，点击顶部迁移提示条的「立即切换到新地址」（或在「团队中心地址」卡片点击「更换地址…」）；`,
     `2. 粘贴上方新中心地址并点击「测试连接并校验团队」，确认显示 team_id 一致；`,
     `3. 输入你原来的用户名和密码点击「切换并重新登录」，项目、共享知识库、协作胶囊、共享中心与飞书绑定均已自动就绪。`,

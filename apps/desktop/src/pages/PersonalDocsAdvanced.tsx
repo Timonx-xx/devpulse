@@ -101,7 +101,7 @@ export function PersonalDocsAdvanced({ onChanged }: { onChanged?: () => void }) 
       const flow = await api.feishuOAuthStart();
       setOauthFlow(flow);
       await openUrl(flow.authorize_url).catch(() => {});
-      toast("已在浏览器打开飞书授权页", "授权后自动返回 DevPulse", "info");
+      toast("已在浏览器打开飞书授权页", "授权后自动返回 Miaomo", "info");
     } catch (e) {
       toastError(e, "打开飞书授权失败");
     } finally {

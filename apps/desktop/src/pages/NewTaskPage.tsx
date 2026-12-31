@@ -417,7 +417,7 @@ export function NewTaskPage({
         return cur;
       },
       "已保留生效版并停用被遮蔽版",
-      "仅保存在 DevPulse 差量启停中，未删除文件也未改写原生配置",
+      "仅保存在 Miaomo 差量启停中，未删除文件也未改写原生配置",
     );
   };
 

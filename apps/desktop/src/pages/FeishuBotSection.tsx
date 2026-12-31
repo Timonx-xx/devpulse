@@ -114,7 +114,7 @@ export function FeishuBotSection({ onJoinTeam }: { onJoinTeam?: () => void }) {
   );
   const qr = (
     <FeishuQrStep
-      defaultName="DevPulse 个人派活助手"
+      defaultName="Miaomo 个人派活助手"
       replace={replacing}
       denied={<>{onJoinTeam && <button type="button" className="btn small" onClick={onJoinTeam}>我其实是要加入团队</button>}{manual}</>}
       begin={(brand, name) => api.feishuBotQrBegin({ brand, name })}
@@ -429,7 +429,7 @@ function BotAdvanced({ cfg, projects, busy, run, onReplace, onRemove }: {
   return (
     <Group title="个人机器人" note="任务只在你这台电脑上运行。">
       <label className="fr">
-        <div className="fr-t">接收飞书消息派活<small>DevPulse 运行时，在飞书给机器人发消息即可启动本机任务</small></div>
+        <div className="fr-t">接收飞书消息派活<small>Miaomo 运行时，在飞书给机器人发消息即可启动本机任务</small></div>
         <input type="checkbox" className="switch" disabled={busy} checked={cfg.enabled} onChange={(e) => save({ enabled: e.target.checked })} />
       </label>
       <Row label="默认项目" desc="消息中未指定 #项目名 时使用">

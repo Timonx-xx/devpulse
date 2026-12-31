@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 校验 macOS 应用包：整包签名、架构、动态库依赖、版本与启动冒烟。
-# 用法：verify-macos-app.sh [--no-launch] <DevPulse.app> <arm64|x86_64> [版本号]
+# 用法：verify-macos-app.sh [--no-launch] <Miaomo.app> <arm64|x86_64> [版本号]
 set -euo pipefail
 
 SKIP_LAUNCH=0
@@ -39,9 +39,9 @@ if [ "$SKIP_LAUNCH" = "1" ]; then
   exit 0
 fi
 
-# 用独立主目录启动，不触碰已安装的 DevPulse；WebKit 存储只认 CFFIXED_USER_HOME
+# 用独立主目录启动，不触碰已安装的 Miaomo / DevPulse；WebKit 存储只认 CFFIXED_USER_HOME
 SANDBOX="$(mktemp -d)"
-HOME="$SANDBOX" CFFIXED_USER_HOME="$SANDBOX" DEVPULSE_DATA_DIR="$SANDBOX/data" "$BIN" >"$SANDBOX/app.log" 2>&1 &
+HOME="$SANDBOX" CFFIXED_USER_HOME="$SANDBOX" MIAOMO_DATA_DIR="$SANDBOX/data" "$BIN" >"$SANDBOX/app.log" 2>&1 &
 PID=$!
 cleanup() {
   kill "$PID" 2>/dev/null || true
@@ -52,7 +52,7 @@ trap cleanup EXIT
 
 for _ in $(seq 1 30); do
   kill -0 "$PID" 2>/dev/null || { echo "应用启动后退出：" >&2; cat "$SANDBOX/app.log" >&2; exit 1; }
-  [ -f "$SANDBOX/data/devpulse.db" ] && READY=1 && break
+  ([ -f "$SANDBOX/data/miaomo.db" ] || [ -f "$SANDBOX/data/devpulse.db" ]) && READY=1 && break
   sleep 1
 done
 [ "${READY:-}" = 1 ] || { echo "30 秒内未完成初始化" >&2; cat "$SANDBOX/app.log" >&2; exit 1; }

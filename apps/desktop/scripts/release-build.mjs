@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 /**
- * DevPulse 桌面端签名打包与 `latest.json` 一键产出脚本。
+ * Miaomo（喵蘑）桌面端签名打包与 `latest.json` 一键产出脚本。
  *
- * 1. 自动读取 `DEVPULSE_RELEASE_TAG`（未传时读取 HEAD 精确标签，或回退 `tauri.conf.json` 版本）；
- * 2. 自动加载本机更新签名私钥（`TAURI_SIGNING_PRIVATE_KEY` / `TAURI_SIGNING_PRIVATE_KEY_PATH` / `~/.tauri/devpulse-updater.key`）；
+ * 1. 自动读取 `MIAOMO_RELEASE_TAG` / `DEVPULSE_RELEASE_TAG`（未传时读取 HEAD 精确标签，或回退 `tauri.conf.json` 版本）；
+ * 2. 自动加载本机更新签名私钥（`TAURI_SIGNING_PRIVATE_KEY` / `TAURI_SIGNING_PRIVATE_KEY_PATH` / `~/.tauri/miaomo-updater.key` 或 `~/.tauri/devpulse-updater.key`）；
  * 3. 通过 `--config '{"version":"..."}'` 注入一致的 SemVer，避免签名中的版本号与 `latest.json` 不一致；
  * 4. 构建完成后自动收集 updater 产物与 `.sig`，生成/合并 `dist-release/<tag>/latest.json`。
  */
@@ -24,12 +24,13 @@ import {
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const desktopDir = path.resolve(__dirname, "..");
 const repoRoot = path.resolve(desktopDir, "..", "..");
-const defaultKeyPath = path.join(os.homedir(), ".tauri", "devpulse-updater.key");
+const defaultKeyPath = path.join(os.homedir(), ".tauri", "miaomo-updater.key");
+const legacyKeyPath = path.join(os.homedir(), ".tauri", "devpulse-updater.key");
 
 const MAC_ARCHES = ["aarch64", "x86_64", "universal"];
 
 function resolveReleaseTag() {
-  const fromEnv = (process.env.DEVPULSE_RELEASE_TAG ?? "").trim();
+  const fromEnv = (process.env.MIAOMO_RELEASE_TAG ?? process.env.DEVPULSE_RELEASE_TAG ?? "").trim();
   if (fromEnv) return fromEnv;
   try {
     const exact = execFileSync("git", ["describe", "--tags", "--exact-match"], {
@@ -50,7 +51,8 @@ function resolveSigningEnv(baseEnv) {
   const inlineKey = (env.TAURI_SIGNING_PRIVATE_KEY ?? "").trim();
   if (inlineKey) return env;
 
-  const keyPath = (env.TAURI_SIGNING_PRIVATE_KEY_PATH ?? "").trim() || defaultKeyPath;
+  const explicitKeyPath = (env.TAURI_SIGNING_PRIVATE_KEY_PATH ?? "").trim();
+  const keyPath = explicitKeyPath || (fs.existsSync(defaultKeyPath) ? defaultKeyPath : legacyKeyPath);
   if (!fs.existsSync(keyPath)) {
     throw new Error(
       [
@@ -69,7 +71,7 @@ function resolveSigningEnv(baseEnv) {
 
 function parseArgs(argv) {
   let target = process.platform === "darwin" ? "mac" : "win";
-  let repo = process.env.DEVPULSE_UPDATE_REPO ?? DEFAULT_REPO;
+  let repo = process.env.MIAOMO_UPDATE_REPO ?? process.env.DEVPULSE_UPDATE_REPO ?? DEFAULT_REPO;
   let notes = "";
   let outDir = "";
   let arch = null;
@@ -102,6 +104,7 @@ function main() {
   const version = normalizeVersion(tag);
   const isWin = target === "win" || target === "windows";
   const env = resolveSigningEnv(process.env);
+  env.MIAOMO_RELEASE_TAG = tag;
   env.DEVPULSE_RELEASE_TAG = tag;
 
   // 在 macOS 上使用 Homebrew LLVM 交叉编译 Windows 时自动补齐 PATH
@@ -164,7 +167,7 @@ function main() {
   console.log(`\n[devpulse-release] 打包与签名校验清单已就绪：${manifestPath}`);
   console.log(`[devpulse-release] 已纳入平台：${Object.keys(manifest.platforms).join(", ")}`);
   console.log("[devpulse-release] 发布到 GitHub Release 示例：");
-  console.log(`  gh release create ${tag} ${releaseOutDir}/* --repo ${repo} --latest --title "DevPulse ${tag}"`);
+  console.log(`  gh release create ${tag} ${releaseOutDir}/* --repo ${repo} --latest --title "Miaomo ${tag}"`);
   console.log("[devpulse-release] 产物列表：");
   for (const f of stagedFiles) {
     console.log(`  - ${f}`);

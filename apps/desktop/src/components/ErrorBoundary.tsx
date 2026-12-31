@@ -24,7 +24,7 @@ function buildSanitizedCrashMarkdown(details: ErrorDetails): string {
   const cleanMsg = sanitizeDiagnosticText(details.message);
   const cleanStack = sanitizeDiagnosticText(details.stack).slice(0, 2000);
   return [
-    "## DevPulse 崩溃诊断反馈（已自动脱敏）",
+    "## Miaomo 崩溃诊断反馈（已自动脱敏）",
     "",
     `- **App 版本 / 提交号**：${ver}`,
     `- **操作系统**：${os}`,
@@ -78,7 +78,7 @@ const UI_RESET_KEYS = [
 ];
 
 function formatError(err: unknown, componentStack?: string | null): ErrorDetails {
-  const title = "DevPulse 启动或界面渲染异常";
+  const title = "Miaomo 启动或界面渲染异常";
   let message = "未知错误";
   let stack = "";
   if (err instanceof Error) {
@@ -229,7 +229,7 @@ export class ErrorBoundary extends Component<{ children: ReactNode }, State> {
   }
 
   componentDidCatch(error: Error, info: ErrorInfo) {
-    console.error("[DevPulse] React render crash:", error, info.componentStack);
+    console.error("[Miaomo] React render crash:", error, info.componentStack);
     const formatted = formatError(error, info.componentStack);
     recordClientDiagnosticEvent("error", "react_crash", formatted.stack.slice(0, 600));
     this.setState({ error: formatted });

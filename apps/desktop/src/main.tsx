@@ -23,6 +23,6 @@ try {
     </ErrorBoundary>,
   );
 } catch (err) {
-  console.error("[DevPulse] Fatal startup error:", err);
+  console.error("[Miaomo] Fatal startup error:", err);
   renderFatalFallback(err);
 }

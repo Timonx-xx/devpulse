@@ -314,7 +314,7 @@ export function buildFullDiagnosticReport(input: FullDiagnosticInput): FullDiagn
   const cleanRepro = sanitizeDiagnosticText(input.feedback.reproSteps);
 
   const lines: string[] = [
-    "## DevPulse 诊断反馈（已自动脱敏）",
+    "## Miaomo 诊断反馈（已自动脱敏）",
     "",
     `- **问题类型**：${CATEGORY_LABELS[input.feedback.category] ?? input.feedback.category}`,
     ...(cleanTitle ? [`- **问题标题**：${cleanTitle}`] : []),

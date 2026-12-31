@@ -723,7 +723,7 @@ export function DocsPage({ initialProject, initialPath }: { initialProject?: str
             {curProject?.local_path ? (
               <>
                 <p>这个项目还没有 <code>.ai/</code> 与 <code>docs/</code> 目录</p>
-                <p className="muted small">DevPulse 支持自动发现项目内 <code>docs/</code> 与根/子项目 <code>.ai/</code>。现在创建可一键生成规范入口（<code>.ai/AGENT_RULES.md</code>）、操作规程模板（<code>.ai/sop/</code>）与项目速览骨架。</p>
+                <p className="muted small">Miaomo 支持自动发现项目内 <code>docs/</code> 与根/子项目 <code>.ai/</code>。现在创建可一键生成规范入口（<code>.ai/AGENT_RULES.md</code>）、操作规程模板（<code>.ai/sop/</code>）与项目速览骨架。</p>
                 <div className="row gap">
                   <button className="btn primary" disabled={busy} onClick={() => act(async () => { const c = await api.scaffoldDocs(pid); toast("已创建 .ai 与 docs 骨架", c.join("、"), "success"); await load(); })}>创建 .ai 与 docs 骨架</button>
                   <button className="btn" onClick={() => setViewMode("history")}><Icon name="clock" size={14} />查看项目历史</button>

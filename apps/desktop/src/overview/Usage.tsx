@@ -144,7 +144,7 @@ export function Usage({ agents, state, onChange }: { agents: AgentConfig[]; stat
   if (stats.first_at === null) {
     return (
       <div className="ov-card ov-empty">
-        还没有用量记录。通过 DevPulse 发起任务、边聊或知识库问答后，会自动记到这里。<br />
+        还没有用量记录。通过 Miaomo 发起任务、边聊或知识库问答后，会自动记到这里。<br />
         <button className="btn" onClick={() => actions.go({ kind: "new" })}>新建任务</button>
       </div>
     );
@@ -224,7 +224,7 @@ export function Usage({ agents, state, onChange }: { agents: AgentConfig[]; stat
       </div>
       <YearHeatmap days={stats.days} />
       <div className="us-foot">
-        只统计本机通过 DevPulse 发起的用量，直接在终端里使用 Agent 不计入。输入包含缓存读写，输出包含推理，请求为模型调用次数。删除任务后保留去掉标识的数字。
+        只统计本机通过 Miaomo 发起的用量，直接在终端里使用 Agent 不计入。输入包含缓存读写，输出包含推理，请求为模型调用次数。删除任务后保留去掉标识的数字。
       </div>
     </section>
   );

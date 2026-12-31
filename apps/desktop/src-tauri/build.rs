@@ -15,6 +15,7 @@ fn git_stdout(args: &[&str]) -> Option<String> {
 }
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=MIAOMO_RELEASE_TAG");
     println!("cargo:rerun-if-env-changed=DEVPULSE_RELEASE_TAG");
     if let Some(head_path) = git_stdout(&["rev-parse", "--git-path", "HEAD"]) {
         println!("cargo:rerun-if-changed={head_path}");
@@ -37,8 +38,9 @@ fn main() {
         println!("cargo:rustc-env=DEVPULSE_BUILD_SHA={sha}");
     }
 
-    let env_tag = std::env::var("DEVPULSE_RELEASE_TAG")
+    let env_tag = std::env::var("MIAOMO_RELEASE_TAG")
         .ok()
+        .or_else(|| std::env::var("DEVPULSE_RELEASE_TAG").ok())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     let tag = env_tag

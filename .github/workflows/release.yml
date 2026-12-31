@@ -252,6 +252,7 @@ jobs:
       - name: Build statically linked devpulse-hub
         env:
           TARGET: ${{ matrix.target }}
+          MIAOMO_BUILD_COMMIT: ${{ needs.prepare.outputs.commit }}
           DEVPULSE_BUILD_COMMIT: ${{ needs.prepare.outputs.commit }}
           CARGO_BUILD_JOBS: "4"
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "4"
@@ -314,10 +315,12 @@ jobs:
           STAGE="dist-hub"
           ASSET="devpulse-hub-linux-${ARCH}-musl.tar.gz"
           mkdir -p "$STAGE"
-          BOT="target/${TARGET}/release/devpulse-bot"
+          BOT="target/${TARGET}/release/miaomo-bot"
+          LEGACY_BOT="target/${TARGET}/release/devpulse-bot"
           file "$BOT" | grep -Eqi 'statically linked|static-pie linked'
           "$BOT" --help
-          cp "$BOT" "$STAGE/devpulse-bot-linux-${ARCH}-musl"
+          cp "$BOT" "$STAGE/miaomo-bot-linux-${ARCH}-musl"
+          cp "$LEGACY_BOT" "$STAGE/devpulse-bot-linux-${ARCH}-musl"
           chmod 0755 "target/${TARGET}/release/devpulse-hub"
           tar --owner=0 --group=0 --numeric-owner \
             -C "target/${TARGET}/release" \
@@ -419,7 +422,9 @@ jobs:
         working-directory: apps/desktop
         shell: pwsh
         env:
+          MIAOMO_RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
           DEVPULSE_RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          MIAOMO_UPDATE_REPO: ${{ github.repository }}
           DEVPULSE_UPDATE_REPO: ${{ github.repository }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
@@ -452,8 +457,9 @@ jobs:
       - name: Stage Windows Bot CLI
         shell: pwsh
         run: |
-          cargo build --locked --release -p devpulse-bot
+          cargo build --locked --release -p devpulse-bot --bins
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item target/release/miaomo-bot.exe "apps/desktop/dist-release/${{ needs.prepare.outputs.tag }}/miaomo-bot-windows-x86_64.exe"
           Copy-Item target/release/devpulse-bot.exe "apps/desktop/dist-release/${{ needs.prepare.outputs.tag }}/devpulse-bot-windows-x86_64.exe"
 
       - name: Upload Windows release artifacts
@@ -520,6 +526,7 @@ jobs:
       - name: Build dmg, signed updater package and manifest
         working-directory: apps/desktop
         env:
+          MIAOMO_RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
           DEVPULSE_RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
           MACOSX_DEPLOYMENT_TARGET: "13.0"
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -535,22 +542,22 @@ jobs:
           OUT="apps/desktop/dist-release/${TAG}"
           ls -lh "$OUT"
           jq -e '.platforms["darwin-aarch64"] | .signature and .url' "$OUT/latest.json"
-          SIG_IN_FILE="$(tr -d '\r\n' < "$OUT/DevPulse_${VERSION}_aarch64.app.tar.gz.sig")"
+          SIG_IN_FILE="$(tr -d '\r\n' < "$OUT/Miaomo_${VERSION}_aarch64.app.tar.gz.sig")"
           jq -e --arg sig "$SIG_IN_FILE" '.platforms["darwin-aarch64"].signature == $sig' "$OUT/latest.json"
 
           MNT="$(mktemp -d)"
-          hdiutil attach "$OUT/DevPulse_${VERSION}_aarch64.dmg" -nobrowse -readonly -mountpoint "$MNT"
+          hdiutil attach "$OUT/Miaomo_${VERSION}_aarch64.dmg" -nobrowse -readonly -mountpoint "$MNT"
           test -L "$MNT/Applications"
-          ditto "$MNT/DevPulse.app" "$RUNNER_TEMP/dmg/DevPulse.app"
+          ditto "$MNT/Miaomo.app" "$RUNNER_TEMP/dmg/Miaomo.app"
           hdiutil detach "$MNT" -force
 
           if [ "$(uname -m)" = "arm64" ]; then
-            ./scripts/verify-macos-app.sh "$RUNNER_TEMP/dmg/DevPulse.app" arm64 "$VERSION"
+            ./scripts/verify-macos-app.sh "$RUNNER_TEMP/dmg/Miaomo.app" arm64 "$VERSION"
           elif grep -q -- '--no-launch' scripts/verify-macos-app.sh; then
-            ./scripts/verify-macos-app.sh --no-launch "$RUNNER_TEMP/dmg/DevPulse.app" arm64 "$VERSION"
+            ./scripts/verify-macos-app.sh --no-launch "$RUNNER_TEMP/dmg/Miaomo.app" arm64 "$VERSION"
           else
             # 兼容对历史 tag（如 v0.2.133）执行 workflow_dispatch targets=macos 补发
-            APP="$RUNNER_TEMP/dmg/DevPulse.app"
+            APP="$RUNNER_TEMP/dmg/Miaomo.app"
             PLIST="$APP/Contents/Info.plist"
             BIN="$APP/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$PLIST")"
             codesign --verify --deep --strict --verbose=2 "$APP"
@@ -564,17 +571,19 @@ jobs:
           fi
 
           mkdir -p "$RUNNER_TEMP/updater"
-          tar -xzf "$OUT/DevPulse_${VERSION}_aarch64.app.tar.gz" -C "$RUNNER_TEMP/updater"
-          codesign --verify --deep --strict "$RUNNER_TEMP/updater/DevPulse.app"
-          UPD_BIN="$RUNNER_TEMP/updater/DevPulse.app/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$RUNNER_TEMP/updater/DevPulse.app/Contents/Info.plist")"
+          tar -xzf "$OUT/Miaomo_${VERSION}_aarch64.app.tar.gz" -C "$RUNNER_TEMP/updater"
+          codesign --verify --deep --strict "$RUNNER_TEMP/updater/Miaomo.app"
+          UPD_BIN="$RUNNER_TEMP/updater/Miaomo.app/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$RUNNER_TEMP/updater/Miaomo.app/Contents/Info.plist")"
           lipo -archs "$UPD_BIN" | tr ' ' '\n' | grep -qx "arm64"
 
       - name: Stage macOS Bot CLI
         run: |
-          cargo build --locked --release --target aarch64-apple-darwin -p devpulse-bot
-          BIN="target/aarch64-apple-darwin/release/devpulse-bot"
-          codesign --force --sign - "$BIN"
-          cp "$BIN" "apps/desktop/dist-release/$TAG/devpulse-bot-macos-aarch64"
+          cargo build --locked --release --target aarch64-apple-darwin -p devpulse-bot --bins
+          for bin_name in miaomo-bot devpulse-bot; do
+            BIN="target/aarch64-apple-darwin/release/${bin_name}"
+            codesign --force --sign - "$BIN"
+            cp "$BIN" "apps/desktop/dist-release/$TAG/${bin_name}-macos-aarch64"
+          done
 
       - name: Upload macOS release artifacts
         uses: actions/upload-artifact@v4
@@ -637,7 +646,9 @@ jobs:
             test -f "hub-staged/${asset}.sha256"
             (cd hub-staged && sha256sum -c "${asset}.sha256")
             cp "hub-staged/${asset}" "release-assets/${asset}"
+            cp "hub-staged/miaomo-bot-linux-${arch}-musl" release-assets/
             cp "hub-staged/devpulse-bot-linux-${arch}-musl" release-assets/
+            (cd release-assets && sha256sum "miaomo-bot-linux-${arch}-musl" > "miaomo-bot-linux-${arch}-musl.sha256")
             (cd release-assets && sha256sum "devpulse-bot-linux-${arch}-musl" > "devpulse-bot-linux-${arch}-musl.sha256")
           done
 
@@ -708,7 +719,7 @@ jobs:
             gh release upload "$TAG" "${FILES[@]}" --repo "${{ github.repository }}" --clobber
           else
             echo "[release] 创建新 Release ${TAG}（prerelease=${IS_PRE}）..."
-            ARGS=(release create "$TAG" "${FILES[@]}" --repo "${{ github.repository }}" --title "DevPulse ${TAG}")
+            ARGS=(release create "$TAG" "${FILES[@]}" --repo "${{ github.repository }}" --title "Miaomo ${TAG}")
             # 未手填时取 CHANGELOG.md 中该版本的内容，与应用内更新弹窗一致
             if [ -z "$(printf '%s' "$NOTES" | tr -d '[:space:]')" ]; then
               NOTES="$(node apps/desktop/scripts/generate-latest-json.mjs --tag "$TAG" --repo "${{ github.repository }}" --print-notes)"
@@ -762,7 +773,7 @@ jobs:
           set -euo pipefail
           mkdir -p published
           if ! gh release view "$TAG" >/dev/null 2>&1; then
-            ARGS=(release create "$TAG" --title "DevPulse ${TAG}")
+            ARGS=(release create "$TAG" --title "Miaomo ${TAG}")
             if [ -z "$(printf '%s' "$NOTES" | tr -d '[:space:]')" ]; then
               NOTES="$(node apps/desktop/scripts/generate-latest-json.mjs --tag "$TAG" --repo "${{ github.repository }}" --print-notes)"
             fi

@@ -78,7 +78,7 @@ async fn run(
                 let file = app
                     .dialog()
                     .file()
-                    .add_filter("DevPulse 恢复文件", &["dp-recovery"]);
+                    .add_filter("Miaomo 恢复文件", &["dp-recovery"]);
                 let path = if init {
                     file.set_file_name("team.dp-recovery").blocking_save_file()
                 } else {
@@ -241,7 +241,7 @@ pub async fn hub_restore(
         let path = app
             .dialog()
             .file()
-            .add_filter("DevPulse 恢复文件", &["dp-recovery"])
+            .add_filter("Miaomo 恢复文件", &["dp-recovery"])
             .blocking_pick_file()
             .ok_or("已取消")?
             .into_path()

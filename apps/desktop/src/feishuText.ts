@@ -13,7 +13,7 @@ export const FEISHU_BAD_SECRET_TEXT = "机器人密钥已失效，请重新扫�
 export const FEISHU_NOT_VISIBLE_TEXT = "飞书群或同事还看不到这个机器人";
 export const FEISHU_NOT_VISIBLE_FIX = "去飞书后台把「可用范围」改成全部成员或所在部门，并点「发布」即可。";
 export const FEISHU_REMIND_ADMIN_TEXT =
-  "你好，我想在 DevPulse 绑定团队飞书，麻烦在「设置 → 飞书」里扫码启用并发布一下团队机器人～";
+  "你好，我想在 Miaomo 绑定团队飞书，麻烦在「设置 → 飞书」里扫码启用并发布一下团队机器人～";
 
 export const BOT_STATE_META: Record<BotConnectionState, { text: string; dot: string }> = {
   connected: { text: "已连接", dot: "dot-ok" },

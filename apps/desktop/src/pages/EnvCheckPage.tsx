@@ -708,7 +708,7 @@ export function EnvCheckPage({ onNavigatePane, onGo = actions.go, inOnboarding }
                 <b>修复指引：</b>
                 {report.os === "macos"
                   ? "在终端运行 xcode-select --install 安装命令行工具后点击重新检测。"
-                  : "请安装 Git for Windows 并勾选「Add Git to PATH」，重启 DevPulse 后复检。"}
+                  : "请安装 Git for Windows 并勾选「Add Git to PATH」，重启 Miaomo 后复检。"}
               </div>
             </div>
           )}
@@ -718,7 +718,7 @@ export function EnvCheckPage({ onNavigatePane, onGo = actions.go, inOnboarding }
               <div className="small">
                 <b>Windows Git 长路径（core.longpaths）未开启：</b>
                 {report.git.longpaths_state === "disabled"
-                  ? "检测到全局配置中显式设置了 core.longpaths=false，DevPulse 保留了原配置；深层代码目录或隔离工作区可能因 260 字符上限报错。"
+                  ? "检测到全局配置中显式设置了 core.longpaths=false，Miaomo 保留了原配置；深层代码目录或隔离工作区可能因 260 字符上限报错。"
                   : "未能自动写入全局 Git 长路径配置（可能因 .gitconfig 权限受限），建议立即一键开启或在终端执行下方命令。"}
               </div>
               <div className="ec-fix-acts">

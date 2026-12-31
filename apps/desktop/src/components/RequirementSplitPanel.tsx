@@ -558,7 +558,7 @@ export function RequirementSplitPanel({
           {writeBitable && bitableName ? (
             <li>同步写入飞书多维表：<b>{bitableName}</b>{writebackEnabled ? "（开启状态回写）" : ""}</li>
           ) : (
-            <li>飞书多维表：不写入（仅分发至 DevPulse）</li>
+            <li>飞书多维表：不写入（仅分发至 Miaomo）</li>
           )}
           {isTeam ? (
             <li>
@@ -1170,7 +1170,7 @@ export function RequirementSplitPanel({
                             options={bitableOptions.map((b) => ({ value: b.id, label: b.label }))}
                           />
                         ) : (
-                          <span className="muted small">未绑定多维表格，仅在 DevPulse 中保存或分发</span>
+                          <span className="muted small">未绑定多维表格，仅在 Miaomo 中保存或分发</span>
                         )
                       )}
                     </div>

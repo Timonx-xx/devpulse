@@ -157,7 +157,7 @@ export function Limits() {
     <section className="us" aria-label="额度">
       <div className="lim-bar">
         <span className="lim-bar-hint">
-          {error ? `最近一次刷新失败：${error}` : "额度直接读取本机已登录官方 CLI 返回的窗口快照，DevPulse 不转存账号凭据。"}
+          {error ? `最近一次刷新失败：${error}` : "额度直接读取本机已登录官方 CLI 返回的窗口快照，Miaomo 不转存账号凭据。"}
         </span>
         <button type="button" className="btn small" disabled={busy} onClick={load}><Icon name="refresh" size={13} />刷新额度</button>
       </div>

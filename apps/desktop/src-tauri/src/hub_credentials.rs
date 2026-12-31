@@ -9,7 +9,9 @@ pub struct HubCredentials {
     entries: std::sync::Mutex<std::collections::HashMap<String, Arc<Entry>>>,
 }
 
+#[cfg(not(test))]
 const SERVICE_CURRENT: &str = "dev.miaomo.workbench.hub";
+#[cfg(not(test))]
 const SERVICE_LEGACY: &str = "dev.devpulse.workbench.hub";
 const UNAVAILABLE: &str = "无法访问系统凭据库，请检查权限或解锁凭据库";
 

@@ -54,7 +54,7 @@ export function TeamFeishuOAuth({ spaceId, isAdmin, brand, appId, confirmed: oau
       const flow = await api.hubFeishuOAuthStart(spaceId);
       setOauthFlow(flow);
       await openUrl(flow.authorize_url).catch(() => {});
-      toast("已在浏览器打开飞书授权页", "授权后自动返回 DevPulse", "info");
+      toast("已在浏览器打开飞书授权页", "授权后自动返回 Miaomo", "info");
     } catch (e) {
       const classified = classifyFeishuOAuthError(e);
       setOauthError(classified);

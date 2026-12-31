@@ -430,7 +430,7 @@ export default function App() {
       )}
       {closePromptOpen && (
         <Dialog
-          title="关闭 DevPulse"
+          title="关闭 Miaomo"
           onClose={() => { if (!closeBusy) setClosePromptOpen(false); }}
           actions={
             <>

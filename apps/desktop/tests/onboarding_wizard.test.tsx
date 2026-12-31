@@ -103,7 +103,7 @@ test("首次欢迎页展示品牌视觉、一句话价值与「开始设置」�
   // 默认先展示精致欢迎页（品牌视觉 + 一句话价值 + 开始设置），不直接摊开三步向导
   expect(container.querySelector('[data-testid="onboarding-welcome"]')).not.toBeNull();
   expect(container.querySelector(".ob-welcome-mark")).not.toBeNull();
-  expect(container.textContent).toContain("欢迎使用 DevPulse");
+  expect(container.textContent).toContain("欢迎使用 Miaomo");
   expect(container.textContent).toContain("统一调度多个 AI Agent");
   expect(container.textContent).toContain("已检测到 2 个本机 Agent");
   expect(container.querySelector('[data-testid="onboarding-step-1"]')).toBeNull();
