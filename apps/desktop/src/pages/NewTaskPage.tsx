@@ -5,10 +5,10 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { scanReposFlow } from "../components/RepoScanDialog";
-import { api, errText, timeAgo, type AgentOverrideScope, type AgentProbe, type AgentReadinessReport, type IgnoredConflictEntry, type KnowledgeManifest, type RuleResolutionEntry, type TaskGlance, type TaskProfile } from "../api";
-import { actions, activeSpaceOf, activeTeamOf, getState, scopedProjectsOf, scopedTasksOf, toast, toastError, useStore } from "../store";
+import { api, errText, type AgentOverrideScope, type AgentProbe, type AgentReadinessReport, type IgnoredConflictEntry, type KnowledgeManifest, type RuleResolutionEntry, type TaskProfile } from "../api";
+import { actions, activeSpaceOf, activeTeamOf, getState, scopedProjectsOf, toast, toastError, useStore } from "../store";
 import { formatDeviceName } from "../deviceName";
-import { ReadyLine } from "../components/ReadyLine";
+import { HomeCenterpiece, HomeTopStatus } from "../components/HomeCenterpiece";
 import { Icon } from "../components/Icon";
 import { isMacUi } from "../macos";
 import { RawReason } from "../components/RawReason";
@@ -39,8 +39,30 @@ import {
   type SampleTaskTemplate,
 } from "../onboarding";
 import { useAgentReadiness, useSelectedAgent } from "../agentReadiness";
-import { computeNewTaskCanvasLayout, selectContinuableTasks, type NewTaskCanvasLayout } from "../newTaskLayout";
+import { computeNewTaskCanvasLayout, type NewTaskCanvasLayout } from "../newTaskLayout";
 import { branchProtectionNotice, notifyProjectBindResult, preflightRawLines } from "../workspaceMode";
+import "../newTaskHome.css";
+
+function useProjectBranch(projectId: string | null, localPath: string | null, scratch: boolean): string | null {
+  const [branch, setBranch] = useState<string | null>(null);
+  useEffect(() => {
+    setBranch(null);
+    if (scratch || !projectId || !localPath || typeof api.gitCurrentBranch !== "function") return;
+    let live = true;
+    const load = () =>
+      void Promise.resolve(api.gitCurrentBranch(`project:${projectId}`)).then(
+        (b) => { if (live) setBranch(b || null); },
+        () => { if (live) setBranch(null); },
+      );
+    load();
+    window.addEventListener("focus", load);
+    return () => {
+      live = false;
+      window.removeEventListener("focus", load);
+    };
+  }, [projectId, localPath, scratch]);
+  return branch;
+}
 
 export async function addProjectFlow(
   onError?: (raw: string) => void,
@@ -112,10 +134,7 @@ export function NewTaskPage({
   const settings = useStore((s) => s.settings);
   const allTasks = useStore((s) => s.tasks);
   const tasksLoaded = useStore((s) => s.tasksLoaded);
-  const spaceTasks = useStore(scopedTasksOf);
   const briefs = useStore((s) => s.briefs);
-  const unread = useStore((s) => s.unread);
-  const pendingApprovals = useStore((s) => s.pendingApprovals);
 
   const [sampleTasksState, setSampleTasksState] = useState<SampleTasksState>(getSampleTasksState);
 
@@ -124,53 +143,6 @@ export function NewTaskPage({
       setSampleTasksState(dismissSampleTasks());
     }
   }, [tasksLoaded, allTasks.length, sampleTasksState]);
-
-  const glanceCandidateIds = useMemo(
-    () =>
-      [...spaceTasks]
-        .filter((t) => !t.archived_at && t.status !== "active" && !t.scratch && !!t.project_id)
-        .sort((a, b) => (b.last_activity_at ?? b.updated_at ?? 0) - (a.last_activity_at ?? a.updated_at ?? 0))
-        .slice(0, 6)
-        .map((t) => t.id),
-    [spaceTasks],
-  );
-  const glanceCandidateKey = glanceCandidateIds.join(",");
-  const [glances, setGlances] = useState<Record<string, TaskGlance | null>>({});
-
-  useEffect(() => {
-    if (!glanceCandidateIds.length || typeof api.taskGlance !== "function") {
-      setGlances({});
-      return;
-    }
-    let alive = true;
-    Promise.all(
-      glanceCandidateIds.map((id) =>
-        Promise.resolve(api.taskGlance(id))
-          .then((g) => [id, g] as const)
-          .catch(() => [id, null] as const),
-      ),
-    ).then((entries) => {
-      if (!alive) return;
-      const next: Record<string, TaskGlance | null> = {};
-      for (const [id, g] of entries) next[id] = g;
-      setGlances(next);
-    });
-    return () => {
-      alive = false;
-    };
-  }, [glanceCandidateKey]);
-
-  const continuableTasks = useMemo(
-    () =>
-      selectContinuableTasks({
-        tasks: spaceTasks,
-        briefs,
-        unread,
-        pendingApprovals,
-        glances,
-      }),
-    [spaceTasks, briefs, unread, pendingApprovals, glances],
-  );
 
   const { agentId, selectAgent } = useSelectedAgent();
   const { choice: modelChoice, setChoice: onChangeModel, prepare: prepareModel, models } = useAgentModel(agentId);
@@ -251,6 +223,7 @@ export function NewTaskPage({
 
   const selectedProject = useMemo(() => projects.find((p) => p.id === projectId) ?? null, [projects, projectId]);
   const hasLocalRepo = !!selectedProject?.local_path;
+  const currentBranch = useProjectBranch(selectedProject?.id ?? null, selectedProject?.local_path ?? null, scratch);
   const selectedPreflight = selectedProject?.worktree_preflight ?? null;
   const worktreeDegraded = hasLocalRepo && (
     selectedProject?.default_workspace_mode === "in_place" ||
@@ -893,448 +866,539 @@ export function NewTaskPage({
 
   const gitBad = !!envCheck && !envCheck.git.ok;
 
+  const pickProjectOrAction = async (v: string) => {
+    if (v === "__scratch__") {
+      setScratch(true);
+      return;
+    }
+    const id = v === "+"
+      ? await addProjectFlow((raw) => setLastFailure({ stage: "project", raw }))
+      : v === "scan"
+        ? await scanReposFlow()
+        : v;
+    if (id) {
+      setLastFailure(null);
+      setScratch(false);
+      setProjectId(id);
+    }
+  };
+
+  const deckProjectOptions = [
+    ...(scratch ? [{ value: "__scratch__", label: "临时会话", hint: "不绑定代码仓库，关闭自动清理" }] : []),
+    ...projectOptions(projects),
+    ...(!inTeam ? [{ value: "+", label: "添加项目…" }, { value: "scan", label: "扫描本机仓库…" }] : []),
+  ];
+
+  const contextSummaryText = scratch
+    ? "临时会话"
+    : kbPlan && kbPlan.injected_count > 0
+      ? `参考资料 ${kbPlan.injected_count} 篇`
+      : kbConflictCount > 0
+        ? `${kbConflictCount} 处重复设置`
+        : null;
+
   return (
-    <div className="page newtask">
-      <Toolbar title="新任务" />
-      <div className="nt-scroll" ref={scrollRef}>
-      <div
-        className={"nt-stage" + (canvasLayout.narrow ? " narrow-stage" : "")}
-        style={{ width: `${canvasLayout.stageWidth}px` }}
-      >
-      <div className="nt-hero" data-tauri-drag-region>
-        <h1 className="hero">
-          {scratch ? "想聊什么？" : projects.length === 0 ? (inTeam ? "暂无可用的团队项目" : "先添加一个项目") : <>
-            要在<Select
-              label="项目"
-              value={projectId}
-              onChange={async (v) => { const id = v === "+" ? await addProjectFlow((raw) => setLastFailure({ stage: "project", raw })) : v === "scan" ? await scanReposFlow() : v; if (id) { setLastFailure(null); setProjectId(id); } }}
-              options={[
-                ...projectOptions(projects),
-                ...(!inTeam ? [{ value: "+", label: "添加项目…" }, { value: "scan", label: "扫描本机仓库…" }] : []),
-              ]}
-            />里做什么？
-          </>}
-        </h1>
-        {!scratch && projects.length === 0 && (
-          inTeam ? (
-            <div className="row-flex">
-              <button className="btn primary" onClick={() => actions.go({ kind: "team" })}><Icon name="team" size={14} />前往团队项目</button>
-              <button className="btn" onClick={() => setScratch(true)}>开始临时会话</button>
-            </div>
-          ) : (
-            <div className="row-flex">
-              <button className="btn primary" onClick={async () => { const id = await addProjectFlow((raw) => setLastFailure({ stage: "project", raw })); if (id) { setLastFailure(null); setProjectId(id); } }}><Icon name="folder" size={14} />添加项目…</button>
-              <button className="btn" onClick={async () => { const id = await scanReposFlow(); if (id) { setLastFailure(null); setProjectId(id); } }}><Icon name="search" size={14} />扫描本机仓库…</button>
-            </div>
-          )
-        )}
-        {!scratch && projects.length === 0 && inTeam && (
-          <p className="nt-note">请联系管理员授予项目访问权限，或先开始临时会话。</p>
-        )}
-        <ReadyLine
+    <div className="page newtask nt-home">
+      <Toolbar title="新任务">
+        <HomeTopStatus
+          machine={machine}
+          agentId={agentId}
+          agentName={agentId ? activeName : "未选择 Agent"}
+          ready={agentReady}
+          note={!agentId ? "请先选择或绑定 Agent" : agentProbing ? "检测中" : probeState === "unavailable" ? "状态未确认" : undefined}
+        />
+      </Toolbar>
+      <div className="nt-home-body" ref={scrollRef}>
+        <HomeCenterpiece
+          scratch={scratch}
+          inTeam={inTeam}
+          hasProjects={projects.length > 0}
           projectId={selectedProject?.id ?? null}
           localPath={selectedProject?.local_path ?? null}
           machine={machine}
           inPlace={inPlace}
-          scratch={scratch}
-          agentName={agentId ? activeName : "未选择 Agent"}
-          ready={agentReady}
-          note={!agentId ? "请先选择或绑定 Agent" : agentProbing ? "检测中" : probeState === "unavailable" ? "状态未确认" : undefined}
-          onBind={bindOptionalCheckout}
+          worktreeDegraded={worktreeDegraded}
+          onAddProject={() => void pickProjectOrAction("+")}
+          onScanRepos={() => void pickProjectOrAction("scan")}
+          onOpenTeam={() => actions.go({ kind: "team" })}
+          onStartScratch={() => setScratch(true)}
+          onBind={() => void bindOptionalCheckout()}
           onOpenDocs={selectedProject && !hasLocalRepo ? () => actions.go({ kind: "docs", projectId: selectedProject.id }) : undefined}
         />
-      </div>
-      <div className="nt-dock">
-        {readinessGuard && (
-          <AgentReadyGuardBanner
-            report={readinessGuard}
-            rechecking={checkingReadiness}
-            onSelectAgent={(id) => onSelectAgent(id)}
-            onRecheck={() => void recheckReadinessGuard()}
-            onDismiss={() => setReadinessGuard(null)}
-          />
-        )}
-        {lastFailure && lastFailureHint && (
-          <HumanErrorCard
-            agentId={agentId}
-            agentName={activeName}
-            hint={lastFailureHint}
-            stage={lastFailure.stage}
-            onAction={handlePilotAction}
-            onProbeResult={(res) => {
-              applyProbeOutcome(res);
-              if (res.ok) setLastFailure(null);
-            }}
-            onDismiss={() => setLastFailure(null)}
-          />
-        )}
-        {(manualProbe.state.running || manualProbe.state.result || manualProbe.state.error) && !lastFailure && (
-          <AgentProbePanel
-            agentId={agentId}
-            agentName={activeName}
-            running={manualProbe.state.running}
-            elapsedMs={manualProbe.state.elapsedMs}
-            stages={manualProbe.state.stages}
-            coldStartRelaxed={manualProbe.state.coldStartRelaxed}
-            result={manualProbe.state.result}
-            error={manualProbe.state.error}
-            compact
-            onRetry={() => void recheckPilot(false)}
-            onRetryRelaxed={() => void recheckPilot(true)}
-            onOpenSettings={() => actions.go({ kind: "settings", pane: "engine", agentId })}
-          />
-        )}
-        {gitBad && (
-          <div className="banner warn">
-            <Icon name="alert" />
-            <span className="banner-t">{humanizePilotError(envCheck.git.error ?? "未检测到 Git", "git", { os: envCheck.os }).title}</span>
-            <button className="btn small" disabled={manualRechecking} onClick={() => void recheckPilot(false)}>
-              {manualRechecking ? <><span className="spin" />检测中…</> : "重新检测"}
-            </button>
-          </div>
-        )}
-        {agentHint && !otherMissing && !manualProbe.state.running && !manualProbe.state.result && (
-          agentHint.category === "codex_config_corrupt" ? (
-            <HumanErrorCard
-              agentId={agentId}
-              agentName={activeName}
-              hint={agentHint}
-              stage="agent"
-              onAction={handlePilotAction}
-              onProbeResult={applyProbeOutcome}
-            />
-          ) : (
-            <div className={"banner " + (probeState === "unavailable" ? "info" : "warn")}>
-              <Icon name="alert" />
-              <span className="banner-t" title={agentHint.raw}>{agentHint.title}{!agentHint.command && `。${agentHint.summary}`}</span>
-              {agentHint.command && <AgentSetup agentId={agentId} action={agentHint.category === "agent_missing" ? "install" : "login"} hint={agentHint.command} onRefresh={() => void recheckPilot(false)} />}
-              <button className="btn small" disabled={manualRechecking} onClick={() => void recheckPilot(false)}>
-                {manualRechecking ? <><span className="spin" />检测中…</> : "重新检测"}
-              </button>
-              <button className="btn small" onClick={() => actions.go({ kind: "settings", pane: "engine", agentId })}>管理 Agent</button>
-            </div>
-          )
-        )}
-        {otherMissing && (
-          <div className="banner warn">
-            <Icon name="alert" />
-            <span className="banner-t">未找到 {activeName}，也可在设置中指定路径或切换 Agent。</span>
-            <AgentSetup agentId={agentId} action="install" hint={activeDisc!.install_hint} onRefresh={recheckPilot} />
-            <button className="btn small" onClick={() => actions.go({ kind: "settings", pane: "engine" })}>去设置</button>
-          </div>
-        )}
-        {fromCapsule && (
-          <div className="inline-advice">
-            <Icon name="relay" />
-            <span className="banner-t">
-              来自胶囊 <b>#H-{fromCapsule.no}</b> {fromCapsule.title}
-              {baseRef && !inPlace && <> · 起始版本：<code>{baseRef.length > 12 && /^[0-9a-f]+$/i.test(baseRef) ? baseRef.slice(0, 8) : baseRef}</code></>}
-              {fromCapsule.note && <span className="muted"> — {fromCapsule.note}</span>}
-            </span>
-            {baseRef && !inPlace && <button className="btn small" onClick={() => setBaseRef(null)}>改用当前版本</button>}
-          </div>
-        )}
-        {fromFeishu && (
-          <div className="inline-advice">
-            <Icon name="link" />
-            <span className="banner-t">
-              来自飞书文档 <b>{fromFeishu.bindingTitle}</b>
-              {fromFeishu.tableName && <> · 子表 <b>{fromFeishu.tableName}</b></>}
-              {" · "}{fromFeishu.title}（已附原文和字段，创建后自动关联任务状态）
-            </span>
-            <button className="btn small" onClick={() => openUrl(fromFeishu.sourceUrl).catch(toastError)}>打开飞书原文</button>
-          </div>
-        )}
-        {scratch && <p className="nt-note">随便聊聊不会改动项目代码，关闭后自动清理；需要保留时可随时转为正式任务。</p>}
-        {!scratch && hasLocalRepo && worktreeDegraded && (
-          <div className="banner warn ws-mode-banner" data-testid="nt-worktree-fallback-banner" role="status">
-            <Icon name="shield" size={15} />
-            <div className="ws-fallback-body">
-              <div className="ws-fallback-head">
-                <strong>当前工作方式：直接改原项目目录（独立工作区不可用，已自动降级）</strong>
-                {selectedPreflight?.current_branch && (
-                  <code className="ws-branch-tag">{selectedPreflight.current_branch}</code>
-                )}
-                {selectedPreflight?.protected_branch && <span className="pill warn">受保护分支</span>}
-              </div>
-              <div className="ws-fallback-reason">
-                {selectedPreflight?.reason ?? "当前目录暂不支持建立独立工作区，任务将直接在原项目目录运行。"}
-              </div>
-              <div className="ws-fallback-guard">
-                {selectedPreflight?.branch_protection_notice ?? branchProtectionNotice(selectedPreflight?.current_branch).notice}
-              </div>
-              <RawReason lines={preflightRawLines(selectedPreflight)} />
-            </div>
-            <button
-              type="button"
-              className="btn small"
-              data-testid="nt-recheck-worktree"
-              disabled={recheckingWorktree}
-              onClick={() => void recheckSelectedWorktree()}
-            >
-              {recheckingWorktree ? <><span className="spin" />检测中…</> : "重新检测"}
-            </button>
-          </div>
-        )}
-        {!scratch && hasLocalRepo && !worktreeDegraded && inPlace && (
-          <div className="banner info small ws-mode-banner" data-testid="nt-inplace-branch-banner" role="status">
-            <Icon name="shield" size={14} />
-            <div className="ws-fallback-body">
-              <div className="ws-fallback-head">
-                <strong>当前工作方式：直接改原项目目录</strong>
-                {selectedPreflight?.current_branch && (
-                  <code className="ws-branch-tag">{selectedPreflight.current_branch}</code>
-                )}
-              </div>
-              <div className="ws-fallback-guard">
-                {selectedPreflight?.branch_protection_notice ?? branchProtectionNotice(selectedPreflight?.current_branch).notice}
-              </div>
-            </div>
-          </div>
-        )}
-        <div className={"nt-card glass" + (att.over ? " over" : "")}>
-          <AttachStrip list={att.list} onRemove={att.remove} />
-          {((!scratch && hasLocalRepo && inPlace) || readOnly || scratch || (!scratch && reqDraft)) && (
-            <div className="nt-active-flags" data-testid="nt-active-flags">
-              {!scratch && hasLocalRepo && inPlace && (
-                <span className={"nt-flag-chip" + (worktreeDegraded ? " warn" : "")}>
-                  <Icon name="branch" size={12} />
-                  <span>{worktreeDegraded ? "直接改原目录（已自动降级）" : "直接改当前目录"}</span>
-                  {worktreeDegraded ? (
+
+        <div className="nt-home-dock">
+          <div
+            className={"nt-home-dock-inner nt-stage" + (canvasLayout.narrow ? " narrow-stage" : "")}
+            style={{ width: `${canvasLayout.stageWidth}px` }}
+          >
+            {showSampleTasks && (
+              <div className="nt-samples" data-testid="nt-sample-tasks" aria-label="安全示例任务">
+                <div className="nt-samples-h">
+                  <div className="nt-samples-hl">
+                    <span className="nt-samples-heading">试试示例任务</span>
+                    <span className="nt-samples-sub">只看不改 · 点一下即可试跑</span>
+                  </div>
+                  <button
+                    type="button"
+                    className="nt-samples-dismiss"
+                    data-testid="nt-samples-dismiss"
+                    onClick={handleDismissSampleTasks}
+                  >
+                    不再显示
+                  </button>
+                </div>
+                <div className="nt-sample-grid">
+                  {sampleTemplates.map((s) => (
                     <button
+                      key={s.id}
                       type="button"
-                      className="nt-flag-x"
-                      aria-label="重新检测独立副本"
-                      title="重新检测独立工作区"
-                      onClick={() => void recheckSelectedWorktree()}
+                      className="nt-sample-card"
+                      onClick={() => applySampleTask(s, false)}
                     >
-                      <Icon name="refresh" size={10} />
+                      <div className="nt-sample-title">{s.title}</div>
+                      <p className="nt-sample-desc">{s.desc}</p>
+                      <div className="nt-sample-foot">
+                        <span className="nt-sample-badge">{s.badge}</span>
+                      </div>
                     </button>
-                  ) : (
-                    <button type="button" className="nt-flag-x" aria-label="恢复独立副本" onClick={() => setInPlace(false)}>
-                      <Icon name="x" size={10} />
-                    </button>
-                  )}
-                </span>
-              )}
-              {readOnly && (
-                <span className="nt-flag-chip">
-                  <Icon name="shield" size={12} />
-                  <span>先看方案，再动手改</span>
-                  <button type="button" className="nt-flag-x" aria-label="取消只看方案" onClick={() => setReadOnly(false)}>
-                    <Icon name="x" size={10} />
-                  </button>
-                </span>
-              )}
-              {scratch && (
-                <span className="nt-flag-chip">
-                  <Icon name="spark" size={12} />
-                  <span>随便聊聊</span>
-                  <button type="button" className="nt-flag-x" aria-label="切回项目任务" onClick={() => setScratch(false)}>
-                    <Icon name="x" size={10} />
-                  </button>
-                </span>
-              )}
-              {!scratch && reqDraft && (
-                <span className="nt-flag-chip accent">
-                  <Icon name="shield" size={12} />
-                  <button type="button" className="nt-flag-edit" onClick={() => setReqModalOpen(true)}>
-                    需求 {reqDraft.requirement_id || reqDraft.requirement_title || "已关联"}
-                    {reqDraft.acceptance_criteria.length > 0 ? ` · 验收 ${reqDraft.acceptance_criteria.length} 条` : ""}
-                  </button>
-                  <button type="button" className="nt-flag-x" aria-label="移除关联需求" onClick={() => setReqDraft(null)}>
-                    <Icon name="x" size={10} />
-                  </button>
-                </span>
-              )}
-            </div>
-          )}
-          {racing && (
-            <RaceRosterStrip
-              lanes={lanes}
-              blocked={raceBlocked}
-              isolated={!scratch && hasLocalRepo}
-              onEngine={(i, id) => {
-                if (i === 0) return onSelectAgent(id);
-                const choice = loadChoice(choiceKey(id)) ?? { model: null, effort: null };
-                setExtraLanes((l) => l.map((x, k) => (k === i - 1 ? { ...x, engine: id, choice } : x)));
-              }}
-              onModel={(i, c) => (i === 0 ? onChangeModel(c) : setExtraLanes((l) => l.map((x, k) => (k === i - 1 ? { ...x, choice: c } : x))))}
-              onRemove={removeLane}
-              onClear={() => setExtraLanes([])}
-            />
-          )}
-          <textarea
-            className="nt-prompt"
-            autoFocus
-            placeholder={`描述要开发、调试或规划的任务，${isMacUi() ? "⌘↩" : "⌘/Ctrl + Enter"} 开始`}
-            value={prompt}
-            onPaste={att.onPaste}
-            onChange={(e) => setPrompt(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.shiftKey) start();
-            }}
-          />
-          {noImage && <p className="att-warn"><Icon name="alert" size={13} />{chosen!.name} 不支持图片，请切换模型或移除图片</p>}
-          <div className={"nt-bar" + (racing ? " racing" : "")}>
-            <div className="bar-start">
-              <button className="btn icon ghost attach" title="添加图片或文件" aria-label="添加图片或文件" onClick={att.choose}><Icon name="plus" size={18} /></button>
-              <AgentPicker value={agentId} onChange={onSelectAgent} onAdd={(id) => addLane(newLane(id, id === agentId ? modelChoice : loadChoice(choiceKey(id)) ?? { model: null, effort: null }))} />
-              <ModelPicker agentId={agentId} value={modelChoice} onChange={onChangeModel} onAdd={(c) => addLane(newLane(agentId, c))} />
-              <RaceAddButton engine={agentId} choice={modelChoice} count={extraLanes.length + 1} onAdd={addLane} />
-            </div>
-            <div className="bar-end">
-              {prompt.length >= COUNT_FROM && <span className="cnt">{prompt.length.toLocaleString()} 字</span>}
-              <button
-                type="button"
-                className={"nt-adv-trigger" + (advancedOpen ? " on" : "")}
-                data-testid="nt-advanced-toggle"
-                aria-expanded={advancedOpen}
-                title={kbConflictCount > 0 ? `有 ${kbConflictCount} 处重复设置可整理，点击展开高级选项` : "展开执行方式与项目参考资料设置"}
-                onClick={() => setAdvancedOpen((v) => !v)}
-              >
-                <Icon name="sliders" size={13} />
-                <span>高级</span>
-                {kbConflictCount > 0 ? (
-                  <i className="nt-adv-dot warn" aria-hidden="true" />
-                ) : hasCustomOptions ? (
-                  <i className="nt-adv-dot" aria-hidden="true" />
-                ) : null}
-                <Icon name="chevron" size={11} className={"nt-adv-chev" + (advancedOpen ? " rot" : "")} />
-              </button>
-              <button className="btn primary send" title="开始" aria-label={busy ? "启动中" : "开始"} disabled={busy || !prompt.trim() || noImage || !!raceBlocked} onClick={() => start()}>{busy ? <span className="spin" /> : <Icon name="arrowUp" />}</button>
-            </div>
-          </div>
-        {advancedOpen && (
-          <div className="nt-adv-panel" data-testid="nt-advanced-panel">
-            {!scratch && hasLocalRepo && !racing && (
-              <div className="nt-row"><span>工作方式</span>
-                <Select
-                  label="工作方式" value={inPlace ? "in_place" : "worktree"} onChange={(v) => setInPlace(v === "in_place")}
-                  options={[
-                    { value: "worktree", label: "隔离工作区（自动建分支，推荐）", hint: "在单独目录修改，不影响当前目录" },
-                    { value: "in_place", label: "直接改当前目录", hint: "改动直接写入当前文件夹" },
-                  ]}
-                />
+                  ))}
+                </div>
               </div>
             )}
-            <label className="nt-row" title="AI 先排查原因并给出计划，你确认后再修改文件"><span>先看方案，再动手改</span>
-              <input type="checkbox" className="switch" checked={readOnly} onChange={(e) => setReadOnly(e.target.checked)} />
-            </label>
-            <label className="nt-row" title="不绑定代码仓库，适合提问、试跑或草稿"><span>随便聊聊（不改项目）</span>
-              <input type="checkbox" className="switch" checked={scratch} onChange={(e) => setScratch(e.target.checked)} />
-            </label>
-            {!scratch && (
-              <div className="nt-row"><span>关联需求与验收标准</span>
-                <button type="button" className="btn small" title="关联需求和验收标准，提交或合并前检查改动" onClick={() => setReqModalOpen(true)}>
-                  {reqDraft ? `需求 ${reqDraft.requirement_id || "已关联"}` : "关联需求…"}
+
+            {readinessGuard && (
+              <AgentReadyGuardBanner
+                report={readinessGuard}
+                rechecking={checkingReadiness}
+                onSelectAgent={(id) => onSelectAgent(id)}
+                onRecheck={() => void recheckReadinessGuard()}
+                onDismiss={() => setReadinessGuard(null)}
+              />
+            )}
+            {lastFailure && lastFailureHint && (
+              <HumanErrorCard
+                agentId={agentId}
+                agentName={activeName}
+                hint={lastFailureHint}
+                stage={lastFailure.stage}
+                onAction={handlePilotAction}
+                onProbeResult={(res) => {
+                  applyProbeOutcome(res);
+                  if (res.ok) setLastFailure(null);
+                }}
+                onDismiss={() => setLastFailure(null)}
+              />
+            )}
+            {(manualProbe.state.running || manualProbe.state.result || manualProbe.state.error) && !lastFailure && (
+              <AgentProbePanel
+                agentId={agentId}
+                agentName={activeName}
+                running={manualProbe.state.running}
+                elapsedMs={manualProbe.state.elapsedMs}
+                stages={manualProbe.state.stages}
+                coldStartRelaxed={manualProbe.state.coldStartRelaxed}
+                result={manualProbe.state.result}
+                error={manualProbe.state.error}
+                compact
+                onRetry={() => void recheckPilot(false)}
+                onRetryRelaxed={() => void recheckPilot(true)}
+                onOpenSettings={() => actions.go({ kind: "settings", pane: "engine", agentId })}
+              />
+            )}
+            {gitBad && (
+              <div className="banner warn">
+                <Icon name="alert" />
+                <span className="banner-t">{humanizePilotError(envCheck.git.error ?? "未检测到 Git", "git", { os: envCheck.os }).title}</span>
+                <button className="btn small" disabled={manualRechecking} onClick={() => void recheckPilot(false)}>
+                  {manualRechecking ? <><span className="spin" />检测中…</> : "重新检测"}
                 </button>
               </div>
             )}
-            {kbPlan && !scratch && (
-              <div className="nt-kb-wrap">
-                <KbContextBill
-                  projectId={projectId}
+            {agentHint && !otherMissing && !manualProbe.state.running && !manualProbe.state.result && (
+              agentHint.category === "codex_config_corrupt" ? (
+                <HumanErrorCard
                   agentId={agentId}
-                  manifest={kbPlan}
-                  pinned={pinnedKb}
-                  excluded={excludedKb}
-                  editable
-                  compact
-                  taskProfileOverride={taskProfileOverride}
-                  onChangeProfile={setTaskProfileOverride}
-                  onFlipSlot={(slot, nextSide) =>
-                    setSlotOverrides((prev) => ({ ...prev, [slot]: nextSide }))
-                  }
-                  onDisableShadowed={handleDisableShadowed}
-                  onRevealConflictPaths={handleRevealConflictPaths}
-                  onIgnoreConflict={handleIgnoreConflict}
-                  onUndoIgnoreConflict={handleUndoIgnoreConflict}
-                  onOpenProjectSlim={handleOpenProjectSlim}
-                  onChangePrefs={(nextPinned, nextExcluded) => {
-                    setPinnedKb(nextPinned);
-                    setExcludedKb(nextExcluded);
-                  }}
+                  agentName={activeName}
+                  hint={agentHint}
+                  stage="agent"
+                  onAction={handlePilotAction}
+                  onProbeResult={applyProbeOutcome}
                 />
+              ) : (
+                <div className={"banner " + (probeState === "unavailable" ? "info" : "warn")}>
+                  <Icon name="alert" />
+                  <span className="banner-t" title={agentHint.raw}>{agentHint.title}{!agentHint.command && `。${agentHint.summary}`}</span>
+                  {agentHint.command && <AgentSetup agentId={agentId} action={agentHint.category === "agent_missing" ? "install" : "login"} hint={agentHint.command} onRefresh={() => void recheckPilot(false)} />}
+                  <button className="btn small" disabled={manualRechecking} onClick={() => void recheckPilot(false)}>
+                    {manualRechecking ? <><span className="spin" />检测中…</> : "重新检测"}
+                  </button>
+                  <button className="btn small" onClick={() => actions.go({ kind: "settings", pane: "engine", agentId })}>管理 Agent</button>
+                </div>
+              )
+            )}
+            {otherMissing && (
+              <div className="banner warn">
+                <Icon name="alert" />
+                <span className="banner-t">未找到 {activeName}，也可在设置中指定路径或切换 Agent。</span>
+                <AgentSetup agentId={agentId} action="install" hint={activeDisc!.install_hint} onRefresh={recheckPilot} />
+                <button className="btn small" onClick={() => actions.go({ kind: "settings", pane: "engine" })}>去设置</button>
               </div>
             )}
-          </div>
-        )}
-        </div>
-      </div>
-      {(showSampleTasks || continuableTasks.length > 0) && (
-        <div className={"nt-shelf" + (continuableTasks.length === 0 ? " empty-recent" : "")} data-testid="nt-shelf">
-          {showSampleTasks && (
-            <div className="nt-samples" data-testid="nt-sample-tasks" aria-label="安全示例任务">
-              <div className="nt-samples-h">
-                <div className="nt-samples-hl">
-                  <span className="nt-samples-heading">试试示例任务</span>
-                  <span className="nt-samples-sub">只看不改 · 点一下即可试跑</span>
+            {fromCapsule && (
+              <div className="inline-advice">
+                <Icon name="relay" />
+                <span className="banner-t">
+                  来自胶囊 <b>#H-{fromCapsule.no}</b> {fromCapsule.title}
+                  {baseRef && !inPlace && <> · 起始版本：<code>{baseRef.length > 12 && /^[0-9a-f]+$/i.test(baseRef) ? baseRef.slice(0, 8) : baseRef}</code></>}
+                  {fromCapsule.note && <span className="muted"> — {fromCapsule.note}</span>}
+                </span>
+                {baseRef && !inPlace && <button className="btn small" onClick={() => setBaseRef(null)}>改用当前版本</button>}
+              </div>
+            )}
+            {fromFeishu && (
+              <div className="inline-advice">
+                <Icon name="link" />
+                <span className="banner-t">
+                  来自飞书文档 <b>{fromFeishu.bindingTitle}</b>
+                  {fromFeishu.tableName && <> · 子表 <b>{fromFeishu.tableName}</b></>}
+                  {" · "}{fromFeishu.title}（已附原文和字段，创建后自动关联任务状态）
+                </span>
+                <button className="btn small" onClick={() => openUrl(fromFeishu.sourceUrl).catch(toastError)}>打开飞书原文</button>
+              </div>
+            )}
+            {!scratch && hasLocalRepo && worktreeDegraded && (
+              <div className="banner warn ws-mode-banner" data-testid="nt-worktree-fallback-banner" role="status">
+                <Icon name="shield" size={15} />
+                <div className="ws-fallback-body">
+                  <div className="ws-fallback-head">
+                    <strong>当前工作方式：直接改原项目目录（独立工作区不可用，已自动降级）</strong>
+                    {selectedPreflight?.current_branch && (
+                      <code className="ws-branch-tag">{selectedPreflight.current_branch}</code>
+                    )}
+                    {selectedPreflight?.protected_branch && <span className="pill warn">受保护分支</span>}
+                  </div>
+                  <div className="ws-fallback-reason">
+                    {selectedPreflight?.reason ?? "当前目录暂不支持建立独立工作区，任务将直接在原项目目录运行。"}
+                  </div>
+                  <div className="ws-fallback-guard">
+                    {selectedPreflight?.branch_protection_notice ?? branchProtectionNotice(selectedPreflight?.current_branch).notice}
+                  </div>
+                  <RawReason lines={preflightRawLines(selectedPreflight)} />
                 </div>
                 <button
                   type="button"
-                  className="nt-samples-dismiss"
-                  data-testid="nt-samples-dismiss"
-                  onClick={handleDismissSampleTasks}
+                  className="btn small"
+                  data-testid="nt-recheck-worktree"
+                  disabled={recheckingWorktree}
+                  onClick={() => void recheckSelectedWorktree()}
                 >
-                  不再显示
+                  {recheckingWorktree ? <><span className="spin" />检测中…</> : "重新检测"}
                 </button>
               </div>
-              <div className="nt-sample-grid">
-                {sampleTemplates.map((s) => (
-                  <button
-                    key={s.id}
-                    type="button"
-                    className="nt-sample-card"
-                    onClick={() => applySampleTask(s, false)}
-                  >
-                    <div className="nt-sample-title">{s.title}</div>
-                    <p className="nt-sample-desc">{s.desc}</p>
-                    <div className="nt-sample-foot">
-                      <span className="nt-sample-badge">{s.badge}</span>
-                    </div>
-                  </button>
-                ))}
+            )}
+            {!scratch && hasLocalRepo && !worktreeDegraded && inPlace && (
+              <div className="banner info small ws-mode-banner" data-testid="nt-inplace-branch-banner" role="status">
+                <Icon name="shield" size={14} />
+                <div className="ws-fallback-body">
+                  <div className="ws-fallback-head">
+                    <strong>当前工作方式：直接改原项目目录</strong>
+                    {selectedPreflight?.current_branch && (
+                      <code className="ws-branch-tag">{selectedPreflight.current_branch}</code>
+                    )}
+                  </div>
+                  <div className="ws-fallback-guard">
+                    {selectedPreflight?.branch_protection_notice ?? branchProtectionNotice(selectedPreflight?.current_branch).notice}
+                  </div>
+                </div>
               </div>
-            </div>
-          )}
-          {continuableTasks.length > 0 && (
-            <div className="nt-recent" data-testid="nt-recent-tasks">
-              <div className="nt-recent-h">
-                <span>可继续的任务</span>
-                <span>仅展示待确认、未提交改动或刚完成项</span>
-              </div>
-              <div className="nt-recent-list">
-                {continuableTasks.map(({ task: t, kind, badge, nextStep }) => {
-                  const proj = projects.find((p) => p.id === t.project_id) ?? spaceProjects.find((p) => p.id === t.project_id);
-                  const dotCls = kind === "confirm" ? "attention" : kind === "uncommitted" ? "uncommitted" : "just-done";
-                  return (
+            )}
+
+            <div className={"nt-card glass" + (att.over ? " over" : "")} data-testid="nt-composer">
+              {/* 一体式顶栏槽：左 项目+分支 / 工作区模式；右 Agent / 模型（或赛马状态） */}
+              <div className={"nt-ctx-deck" + (racing ? " racing" : "")} role="group" aria-label="项目与执行引擎选择">
+                <div className="nt-ctx-seg">
+                  {deckProjectOptions.length > 0 ? (
+                    <Select
+                      label="项目"
+                      icon={scratch ? "spark" : "folder"}
+                      value={scratch ? "__scratch__" : projectId}
+                      placeholder={inTeam ? "选择团队项目" : "选择项目"}
+                      onChange={(v) => void pickProjectOrAction(v)}
+                      options={deckProjectOptions}
+                    />
+                  ) : (
                     <button
-                      key={t.id}
                       type="button"
-                      className="nt-recent-item"
-                      data-continuable-kind={kind}
-                      onClick={() => actions.go({ kind: "task", id: t.id })}
+                      className="nt-ctx-btn"
+                      onClick={() => (inTeam ? actions.go({ kind: "team" }) : void pickProjectOrAction("+"))}
                     >
-                      <div className="nt-recent-top">
-                        <span className={"nt-recent-dot " + dotCls} aria-hidden="true" />
-                        <span className="nt-recent-t" title={t.title}>{t.title}</span>
-                        <span className={"nt-recent-badge " + kind}>{badge}</span>
-                      </div>
-                      <div className="nt-recent-meta">
-                        <span className="nt-recent-next">{nextStep}</span>
-                        <span className="nt-recent-proj">{t.scratch ? "临时会话" : (proj?.name ?? "独立任务")}</span>
-                        <time>{timeAgo(t.last_activity_at ?? t.updated_at)}</time>
-                      </div>
+                      <Icon name={inTeam ? "team" : "folder"} size={13} />
+                      <span>{inTeam ? "前往团队项目" : "添加项目…"}</span>
                     </button>
-                  );
-                })}
+                  )}
+                  {!scratch && hasLocalRepo && currentBranch && (
+                    <span className="nt-ctx-branch" title={`当前分支：${currentBranch}`}>
+                      {currentBranch}
+                    </span>
+                  )}
+                  {!scratch && hasLocalRepo && !racing && (
+                    <>
+                      <span className="nt-ctx-sep" aria-hidden="true" />
+                      <Select
+                        label="工作区模式"
+                        icon={inPlace ? "branch" : "shield"}
+                        className={inPlace ? "nt-ctx-warn" : "nt-ctx-muted"}
+                        value={inPlace ? "in_place" : "worktree"}
+                        onChange={(v) => setInPlace(v === "in_place")}
+                        options={[
+                          { value: "worktree", label: "隔离工作区", hint: "自动建分支，在独立副本修改" },
+                          { value: "in_place", label: "直接改当前目录", hint: "改动直接写入原仓库并启用分支保护" },
+                        ]}
+                      />
+                    </>
+                  )}
+                </div>
+
+                <div className="nt-ctx-seg">
+                  <AgentPicker
+                    value={agentId}
+                    onChange={onSelectAgent}
+                    onAdd={(id) => addLane(newLane(id, id === agentId ? modelChoice : loadChoice(choiceKey(id)) ?? { model: null, effort: null }))}
+                  />
+                  <ModelPicker
+                    agentId={agentId}
+                    value={modelChoice}
+                    onChange={onChangeModel}
+                    onAdd={(c) => addLane(newLane(agentId, c))}
+                  />
+                  {racing && (
+                    <button
+                      type="button"
+                      className="nt-ctx-btn race-ctl"
+                      title="点击恢复单路模式"
+                      onClick={() => setExtraLanes([])}
+                    >
+                      <Icon name="flag" size={12} />
+                      <span>同题赛马 · {lanes.length} 路并行</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {racing && (
+                <div className="nt-inline-band">
+                  <RaceRosterStrip
+                    lanes={lanes}
+                    blocked={raceBlocked}
+                    isolated={!scratch && hasLocalRepo}
+                    onEngine={(i, id) => {
+                      if (i === 0) return onSelectAgent(id);
+                      const choice = loadChoice(choiceKey(id)) ?? { model: null, effort: null };
+                      setExtraLanes((l) => l.map((x, k) => (k === i - 1 ? { ...x, engine: id, choice } : x)));
+                    }}
+                    onModel={(i, c) => (i === 0 ? onChangeModel(c) : setExtraLanes((l) => l.map((x, k) => (k === i - 1 ? { ...x, choice: c } : x))))}
+                    onRemove={removeLane}
+                    onClear={() => setExtraLanes([])}
+                  />
+                </div>
+              )}
+
+              {advancedOpen && (
+                <div className="nt-inline-band" data-testid="nt-advanced-panel">
+                  <div className="nt-inline-hd">
+                    <Icon name="sliders" size={12} />
+                    <b>高级执行选项</b>
+                    <span className="nt-inline-note">仅对本次新任务生效，随时可在输入框内移除</span>
+                    <button type="button" className="link" onClick={() => setAdvancedOpen(false)}>收起</button>
+                  </div>
+                  <div className="nt-adv-grid">
+                    {!scratch && hasLocalRepo && !racing && (
+                      <div className="nt-row">
+                        <span>工作方式</span>
+                        <Select
+                          label="工作方式"
+                          value={inPlace ? "in_place" : "worktree"}
+                          onChange={(v) => setInPlace(v === "in_place")}
+                          options={[
+                            { value: "worktree", label: "隔离工作区（自动建分支，推荐）", hint: "在单独目录修改，不影响当前目录" },
+                            { value: "in_place", label: "直接改当前目录", hint: "改动直接写入当前文件夹" },
+                          ]}
+                        />
+                      </div>
+                    )}
+                    <label className="nt-row" title="AI 先排查原因并给出计划，你确认后再修改文件">
+                      <span>先看方案，再动手改</span>
+                      <input type="checkbox" className="switch" checked={readOnly} onChange={(e) => setReadOnly(e.target.checked)} />
+                    </label>
+                    <label className="nt-row" title="不绑定代码仓库，适合提问、试跑或草稿">
+                      <span>随便聊聊（不改项目）</span>
+                      <input type="checkbox" className="switch" checked={scratch} onChange={(e) => setScratch(e.target.checked)} />
+                    </label>
+                    {!scratch && (
+                      <div className="nt-row">
+                        <span>关联需求与验收标准</span>
+                        <button type="button" className="btn small" title="关联需求和验收标准，提交或合并前检查改动" onClick={() => setReqModalOpen(true)}>
+                          {reqDraft ? `需求 ${reqDraft.requirement_id || "已关联"}` : "关联需求…"}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                  {kbPlan && !scratch && (
+                    <div className="nt-kb-wrap nt-home-kb-sep">
+                      <KbContextBill
+                        projectId={projectId}
+                        agentId={agentId}
+                        manifest={kbPlan}
+                        pinned={pinnedKb}
+                        excluded={excludedKb}
+                        editable
+                        compact
+                        taskProfileOverride={taskProfileOverride}
+                        onChangeProfile={setTaskProfileOverride}
+                        onFlipSlot={(slot, nextSide) =>
+                          setSlotOverrides((prev) => ({ ...prev, [slot]: nextSide }))
+                        }
+                        onDisableShadowed={handleDisableShadowed}
+                        onRevealConflictPaths={handleRevealConflictPaths}
+                        onIgnoreConflict={handleIgnoreConflict}
+                        onUndoIgnoreConflict={handleUndoIgnoreConflict}
+                        onOpenProjectSlim={handleOpenProjectSlim}
+                        onChangePrefs={(nextPinned, nextExcluded) => {
+                          setPinnedKb(nextPinned);
+                          setExcludedKb(nextExcluded);
+                        }}
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <AttachStrip list={att.list} onRemove={att.remove} />
+              {((!scratch && hasLocalRepo && inPlace) || readOnly || scratch || (!scratch && reqDraft)) && (
+                <div className="nt-active-flags" data-testid="nt-active-flags">
+                  {!scratch && hasLocalRepo && inPlace && (
+                    <span className={"nt-flag-chip" + (worktreeDegraded ? " warn" : "")}>
+                      <Icon name="branch" size={12} />
+                      <span>{worktreeDegraded ? "直接改原目录（已自动降级）" : "直接改当前目录"}</span>
+                      {worktreeDegraded ? (
+                        <button
+                          type="button"
+                          className="nt-flag-x"
+                          aria-label="重新检测独立副本"
+                          title="重新检测独立工作区"
+                          onClick={() => void recheckSelectedWorktree()}
+                        >
+                          <Icon name="refresh" size={10} />
+                        </button>
+                      ) : (
+                        <button type="button" className="nt-flag-x" aria-label="恢复独立副本" onClick={() => setInPlace(false)}>
+                          <Icon name="x" size={10} />
+                        </button>
+                      )}
+                    </span>
+                  )}
+                  {readOnly && (
+                    <span className="nt-flag-chip">
+                      <Icon name="shield" size={12} />
+                      <span>先看方案，再动手改</span>
+                      <button type="button" className="nt-flag-x" aria-label="取消只看方案" onClick={() => setReadOnly(false)}>
+                        <Icon name="x" size={10} />
+                      </button>
+                    </span>
+                  )}
+                  {scratch && (
+                    <span className="nt-flag-chip">
+                      <Icon name="spark" size={12} />
+                      <span>随便聊聊</span>
+                      <button type="button" className="nt-flag-x" aria-label="切回项目任务" onClick={() => setScratch(false)}>
+                        <Icon name="x" size={10} />
+                      </button>
+                    </span>
+                  )}
+                  {!scratch && reqDraft && (
+                    <span className="nt-flag-chip accent">
+                      <Icon name="shield" size={12} />
+                      <button type="button" className="nt-flag-edit" onClick={() => setReqModalOpen(true)}>
+                        需求 {reqDraft.requirement_id || reqDraft.requirement_title || "已关联"}
+                        {reqDraft.acceptance_criteria.length > 0 ? ` · 验收 ${reqDraft.acceptance_criteria.length} 条` : ""}
+                      </button>
+                      <button type="button" className="nt-flag-x" aria-label="移除关联需求" onClick={() => setReqDraft(null)}>
+                        <Icon name="x" size={10} />
+                      </button>
+                    </span>
+                  )}
+                </div>
+              )}
+
+              <textarea
+                className="nt-prompt"
+                autoFocus
+                placeholder={`描述要开发、调试或规划的任务，可直接粘贴截图或日志 · ${isMacUi() ? "⌘↩" : "⌘/Ctrl + Enter"} 开始`}
+                value={prompt}
+                onPaste={att.onPaste}
+                onChange={(e) => setPrompt(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.shiftKey) start();
+                }}
+              />
+              {noImage && <p className="att-warn"><Icon name="alert" size={13} />{chosen!.name} 不支持图片，请切换模型或移除图片</p>}
+
+              <div className={"nt-bar" + (racing ? " racing" : "")}>
+                <div className="bar-start">
+                  <button className="btn icon ghost attach" title="添加图片或文件" aria-label="添加图片或文件" onClick={att.choose}>
+                    <Icon name="plus" size={16} />
+                  </button>
+                  <span className="nt-bar-sep" aria-hidden="true" />
+                  <RaceAddButton engine={agentId} choice={modelChoice} count={extraLanes.length + 1} onAdd={addLane} />
+                  <button
+                    type="button"
+                    className={"nt-adv-trigger" + (advancedOpen ? " on" : "")}
+                    data-testid="nt-advanced-toggle"
+                    aria-expanded={advancedOpen}
+                    title={kbConflictCount > 0 ? `有 ${kbConflictCount} 处重复设置可整理，点击展开高级选项` : "展开执行方式与项目参考资料设置"}
+                    onClick={() => setAdvancedOpen((v) => !v)}
+                  >
+                    <Icon name="sliders" size={13} />
+                    <span>高级</span>
+                    {kbConflictCount > 0 ? (
+                      <i className="nt-adv-dot warn" aria-hidden="true" />
+                    ) : hasCustomOptions ? (
+                      <i className="nt-adv-dot" aria-hidden="true" />
+                    ) : null}
+                  </button>
+                </div>
+
+                <div className="bar-end">
+                  {prompt.length >= COUNT_FROM && <span className="cnt">{prompt.length.toLocaleString()} 字</span>}
+                  {contextSummaryText && (
+                    <button
+                      type="button"
+                      className="nt-ctx-summary"
+                      onClick={() => setAdvancedOpen((v) => !v)}
+                    >
+                      {contextSummaryText}
+                    </button>
+                  )}
+                  <button
+                    className={"btn primary send" + (racing ? " nt-send-pill" : "")}
+                    title={racing ? `发起 ${lanes.length} 路赛马` : "开始"}
+                    aria-label={busy ? "启动中" : racing ? `发起 ${lanes.length} 路赛马` : "开始"}
+                    disabled={busy || !prompt.trim() || noImage || !!raceBlocked}
+                    onClick={() => start()}
+                  >
+                    {busy ? (
+                      <span className="spin" />
+                    ) : racing ? (
+                      <><span>发起 {lanes.length} 路赛马</span><Icon name="arrowUp" size={13} /></>
+                    ) : (
+                      <Icon name="arrowUp" size={15} />
+                    )}
+                  </button>
+                </div>
               </div>
             </div>
-          )}
+          </div>
         </div>
-      )}
-      </div>
       </div>
       {reqModalOpen && (
         <TaskRequirementModal
