@@ -9,7 +9,7 @@ import { paneVar, Splitter, usePaneWidth } from "../components/Splitter";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { openPath } from "@tauri-apps/plugin-opener";
 import { agentDisplayName } from "../agent";
-import { api, type CommitSplitAdvice, type FileStat, type KnowledgeManifest, type TaskDetail, type TaskFork, type TaskGlance, type TaskHighlight, type TaskKbPrefs, type TaskPlaces, type TaskProfile, type Turn, type TurnItem, type TurnUsage, errText } from "../api";
+import { api, type CommitSplitAdvice, type FileStat, type KnowledgeManifest, type RelayView, type TaskDetail, type TaskFork, type TaskGlance, type TaskHighlight, type TaskKbPrefs, type TaskPlaces, type TaskProfile, type Turn, type TurnItem, type TurnUsage, errText } from "../api";
 import { actions, activeTeamOf, getState, liveOf, toast, toastError, useStore } from "../store";
 import { getCapsuleAutoSync, subscribeCapsuleAutoSync, syncCompletedTurnToCapsule } from "../capsuleAutoSync";
 import { resolveTaskExecutionView } from "../taskState";
@@ -35,6 +35,9 @@ import { OpenLocationButtons, OpenLocationItems, OpenTerminalItem, useTaskPlaces
 import { SideChatPanel, type SideSeed } from "../components/SideChatPanel";
 import { SplitButton } from "../components/SplitCanvas";
 import { liveRace, openRace } from "../race";
+import { parseRelay, relayOpen as isRelayOpen, stripHandoff } from "../relay";
+import { useMention } from "../components/MentionInput";
+import { RelayCard, RelayChip, RelayStartDialog, useRelay } from "../components/RelayCard";
 import { AttachStrip, useAttachments } from "../components/Attach";
 import { DriftPreActionDialog, TaskRequirementBar, VERDICT_META } from "../components/DriftWidgets";
 import { KbContextBill, type L2ExpandedItem } from "../components/KbContextBill";
@@ -187,7 +190,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
   const project = projects.find((p) => p.id === detail?.task.project_id);
 
   // 判断最新回合是否处于只读分析阶段（飞书提单默认只读分析，或手动勾选先只读分析）
-  const inAnalysisPhase = useMemo(() => {
+  const lastTurnReadOnly = useMemo(() => {
     if (!detail || detail.turns.length === 0) return false;
     const lastTurn = detail.turns[detail.turns.length - 1];
     return detail.items.some(
@@ -196,6 +199,9 @@ export function TaskPage({ taskId }: { taskId: string }) {
   }, [detail]);
 
   const foreignNow = deviceId !== null && !!session && session.exec_device !== deviceId;
+  const [relay, setRelay] = useRelay(taskId, !!detail && !foreignNow, `${live.diffTick}|${session?.status}`);
+  // 接力的只读棒由接力卡片确认，不走「开始执行」
+  const inAnalysisPhase = lastTurnReadOnly && !(relay && isRelayOpen(relay.chain.status));
   const places = useTaskPlaces(taskId, foreignNow, `${session?.id}|${session?.workspace_mode}|${session?.cwd}|${detail?.task.archived_at}|${workspaceReleased}`);
   // 其他设备上的任务，本机有项目目录时也能查代码
   const canSideChat = !!detail && (!foreignNow || !!project?.local_path);
@@ -389,6 +395,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
     window.requestAnimationFrame(() => window.requestAnimationFrame(locate));
   };
 
+  const relayEnd = useRef<HTMLDivElement>(null);
   const taskTerminal = !!detail && (!!detail.task.archived_at || detail.task.status === "stopped" || detail.task.status === "done");
   const isLastTurnLive =
     !taskTerminal &&
@@ -544,6 +551,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
           <span>{foreign && `${devices[session.exec_device] ?? "其他设备"} · `}{task.scratch ? "临时会话" : project?.name ?? "独立任务"}</span>
         </div>
         <RaceChip taskId={task.id} />
+        <RelayChip view={relay} onClick={() => relayEnd.current?.scrollIntoView({ behavior: "smooth", block: "start" })} />
         <div className="spacer" data-tauri-drag-region />
         {!foreign && session.workspace_mode === "empty_dir" && session.cwd && (
           <button className="btn icon ghost" title="打开本机空工作区目录（查看附件与草稿）" aria-label="空工作区" onClick={() => openPath(session.cwd!).catch(toastError)}>
@@ -772,6 +780,11 @@ export function TaskPage({ taskId }: { taskId: string }) {
             {deviceId === session.exec_device && !running && lastTurn && ["completed", "failed", "interrupted"].includes(lastTurn.status) &&
               <SessionSummary key={task.id + lastTurn.id} detail={detail} glance={glance} fresh={watchedTurn.current === lastTurn.id}
                 onShowChanges={() => setPanel("changes")} onCommit={() => setCommitMode("single")} onMerged={workspaceChanged} />}
+            {!foreign && relay && (
+              <div ref={relayEnd}>
+                <RelayCard taskId={task.id} view={relay} onView={setRelay} onShowChanges={() => setPanel("changes")} />
+              </div>
+            )}
             {!foreign && detail.turns.length === 0 && activeOrPreparing && (
               <LiveStatusCard
                 taskId={task.id}
@@ -807,6 +820,10 @@ export function TaskPage({ taskId }: { taskId: string }) {
             stopping={stopping}
             onStop={handleForceStop}
             inAnalysisPhase={inAnalysisPhase}
+            projectId={task.project_id}
+            relayLeg={relay && isRelayOpen(relay.chain.status) ? relay.chain.current : null}
+            canRelay={!task.scratch && !arenaLane && canGitWorkspace && !session.engine.startsWith("bot:")}
+            onRelay={setRelay}
             switchReq={switchReq}
             quotes={quotes}
             focusSeq={focusComposerSeq}
@@ -1484,7 +1501,7 @@ function TurnView({
       {isLive &&
         deltas.map(([id, d]) =>
           d.kind === "agent" ? (
-            <div key={id} className="msg agent"><Markdown inThread text={d.text} /></div>
+            <div key={id} className="msg agent"><Markdown inThread text={stripHandoff(d.text)} /></div>
           ) : d.kind === "reasoning" ? (
             <div key={id} className="think muted">{d.text}</div>
           ) : null,
@@ -1716,7 +1733,7 @@ function ItemView({
     case "agent_message":
       return (
         <div className="msg agent" {...agentAnchor}>
-          <Markdown inThread text={p.text ?? ""} />
+          <Markdown inThread text={stripHandoff(p.text ?? "")} />
         </div>
       );
     case "todo":
@@ -2026,8 +2043,17 @@ function Composer({
   onSideChat,
   dockedChecklist,
   waitingApproval = false,
+  projectId = null,
+  relayLeg = null,
+  canRelay = false,
+  onRelay,
 }: {
   taskId: string;
+  projectId?: string | null;
+  /** 接力进行中时停在第几棒 */
+  relayLeg?: number | null;
+  canRelay?: boolean;
+  onRelay?: (v: RelayView) => void;
   sessionEngine: string;
   fork?: TaskFork | null;
   running: boolean;
@@ -2058,6 +2084,8 @@ function Composer({
   const att = useAttachments();
   const dock = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const mention = useMention(inputRef, text, setText);
+  const [relaying, setRelaying] = useState(false);
   const pane = usePane();
   // 三格以上同屏时，没聚焦且没写东西的格子把输入框收成一行；聚焦后展开并接管光标
   const folded = pane.count >= 3 && !pane.focused && !pane.maximized && !text && !quotes.length && !att.list.length && !composerGuard;
@@ -2122,6 +2150,7 @@ function Composer({
       onClearQuotes?.();
       return;
     }
+    if (!running && canRelay && relayLeg === null && parseRelay(t, mention.targets)) { setRelaying(true); return; }
     const st = getState();
     const shouldCheckReadiness =
       !running &&
@@ -2166,6 +2195,11 @@ function Composer({
   };
   return (
     <div className="cmp-dock" ref={dock}>
+      {mention.list}
+      {relaying && (
+        <RelayStartDialog taskId={taskId} projectId={projectId} engine={agentId} choice={modelChoice} text={text.trim()} attachments={att.list.map((a) => a.path)}
+          onClose={() => setRelaying(false)} onStarted={(v) => { setText(""); att.clear(); onRelay?.(v); }} />
+      )}
       {composerGuard && (
         <AgentReadyGuardBanner
           report={composerGuard}
@@ -2195,9 +2229,11 @@ function Composer({
           ref={inputRef}
           onPaste={att.onPaste}
           value={text}
-          placeholder={running ? "继续说，会直接插入当前回合；/btw 开头则在边聊提问" : switched ? `将切换为 ${agentDisplayName(agentId, agents)} 在同一工作区继续，Enter 发送` : pane.count > 1 ? `继续追问 ${agentDisplayName(agentId, agents)}…` : "继续追问或补充需求（Enter 发送）"}
-          onChange={(e) => setText(e.target.value)}
+          placeholder={!running && relayLeg !== null ? `补充第 ${relayLeg} 棒：发送后它会重新给出交接内容` : running ? "继续说，会直接插入当前回合；/btw 开头则在边聊提问" : switched ? `将切换为 ${agentDisplayName(agentId, agents)} 在同一工作区继续，Enter 发送` : pane.count > 1 ? `继续追问 ${agentDisplayName(agentId, agents)}…` : "继续追问或补充需求（Enter 发送）"}
+          {...mention.bind}
+          onChange={(e) => { setText(e.target.value); mention.changed(e.target); }}
           onKeyDown={(e) => {
+            if (mention.onKeyDown(e)) return;
             if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
               e.preventDefault();
               send();
@@ -2220,15 +2256,20 @@ function Composer({
                 )}
               </span>
             )}
-            {!running && <AgentPicker value={agentId} onChange={onSelectAgent} />}
-            {!running && <ModelPicker agentId={agentId} value={modelChoice} onChange={onChangeModel} />}
+            {!running && relayLeg === null && <AgentPicker value={agentId} onChange={onSelectAgent} />}
+            {!running && relayLeg === null && <ModelPicker agentId={agentId} value={modelChoice} onChange={onChangeModel} />}
             {!running && inAnalysisPhase && (
               <label className="chip small" title="回复补充信息时保持只读分析，不修改文件；确认后点上方「开始执行」或取消勾选即可开修">
                 <input type="checkbox" className="switch" checked={keepReadOnly} onChange={(e) => setKeepReadOnly(e.target.checked)} />
                 继续只读分析
               </label>
             )}
-{switched && !running && <span className="hint">将在同一工作区切换 Agent 继续</span>}
+{!running && !preparing && canRelay && relayLeg === null && (
+              <button type="button" className="btn small ghost race-add" title="多个 Agent 依次规划、执行、检查；也可直接输入 @Gemini规划→@Claude执行→@Grok检查" onClick={() => setRelaying(true)}>
+                <Icon name="swap" size={13} /><span>接力</span>
+              </button>
+            )}
+            {switched && !running && <span className="hint">将在同一工作区切换 Agent 继续</span>}
           </div>
           <div className="bar-end">
             {text.length >= 200 && <span className="cnt">{text.length.toLocaleString()} 字</span>}

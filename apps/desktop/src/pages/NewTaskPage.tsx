@@ -20,6 +20,9 @@ import { confirmDialog } from "../components/Modals";
 import { Select } from "../components/Select";
 import { AttachStrip, useAttachments } from "../components/Attach";
 import { AgentPicker, fetchModelsCached, ModelPicker, useAgentModel } from "../components/ModelPicker";
+import { useMention } from "../components/MentionInput";
+import { RelayPlanEditor } from "../components/RelayPlanEditor";
+import { draftOf, draftProblem, parseRelay, planOf, ROLE_LABEL, type RelayDraft } from "../relay";
 import { RaceAddButton, RaceRosterStrip } from "../components/RaceRosterStrip";
 import { agentDisplayName } from "../agent";
 import { choiceKey, loadChoice } from "../modelChoice";
@@ -156,11 +159,16 @@ export function NewTaskPage({
   // 同题赛马：第一路就是当前选择，这里只存额外加入的各路；为空时与普通任务完全一致
   const [extraLanes, setExtraLanes] = useState<RaceLane[]>([]);
   const racing = extraLanes.length > 0;
+  // 接力：多个 Agent 在同一工作区依次规划、执行、检查；与赛马互斥
+  const [relay, setRelay] = useState<RelayDraft | null>(null);
+  const [relayIgnored, setRelayIgnored] = useState(false);
+  const promptRef = useRef<HTMLTextAreaElement>(null);
   const inPlace = inPlaceChoice && !racing;
   const machine = useStore((s) => formatDeviceName(s.deviceId ? s.devices[s.deviceId] : null, { id: s.deviceId, isLocal: true }));
   const [readOnly, setReadOnly] = useState(!!fromFeishu || !!initialReadOnly);
   const [baseRef, setBaseRef] = useState<string | null>(initialBaseRef ?? null);
   const [prompt, setPrompt] = useState(initialPrompt ?? "");
+  const mention = useMention(promptRef, prompt, setPrompt);
   const [kbPlan, setKbPlan] = useState<KnowledgeManifest | null>(null);
   const [kbPlanRev, setKbPlanRev] = useState(0);
   const [pinnedKb, setPinnedKb] = useState<string[]>([]);
@@ -232,8 +240,15 @@ export function NewTaskPage({
   );
   const lanes: RaceLane[] = racing ? [{ key: "main", engine: agentId, choice: modelChoice }, ...extraLanes] : [];
   const raceBlocked = racing && !scratch && worktreeDegraded ? "这个项目暂时不能建立独立工作区，无法赛马" : null;
+  const relayBlocked = !relay ? null : scratch || !hasLocalRepo ? "接力要在绑定了本机 Git 仓库的项目里进行" : draftProblem(relay);
+  const relayFound = useMemo(() => (relay || relayIgnored || !prompt.includes("@") ? null : parseRelay(prompt, mention.targets)), [prompt, mention.targets, relay, relayIgnored]);
+  const openRelay = () => {
+    setExtraLanes([]);
+    setRelay(draftOf(relayFound, getState().agents ?? [], { engine: agentId, choice: modelChoice }, (reqDraft?.acceptance_criteria ?? []).map((c) => c.text)));
+    if (relayFound) setPrompt(relayFound.goal);
+  };
   const addLane = (lane: RaceLane) => {
-    if (!agentId) return;
+    if (!agentId || relay) return;
     if (extraLanes.length + 2 > MAX_LANES) {
       toast(`最多 ${MAX_LANES} 路同题对比`, "先移除一路再添加", "warn");
       return;
@@ -503,6 +518,17 @@ export function NewTaskPage({
     }
   };
 
+  /** 逐棒核对能否运行，有问题时提示并返回 true。 */
+  const relayProblem = async (d: RelayDraft) => {
+    for (const id of new Set(d.legs.map((l) => l.engine))) {
+      const rep = await checkLocalAgentReadiness(id).catch(() => null);
+      if (rep?.selected_ready) continue;
+      toast(`${agentDisplayName(id, getState().agents)} 尚未就绪`, "请先完成安装和登录，或给这一棒换一个 Agent", "warn");
+      return true;
+    }
+    return false;
+  };
+
   /** 逐路核对能否开赛，有问题时提示并返回 true。第一路由下方的就绪检查负责。 */
   const laneProblem = async () => {
     const hasImage = att.list.some((a) => a.kind === "image");
@@ -539,7 +565,13 @@ export function NewTaskPage({
     const nextReadOnly = override?.readOnly ?? readOnly;
     const nextProject = projects.find((p) => p.id === nextProjectId) ?? null;
     const nextHasLocalRepo = !!nextProject?.local_path;
-    if (!nextPrompt.trim() || busy || noImage || (racing && raceBlocked)) return;
+    if (!nextPrompt.trim() || busy || noImage || (racing && raceBlocked) || relayBlocked) return;
+    if (relayFound) {
+      // 写了接力却没点开：先展开给用户核对，不当成单个任务派出去
+      openRelay();
+      toast("已识别为接力", "请核对各棒后再开始", "info");
+      return;
+    }
     if (externalBot && nextScratch) { toast("私人 Bot 需要授权项目","请先选择项目","warn"); return; }
     if (!nextScratch && !nextProjectId) {
       toast("请先选择项目", "或切换为临时会话", "warn");
@@ -552,7 +584,7 @@ export function NewTaskPage({
       (agentId === "codex"
         ? probe != null && codexState(probe) === "ready"
         : otherProbe?.id === agentId && agentState(otherProbe) === "ready");
-    if (!agentId.startsWith("bot:") && (!agentId || !activeCfg?.enabled || !agentFound || !currentProbeKnownReady)) {
+    if (!relay && !agentId.startsWith("bot:") && (!agentId || !activeCfg?.enabled || !agentFound || !currentProbeKnownReady)) {
       setCheckingReadiness(true);
       try {
         const localProbe: AgentProbe | null =
@@ -589,14 +621,14 @@ export function NewTaskPage({
     setBusy(true);
     setLastFailure(null);
     setReadinessGuard(null);
-    if (racing && (await laneProblem())) {
+    if ((racing && (await laneProblem())) || (relay && (await relayProblem(relay)))) {
       setBusy(false);
       return;
     }
     try {
       localStorage.setItem("dp.lastProject", nextProjectId);
       localStorage.setItem("dp.lastAgent", agentId);
-      const mc = await prepareModel();
+      const mc = relay ? modelChoice : await prepareModel();
       // Opus C6 / A3：从个人飞书文档转任务时，若目标项目关联了团队 Hub，自动按源记录/评论 ID 联动认领团队胶囊并回写飞书原表
       let linkedCapsule: { id: string; no: number; spaceId: string } | null = null;
       if (fromFeishu && !nextScratch && nextProject?.hub_project_id && activeTeam?.connected) {
@@ -678,7 +710,26 @@ export function NewTaskPage({
             contestants: [{ engine: agentId, model: mc.model, effort: mc.effort }, ...extraLanes.map((l) => ({ engine: l.engine, model: l.choice.model, effort: l.choice.effort }))],
           })
         : null;
-      const d = race ? null : await api.createTask(
+      const d = race ? null : relay ? await api.relayCreate(
+        {
+          source: taskSource,
+          title: taskTitle,
+          project_id: nextProjectId,
+          space_id: activeSpace?.id ?? null,
+          in_place: inPlace,
+          base_ref: !inPlace ? baseRef : null,
+        },
+        {
+          text: nextPrompt,
+          attachments: att.list.map((a) => a.path),
+          read_only: true,
+          pinned_kb: pinnedKb,
+          excluded_kb: excludedKb,
+          task_profile: taskProfileOverride,
+          slot_overrides: Object.keys(slotOverrides).length ? slotOverrides : null,
+        },
+        planOf(relay),
+      ) : await api.createTask(
         {
           source: taskSource,
           title: taskTitle,
@@ -1163,7 +1214,7 @@ export function NewTaskPage({
                   )}
                 </div>
 
-                <div className="nt-ctx-seg">
+                {!relay && <div className="nt-ctx-seg">
                   <AgentPicker
                     projectId={scratch?null:projectId}
                     value={agentId}
@@ -1187,7 +1238,7 @@ export function NewTaskPage({
                       <span>同题赛马 · {lanes.length} 路并行</span>
                     </button>
                   )}
-                </div>
+                </div>}
               </div>
 
               {racing && (
@@ -1205,6 +1256,20 @@ export function NewTaskPage({
                     onRemove={removeLane}
                     onClear={() => setExtraLanes([])}
                   />
+                </div>
+              )}
+
+              {relay && (
+                <div className="nt-inline-band">
+                  <RelayPlanEditor draft={relay} onChange={setRelay} projectId={scratch ? null : projectId || null} blocked={relayBlocked} onClear={() => setRelay(null)} />
+                </div>
+              )}
+              {relayFound && (
+                <div className="relay-found" data-testid="relay-found" role="status">
+                  <Icon name="swap" size={13} />
+                  <span>识别到接力：{relayFound.legs.map((l) => `${ROLE_LABEL[l.role]} ${l.target ? l.target.label : `${l.mention}（未找到）`}`).join(" → ")}</span>
+                  <button type="button" className="link" onClick={openRelay}>核对编排</button>
+                  <button type="button" className="link" onClick={() => setRelayIgnored(true)}>不是接力</button>
                 </div>
               )}
 
@@ -1231,10 +1296,10 @@ export function NewTaskPage({
                         />
                       </div>
                     )}
-                    <label className="nt-row" title="AI 先排查原因并给出计划，你确认后再修改文件">
+                    {!relay && <label className="nt-row" title="AI 先排查原因并给出计划，你确认后再修改文件">
                       <span>先看方案，再动手改</span>
                       <input type="checkbox" className="switch" checked={readOnly} onChange={(e) => setReadOnly(e.target.checked)} />
-                    </label>
+                    </label>}
                     <label className="nt-row" title="不绑定代码仓库，适合提问、试跑或草稿">
                       <span>随便聊聊（不改项目）</span>
                       <input type="checkbox" className="switch" checked={scratch} onChange={(e) => setScratch(e.target.checked)} />
@@ -1302,7 +1367,7 @@ export function NewTaskPage({
                       )}
                     </span>
                   )}
-                  {readOnly && (
+                  {readOnly && !relay && (
                     <span className="nt-flag-chip">
                       <Icon name="shield" size={12} />
                       <span>先看方案，再动手改</span>
@@ -1336,16 +1401,20 @@ export function NewTaskPage({
               )}
 
               <textarea
+                ref={promptRef}
                 className="nt-prompt"
                 autoFocus
+                {...mention.bind}
                 placeholder={`描述要开发、调试或规划的任务，可直接粘贴截图或日志 · ${isMacUi() ? "⌘↩" : "⌘/Ctrl + Enter"} 开始`}
                 value={prompt}
                 onPaste={att.onPaste}
-                onChange={(e) => setPrompt(e.target.value)}
+                onChange={(e) => { setPrompt(e.target.value); mention.changed(e.target); }}
                 onKeyDown={(e) => {
+                  if (mention.onKeyDown(e)) return;
                   if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.shiftKey) start();
                 }}
               />
+              {mention.list}
               {noImage && <p className="att-warn"><Icon name="alert" size={13} />{chosen!.name} 不支持图片，请切换模型或移除图片</p>}
 
               <div className={"nt-bar" + (racing ? " racing" : "")}>
@@ -1354,7 +1423,12 @@ export function NewTaskPage({
                     <Icon name="plus" size={16} />
                   </button>
                   <span className="nt-bar-sep" aria-hidden="true" />
-                  <RaceAddButton engine={agentId} choice={modelChoice} count={extraLanes.length + 1} onAdd={addLane} />
+                  {!racing && !externalBot && (
+                    <button type="button" className="btn small ghost race-add" title={relay ? "取消接力" : "多个 Agent 依次规划、执行、检查；也可在输入框里写 @Gemini规划→@Claude执行→@Grok检查"} aria-pressed={!!relay} onClick={() => (relay ? setRelay(null) : openRelay())}>
+                      <Icon name="swap" size={13} /><span>{relay ? "取消接力" : "接力"}</span>
+                    </button>
+                  )}
+                  {!relay && <RaceAddButton engine={agentId} choice={modelChoice} count={extraLanes.length + 1} onAdd={addLane} />}
                   <button
                     type="button"
                     className={"nt-adv-trigger" + (advancedOpen ? " on" : "")}
@@ -1385,16 +1459,18 @@ export function NewTaskPage({
                     </button>
                   )}
                   <button
-                    className={"btn primary send" + (racing ? " nt-send-pill" : "")}
-                    title={racing ? `发起 ${lanes.length} 路赛马` : "开始"}
-                    aria-label={busy ? "启动中" : racing ? `发起 ${lanes.length} 路赛马` : "开始"}
-                    disabled={busy || !prompt.trim() || noImage || !!raceBlocked}
+                    className={"btn primary send" + (racing || relay ? " nt-send-pill" : "")}
+                    title={racing ? `发起 ${lanes.length} 路赛马` : relay ? "开始接力" : "开始"}
+                    aria-label={busy ? "启动中" : racing ? `发起 ${lanes.length} 路赛马` : relay ? "开始接力" : "开始"}
+                    disabled={busy || !prompt.trim() || noImage || !!raceBlocked || !!relayBlocked}
                     onClick={() => start()}
                   >
                     {busy ? (
                       <span className="spin" />
                     ) : racing ? (
                       <><span>发起 {lanes.length} 路赛马</span><Icon name="arrowUp" size={13} /></>
+                    ) : relay ? (
+                      <><span>开始接力</span><Icon name="arrowUp" size={13} /></>
                     ) : (
                       <Icon name="arrowUp" size={15} />
                     )}

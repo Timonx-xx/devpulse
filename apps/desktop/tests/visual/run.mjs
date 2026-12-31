@@ -25,6 +25,7 @@ import { buildManual } from "./manual.mjs";
 import { buildParity } from "./parity.mjs";
 import { turnActivity, USAGE_COMMITS, usageStats } from "./usage.mjs";
 import { gateScenes, overviewScenes } from "./scenes.mjs";
+import { relayScenes } from "./relay.mjs";
 import { workbenchScenes } from "./workbench.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -69,6 +70,7 @@ const VIEWS = (manual?.views ?? [
   ["task-running", { kind: "task", id: "t2" }],
   ["task-done", { kind: "task", id: "t3" }],
   ...workbenchScenes(),
+  ...relayScenes(),
   ["git", { kind: "git" }],
   ["docs", { kind: "docs" }],
   ["capsules", { kind: "capsules" }],

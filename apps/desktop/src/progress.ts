@@ -1,3 +1,4 @@
+import { stripHandoff } from "./relay";
 import { useEffect, useState } from "react";
 import { api, type TaskDetail, type TaskGlance } from "./api";
 import { runningStep } from "./liveStep";
@@ -12,7 +13,7 @@ export function plainText(md: string) {
 function lastReply(detail: TaskDetail) {
   const turn = detail.turns.at(-1);
   const reply = detail.items.findLast((i) => i.turn_id === turn?.id && i.kind === "agent_message" && typeof i.payload?.text === "string");
-  return reply?.payload.text.trim().slice(0, 240) as string | undefined;
+  return reply && stripHandoff(reply.payload.text as string).trim().slice(0, 240);
 }
 
 /** 当前进展一句话：计划步骤 > 正在执行的工具 > 最近一段回复。 */

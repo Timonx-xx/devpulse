@@ -1,3 +1,4 @@
+import { relayOpen, stripHandoff } from "./relay";
 import { api, errText, type TaskDetail, type Turn } from "./api";
 
 export interface CapsuleAutoSyncRecord {
@@ -58,7 +59,7 @@ export function extractTurnSummary(detail: TaskDetail, turnId: string, maxChars 
   const msgs = detail.items.filter(
     (it) => it.turn_id === turnId && it.kind === "agent_message" && typeof it.payload?.text === "string" && it.payload.text.trim().length > 0,
   );
-  const raw = msgs.length > 0 ? msgs[msgs.length - 1].payload.text.trim() : "";
+  const raw = msgs.length > 0 ? stripHandoff(msgs[msgs.length - 1].payload.text).trim() : "";
   if (!raw) return "本机任务回合已执行完成";
   if (raw.length <= maxChars) return raw;
   return `${raw.slice(0, maxChars).trimEnd()}…`;
@@ -101,6 +102,10 @@ export async function syncCompletedTurnToCapsule(
     // 赛马各路共用同一胶囊：只有选定的方案才回写
     const lane = opts?.force ? undefined : (await Promise.resolve(api.raceMemberships?.()).catch(() => undefined))?.[taskId];
     if (lane && lane.status !== "abandoned" && lane.disposition !== "winner") return null;
+
+    // 接力中途的一棒不是最终结果，全部完成后由接力卡片触发回写
+    const relay = opts?.force ? undefined : await Promise.resolve(api.relayView?.(taskId)).catch(() => undefined);
+    if (relay && relayOpen(relay.chain?.status)) return null;
 
     const capsuleNo = src?.capsule_no ?? null;
     const label = capsuleNo ? `#H-${capsuleNo}` : "关联胶囊";

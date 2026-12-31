@@ -1,3 +1,4 @@
+import { stripHandoff } from "./relay";
 import type { TaskDetail, TaskReport, TurnItem } from "./api";
 import { testRuns } from "./components/SessionSummary";
 import { STATUS_TEXT } from "./components/Status";
@@ -39,7 +40,7 @@ export function buildMarkdown(d: TaskDetail, report: TaskReport | null, project:
       if (!ask && !reply) continue;
       out.push(`### 第 ${++n} 轮`);
       if (ask) out.push(quote(ask));
-      out.push(reply ? textOf(reply).trim() : "_本轮没有结论。_");
+      out.push(reply ? stripHandoff(textOf(reply)).trim() : "_本轮没有结论。_");
     }
     if (!n) out.push("_还没有对话内容。_");
   }
