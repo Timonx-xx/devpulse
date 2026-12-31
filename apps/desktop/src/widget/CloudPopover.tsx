@@ -296,16 +296,16 @@ export function CloudPopover({
         >
           <svg
             className="tag-bg-svg"
-            viewBox="0 0 300 108"
-            preserveAspectRatio="none"
+            viewBox="0 0 296 96"
+            preserveAspectRatio="xMidYMid meet"
             aria-hidden="true"
           >
             {shadowFilter}
-            <g transform={isRight ? "translate(300 0) scale(-1 1)" : undefined}>
+            <g transform={isRight ? "translate(296 0) scale(-1 1)" : undefined}>
               <path d={ORGANIC_HANGTAG_PATH} className="tag-shape" filter={`url(#${shadowId})`} />
-              <circle cx="268" cy="54" r="9" className="tag-grommet" />
-              <circle cx="268" cy="54" r="4.6" className="tag-hole" />
-              <g className="cloud-paw-wm" transform="translate(22 68) rotate(-18) scale(0.72)">
+              <circle cx="262" cy="48" r="8.5" className="tag-grommet" />
+              <circle cx="262" cy="48" r="4.2" className="tag-hole" />
+              <g className="cloud-paw-wm" transform="translate(18 62) rotate(-16) scale(0.66)">
                 <MiaomoPawGlyph />
               </g>
             </g>
@@ -319,18 +319,18 @@ export function CloudPopover({
         >
           <svg
             className="cloud-bg-svg"
-            viewBox="0 0 300 112"
-            preserveAspectRatio="none"
+            viewBox="0 0 296 106"
+            preserveAspectRatio="xMidYMid meet"
             aria-hidden="true"
           >
             {shadowFilter}
-            <g transform={isRight ? "translate(300 0) scale(-1 1)" : undefined}>
+            <g transform={isRight ? "translate(296 0) scale(-1 1)" : undefined}>
               <path d={ORGANIC_CLOUD_PATH} className="cloud-shape" filter={`url(#${shadowId})`} />
-              <g className="cloud-paw-wm" transform="translate(242 22) rotate(18) scale(0.76)">
+              <g className="cloud-paw-wm" transform="translate(236 24) rotate(16) scale(0.72)">
                 <MiaomoPawGlyph />
               </g>
-              <circle cx="277" cy="60" r="5.5" className="cloud-eyelet" />
-              <circle cx="277" cy="60" r="2.6" className="cloud-knot" />
+              <circle cx="282" cy="56" r="5.5" className="cloud-eyelet" />
+              <circle cx="282" cy="56" r="2.6" className="cloud-knot" />
             </g>
           </svg>
           {content}

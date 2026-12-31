@@ -22,6 +22,8 @@ import "./widget.css";
 interface AnchorPoint {
   x: number;
   y: number;
+  /** 被指球体在逻辑像素下的可见半径（用于让毛线从球边缘自然牵出，绝不戳进 Agent 图标中心） */
+  r: number;
 }
 
 const DEFAULT_CONFIG: WidgetConfig = {
@@ -204,34 +206,94 @@ export function WidgetApp({
     const targetRect = targetEl.getBoundingClientRect();
     if (targetRect.width > 0 && targetRect.height > 0) {
       if (hoveredKey === "__idle__") {
-        // 空闲猫：牵引毛线从靠浮窗侧的猫耳外缘轻柔牵出，不压猫身内部
+        // 空闲猫：牵引毛线从靠浮窗侧的猫身外轮廓轻柔牵出，不压猫身内部
         setAnchor({
           x:
             side === "left"
-              ? targetRect.left - rootRect.left + targetRect.width * 0.06
-              : targetRect.left - rootRect.left + targetRect.width * 0.94,
-          y: targetRect.top - rootRect.top + targetRect.height * 0.34,
+              ? targetRect.left - rootRect.left + targetRect.width * 0.04
+              : targetRect.left - rootRect.left + targetRect.width * 0.96,
+          y: targetRect.top - rootRect.top + targetRect.height * 0.44,
+          r: 0,
         });
       } else {
         setAnchor({
           x: targetRect.left - rootRect.left + targetRect.width * 0.5,
           y: targetRect.top - rootRect.top + targetRect.height * 0.5,
+          r: Math.min(targetRect.width, targetRect.height) * 0.36,
         });
       }
     }
   }, [hoveredKey, size, side, scene]);
 
-  const popW = size === "sm" ? 276 : 292;
-  const popH = styleKind === "hangtag" ? 98 : 106;
-  const popLeft = side === "left" ? 6 : metrics.winW - popW - 6;
-  const popTop = useMemo(() => {
-    if (hoveredTarget?.kind === "idle") {
-      // 空闲云泡居中略偏上悬浮，与低卧蜷猫形成舒适呼吸感
-      return Math.max(10, Math.round(metrics.winH - popH - 36));
+  const isSmall = size === "sm";
+  const popW = isSmall ? 272 : 296;
+  const popH = styleKind === "hangtag" ? (isSmall ? 88 : 96) : isSmall ? 98 : 106;
+
+  // 计算猫舞台与猫身左/右外缘的逻辑坐标，让云泡/吊牌始终紧贴猫与球（不飘远、不压猫身）
+  const stageLeft = side === "left" ? metrics.winW - metrics.svgW - 8 : 8;
+  const stageTop = metrics.winH - metrics.svgH - 6;
+  const catBodyShiftSvg =
+    scene.mode === "idle"
+      ? 144
+      : scene.mode === "unread_only" || scene.mode === "failed_only"
+        ? side === "left"
+          ? 148
+          : 20
+        : 0;
+  const catLeftEdge = stageLeft + ((202 + catBodyShiftSvg - 130) / 1160) * metrics.svgW;
+  const catRightEdge = stageLeft + ((822 + catBodyShiftSvg - 130) / 1160) * metrics.svgW;
+  const catEarTopY = stageTop + ((202 - -35) / 935) * metrics.svgH;
+
+  const popLeft = useMemo(() => {
+    const isIdlePop = hoveredTarget?.kind === "idle";
+    const isNearLowBall =
+      hoveredTarget?.kind === "task" &&
+      (scene.mode === "unread_only" || scene.mode === "failed_only");
+    if (side === "left") {
+      // 靠左展开：空闲态贴紧猫左缘 ~22px；单态近球贴紧球左缘 ~22px；抛球态贴紧猫左缘且留出优雅弧线空间
+      const rightTarget = isIdlePop
+        ? catLeftEdge - 22
+        : isNearLowBall && anchor
+          ? Math.min(catLeftEdge - 14, anchor.x - anchor.r - 18)
+          : catLeftEdge - 14;
+      const desired = Math.round(rightTarget - popW);
+      return Math.max(4, Math.min(metrics.winW - popW - 4, desired));
     }
-    const baseY = anchor ? Math.min(anchor.y - popH * 0.48, metrics.winH - popH - 36) : 14;
-    return Math.max(8, Math.min(metrics.winH - popH - 12, Math.round(baseY)));
-  }, [anchor, hoveredTarget?.kind, metrics.winH, popH]);
+    const leftTarget = isIdlePop
+      ? catRightEdge + 22
+      : isNearLowBall && anchor
+        ? Math.max(catRightEdge + 14, anchor.x + anchor.r + 18)
+        : catRightEdge + 14;
+    return Math.max(4, Math.min(metrics.winW - popW - 4, Math.round(leftTarget)));
+  }, [anchor, catLeftEdge, catRightEdge, hoveredTarget?.kind, metrics.winW, popW, scene.mode, side]);
+
+  const isLowerFarBall = useMemo(() => {
+    if (!hoveredTarget || hoveredTarget.kind === "idle" || !anchor) return false;
+    return (
+      ((side === "left" && anchor.x > catLeftEdge + 24) || (side === "right" && anchor.x < catRightEdge - 24)) &&
+      anchor.y > catEarTopY + 14
+    );
+  }, [anchor, catEarTopY, catLeftEdge, catRightEdge, hoveredTarget, side]);
+
+  const popTop = useMemo(() => {
+    const eyeletRatio = styleKind === "hangtag" ? 48 / 96 : 56 / 106;
+    if (hoveredTarget?.kind === "idle") {
+      // 空闲云泡/吊牌居中贴靠猫身中上部，像一只陪伴标签
+      return Math.max(10, Math.min(metrics.winH - popH - 16, Math.round(metrics.winH - popH - 22)));
+    }
+    if (hoveredTarget?.kind === "task" && (scene.mode === "unread_only" || scene.mode === "failed_only")) {
+      // 近侧未读/失败球：浮窗贴合球上方偏左，毛线短而顺滑
+      const baseY = anchor ? anchor.y - popH * 0.72 : metrics.winH - popH - 24;
+      return Math.max(8, Math.min(metrics.winH - popH - 14, Math.round(baseY)));
+    }
+    if (isLowerFarBall) {
+      // 跨猫身另一侧的低位球：浮窗抬升至猫耳上方清晰空域，确保毛线自然绕耳绝不穿猫
+      return 8;
+    }
+    // 抛球 / 待审批 / 接力：孔眼与被指球自然平齐（高位球紧贴顶部留白，呼应 v5 构图）
+    const baseY = anchor ? anchor.y - popH * eyeletRatio : 12;
+    return Math.max(8, Math.min(metrics.winH - popH - 16, Math.round(baseY)));
+  }, [anchor, hoveredTarget?.kind, isLowerFarBall, metrics.winH, popH, scene.mode, styleKind]);
 
   // 同步命中区至 Rust 层，确保空白区 100% 系统级点击穿透
   useEffect(() => {
@@ -264,6 +326,7 @@ export function WidgetApp({
         setAnchor({
           x: ballRect.left - rootRect.left + ballRect.width * 0.5,
           y: ballRect.top - rootRect.top + ballRect.height * 0.5,
+          r: Math.min(ballRect.width, ballRect.height) * 0.36,
         });
       }
       setHoveredKey(key);
@@ -282,9 +345,10 @@ export function WidgetApp({
           setAnchor({
             x:
               side === "left"
-                ? catRect.left - rootRect.left + catRect.width * 0.06
-                : catRect.left - rootRect.left + catRect.width * 0.94,
-            y: catRect.top - rootRect.top + catRect.height * 0.34,
+                ? catRect.left - rootRect.left + catRect.width * 0.04
+                : catRect.left - rootRect.left + catRect.width * 0.96,
+            y: catRect.top - rootRect.top + catRect.height * 0.44,
+            r: 0,
           });
         }
         setHoveredKey("__idle__");
@@ -379,39 +443,80 @@ export function WidgetApp({
     [isPreview],
   );
 
-  // 计算从被指毛球（或空闲猫）牵向云泡/吊牌孔眼的有机贝塞尔毛线（智能微拱绕过猫耳，绝不横切猫脸）
+  // 计算从被指毛球外缘（绝不戳进 Agent 图标）或空闲猫外缘牵向云泡/吊牌孔眼的自然棉线弧线，绝不横穿猫身
   const tether = useMemo(() => {
     if (!hoveredTarget) return null;
     const isIdlePop = hoveredTarget.kind === "idle";
     const defaultBallX =
       side === "left"
-        ? metrics.winW - metrics.svgW * (isIdlePop ? 0.56 : 0.36)
-        : metrics.svgW * (isIdlePop ? 0.56 : 0.36);
-    const defaultBallY = metrics.winH - metrics.svgH * (isIdlePop ? 0.42 : 0.68);
-    const bx = anchor?.x ?? defaultBallX;
-    const by = anchor?.y ?? defaultBallY;
+        ? isIdlePop
+          ? catLeftEdge + 4
+          : metrics.winW - metrics.svgW * 0.36
+        : isIdlePop
+          ? catRightEdge - 4
+          : metrics.svgW * 0.36;
+    const defaultBallY = isIdlePop ? metrics.winH - metrics.svgH * 0.36 : metrics.winH - metrics.svgH * 0.68;
+    const cx = anchor?.x ?? defaultBallX;
+    const cy = anchor?.y ?? defaultBallY;
+    const br = anchor?.r ?? (isIdlePop ? 0 : 18);
+
     const eyeletX =
       styleKind === "hangtag"
         ? side === "left"
-          ? popLeft + Math.round(popW * (268 / 300))
-          : popLeft + Math.round(popW * (32 / 300))
+          ? popLeft + Math.round(popW * (262 / 296))
+          : popLeft + Math.round(popW * (34 / 296))
         : side === "left"
-          ? popLeft + Math.round(popW * (277 / 300))
-          : popLeft + Math.round(popW * (23 / 300));
-    const eyeletY = popTop + Math.round(popH * (styleKind === "hangtag" ? 54 / 108 : 60 / 112));
-    const midX = (bx + eyeletX) * 0.5;
-    const isLowFarBall = !isIdlePop && by > metrics.winH * 0.58 && Math.abs(bx - eyeletX) > 110;
-    const c1x = bx + (eyeletX - bx) * 0.34;
-    const c1y = isLowFarBall
-      ? metrics.winH - 4
-      : isIdlePop
-        ? Math.min(by, eyeletY) - 10
-        : Math.min(by, eyeletY) - 24;
-    const c2x = midX + (eyeletX - midX) * 0.38;
-    const c2y = isLowFarBall
-      ? Math.min(metrics.winH - 8, eyeletY + 52)
-      : eyeletY + (isIdlePop ? 8 : 10);
-    const path = `M ${bx.toFixed(1)} ${by.toFixed(1)} C ${c1x.toFixed(1)} ${c1y.toFixed(1)}, ${c2x.toFixed(1)} ${c2y.toFixed(1)}, ${eyeletX.toFixed(1)} ${eyeletY.toFixed(1)}`;
+          ? popLeft + Math.round(popW * (282 / 296))
+          : popLeft + Math.round(popW * (14 / 296));
+    const eyeletY = popTop + Math.round(popH * (styleKind === "hangtag" ? 48 / 96 : 56 / 106));
+
+    // 判断被指球是否在猫身另一侧且位置低于猫耳（例如三球杂耍里的低位接球）：若是，毛线从球上缘自然高拱绕过猫耳上方空域，绝不横切猫脸
+    const crossesCatBody =
+      !isIdlePop &&
+      ((side === "left" && cx > catLeftEdge + 24) || (side === "right" && cx < catRightEdge - 24)) &&
+      cy > catEarTopY + 14;
+
+    let sx: number;
+    let sy: number;
+    let c1x: number;
+    let c1y: number;
+    let c2x: number;
+    let c2y: number;
+
+    if (crossesCatBody) {
+      const dirX = side === "left" ? -1 : 1;
+      sx = cx + dirX * br * 0.35;
+      sy = cy - br * 0.94;
+      const skyY = Math.max(6, Math.min(eyeletY - 18, catEarTopY - 36));
+      c1x = sx + dirX * Math.max(16, Math.abs(sx - eyeletX) * 0.24);
+      c1y = skyY;
+      c2x = eyeletX - dirX * Math.max(24, Math.abs(sx - eyeletX) * 0.36);
+      c2y = Math.max(8, Math.min(eyeletY - 4, catEarTopY - 24));
+    } else if (isIdlePop) {
+      sx = cx;
+      sy = cy;
+      const dx = eyeletX - sx;
+      c1x = sx + dx * 0.38;
+      c1y = sy + 6;
+      c2x = sx + dx * 0.68;
+      c2y = eyeletY + 4;
+    } else {
+      // 从毛球朝向孔眼的外缘切出（轻微自然上抬起笔 + 柔顺棉线悬垂 S 弧，复刻 v5 质感）
+      const dx = eyeletX - cx;
+      const dy = eyeletY - cy;
+      const dist = Math.max(1, Math.hypot(dx, dy));
+      sx = cx + (dx / dist) * br;
+      sy = cy + (dy / dist) * br;
+      const span = Math.abs(eyeletX - sx);
+      const lift = Math.min(18, span * 0.18);
+      const sag = Math.min(12, span * 0.12);
+      c1x = sx + (eyeletX - sx) * 0.34;
+      c1y = sy - lift;
+      c2x = sx + (eyeletX - sx) * 0.68;
+      c2y = eyeletY + sag;
+    }
+
+    const path = `M ${sx.toFixed(1)} ${sy.toFixed(1)} C ${c1x.toFixed(1)} ${c1y.toFixed(1)}, ${c2x.toFixed(1)} ${c2y.toFixed(1)}, ${eyeletX.toFixed(1)} ${eyeletY.toFixed(1)}`;
     const toneClass =
       hoveredTarget.kind === "task"
         ? yarnToneClassFor(hoveredTarget.leg ? hoveredTarget.task.relay!.legs[hoveredTarget.leg - 1].engine : hoveredTarget.task.engine, hoveredTarget.task.status)
@@ -419,7 +524,7 @@ export function WidgetApp({
           ? "wgt-tone-idle"
           : "wgt-tone-unread";
     return { path, toneClass };
-  }, [anchor, hoveredTarget, metrics.svgH, metrics.svgW, metrics.winH, metrics.winW, popH, popLeft, popTop, popW, side, styleKind]);
+  }, [anchor, catEarTopY, catLeftEdge, catRightEdge, hoveredTarget, metrics.svgH, metrics.svgW, metrics.winH, metrics.winW, popH, popLeft, popTop, popW, side, styleKind]);
 
   return (
     <div

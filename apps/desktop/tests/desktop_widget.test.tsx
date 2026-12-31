@@ -65,8 +65,8 @@ function mkState(overrides?: Partial<WidgetStatePayload>): WidgetStatePayload {
       y: null,
     },
     popover_side: "left",
-    window_width: 496,
-    window_height: 186,
+    window_width: 498,
+    window_height: 192,
     ...overrides,
   };
 }

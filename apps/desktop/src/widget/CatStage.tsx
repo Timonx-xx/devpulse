@@ -52,11 +52,13 @@ export const MIAOMO_TAIL_EXACT =
 export const MIAOMO_TAIL_EXT =
   "M 515.07 722.35 C 519.76 722.75 524.49 722.98 529.23 723.05 C 533.97 723.11 538.74 723.01 543.50 722.75 C 548.27 722.48 553.05 722.05 557.82 721.44 C 562.58 720.84 567.51 720.00 572.10 719.13 C 576.68 718.26 581.01 717.22 585.33 716.22 C 589.65 715.21 593.78 714.16 598.01 713.10 C 602.25 712.04 606.43 710.95 610.72 709.84 C 615.01 708.73 619.31 707.61 623.77 706.44 C 628.22 705.27 632.74 704.09 637.44 702.84 C 642.15 701.59 646.96 700.31 651.99 698.93 C 657.02 697.56 665.02 695.31 667.62 694.59 C 760.00 676.00 880.00 658.00 956.00 634.00 C 998.00 621.00 1022.00 664.00 986.00 698.00 C 902.00 776.00 715.00 830.00 515.07 829.99 A 53.82 53.82 0 0 1 515.07 722.35 Z";
 
+/** 精修蓬松有机云泡（viewBox 0 0 296 106，1:1 零拉伸：三枚柔和云穹 + 饱满枕底，无土豆凹凸感） */
 export const ORGANIC_CLOUD_PATH =
-  "M 52 96 C 20 96, 8 76, 12 56 C 15 36, 36 22, 62 24 C 78 8, 114 4, 146 14 C 168 4, 212 8, 234 26 C 264 24, 286 40, 288 60 C 290 82, 272 98, 240 96 C 214 104, 168 103, 140 98 C 110 104, 76 102, 52 96 Z";
+  "M 54 92 C 26 92, 10 77, 10 56 C 10 36, 26 22, 52 24 C 68 10, 102 6, 134 14 C 158 6, 198 8, 224 22 C 254 20, 282 34, 284 56 C 286 78, 268 92, 240 92 C 204 96, 94 96, 54 92 Z";
 
+/** 精修圆润手作毛线吊牌（viewBox 0 0 296 96，1:1 零拉伸：饱满圆弧端 + 柔和圆角，彻底告别尖头鱼雷感） */
 export const ORGANIC_HANGTAG_PATH =
-  "M 28 20 C 56 11, 162 11, 224 14 C 252 15, 272 28, 286 46 C 291 52, 291 58, 286 64 C 272 82, 252 95, 224 96 C 162 99, 56 99, 28 90 C 12 85, 8 70, 9 55 C 10 40, 12 25, 28 20 Z";
+  "M 42 8 H 242 C 268 8, 288 26, 288 48 C 288 70, 268 88, 242 88 H 42 C 22 88, 8 72, 8 48 C 8 24, 22 8, 42 8 Z";
 
 /** 透明背景 Codex 纯矢量徽标（对齐 v5 设计稿，剔除 codex-color.svg 自带的白色圆角方块底） */
 const CODEX_GLYPH_PATH =
@@ -375,10 +377,17 @@ export function CatStage({
         : juggleCount >= 2
           ? -12
           : 3;
-  const bodyShiftX = scene.mode === "idle" ? 132 : scene.mode === "unread_only" ? 42 : 0;
+  const bodyShiftX =
+    scene.mode === "idle"
+      ? 144
+      : scene.mode === "unread_only" || scene.mode === "failed_only"
+        ? side === "left"
+          ? 148
+          : 20
+        : 0;
 
-  // 在保持 Miaomo 蜷云官方原路径拓扑不变的前提下，按底部中点圆润低卧化（宽 1.06 × 高 0.90），告别瘦高感
-  const catProportionTransform = `translate(${bodyShiftX} 0) translate(512 830) scale(1.06 0.90) translate(-512 -830)`;
+  // 严格保持 Miaomo 蜷云官方原版 1:1 比例（绝不做 X/Y 非等比拉伸，内螺旋与底部圆弧 100% 忠于品牌与 v5 设计稿）
+  const catProportionTransform = bodyShiftX ? `translate(${bodyShiftX} 0)` : undefined;
 
   // 接力要横排三个棒位，猫按左下角收小一圈让出位置
   const relayPose = scene.relay ? "translate(183 830) scale(0.84) translate(-183 -830)" : undefined;
@@ -431,14 +440,14 @@ export function CatStage({
     >
       <svg
         className="wgt-sc-cat"
-        viewBox="120 -35 1170 935"
+        viewBox="130 -35 1160 935"
         width={m.svgW}
         height={m.svgH}
         aria-label="Miaomo 桌面状态小组件"
       >
-        {/* 所有渐变全部内联在同一可见 SVG 内，确保 macOS WKWebView 与 Windows WebView2 100% 精准着色 */}
+        {/* 所有渐变全部内联在同一可见 SVG 内，严格对齐 v5 雕塑渐变并在 macOS WKWebView 与 Windows WebView2 100% 精准着色 */}
         <defs>
-          <linearGradient id={catGradId} x1="200" y1="200" x2="820" y2="830" gradientUnits="userSpaceOnUse">
+          <linearGradient id={catGradId} x1="200" y1="180" x2="820" y2="830" gradientUnits="userSpaceOnUse">
             <stop offset="0" className={isDark ? "wgt-cat-d0" : "wgt-cat-l0"} />
             <stop offset="0.5" className={isDark ? "wgt-cat-d1" : "wgt-cat-l1"} />
             <stop offset="1" className={isDark ? "wgt-cat-d2" : "wgt-cat-l2"} />
@@ -456,10 +465,10 @@ export function CatStage({
         </defs>
 
         <ellipse
-          cx={scene.mode === "idle" ? 644 : 520}
+          cx={512 + bodyShiftX}
           cy="854"
-          rx={scene.mode === "idle" ? 290 : 296}
-          ry="22"
+          rx={scene.mode === "idle" ? 280 : 286}
+          ry="24"
           transform={relayPose}
           className="cat-floor-shadow"
         />
@@ -517,10 +526,18 @@ export function CatStage({
         {/* 刚完成未读单态：蜷猫收球 + 两枚淡爪印，0 FPS */}
         {scene.mode === "unread_only" && (
           <>
-            <g className="done-paws" transform="translate(946 440) rotate(-14) scale(2.5)" opacity="0.44">
+            <g
+              className="done-paws"
+              transform={side === "left" ? "translate(1032 456) rotate(14) scale(2.4)" : "translate(946 440) rotate(-14) scale(2.5)"}
+              opacity="0.40"
+            >
               <MiaomoPawGlyph />
             </g>
-            <g className="done-paws" transform="translate(1024 382) rotate(12) scale(2.0)" opacity="0.25">
+            <g
+              className="done-paws"
+              transform={side === "left" ? "translate(1106 398) rotate(28) scale(1.9)" : "translate(1024 382) rotate(12) scale(2.0)"}
+              opacity="0.24"
+            >
               <MiaomoPawGlyph />
             </g>
           </>
@@ -661,7 +678,7 @@ export function CatStage({
           </g>
         )}
 
-        {/* 失败毛球：滚落桌面脚旁并散出一缕红线 */}
+        {/* 失败毛球：混合态滚落右脚旁；单态落于靠浮窗侧猫脚边，毛线直连不穿猫身 */}
         {scene.failedBall && (
           <g
             key={scene.failedBall.id}
@@ -671,7 +688,9 @@ export function CatStage({
             transform={
               juggleCount > 0 || scene.relay || scene.attentionBall
                 ? "translate(1152 746) rotate(-18)"
-                : "translate(1042 706) rotate(-20)"
+                : side === "left"
+                  ? "translate(304 680) rotate(-14)"
+                  : "translate(1042 706) rotate(-20)"
             }
             onMouseEnter={(e) => onHoverBall(scene.failedBall!.id, e.currentTarget)}
             onMouseLeave={onLeaveBall}
@@ -682,7 +701,7 @@ export function CatStage({
           >
             <YarnBallGlyph
               task={scene.failedBall}
-              radius={juggleCount > 0 || scene.relay || scene.attentionBall ? 96 : 114}
+              radius={juggleCount > 0 || scene.relay || scene.attentionBall ? 96 : 112}
               hovered={hoveredKey === scene.failedBall.id}
               isDark={isDark}
               sphereGradId={sphereGradId}
@@ -691,14 +710,20 @@ export function CatStage({
           </g>
         )}
 
-        {/* 刚完成未读毛球：品牌蓝珠，严禁亮绿灯 */}
+        {/* 刚完成未读毛球：品牌蓝珠（单态落于靠浮窗侧脚旁，牵引线短而自然绝不穿猫脸） */}
         {scene.unreadBall && (
           <g
             key={scene.unreadBall.id}
             className="jball-hit"
             data-testid={`widget-ball-${scene.unreadBall.id}`}
             data-status="unread"
-            transform={juggleCount > 0 || scene.relay ? "translate(1152 746)" : "translate(972 696)"}
+            transform={
+              juggleCount > 0 || scene.relay
+                ? "translate(1152 746)"
+                : side === "left"
+                  ? "translate(304 674)"
+                  : "translate(972 696)"
+            }
             onMouseEnter={(e) => onHoverBall(scene.unreadBall!.id, e.currentTarget)}
             onMouseLeave={onLeaveBall}
             onClick={(e) => {

@@ -147,14 +147,14 @@ html.widget-window #root {
   transform: translateY(-6px) rotate(-1.2deg);
 }
 
-/* 精致细腻外护边（收窄为 24 避免挤窄内螺旋与廉价贴纸白边） */
+/* 严格还原 v5 雕塑柔光外护边（32 单位圆润包边，深浅壁纸上皆清晰立体） */
 .cat-halo {
   fill: none;
   stroke: var(--cat-halo-stroke);
-  stroke-width: 24;
+  stroke-width: 32;
   stroke-linejoin: round;
   stroke-linecap: round;
-  opacity: 0.90;
+  opacity: 0.94;
 }
 
 .cat-floor-shadow {
@@ -355,7 +355,7 @@ html.widget-window #root {
   100% { transform: translateY(14px); }
 }
 
-/* ========== 毛线牵引线 ========== */
+/* ========== 毛线牵引线（位于猫与毛球外缘、浮窗孔眼之下，绝不遮压文字与图标） ========== */
 .wgt-tether-svg {
   position: absolute;
   inset: 0;
@@ -363,7 +363,7 @@ html.widget-window #root {
   height: 100%;
   pointer-events: none;
   overflow: visible;
-  z-index: 6;
+  z-index: 5;
 }
 
 .tether-casing {
@@ -380,20 +380,20 @@ html.widget-window #root {
   stroke-linecap: round;
 }
 
-/* ========== SVG 渐变停靠点与 21+ 官方 Agent 毛线色系（严格对齐 Miaomo 官方品牌色） ========== */
-/* 浅色品牌墨黑（对齐 brand/light.svg #0B0B0E 与 palette.css #18181b） */
-.wgt-cat-l0 { stop-color: #27272c; }
-.wgt-cat-l1 { stop-color: #16161a; }
-.wgt-cat-l2 { stop-color: #0b0b0e; }
-/* 深色品牌纯云白（对齐 brand/dark.svg #FFFFFF） */
+/* ========== SVG 渐变停靠点与 21+ 官方 Agent 毛线色系（1:1 严格还原 v5 雕塑渐变色） ========== */
+/* 浅色雕塑黑（与 v5 设计稿完全一致） */
+.wgt-cat-l0 { stop-color: #2b2d36; }
+.wgt-cat-l1 { stop-color: #181920; }
+.wgt-cat-l2 { stop-color: #0f1014; }
+/* 深色雕塑云白（与 v5 设计稿完全一致） */
 .wgt-cat-d0 { stop-color: #ffffff; }
-.wgt-cat-d1 { stop-color: #f4f5f9; }
-.wgt-cat-d2 { stop-color: #e4e7f0; }
-/* 毛线球陶瓷光泽 */
+.wgt-cat-d1 { stop-color: #eef0f6; }
+.wgt-cat-d2 { stop-color: #d7dbe6; }
+/* 毛线球陶瓷光泽（与 v5 设计稿完全一致） */
 .wgt-sph-l0 { stop-color: #ffffff; }
-.wgt-sph-l1 { stop-color: #f8f9fc; }
-.wgt-sph-l2 { stop-color: #e9edf7; }
-.wgt-sph-d0 { stop-color: #343642; }
+.wgt-sph-l1 { stop-color: #f7f8fc; }
+.wgt-sph-l2 { stop-color: #e7ebf5; }
+.wgt-sph-d0 { stop-color: #363946; }
 .wgt-sph-d1 { stop-color: #262832; }
 .wgt-sph-d2 { stop-color: #1d1f28; }
 /* Codex 无白底纯渐变徽标 */
@@ -453,15 +453,15 @@ html.widget-window #root {
 
 .cloud-pop {
   position: relative;
-  width: 292px;
+  width: 296px;
   height: 106px;
   cursor: pointer;
   flex: none;
 }
 
 .wgt-root.size-sm .cloud-pop {
-  width: 276px;
-  height: 104px;
+  width: 272px;
+  height: 98px;
 }
 
 .cloud-bg-svg {
@@ -502,7 +502,7 @@ html.widget-window #root {
   position: relative;
   z-index: 2;
   height: 100%;
-  padding: 27px 34px 21px 30px;
+  padding: 25px 30px 19px 28px;
   display: flex;
   flex-direction: column;
   justify-content: center;
@@ -511,26 +511,26 @@ html.widget-window #root {
 }
 
 .cloud-pop.is-right .cloud-content {
-  padding: 27px 30px 21px 36px;
+  padding: 25px 28px 19px 30px;
 }
 
-/* ========== 方案 B：手作毛线吊牌（穿绳孔眼 + -2.2° 轻悬微倾，零卡片框、零分隔线） ========== */
+/* ========== 方案 B：圆润手作毛线吊牌（饱满圆弧端 + 穿绳孔眼 + -1° 柔和悬垂，零卡片框、零分隔线） ========== */
 .tag-pop {
   position: relative;
-  width: 292px;
-  height: 98px;
+  width: 296px;
+  height: 96px;
   cursor: pointer;
   flex: none;
-  transform: rotate(-2.2deg);
+  transform: rotate(-1.0deg);
 }
 
 .wgt-root.size-sm .tag-pop {
-  width: 276px;
-  height: 96px;
+  width: 272px;
+  height: 88px;
 }
 
 .tag-pop.is-right {
-  transform: rotate(2.2deg);
+  transform: rotate(1.0deg);
 }
 
 .tag-bg-svg {
@@ -566,7 +566,7 @@ html.widget-window #root {
   position: relative;
   z-index: 2;
   height: 100%;
-  padding: 20px 46px 18px 24px;
+  padding: 18px 52px 18px 26px;
   display: flex;
   flex-direction: column;
   justify-content: center;
@@ -575,7 +575,7 @@ html.widget-window #root {
 }
 
 .tag-pop.is-right .tag-content {
-  padding: 20px 24px 18px 46px;
+  padding: 18px 26px 18px 52px;
 }
 
 /* ========== 云内 / 牌内两行呼吸排版（全字号 >= 12px，高对比易读） ========== */

@@ -99,14 +99,14 @@ export interface WidgetScene {
   totalCount: number;
 }
 
-/** 各尺寸档位对应的猫+抛球 SVG 画布逻辑尺寸（贴合桌面角落不显高，lg 1:1 还原 v5 展示尺度） */
+/** 各尺寸档位对应的猫+抛球 SVG 画布逻辑尺寸（严格保持 v5 1160:935 原比例等比缩放，lg 1:1 对齐 v5 展示尺度） */
 export const WIDGET_STAGE_METRICS: Record<
   WidgetSize,
   { winW: number; winH: number; svgW: number; svgH: number; catPx: number }
 > = {
-  sm: { winW: 452, winH: 162, svgW: 148, svgH: 118, catPx: 68 },
-  md: { winW: 496, winH: 186, svgW: 186, svgH: 148, catPx: 86 },
-  lg: { winW: 552, winH: 220, svgW: 240, svgH: 192, catPx: 112 },
+  sm: { winW: 454, winH: 164, svgW: 152, svgH: 122, catPx: 72 },
+  md: { winW: 498, winH: 192, svgW: 192, svgH: 155, catPx: 92 },
+  lg: { winW: 556, winH: 228, svgW: 248, svgH: 200, catPx: 118 },
 };
 
 /** 21+ 内置 Agent 对应的毛线球色系键名（具体色值统一定义在 widget.css，遵守设计系统零 TS 硬编码色值规范） */

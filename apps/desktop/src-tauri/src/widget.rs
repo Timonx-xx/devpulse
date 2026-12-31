@@ -215,18 +215,18 @@ impl WidgetRuntime {
 /// 按小组件尺寸档位返回固定逻辑窗口尺寸（宽度包含猫与抛球区 + 异侧云泡/吊牌区，避免悬停时缩放窗口造成闪烁）。
 pub fn window_logical_size(size: WidgetSize) -> (f64, f64) {
     match size {
-        WidgetSize::Sm => (452.0, 162.0),
-        WidgetSize::Md => (496.0, 186.0),
-        WidgetSize::Lg => (552.0, 220.0),
+        WidgetSize::Sm => (454.0, 164.0),
+        WidgetSize::Md => (498.0, 192.0),
+        WidgetSize::Lg => (556.0, 228.0),
     }
 }
 
 /// 小组件主体猫身与抛球区的大致宽度（用于初始命中区与左右翻转锚定）。
 pub fn cat_stage_width(size: WidgetSize) -> f64 {
     match size {
-        WidgetSize::Sm => 148.0,
-        WidgetSize::Md => 186.0,
-        WidgetSize::Lg => 240.0,
+        WidgetSize::Sm => 152.0,
+        WidgetSize::Md => 192.0,
+        WidgetSize::Lg => 248.0,
     }
 }
 
@@ -1130,14 +1130,14 @@ mod tests {
 
     #[test]
     fn clamp_and_side_flip_across_monitors() {
-        let (x, y) = clamp_window_position(2200.0, 1200.0, 496.0, 186.0, 0.0, 0.0, 1920.0, 1040.0);
-        assert_eq!(x, 1920.0 - 496.0);
-        assert_eq!(y, 1040.0 - 186.0);
-        assert_eq!(resolve_popover_side(x, 496.0, 0.0, 1920.0), PopoverSide::Left);
+        let (x, y) = clamp_window_position(2200.0, 1200.0, 498.0, 192.0, 0.0, 0.0, 1920.0, 1040.0);
+        assert_eq!(x, 1920.0 - 498.0);
+        assert_eq!(y, 1040.0 - 192.0);
+        assert_eq!(resolve_popover_side(x, 498.0, 0.0, 1920.0), PopoverSide::Left);
 
-        let (lx, ly) = clamp_window_position(-100.0, -20.0, 496.0, 186.0, 0.0, 0.0, 1920.0, 1040.0);
+        let (lx, ly) = clamp_window_position(-100.0, -20.0, 498.0, 192.0, 0.0, 0.0, 1920.0, 1040.0);
         assert_eq!((lx, ly), (0.0, 0.0));
-        assert_eq!(resolve_popover_side(lx, 496.0, 0.0, 1920.0), PopoverSide::Right);
+        assert_eq!(resolve_popover_side(lx, 498.0, 0.0, 1920.0), PopoverSide::Right);
     }
 
     #[test]
