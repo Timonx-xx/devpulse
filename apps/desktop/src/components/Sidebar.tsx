@@ -1,4 +1,4 @@
-import { liveRace, openRace } from "../race";
+import { liveRace, openRace, raceOpen } from "../race";
 import { sourceOf } from "../taskSource";
 import { SourceMark } from "./SessionInfo";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
@@ -27,6 +27,7 @@ import { setSideSlot } from "../sideSlot";
 import { beginTaskDrag } from "../splitDrag";
 import { focusedSlot, slotsOf } from "../splitLayout";
 
+interface RowOpts { place?: boolean; pin?: boolean; /** 赛马里的第几路：标题只写「#1 Codex」，副行写改动量 */ lane?: number }
 type Bucket = "pinned" | "active" | "done" | "archived";
 const BUCKET_LABEL: Record<Bucket, string> = { pinned: "置顶", active: "进行中", done: "已结束", archived: "已归档" };
 const ORDER: Bucket[] = ["pinned", "active", "done", "archived"];
@@ -48,8 +49,8 @@ export function TaskLight({ signal }: { signal: string }) {
   return <span className="task-light" role="img" aria-label={signal} title={tip}>{signal === "运行中" && <><i /><i /><i /></>}</span>;
 }
 
-/** 需要人处理或异常的状态写出文字；运行中看用时，完成看时间，不再重复写字。 */
-const STATE_TEXT: Record<string, string> = { 等待审批: "待审批", 待处理: "待处理", 执行失败: "失败", 终止中: "终止中" };
+/** 要人动手的状态写出文字；失败、运行中与未读只用状态灯，含义在悬停提示里。 */
+const STATE_TEXT: Record<string, string> = { 等待审批: "待处理", 待处理: "待处理", 终止中: "终止中" };
 
 function bucketOf(t: Task): Bucket {
   if (t.archived_at) return "archived";
@@ -112,8 +113,8 @@ export function Sidebar() {
   };
   const now = useNow(tasks.some((t) => t.status === "active" && !t.archived_at && liveMap[t.id]?.progress?.stage !== "stopping"));
   const diffTotals = useStore((s) => s.diffTotals);
-  // 只为未读的已完成任务取增删行数，看过就不再占位
-  const freshIds = tasks.filter((t) => t.status === "done" && !t.archived_at && unread[t.id] && briefs[t.id]?.exec_device === deviceId)
+  // 只为未读的已完成任务和赛马各路取增删行数，看过的普通任务不再占位
+  const freshIds = tasks.filter((t) => !t.archived_at && briefs[t.id]?.exec_device === deviceId && ((t.status === "done" && unread[t.id]) || !!liveRace(races?.[t.id])))
     .map((t) => `${t.id}@${t.last_activity_at}`).join(",");
   useEffect(() => {
     if (freshIds) void actions.fetchDiffTotals(freshIds.split(",").map((x) => x.slice(0, x.lastIndexOf("@"))));
@@ -248,7 +249,7 @@ export function Sidebar() {
     }
   };
 
-  const row = (t: Task, { place = true, pin }: { place?: boolean; pin?: boolean }) => {
+  const row = (t: Task, { place = true, pin, lane }: RowOpts) => {
     const taskLive = liveMap[t.id];
     const brief = briefs[t.id];
     const signal = taskSignal(t, brief, taskLive) ?? (!t.archived_at && unread[t.id] ? "未读" : null);
@@ -257,7 +258,9 @@ export function Sidebar() {
     const isRemote = !!brief?.exec_device && !!deviceId && brief.exec_device !== deviceId;
     const origin = sourceOf(t, brief?.source);
     const frozenAt = signal === "终止中" ? (taskLive?.progress?.frozenAt ?? now) : now;
-    const diff = signal === "未读" && t.status === "done" ? diffTotals[t.id] : undefined;
+    const diff = lane || (signal === "未读" && t.status === "done") ? diffTotals[t.id] : undefined;
+    const changes = diff && diff.additions + diff.deletions > 0
+      ? <span className="row-diff" title={lane ? "改动行数" : "未查看的改动"}><b className="add">+{diff.additions.toLocaleString()}</b> <b className="del">−{diff.deletions.toLocaleString()}</b></span> : null;
     const elapsedStart = brief?.started_at ?? (signal === "终止中" ? (taskLive?.progress?.startedAt ?? t.created_at) : null);
     return (
       <div
@@ -286,11 +289,11 @@ export function Sidebar() {
           <div className="row-t">
             {pin && <Icon name="pin" size={12} className="row-pin" role="img" aria-hidden={undefined} aria-label="已置顶" />}
             {origin?.kind === "feishu" && <SourceMark source={origin} />}
-            <span className="row-tx">{t.title}</span>
+            <span className="row-tx">{lane ? `#${lane} ${agentOf(brief, agents)?.name ?? "未知 Agent"}` : t.title}</span>
           </div>
           <div className="row-ind">
             {paneNo.has(t.id) && <span className={"row-pane" + (view.kind === "task" && view.id === t.id ? " on" : "")} role="img" aria-label={`已在第 ${paneNo.get(t.id)} 格打开`} title={`已在第 ${paneNo.get(t.id)} 格打开`}>{paneNo.get(t.id)}</span>}
-            {signal ? <>{STATE_TEXT[signal] && <span className={"row-st" + (signal === "执行失败" ? " bad" : signal === "终止中" ? " idle" : "")} aria-hidden="true">{STATE_TEXT[signal]}</span>}<TaskLight signal={signal} /></>
+            {signal ? <>{STATE_TEXT[signal] && <span className={"row-st" + (signal === "终止中" ? " idle" : "")} aria-hidden="true">{STATE_TEXT[signal]}</span>}<TaskLight signal={signal} /></>
               : gitBadge === "merged" ? (
                 <span className="gmark merged" role="img" aria-label="已合并" title={gitMark?.target_ref ? `已合并至 ${gitMark.target_ref}` : "已合并"}>
                   <Icon name="merge" size={14} />
@@ -306,13 +309,13 @@ export function Sidebar() {
           </div>
         </div>
         {metadata && <div className={"row-bot" + (brief?.engine ? " in" : "")}>
-          <div className="row-s">{origin && origin.kind !== "desktop" && origin.kind !== "feishu" && <SourceMark source={origin} />}<span>{whereOf(t, place)}</span></div>
+          <div className="row-s">{origin && origin.kind !== "desktop" && origin.kind !== "feishu" && <SourceMark source={origin} />}{lane && changes ? changes : <span>{whereOf(t, place)}</span>}</div>
           {isRemote && (
             <span className="row-remote" role="img" aria-label="在其他设备执行" title="在其他设备执行">
               <Icon name="cloud" size={13} />
             </span>
           )}
-          {diff && diff.additions + diff.deletions > 0 && <span className="row-diff" title="未查看的改动"><b className="add">+{diff.additions.toLocaleString()}</b> <b className="del">−{diff.deletions.toLocaleString()}</b></span>}
+          {!lane && changes}
           <time>
             {signal === "终止中"
               ? (elapsedStart ? clock(Math.max(0, frozenAt - elapsedStart)) : timeAgo(t.last_activity_at))
@@ -331,7 +334,7 @@ export function Sidebar() {
     );
   };
   /** 同场赛马的任务收在一个组头下，点组头并排打开整场。 */
-  const rows = (list: Task[], opts: (t: Task) => { place?: boolean; pin?: boolean }) => {
+  const rows = (list: Task[], opts: (t: Task) => RowOpts) => {
     const seen = new Set<string>();
     return list.map((t) => {
       const lane = liveRace(races?.[t.id]);
@@ -346,11 +349,11 @@ export function Sidebar() {
           <div className="race-group-h">
             <button type="button" className="race-group-fold" aria-expanded={!folded} aria-label={folded ? "展开参赛方案" : "收起参赛方案"} onClick={() => setRaceFolded((s) => { const n = new Set(s); if (!n.delete(lane.race_id)) n.add(lane.race_id); return n; })}><Icon name="chevron" size={12} className="sec-chev" /></button>
             <button type="button" className="race-group-t" title="并排查看全部方案" onClick={() => { hover.hide(); void openRace(lane.race_id); }}>
-              <Icon name="flag" size={12} /><span>{lane.title}</span>
-              <small>{running > 0 ? `${mates.length - running}/${mates.length}` : lane.status === "ready_to_pick" ? "待选优" : `${mates.length} 路`}</small>
+              <Icon name="flag" size={12} /><span>赛马：{lane.title}</span>
+              <small>{running > 0 ? `${mates.length - running}/${mates.length}` : raceOpen(lane.status) ? "待选优" : lane.status === "merged" ? "已选定" : `${mates.length} 路`}</small>
             </button>
           </div>
-          {!folded && [...mates].sort((a, b) => races[a.id].ordinal - races[b.id].ordinal).map((x) => row(x, opts(x)))}
+          {!folded && <div className="race-group-b">{[...mates].sort((a, b) => races[a.id].ordinal - races[b.id].ordinal).map((x) => row(x, { ...opts(x), lane: races[x.id].ordinal }))}</div>}
         </div>
       );
     });
@@ -412,9 +415,9 @@ export function Sidebar() {
             {filter && <button aria-label="清空筛选" onClick={() => setFilter("")}><Icon name="x" size={12} /></button>}
           </label>}
           {!noTasks && <>
-          <button className={"btn icon ghost side-filter-btn" + (searching ? " on" : "")} title="筛选任务" aria-label="筛选任务" aria-expanded={searching} onClick={() => { setFilter(""); setSearching(!searching); }}><Icon name="sliders" /></button>
+          <button className={"btn icon ghost side-filter-btn" + (searching ? " on" : "")} title="筛选任务" aria-label="筛选任务" aria-expanded={searching} onClick={() => { setFilter(""); setSearching(!searching); }}><Icon name="filter" /></button>
           <button ref={groupBtnRef} className="btn icon ghost side-by" title="分组与排序" aria-label="任务分组与排序" aria-haspopup="menu" aria-expanded={groupMenuOpen} onClick={() => setGroupMenuOpen(true)}>
-            <Icon name="sort" />
+            <Icon name="chevUD" />
           </button>
           </>}
         </div>
@@ -430,7 +433,7 @@ export function Sidebar() {
             <div key={g.key} className="sec sec-proj">
               <button className="sec-h clickable" aria-expanded={open} disabled={!!query} title={[g.name, ...g.badges].join(" · ")} onClick={() => { hover.hide(); taskGroupPrefs.toggle(g.key); }}>
                 <Icon name="chevron" size={12} className="sec-chev" />
-                <span className="sec-name">{g.name}</span>
+                <span className="sec-name">{g.name}</span><span className="sec-n" title={`共 ${g.tasks.length} 个任务`}>{g.tasks.length}</span>
                 {g.badges.map((x) => <span key={x} className="opt-badge">{x}</span>)}
                 <span className="sec-stat">
                   {groupMark && (
@@ -442,7 +445,6 @@ export function Sidebar() {
                     />
                   )}
                   {g.running > 0 && <span className="sec-run" role="img" aria-label={`${g.running} 个运行中`} title={`${g.running} 个运行中`}><span className="run-dots"><i /><i /><i /></span>{g.running}</span>}
-                  <span className="sec-n" title={`共 ${g.tasks.length} 个任务`}>{g.tasks.length}</span>
                 </span>
               </button>
               {open && rows(capDone(g.tasks, doneExpanded.has(g.key)), (t) => ({ place: by !== "project" || g.key === NO_PROJECT, pin: t.pinned && !t.archived_at }))}
@@ -462,10 +464,9 @@ export function Sidebar() {
             <div key={b} className="sec">
               <button className="sec-h clickable" aria-expanded={open} disabled={!!query} aria-label={BUCKET_LABEL[b]}
                 onClick={() => { hover.hide(); taskGroupPrefs.toggle(key); }}>
-                <Icon name="chevron" size={12} className="sec-chev" />{BUCKET_LABEL[b]}
+                <Icon name="chevron" size={12} className="sec-chev" /><span className="sec-name">{BUCKET_LABEL[b]}</span><span className="sec-n">{list.length}</span>
                 <span className="sec-stat">
                   {mark && <span className={"dot " + MARK_DOT[mark.kind]} role="img" aria-label={mark.label} title={mark.label} />}
-                  <span className="sec-n">{list.length}</span>
                 </span>
               </button>
               {open && rows(shown, () => ({}))}
@@ -473,7 +474,7 @@ export function Sidebar() {
             </div>
           );
         })}
-        {(showArchived || groups.archived.length > 0) && <button className="side-more" onClick={() => setShowArchived(!showArchived)}>
+        {(showArchived || groups.archived.length > 0) && <button className="side-more archived" onClick={() => setShowArchived(!showArchived)}>
           {showArchived ? "隐藏已归档" : `显示已归档${groups.archived.length ? `（${groups.archived.length}）` : ""}`}
         </button>}
       </div>

@@ -2,7 +2,7 @@ import { useSyncExternalStore } from "react";
 import { NARROW_WITH_COLUMNS } from "./splitLayout";
 
 /** 左栏布局状态：宽度可拖、可收起；窗口变窄时自动让位，手动呼出时悬浮覆盖。 */
-export const SIDE = { min: 200, max: 420, def: 288 } as const;
+export const SIDE = { min: 204, max: 340, def: 248 } as const;
 const NARROW = 820;
 /** 改动面板打开时，左栏需要更宽的窗口才能并存。 */
 const NARROW_WITH_PANEL = 1080;

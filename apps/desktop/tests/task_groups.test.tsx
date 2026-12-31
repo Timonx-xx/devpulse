@@ -132,7 +132,7 @@ test("默认按状态；切到按项目后与折叠状态一起在重启后保�
 
   await ui.pick("按项目分组");
   expect(names()).toEqual(["demo-project", "devpulse", "未关联项目"]);
-  expect(head("demo-project").textContent).toBe("demo-project本地团队12");
+  expect(head("demo-project").textContent).toBe("demo-project2本地团队1");
   expect(head("demo-project").querySelector(".sec-run")?.getAttribute("aria-label")).toBe("1 个运行中");
   expect(head("devpulse").querySelector(".sec-run")).toBeNull();
   await ui.click(head("devpulse"));
@@ -227,8 +227,8 @@ test("运行、审批、失败、未读各有唯一指示灯，悬浮摘要隔�
   for (const mark of [".source-mark[data-source=feishu]", ".agent-mark", ".project-dot"]) {
     expect(document.querySelector(".thc " + mark)).toBeTruthy();
   }
-  // 任务行：Agent 图标 + 来源标记 +「项目 · 设备」；只有要人处理或异常的状态写字
-  expect(tasks.map((t) => row(t.id).querySelector(".row-st")?.textContent)).toEqual([undefined, "待审批", "失败", undefined]);
+  // 任务行：Agent 图标 + 来源标记 +「项目 · 设备」；只有要人处理的状态写字，失败由红灯表示
+  expect(tasks.map((t) => row(t.id).querySelector(".row-st")?.textContent)).toEqual([undefined, "待处理", undefined, undefined]);
   expect(row("运行").querySelector(".source-mark[data-source=feishu]")).toBeTruthy();
   expect(row("运行").querySelector(".row-agent .agent-mark")?.getAttribute("data-engine")).toBe("codex");
   expect(row("运行").querySelector(".project-dot")).toBeNull();

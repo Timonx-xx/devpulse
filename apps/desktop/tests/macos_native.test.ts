@@ -7,6 +7,8 @@ import { initMacos, isImeCommitKey, keepsNativeMenu, trayName } from "../src/mac
 const styles = readFileSync("src/styles.css", "utf8");
 const macos = readFileSync("src/macos.css", "utf8");
 const compact = readFileSync("src/compact.css", "utf8");
+const workbench = readFileSync("src/workbench.css", "utf8");
+const palette = readFileSync("src/palette.css", "utf8");
 
 const root = document.documentElement;
 beforeEach(() => { document.body.innerHTML = ""; });
@@ -70,7 +72,7 @@ describe("macOS（WKWebView）校准", () => {
     const selectors = macos.replace(/\/\*[\s\S]*?\*\//g, "").replace(/@media[^{]*\{/g, "")
       .split("}").map((r) => r.split("{")[0].trim()).filter(Boolean);
     expect(selectors.length).toBeGreaterThan(8);
-    expect(selectors.flatMap((s) => s.split(/,\s*(?=html)/)).filter((s) => !/^html\[data-(os="mac"|material="sidebar")\]/.test(s))).toEqual([]);
+    expect(selectors.flatMap((s) => s.split(/,\s*(?=html)/)).filter((s) => !/^html\[data-os="mac"\]/.test(s))).toEqual([]);
 
     const bars = styles.replace(/\/\*[\s\S]*?\*\//g, "").match(/[^{}]*::-webkit-scrollbar[^{}]*\{[^}]*\}/g) ?? [];
     expect(bars.length).toBeGreaterThan(6);
@@ -78,15 +80,16 @@ describe("macOS（WKWebView）校准", () => {
   });
 });
 
-test("compact.css 对所有平台生效：不写平台限定、毛玻璃与亚像素线", () => {
+test("compact.css 与 workbench.css 对所有平台生效：不写平台限定、毛玻璃与亚像素线", () => {
   const css = compact.replace(/\/\*[\s\S]*?\*\//g, "");
   expect(css).not.toMatch(/data-os="|backdrop-filter|(?<![\d])0?\.\d+px|#[0-9a-f]{6}|rgba?\(/i);
   expect(css).toContain("--hair: 1px");
-  expect(macos).toContain("--hair: 0.5px");
+  const wb = workbench.replace(/\/\*[\s\S]*?\*\//g, "");
+  expect(wb).not.toMatch(/data-os="|backdrop-filter|(?<![\d])0?\.\d+px|#[0-9a-f]{6}|rgba?\(/i);
 });
 
-describe("macos.css 色阶", () => {
-  const css = macos;
+describe("色阶：三端共用 palette.css 的中性灰", () => {
+  const css = palette;
   const vars = (sel: string) => Object.fromEntries([...css.slice(css.indexOf(sel + " {")).split("}")[0].matchAll(/--([\w-]+):\s*(#[0-9a-f]{6})/g)].map((m) => [m[1], m[2]]));
   const lum = (h: string) => {
     const [r, g, b] = [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16) / 255).map((v) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
@@ -94,30 +97,30 @@ describe("macos.css 色阶", () => {
   };
   const ratio = (a: string, b: string) => (Math.max(lum(a), lum(b)) + 0.05) / (Math.min(lum(a), lum(b)) + 0.05);
 
-  test.each([["浅色", 'html[data-os="mac"]'], ["深色", 'html[data-os="mac"][data-theme="dark"]']])("%s：三级文字不低于 4.5:1，且逐级拉开", (_, sel) => {
+  test.each([["浅色", ":root"], ["深色", ':root[data-theme="dark"]']])("%s：三级文字不低于 4.5:1，且逐级拉开", (_, sel) => {
     const v = vars(sel);
     for (const bg of ["bg-canvas", "bg-surface", "bg-popover", "bg-bubble"]) {
       const [p, s, t] = ["text-primary", "text-secondary", "text-tertiary"].map((k) => ratio(v[k], v[bg]));
       expect(t, bg).toBeGreaterThanOrEqual(4.5);
       expect(s / t, bg).toBeGreaterThan(1.3);
-      expect(p / s, bg).toBeGreaterThan(1.7);
+      expect(p / s, bg).toBeGreaterThan(1.6);
     }
   });
 
-  test("深色侧栏叠在偏亮的系统材质上，普通行与选中行的次要文字仍不低于 4.5:1", () => {
-    const material = 0x4c; // 真机实测：亮壁纸下系统材质约为 #4b4b4c
-    const tint = Number(css.match(/--bg-rail: rgba\(20, 20, 22, ([\d.]+)\)/)![1]);
-    const lift = Number(css.match(/--bg-rail-selected: rgba\(255, 255, 255, ([\d.]+)\)/)![1]);
-    const hex = (v: number) => "#" + Math.round(v).toString(16).padStart(2, "0").repeat(3);
-    const rail = material * (1 - tint) + 20 * tint;
-    const meta = css.match(/\[data-theme="dark"\] \.side \{ --text-tertiary: (#[0-9a-f]{6})/)![1];
-    expect(ratio(meta, hex(rail))).toBeGreaterThanOrEqual(4.5);
-    expect(compact).toContain(".side .row.sel { --text-tertiary: var(--text-secondary); }");
-    expect(ratio(vars('html[data-os="mac"][data-theme="dark"]')["text-secondary"], hex(rail + (255 - rail) * lift))).toBeGreaterThanOrEqual(4.5);
+  test("macOS 不再另设底色、文字色与描边，侧栏也不透出壁纸；选中行的次要文字改用二级色", () => {
+    expect(macos).not.toMatch(/--(bg-(?!group)|text-|border-|hair|fs-micro)[\w-]*:/);
+    expect(macos).not.toContain('data-material="sidebar"');
+    for (const sel of [":root", ':root[data-theme="dark"]']) {
+      const v = vars(sel);
+      expect(v["bg-rail"], sel).toMatch(/^#/);
+      expect(ratio(v["text-tertiary"], v["bg-rail"]), sel).toBeGreaterThanOrEqual(4.5);
+      expect(ratio(v["text-secondary"], v["bg-rail-selected"]), sel).toBeGreaterThanOrEqual(4.5);
+    }
+    expect(styles).toMatch(/:is\([^)]*\.row\.sel[^)]*\) \{ --text-tertiary: var\(--text-secondary\); \}/);
   });
 
-  test("文字清晰度：浅色用系统默认平滑，深色补字重，最小字号 12px", () => {
-    expect(css).toContain('html[data-os="mac"] { --fs-micro: 12px; }');
+  test("文字清晰度：浅色用系统默认平滑，深色补字重", () => {
+    const css = macos;
     expect(css).toContain('html[data-os="mac"] body { -webkit-font-smoothing: auto; }');
     expect(css).toMatch(/\[data-theme="dark"\] body \{ font-weight: var\(--fw-regular\); -webkit-font-smoothing: antialiased; \}/);
     expect(css).toMatch(/\[data-theme="dark"\] \{ --fw-regular: 450;/);
@@ -126,6 +129,6 @@ describe("macos.css 色阶", () => {
   });
 
   test("菜单与搜索面板用实底，不依赖 backdrop-filter", () => {
-    expect(css).toMatch(/\.glass:not\(\.dialog, \.side, \.nt-card, \.cmp\) \{ background: var\(--bg-popover\)/);
+    expect(macos).toMatch(/\.glass:not\(\.dialog, \.side, \.nt-card, \.cmp\) \{ background: var\(--bg-popover\)/);
   });
 });

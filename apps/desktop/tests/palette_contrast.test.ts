@@ -99,6 +99,15 @@ const SUBTLE_BADGE_PAIRS = [
   ["git-dirty", "git-dirty-bg"],
 ] as const;
 
+/** 选中与按下的底色会抬亮，叠在上面的三级文字统一提为二级（styles.css 的 .sel 规则），因此不要求三级文字在这些底上达标 */
+const LIFTED_BG = new Set(["bg-rail-selected", "bg-rail-selected-hover", "bg-rail-pressed", "bg-seg-thumb"]);
+const readableOn = (bg: string) => READABLE_TEXT_TOKENS.filter((fg) => fg !== "text-tertiary" || !LIFTED_BG.has(bg));
+
+test("选中行里的三级文字提为二级", () => {
+  const styles = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
+  expect(styles).toMatch(/:is\([^)]*\.nav\.sel[^)]*\.row\.sel[^)]*\) \{ --text-tertiary: var\(--text-secondary\); \}/);
+});
+
 describe.each([
   ["浅色", light],
   ["深色", dark],
@@ -114,14 +123,14 @@ describe.each([
     const solidFails = SOLID_BG_TOKENS.flatMap((bg) => {
       const hex = p.hex[bg];
       if (!hex) return [`缺少背景色令牌 --${bg}`];
-      return READABLE_TEXT_TOKENS.flatMap((fg) => check(fg, rgb(hex), `--${bg}`));
+      return readableOn(bg).flatMap((fg) => check(fg, rgb(hex), `--${bg}`));
     });
     const overlayFails = (["fill-selected", "fill-selected-hover"] as const).flatMap((fill) => {
       const overlay = p.rgba[fill];
       if (!overlay) return [`缺少透明叠加令牌 --${fill}`];
       return (["bg-canvas", "bg-surface", "bg-popover"] as const).flatMap((base) => {
         const bg = composite(overlay, rgb(p.hex[base]));
-        return READABLE_TEXT_TOKENS.flatMap((fg) => check(fg, bg, `--${fill}@--${base}`));
+        return READABLE_TEXT_TOKENS.filter((fg) => fg !== "text-tertiary").flatMap((fg) => check(fg, bg, `--${fill}@--${base}`));
       });
     });
     expect([...solidFails, ...overlayFails]).toEqual([]);

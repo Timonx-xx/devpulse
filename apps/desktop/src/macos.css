@@ -1,113 +1,25 @@
 /*
  * macOS（WKWebView）专属外观，只在 html[data-os="mac"] 下生效，Windows / Linux 不受影响。
- * 侧栏底色来自窗口的系统材质（NSVisualEffectView），因此侧栏用半透明叠色而不是实色。
+ * 底色全平台一致，取自 palette.css 的中性灰实色；侧栏不再透出壁纸，否则换张壁纸灰度就变。
  */
 
-/* ---------- 中性色阶与三级文字 ---------- */
-/* 底色去蓝，描边改半透明叠色；次要文字退后一档，仍不低于 4.5:1（tests/macos_native.test.ts 校验） */
+/* ---------- 描边与浮层 ---------- */
+/* 色阶与 Windows 共用 palette.css；这里只补 WKWebView 下的细节 */
 html[data-os="mac"] {
-  --bg-canvas: #ffffff;
-  --bg-surface: #f7f7f8;
-  --bg-group: #ffffff;
-  --bg-bubble: #f4f4f6;
-  --bg-editor: #f7f7f8;
-  --bg-code: #efeff1;
-  --bg-control: #ededf0;
-  --bg-popover: #fcfcfd;
-  --bg-card-hover: #f1f1f3;
-  --bg-card-active: #e9e9ec;
-  --text-primary: #1a1a1d;
-  --text-secondary: #4b4b50;
-  --text-tertiary: #66666d;
-  --border-subtle: rgba(0, 0, 0, 0.085);
-  --border-default: rgba(0, 0, 0, 0.115);
-  --border-strong: rgba(0, 0, 0, 0.19);
-  --switch-off: rgba(0, 0, 0, 0.17);
-  --bg-btn: #ffffff;
-  --bg-btn-hover: #f5f5f7;
-  --bg-btn-active: #ebebee;
-  --bg-toolbar: rgba(255, 255, 255, 0.8);
-  --edge: rgba(0, 0, 0, 0.13);
-  --edge-top: transparent;
-  --composer-focus: rgba(0, 0, 0, 0.24);
-  --shadow-lift: 0 0 0 0.5px var(--edge), 0 1px 2px rgba(0, 0, 0, 0.04), 0 6px 20px rgba(0, 0, 0, 0.05);
-  --shadow-popover: 0 0 0 0.5px rgba(0, 0, 0, 0.16), 0 2px 6px rgba(0, 0, 0, 0.06), 0 14px 40px rgba(0, 0, 0, 0.16);
-  --shadow-dialog: 0 0 0 0.5px rgba(0, 0, 0, 0.18), 0 8px 24px rgba(0, 0, 0, 0.1), 0 28px 80px rgba(0, 0, 0, 0.22);
-}
-html[data-os="mac"][data-theme="dark"] {
-  --bg-canvas: #1b1b1e;
-  --bg-surface: #222225;
-  --bg-group: #212124;
-  --bg-bubble: #27272b;
-  --bg-editor: #161618;
-  --bg-code: #2a2a2e;
-  --bg-control: #161618;
-  --bg-raised: #28282c;
-  --bg-tile: #2c2c30;
-  --bg-dialog: #242427;
-  --bg-popover: #2a2a2e;
-  --bg-seg-thumb: #35353a;
-  --bg-card-hover: #28282c;
-  --bg-card-active: #242427;
-  --text-primary: #f1f1f3;
-  --text-secondary: #b9b9bf;
-  --text-tertiary: #9c9ca3;
-  --border-subtle: rgba(255, 255, 255, 0.07);
-  --border-default: rgba(255, 255, 255, 0.105);
-  --border-strong: rgba(255, 255, 255, 0.19);
-  --switch-off: rgba(255, 255, 255, 0.17);
-  --bg-btn: #2f2f33;
-  --bg-btn-hover: #37373c;
-  --bg-btn-active: #2a2a2e;
-  --bg-toolbar: rgba(27, 27, 30, 0.8);
-  --knob-bg: #e4e4e8;
-  --edge: rgba(255, 255, 255, 0.11);
-  --edge-top: rgba(255, 255, 255, 0.055);
-  --composer-focus: rgba(255, 255, 255, 0.24);
-  --shadow-lift: 0 0 0 0.5px var(--edge), inset 0 0.5px 0 var(--edge-top), 0 6px 20px rgba(0, 0, 0, 0.2);
-  --shadow-popover: 0 0 0 0.5px rgba(255, 255, 255, 0.15), inset 0 0.5px 0 var(--edge-top), 0 2px 8px rgba(0, 0, 0, 0.24), 0 16px 44px rgba(0, 0, 0, 0.46);
-  --shadow-dialog: 0 0 0 0.5px rgba(255, 255, 255, 0.16), inset 0 0.5px 0 var(--edge-top), 0 28px 80px rgba(0, 0, 0, 0.58);
+  --bg-group: var(--bg-raised);
+  --switch-off: var(--border-strong);
+  --composer-focus: var(--border-selected);
 }
 
 /* ---------- 文字清晰度 ---------- */
 /*
  * 实测（2x 屏、真实 WKWebView 窗口）：合成层、毛玻璃、遮罩都不影响字形边缘，「发虚」来自笔画偏细与灰字偏淡。
  * antialiased 会关掉系统的笔画补偿，浅色下笔画覆盖率比系统默认低约 16%，因此浅色交还系统默认；
- * 深色下系统补偿会让白字发胖，仍用 antialiased，改由字重补足。最小字号 12px。
+ * 深色下系统补偿会让白字发胖，仍用 antialiased，改由字重补足。
  */
-html[data-os="mac"] { --fs-micro: 12px; }
-html[data-os="mac"] { --hair: 0.5px; }
 html[data-os="mac"] body { -webkit-font-smoothing: auto; }
 html[data-os="mac"][data-theme="dark"] { --fw-regular: 450; --fw-medium: 550; --fw-title: 550; --fw-strong: 650; }
 html[data-os="mac"][data-theme="dark"] body { font-weight: var(--fw-regular); -webkit-font-smoothing: antialiased; }
-
-/* ---------- 侧栏材质 ---------- */
-html[data-material="sidebar"] {
-  /* 系统材质偏灰，提亮一层，文字与底色拉开 */
-  --bg-rail: rgba(250, 250, 251, 0.55);
-  --bg-rail-hover: rgba(0, 0, 0, 0.045);
-  --bg-rail-selected: rgba(0, 0, 0, 0.09);
-  --bg-rail-selected-hover: rgba(0, 0, 0, 0.115);
-  --bg-rail-pressed: rgba(0, 0, 0, 0.13);
-  --border-rail: rgba(0, 0, 0, 0.09);
-  --bg-material-pop: rgba(252, 252, 253, 0.94);
-}
-/* 侧栏底是系统材质，比画布暗（深色时更亮），次要文字单独取值 */
-html[data-material="sidebar"] .side { --text-tertiary: #5f5f66; }
-html[data-material="sidebar"][data-theme="dark"] .side { --text-tertiary: #9e9ea6; }
-html[data-material="sidebar"][data-theme="dark"] {
-  /* 壁纸较亮时系统材质会变浅，压一层深色保证三级文字对比度不低于 4.5:1 */
-  --bg-rail: rgba(20, 20, 22, 0.6);
-  --bg-rail-hover: rgba(255, 255, 255, 0.055);
-  --bg-rail-selected: rgba(255, 255, 255, 0.11);
-  --bg-rail-selected-hover: rgba(255, 255, 255, 0.14);
-  --bg-rail-pressed: rgba(255, 255, 255, 0.16);
-  --border-rail: rgba(0, 0, 0, 0.3);
-  --bg-material-pop: rgba(42, 42, 46, 0.94);
-}
-html[data-material="sidebar"], html[data-material="sidebar"] body { background: transparent; }
-/* 收起侧栏后浮出的面板压在正文上，需要自带底色 */
-html[data-material="sidebar"] .side.peek { background: var(--bg-material-pop); -webkit-backdrop-filter: blur(40px) saturate(1.8); backdrop-filter: blur(40px) saturate(1.8); }
 
 /* ---------- 标题栏 ---------- */
 /* 应用名已在屏幕顶部菜单栏，红绿灯旁不再重复 */
@@ -124,25 +36,15 @@ html[data-os="mac"] .dialog.glass { box-shadow: var(--shadow-dialog); }
 html[data-os="mac"] .menu { border-radius: 10px; }
 html[data-os="mac"] .menu button { min-height: 28px; border-radius: var(--r-sm); }
 
-/* ---------- 细描边与按钮 ---------- */
-html[data-os="mac"] :is(.side, .side-foot, .ctool, .banner, .bubble, .approval, .tcheck, .fg-card, .ov-panel, .route, .sidepanel, .set-nav, .capsule-card, .card, .md pre, .session-summary, .sp-f, .sp-p, .sp-k, .nt-adv-panel, .ec-hero, .ec-ping-receipt) { border-width: 0.5px; }
-html[data-os="mac"] .btn:not(.ghost, .primary, .danger, .on, :disabled) { box-shadow: 0 0 0 0.5px var(--edge), inset 0 0.5px 0 var(--edge-top), 0 1px 1.5px rgba(0, 0, 0, 0.07); }
-html[data-os="mac"] .btn.primary:not(:disabled) { box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.2), 0 1px 2px rgba(0, 0, 0, 0.14); }
+/* ---------- 控件 ---------- */
 html[data-os="mac"] .switch:not(:checked) { background: var(--switch-off); }
-html[data-os="mac"] .switch::after { box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.06), 0 1px 2.5px rgba(0, 0, 0, 0.22); }
-/* 角标只报数，不与主操作抢色 */
-html[data-os="mac"] .btn.badged .badge { top: 1px; right: 0; min-width: 13px; height: 13px; padding: 0 3px; background: var(--bg-canvas); color: var(--text-secondary); line-height: 13px; }
+html[data-os="mac"] .switch::after { box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.06), 0 1px 2.5px rgba(0, 0, 0, 0.22); }
 /* 输入舱聚焦只提亮描边；键盘焦点环仍由各控件自己显示 */
-html[data-os="mac"] :is(.nt-card, .cmp).glass:focus-within:not(.over) { box-shadow: 0 0 0 0.5px var(--composer-focus), inset 0 0.5px 0 var(--edge-top), 0 1px 2px rgba(0, 0, 0, 0.05), 0 8px 26px rgba(0, 0, 0, 0.08); }
+html[data-os="mac"] :is(.nt-card, .cmp).glass:focus-within:not(.over) { box-shadow: 0 0 0 1px var(--composer-focus), 0 2px 8px rgba(0, 0, 0, 0.08); }
 
 /* ---------- 排印 ---------- */
 html[data-os="mac"] :is(time, .badge, .sec-n, .cnt, .ov-sec span, .add, .del, .sp-r) { font-variant-numeric: tabular-nums; }
 html[data-os="mac"] :is(.hero, .set-form > h2, .sp-pt) { letter-spacing: -0.015em; }
-
-@media (prefers-reduced-transparency: reduce) {
-  html[data-material="sidebar"] { --bg-material-pop: var(--bg-popover); }
-  html[data-material="sidebar"][data-theme="dark"] { --bg-material-pop: var(--bg-popover); }
-}
 
 /* ---------- 原生控件 ---------- */
 /* WebKit 会给搜索框套系统圆角与放大镜，数字框常驻步进箭头，与 WebView2 不一致 */
@@ -150,27 +52,24 @@ html[data-os="mac"] input[type="search"] { appearance: none; -webkit-appearance:
 html[data-os="mac"] input[type="search"]::-webkit-search-decoration { appearance: none; -webkit-appearance: none; }
 html[data-os="mac"] input[type="number"]:not(:hover, :focus)::-webkit-inner-spin-button { opacity: 0; }
 
-html[data-os="mac"][data-theme="dark"] .nt-agents > span:not(.nt-more) { background: var(--bg-tile); box-shadow: 0 0 0 0.5px var(--edge), inset 0 0.5px 0 var(--edge-top), 0 2px 8px rgba(0, 0, 0, 0.3); }
+html[data-os="mac"][data-theme="dark"] .nt-agents > span:not(.nt-more) { background: var(--bg-tile); box-shadow: 0 0 0 1px var(--border-default), 0 2px 8px rgba(0, 0, 0, 0.3); }
 html[data-os="mac"][data-theme="dark"] .nt-agents .agent-mark { color: var(--text-primary); }
-html[data-os="mac"] .look-s { height: 76px; box-shadow: 0 0 0 0.5px var(--edge); }
-html[data-os="mac"] .look.on .look-s { box-shadow: 0 0 0 1.5px var(--accent-border-strong), 0 0 0 4px var(--accent-subtle); }
+html[data-os="mac"] .look-s { height: 76px; box-shadow: 0 0 0 1px var(--border-default); }
+html[data-os="mac"] .look.on .look-s { box-shadow: 0 0 0 2px var(--accent-border-strong), 0 0 0 4px var(--accent-subtle); }
 html[data-os="mac"] .look.on { font-weight: var(--fw-strong); }
 /* ---------- 概览 ---------- */
-/* 浅色图表用色取自文字色，大块填充显沉；调亮一档，仍不低于 3:1 */
-html[data-os="mac"]:not([data-theme="dark"]) { --series-1: #4b63f2; --series-2: #2e9a62; --series-3: #c9751c; }
-html[data-os="mac"] .route-map { border-width: 0.5px; background: var(--bg-surface); }
 
 /* ---------- 分组卡、标签与筛选 ---------- */
 /* 内容卡统一为画布色加细描边，灰底只留给可编辑、可选中和代码 */
 /* 用 :where 压低优先级，选中、警告、错误等状态样式照常生效 */
-html[data-os="mac"] :where(.fg-card, .capsule-card, .ov-card, .ov-panel, .skel-card, .feishu-bind-card, .feishu-item-card, .team-mode, .team-overview-card, .team-policy-card, .agent-uninstalled-card, .agent-detail-hero, .pilot-card, .req-card, .jobs-panel, .fw, .fs-card, .content .card, .content .list, .cap-sec, .cap-tier-box) { background: var(--bg-group); border: 0.5px solid var(--border-default); }
+html[data-os="mac"] :where(.fg-card, .capsule-card, .ov-card, .ov-panel, .skel-card, .feishu-bind-card, .feishu-item-card, .team-mode, .team-overview-card, .team-policy-card, .agent-uninstalled-card, .agent-detail-hero, .pilot-card, .req-card, .jobs-panel, .fw, .fs-card, .content .card, .content .list, .cap-sec, .cap-tier-box) { background: var(--bg-group); border: 1px solid var(--border-default); }
 html[data-os="mac"] :where(.capsule-card, .feishu-bind-card, .team-mode):hover { background: var(--bg-surface); border-color: var(--border-strong); }
 html[data-os="mac"] .fg { margin-bottom: 28px; }
 html[data-os="mac"] .fg h3 { margin: 0 2px 8px; color: var(--text-primary); font-weight: var(--fw-strong); }
 html[data-os="mac"] .fg-note { margin: 8px 2px 0; }
 html[data-os="mac"] .fr { padding: 9px 14px; }
 html[data-os="mac"] .capsule-card { gap: 7px; margin-top: 8px; margin-bottom: 8px; padding: 12px 14px; }
-html[data-os="mac"] .team-proj-item { padding: 11px 14px; border-bottom-width: 0.5px; }
+html[data-os="mac"] .team-proj-item { padding: 11px 14px; }
 html[data-os="mac"] .team-proj-item:last-child { border-bottom: 0; }
 /* 筛选只用填充表示选中，不描边、不铺蓝 */
 html[data-os="mac"] :is(.team-chip, .us-pop) { box-shadow: none; background: none; }
@@ -187,27 +86,21 @@ html[data-os="mac"] .feishu-all-btn .feishu-count { background: none; color: var
 html[data-os="mac"] :where(.cap-pill, .cap-tag, .opt-badge) { background: var(--fill-hover); }
 html[data-os="mac"] .banner.warn:not(.live-status-card .banner) { background: var(--bg-group); border-color: var(--border-default); }
 html[data-os="mac"] .banner.warn:not(:has(> .icon), .live-status-card .banner)::before { content: ""; flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--light-attention); }
-/* 合并边框的表格会把半透明线画两遍，改用等效实色 */
-html[data-os="mac"] table { --border-subtle: #ebebed; --border-default: #e3e3e6; }
-html[data-os="mac"][data-theme="dark"] table { --border-subtle: #2c2c30; --border-default: #35353a; }
 
 /* ---------- 其他页面 ---------- */
 /* 破坏性操作先弱后强：平时只有红字，悬停才铺底 */
-html[data-os="mac"] .btn.danger:not(.primary, .icon, :disabled) { box-shadow: 0 0 0 0.5px var(--edge), inset 0 0.5px 0 var(--edge-top); }
-html[data-os="mac"] .seg button.on::before { box-shadow: 0 0 0 0.5px var(--edge), 0 1px 2px rgba(0, 0, 0, 0.08); }
+html[data-os="mac"] .btn.danger:not(.primary, .icon, :disabled) { box-shadow: 0 0 0 1px var(--border-default); }
+html[data-os="mac"] .seg button.on::before { box-shadow: 0 0 0 1px var(--border-default), 0 1px 2px rgba(0, 0, 0, 0.08); }
 /* 侧栏收起时更新提示在最顶部，让开红绿灯 */
 html[data-os="mac"]:not([data-fullscreen]) .no-side .content > .banner:first-child { margin-top: 40px; }
 html[data-os="mac"]:not([data-fullscreen]) .no-side:has(.content > .banner) .toasts { top: calc(var(--bar-h) + 96px); }
-html[data-os="mac"] .look-w.light { --ls: #ececee; --lw: #ffffff; --lc: #efeff1; --la: #dcdcdf; }
-html[data-os="mac"] .look-w.dark { --ls: #29292c; --lw: #1b1b1e; --lc: #2a2a2e; --la: #404045; }
 html[data-os="mac"] .look-w u { top: 12px; height: 16px; }
 html[data-os="mac"] .look-w u + u { top: 33px; height: 7px; }
 html[data-os="mac"] .look-w b { bottom: 9px; height: 12px; }
-html[data-os="mac"] .fr::before { border-top-width: 0.5px; }
 
 /* ---------- 首次欢迎 ---------- */
 /* 不套卡片，不重复品牌名 */
 html[data-os="mac"] .onboarding-wizard { border: 0; background: none; box-shadow: none; }
 html[data-os="mac"] :is(.ob-welcome-brand, .ob-welcome-halo) { display: none; }
-html[data-os="mac"] .ob-welcome-mark { border-width: 0.5px; background: var(--bg-raised); }
+html[data-os="mac"] .ob-welcome-mark { background: var(--bg-raised); }
 html[data-os="mac"] .ob-welcome-cta { height: 32px; border-radius: var(--r-md); }

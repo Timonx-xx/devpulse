@@ -51,7 +51,6 @@ export function initMacos() {
   window.addEventListener("keydown", (e) => { if (isImeCommitKey(e)) e.stopImmediatePropagation(); }, true);
   document.addEventListener("contextmenu", (e) => { if (!keepsNativeMenu(e.target)) e.preventDefault(); });
   if (!("__TAURI_INTERNALS__" in window)) return;
-  document.documentElement.dataset.material = "sidebar";
   try {
     patchClipboard();
     trackFullscreen();

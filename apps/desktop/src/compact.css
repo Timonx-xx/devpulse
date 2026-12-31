@@ -1,46 +1,80 @@
 /*
  * 精简布局：macOS 与 Windows / Linux 共用同一套信息结构。
  * 材质、色阶、系统控件这些只属于 macOS 的部分在 macos.css；这里不写毛玻璃和半透明底。
- * 细线统一用 --hair：Windows 100% / 125% 缩放下亚像素线会发虚，固定 1px；macOS 用 0.5px。
+ * 细线统一用 --hair：Windows 100% / 125% 缩放下亚像素线会发虚，各平台都固定 1px。
  */
 html { --hair: 1px; --bg-group: var(--bg-surface); }
 
 /* ---------- 侧栏 ---------- */
-/* 图标、分组标题与任务标题共用一条左边线（距侧栏 18px） */
-html[data-os] .side :is(.nav, .sec-h, .side-label, .sec-empty, .side-more) { padding-left: 10px; padding-right: 10px; }
-html[data-os] .side .nav { gap: 9px; }
-html[data-os] .side .nav:not(.sel, :hover) .icon { color: var(--text-secondary); }
-html[data-os] .side .row { height: 47px; padding: 5px 10px; }
-html[data-os] .side .row.slim { height: 30px; }
-html[data-os] .side .row-bot { margin-top: 3px; }
-html[data-os] .row-agent { flex: none; display: inline-flex; } html[data-os] .row-agent .agent-mark { margin: 0; }
-html[data-os] .side .row-bot.in { padding-left: 24px; }
-html[data-os] .row-ind { gap: 6px; }
-html[data-os] .row-st { font-size: var(--fs-caption); line-height: 18px; color: var(--warning-text); } html[data-os] .row-st.bad { color: var(--danger-text); } html[data-os] .row-st.idle { color: var(--text-secondary); }
-html[data-os] .row-diff { flex: none; font-size: var(--fs-caption); line-height: 15px; font-variant-numeric: tabular-nums; } html[data-os] .row-diff b { font-weight: var(--fw-regular); }
-html[data-os] .side .space-sw { padding: 0 10px 0 7px; }
-html[data-os] .side-group { margin-top: 12px; }
-html[data-os] .side-tasks { margin-top: 12px; padding-right: 2px; }
-html[data-os] .side-tasks .side-label { height: 24px; }
-html[data-os] :is(.side-tasks .side-label, .side-group > .sec-h) { font-size: var(--fs-caption); font-weight: var(--fw-medium); color: var(--text-secondary); }
-html[data-os] .side-group > .sec-h { margin-bottom: 2px; }
-html[data-os] .side-scroll { padding-top: 2px; }
-html[data-os] .side-tasks .btn.icon { width: 24px; height: 24px; color: var(--text-tertiary); }
+/* 图标、分组标题与任务标题共用一条左边线 */
+html[data-os] .side-drag { padding-right: 10px; }
+html[data-os] .side-top { padding-top: 2px; }
+html[data-os] .side :is(.nav, .sec-h, .side-label, .sec-empty) { padding-left: 10px; padding-right: 10px; }
+html[data-os] .side .nav { gap: 9px; height: 31px; border-radius: 7px; font-size: var(--fs-body); color: var(--text-secondary); }
+html[data-os] .side .nav:is(.sel, :hover) { color: var(--text-primary); }
+html[data-os] .side .nav .icon { width: 14px; height: 14px; color: inherit; }
+html[data-os] .side-group { margin-top: 8px; }
+html[data-os] .side-tasks { margin-top: 10px; padding-right: 2px; }
+html[data-os] .side-tasks .side-label { height: 28px; padding: 0 8px; font-size: var(--fs-caption); font-weight: var(--fw-medium); color: var(--text-tertiary); }
+html[data-os] .side-tasks .btn.icon { width: 24px; height: 24px; color: var(--text-secondary); }
+html[data-os] .side-tasks .btn.icon .icon { width: 14px; height: 14px; }
 html[data-os] .side-tasks .btn.icon:hover { color: var(--text-primary); }
 html[data-os] .side-tasks .side-by { margin-left: 0; }
-html[data-os] .side-empty { padding: 4px 10px; font-size: var(--fs-caption); line-height: 18px; }
+/* 分组标题：「进行中 · 3」，折叠箭头常驻右侧 */
+html[data-os] .side .sec-h { gap: 0; height: 26px; margin: 0; padding: 3px 8px 0; font-size: var(--fs-micro); font-weight: var(--fw-medium); color: var(--text-tertiary); }
+html[data-os] .side .sec-h.clickable:hover { background: var(--bg-rail-hover); color: var(--text-secondary); }
+html[data-os] .side .sec-n { order: 0; margin: 0; opacity: 1; color: inherit; }
+html[data-os] .side .sec-n::before { content: "·"; margin: 0 3px; }
+html[data-os] .side .sec-h .opt-badge { margin-left: 6px; }
+html[data-os] .side .sec-stat { order: 1; padding-right: 6px; }
+html[data-os] .side .sec-h > .sec-chev { order: 2; opacity: 1; color: inherit; }
+html[data-os] .side .sec-h:not(:has(.sec-stat)) > .sec-chev { margin-left: auto; }
+html[data-os] .side .sec { margin: 0; }
+html[data-os] .side-group > .sec-h { height: 28px; }
+/* 任务行：标题 13px，副行 11px */
+html[data-os] .side .row { height: 50px; padding: 6px 8px; border-radius: 7px; }
+html[data-os] .side .row.slim { height: 31px; }
+html[data-os] .side .row-top { height: 20px; }
+html[data-os] .side .row-t { font-size: var(--fs-body); font-weight: 450; line-height: 20px; color: var(--text-primary); }
+html[data-os] .side .row.sel .row-t { font-weight: var(--fw-strong); }
+html[data-os] .side .row-bot { height: 16px; margin-top: 2px; }
+html[data-os] .side .row-bot.in { padding-left: 24px; }
+html[data-os] .side :is(.row-s, .row time) { font-size: var(--fs-micro); line-height: 16px; }
+html[data-os] .side .row.arch { opacity: .65; }
+html[data-os] .row-agent { flex: none; display: inline-flex; } html[data-os] .row-agent .agent-mark { --mark-size: 16px; margin: 0; }
+html[data-os] .row-ind { gap: 5px; height: 20px; }
+html[data-os] .row-st { font-size: var(--fs-micro); line-height: 20px; color: var(--warning-text); } html[data-os] .row-st.idle { color: var(--text-secondary); }
+html[data-os] .side .task-light:not([aria-label="运行中"], [aria-label="执行失败"], [aria-label="未读"]) { margin-right: 2px; box-shadow: 0 0 0 2px var(--light-attention-halo); }
+html[data-os] .side .row-diff { flex: none; font-family: var(--mono); font-size: var(--fs-caption); line-height: 16px; } html[data-os] .side .row-diff b { font-weight: var(--fw-strong); }
+html[data-os] .side .row-pane { width: 18px; height: 18px; margin: 0; border: 1px solid var(--border-default); border-radius: 5px; background: var(--fill-selected); font-weight: var(--fw-strong); }
+html[data-os] .side .row-pane.on { border-color: var(--accent-border-strong); background: var(--accent-subtle); }
+html[data-os] .side .row-acts { top: 4px; right: 6px; gap: 2px; } html[data-os] .side .row-acts .btn.icon { width: 24px; height: 24px; }
+html[data-os] .side .row:is(:hover, :focus-within, .menu-open) .row-top { padding-right: 48px; }
+html[data-os] .side .row:is(:hover, :focus-within, .menu-open).running .row-top { padding-right: 24px; }
+html[data-os] .side .row:is(:hover, :focus-within, .menu-open) .row-ind { display: none; }
+/* 赛马组：组头带小旗，各路缩进并用竖线归拢 */
+html[data-os] .side .race-group { margin: 3px 0; }
+html[data-os] .side .race-group-h { gap: 4px; height: 27px; padding: 0 6px; border-radius: 7px; } html[data-os] .side .race-group-h:hover { background: var(--bg-rail-hover); color: var(--text-primary); }
+html[data-os] .side .race-group-t { color: inherit; } html[data-os] .side .race-group-t .icon { color: var(--accent-text); } html[data-os] .side .race-group-t small { color: var(--text-tertiary); font-size: var(--fs-caption); }
+html[data-os] .side .race-group-b { margin-left: 12px; padding-left: 8px; border-left: 1px solid var(--border-default); }
+html[data-os] .side .race-group-b .row { margin-left: 0; }
+html[data-os] .side .side-more { display: block; width: 100%; margin: 0; padding: 6px 8px 3px; text-align: center; font-size: var(--fs-micro); font-weight: var(--fw-medium); color: var(--accent-text); }
+html[data-os] .side .side-more.archived { margin-top: 6px; color: var(--text-tertiary); }
+html[data-os] .side .side-more:hover { background: var(--bg-rail-hover); }
+html[data-os] .side-scroll { padding: 0 8px 12px; }
+html[data-os] .side-empty { padding: 4px 8px; font-size: var(--fs-caption); line-height: 18px; }
 html[data-os] .side-empty b { display: block; font-size: var(--fs-body); font-weight: var(--fw-medium); color: var(--text-secondary); }
 html[data-os] .side-empty span { display: block; margin-top: 2px; color: var(--text-tertiary); }
 /* 运行中的标题保持主文字色，只让高光扫过，不整行变灰 */
-html[data-os] .row.running .row-t { color: var(--text-primary); }
 html[data-os] .row.running .row-t > .row-tx { --text-secondary: var(--text-primary); --decorative-faint: var(--text-tertiary); }
-html[data-os] .side .sec + .sec { margin-top: 14px; }
-/* 选中底会抬亮侧栏，次要文字同步提一档 */
-html[data-os] .side .row.sel { --text-tertiary: var(--text-secondary); }
-html[data-os] .row.sel .row-t { font-weight: var(--fw-strong); }
-/* 底栏不画通栏硬线，列表滚到底时淡出 */
-html[data-os] .side-foot { border-top-color: transparent; padding-top: 2px; }
-html[data-os] .side-scroll { -webkit-mask-image: linear-gradient(#000 calc(100% - 20px), transparent); mask-image: linear-gradient(#000 calc(100% - 20px), transparent); }
+/* 底部空间切换：个人空间只有设备图标，团队用在线灯 */
+html[data-os] .side-foot { padding: 8px; }
+html[data-os] .side .space-sw { gap: 8px; height: 34px; padding: 0 9px; }
+html[data-os] .side .space-sw-name { flex: 0 1 auto; font-size: var(--fs-body); font-weight: var(--fw-medium); }
+html[data-os] .side .space-sw-chev { margin-left: auto; }
+html[data-os] .space-sw-ic { width: 14px; height: 14px; border-radius: 0; background: none; }
+html[data-os] .space-sw-ic .icon { width: 14px; height: 14px; }
+html[data-os] .space-sw-ic:has(.dot) .icon { display: none; } html[data-os] .space-sw-ic .dot { position: static; box-shadow: none; }
 /* 设置分类盖在工作台列表原位，列表只隐藏，滚动位置不丢 */
 html[data-os] .side { position: relative; }
 html[data-os] .side.peek { position: absolute; }
@@ -60,8 +94,6 @@ html[data-os] .drift-card { max-width: 320px; padding: 8px 10px 6px; }
 html[data-os] .drift-card :is(b, small) { display: block; overflow-wrap: anywhere; line-height: 18px; }
 html[data-os] .drift-card small { font-size: var(--fs-caption); color: var(--text-tertiary); }
 html[data-os] .drift-card small.bad { color: var(--danger-text); }
-/* 会话信息：白底细描边的分组卡，标题用主文字色 */
-html[data-os] .sidepanel.session-info { padding: 16px 16px 20px 0; }
 /* 进度：一行摘要，等待审批时停用蓝色 */
 html[data-os] .tcheck-dock { border-color: var(--border-subtle); background: var(--bg-surface); box-shadow: none; }
 html[data-os] .tcheck-head { min-height: 34px; }
@@ -81,11 +113,6 @@ html[data-os] .live-status-card .working :is(.pill, time)::before { content: "·
 html[data-os] .live-status-card .working :is(.pill, time) { font-size: var(--fs-caption); }
 html[data-os] .live-status-card.stalled > .working { display: none; }
 html[data-os] .live-status-card .banner { background: none; border-color: var(--border-default); border-radius: var(--r-lg); }
-/* 审批：中性底加左侧琥珀条 */
-html[data-os] .approval.active { position: relative; overflow: hidden; padding-left: 18px; border-color: var(--border-default); background: var(--bg-surface); box-shadow: none; }
-html[data-os] .approval.active::before { content: ""; position: absolute; inset: 0 auto 0 0; width: 3px; background: var(--light-attention); }
-html[data-os] .approval .btn.danger { background: transparent; box-shadow: none; }
-html[data-os] .approval .btn.danger:hover:not(:disabled) { background: var(--danger-subtle); }
 html[data-os] .banner.split-commit-banner { background: var(--bg-surface); border-color: var(--border-subtle); }
 html[data-os] .banner.split-commit-banner > .icon { color: var(--text-secondary); }
 /* 回合末尾的改动条：一行写清改动量与下一步，明细点开再看 */
@@ -106,9 +133,6 @@ html[data-os] .thread .md table { border: 0; border-radius: 0; }
 html[data-os] .thread .md :is(th, td) { padding: 7px 28px 7px 0; }
 html[data-os] .thread .md th { background: none; color: var(--text-secondary); font-weight: var(--fw-medium); }
 html[data-os] .thread .md tbody tr:last-child td { border-bottom: 1px solid var(--border-subtle); }
-html[data-os] .btn.send.stop { background: var(--text-primary); color: var(--bg-canvas); box-shadow: none; }
-html[data-os] .btn.send.stop:hover:not(:disabled) { background: var(--text-secondary); }
-html[data-os] .btn.send.stop:disabled { opacity: 0.45; }
 
 /* ---------- 新任务 ---------- */
 /* 大面积渐变在 Retina 上会出现一圈圈色带，也让说明文字底色不匀 */

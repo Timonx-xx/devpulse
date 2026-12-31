@@ -23,7 +23,7 @@ import { actions } from "../src/store";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-const SIDE_W = 288;
+const SIDE_W = 248;
 
 function makeSpace(): Space {
   return {
