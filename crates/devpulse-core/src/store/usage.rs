@@ -232,6 +232,9 @@ struct Tokens {
     exact: bool,
 }
 
+/// 模型显示名、上报过的原始名、思考强度是否只有请求值。
+type ModelInfo = (String, HashSet<String>, bool);
+
 struct Run {
     id: i64,
     started_at: i64,
@@ -440,7 +443,7 @@ impl Store {
         let mut previous = Groups::new();
         let mut buckets = vec![0i64; q.edges.len() - 1];
         let mut models = Groups::new();
-        let mut model_info: HashMap<(String, String, String), (String, HashSet<String>, bool)> = HashMap::new();
+        let mut model_info: HashMap<(String, String, String), ModelInfo> = HashMap::new();
         let mut by_project = Groups::new();
         let mut engines = Groups::new();
         let mut purposes = Groups::new();
