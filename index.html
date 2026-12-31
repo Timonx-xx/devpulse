@@ -894,7 +894,7 @@ pre {
         </ol>
       </div>
       <div class="hero-meta">
-        <span>对应版本：Miaomo v0.2.150（新增 Intel Mac x64 安装包与 darwin-x86_64 应用内热更新，并包含双端桌面状态小组件与新蜷猫图标；无需升级 Hub，Schema 仍为 v12）</span>
+        <span>对应版本：Miaomo v0.2.151（全面隐藏单人与团队空间本机快照入口、同步双端桌面状态小组件与 Intel/Apple Silicon 双架构安装包；无需升级 Hub，Schema 仍为 v12）</span>
         <span>截图来自演示环境，人名、项目、群名都是虚构的；图 14-0 为 macOS 界面，其余为 Windows 界面，用量页与分享页为 v0.2.146 截图，新任务页为 v0.2.140 截图，其余为 v0.2.139 截图；图 7-12、7-13 是飞书里的卡片，沿用此前截图</span>
       </div>
     </div>
@@ -1412,7 +1412,7 @@ pre {
       </p>
 
       <h3 id="sec-capsule-entry">一、创建入口在哪？（4 个常用入口）</h3>
-      <p>点击左侧栏 <span class="ui">协作胶囊</span> 后，顶部有几个分栏：<strong>待认领池</strong>（还没定负责人的公共单，有项目权限的同事都能抢）、<strong>收到的</strong>（指派给你或你已认领的单）、<strong>发出的</strong>（你提给池子或发给别人的单）、<strong>本机快照</strong>（单人用或断网时只存在自己电脑上的草稿单）。</p>
+      <p>点击左侧栏 <span class="ui">协作胶囊</span> 后，顶部有几个分栏：<strong>待认领池</strong>（还没定负责人的公共单，有项目权限的同事都能抢）、<strong>收到的</strong>（指派给你或你已认领的单）、<strong>发出的</strong>（你提给池子或发给别人的单），开启多人协作的项目还会展示<strong>协作需求</strong>。</p>
       <p>创建一张新胶囊有 4 个入口，挑最顺手的点就行：</p>
       <ol class="steps">
         <li><strong>最常用（从胶囊页直接新建）</strong>：左侧栏点 <span class="ui">协作胶囊</span> → 右上角蓝色按钮 <span class="ui">+ 提单或发送胶囊</span>。</li>
@@ -1422,8 +1422,8 @@ pre {
       </ol>
 
       <div class="callout info">
-        <div class="callout-title">弹窗顶部两个开关怎么选：「发送到团队」vs「仅存本机」</div>
-        <p>已加入团队时默认选中 <span class="ui">发送到团队</span>，需要选定「团队项目（必选）」和「指派对象」（选 <strong>待认领池</strong> 大家自助认领，或直接选定某位同事）；如果你只是给自己留个阶段备忘，或者当前没连团队，切到 <span class="ui">仅存本机</span> 即可保存为「本机快照」，绝不上传任何服务器。</p>
+        <div class="callout-title">怎么选「指派对象」：待认领池 vs 指定某位同事</div>
+        <p>新建协作胶囊时，先选定「团队项目（必选）」，再选择「指派对象」：选 <strong>待认领池</strong> 让有项目权限的同事自助认领，或直接指定某位同事定向交接。</p>
       </div>
 
       <h3 id="sec-capsule-category">二、6 个类别怎么选？（每个附真实场景举例）</h3>
@@ -2808,7 +2808,7 @@ pre {
       <div class="callout tip" id="mac-layout">
         <div class="callout-title">精简布局（v0.2.137 起 Windows 与 macOS 统一）</div>
         <ul>
-          <li><span class="ui">代码与分支</span>、<span class="ui">项目知识库</span>、<span class="ui">飞书文档</span>、<span class="ui">协作胶囊</span>和 <span class="ui">团队管理</span> 归在 <span class="ui">工作区</span> 分组下（个人空间未绑定飞书时自动隐藏 <span class="ui">飞书文档</span>，绑定后或有待处理 @我 时出现，未绑定按 <code>⌘4</code>/<code>Ctrl+4</code> 直达飞书设置；<span class="ui">本机快照</span> 收进 <span class="ui">更多</span> 菜单，<code>⌘5</code>/<code>Ctrl+5</code> 照常可用）。点分组标题可以收起，给任务列表腾出空间；收起后仍显示当前打开的页面和有待处理的飞书文档。</li>
+          <li><span class="ui">代码与分支</span>、<span class="ui">项目知识库</span>、<span class="ui">飞书文档</span>、<span class="ui">协作胶囊</span>和 <span class="ui">团队管理</span> 归在 <span class="ui">工作区</span> 分组下（个人空间未绑定飞书时自动隐藏 <span class="ui">飞书文档</span>，绑定后或有待处理 @我 时出现，未绑定按 <code>⌘4</code>/<code>Ctrl+4</code> 直达飞书设置；<span class="ui">协作胶囊</span>与 <code>⌘5</code>/<code>Ctrl+5</code> 仅在团队空间展示）。点分组标题可以收起，给任务列表腾出空间；收起后仍显示当前打开的页面和有待处理的飞书文档。</li>
           <li>还没有任务时，任务区只显示一句引导；新建任务后才会出现分组、筛选与排序。</li>
           <li>打开设置后，设置分类显示在侧栏里，点 <span class="ui">返回工作台</span> 回到之前的页面。</li>
           <li>任务关联的需求与偏离检测在标题栏右侧，点击可查看报告或编辑需求。</li>
@@ -2846,8 +2846,7 @@ pre {
             <tr><td><span class="ui">代码与分支</span></td><td><code>⌘2</code> / <code>Ctrl+2</code></td><td>始终显示</td><td>本机 Git 提交图谱、分支与安全推送（逐项见 <a class="ref-link" href="#ref-git">15.2</a>）</td></tr>
             <tr><td><span class="ui">项目知识库</span></td><td><code>⌘3</code> / <code>Ctrl+3</code></td><td>始终显示</td><td>文档库、项目历史、健康度与需求拆解 4 页签（逐项见 <a class="ref-link" href="#ref-docs">15.3</a>）</td></tr>
             <tr><td><span class="ui">飞书文档</span>（有 @我 时带数字角标）</td><td><code>⌘4</code> / <code>Ctrl+4</code></td><td>团队空间常驻；个人空间绑定飞书或有 @我 时显示</td><td>查看已绑定的飞书多维表/云文档与 @我 待处理（逐项见 <a class="ref-link" href="#ref-feishu-docs">15.4</a>）；未绑定时按快捷键直达飞书绑定页</td></tr>
-            <tr><td><span class="ui">更多 → 本机快照</span></td><td><code>⌘5</code> / <code>Ctrl+5</code></td><td>仅<strong>个人空间</strong></td><td>收进「更多」菜单，管理保存在自己电脑上的阶段交接快照</td></tr>
-            <tr><td><span class="ui">团队协同 → 协作胶囊</span></td><td><code>⌘5</code> / <code>Ctrl+5</code></td><td>仅<strong>团队空间</strong></td><td>待认领池、收到的、发出的、本机快照（操作详解见 <a class="ref-link" href="#sec-capsule">第 6 节</a>）</td></tr>
+            <tr><td><span class="ui">团队协同 → 协作胶囊</span></td><td><code>⌘5</code> / <code>Ctrl+5</code></td><td>仅<strong>团队空间</strong></td><td>待认领池、收到的、发出的、协作需求（操作详解见 <a class="ref-link" href="#sec-capsule">第 6 节</a>）</td></tr>
             <tr><td><span class="ui">团队协同 → 团队管理</span></td><td>—</td><td>仅<strong>团队空间</strong></td><td>团队项目、通讯录、共享中心、备份、存储治理、邀请码、飞书与动态（逐项见 <a class="ref-link" href="#sec-ref-team">第 16 节</a>）</td></tr>
           </tbody>
         </table>
@@ -3007,7 +3006,7 @@ pre {
           <tbody>
             <tr><td>任务标题（双击）</td><td>顶栏左侧</td><td>双击标题直接弹窗重命名；当前工作方式（<span class="ui">隔离工作区</span> / <span class="ui">直接改原目录</span>）写在右侧「环境」卡，直接改原目录时会话顶部另有提醒</td><td>随时确认当前是否处于隔离副本</td></tr>
             <tr><td><span class="ui">终止</span>（红字按钮）</td><td>运行中 / 准备中显示</td><td>立刻打断 Agent、回收子进程并冻结计时</td><td>已改代码与日志完整保留</td></tr>
-            <tr><td><span class="ui">胶囊</span>（团队）/ <span class="ui">快照</span>（个人）</td><td>非临时会话顶栏</td><td>把当前分支、提交与改动打包为接力胶囊或本机快照</td><td>仅传元数据，不传凭据</td></tr>
+            <tr><td><span class="ui">发起接力胶囊…</span></td><td>团队已连接且非临时会话的顶栏 <code>…</code> 菜单</td><td>把当前分支、提交与改动打包为团队接力胶囊</td><td>仅传元数据，不传凭据</td></tr>
             <tr><td><span class="ui">空工作区</span></td><td>免仓库任务顶栏</td><td>在系统文件管理器打开本机空工作区目录查看附件与草稿</td><td>只读打开</td></tr>
             <tr><td><span class="ui">会话信息</span> / <span class="ui">后台任务</span> / <span class="ui">标记</span> / <span class="ui">改动</span></td><td>顶栏右侧 4 面板开关</td><td>分别展开右侧「环境与状态信息」（宽屏默认开）、「后台命令/子智能体作业」（支持一键全部停止）、「持久高亮标记列表」、「文件 Diff 与一键提交/推送/合并面板」</td><td>纯面板切换</td></tr>
             <tr><td>打开目录 / 打开终端（文件夹与终端图标）</td><td>顶栏右侧；窗格较窄时收进 <code>…</code> 菜单；任务在其他设备时不显示</td><td>在文件管理器（macOS 为访达）打开项目目录或独立工作区；在项目根目录打开终端</td><td>只打开，不改动内容</td></tr>
@@ -3527,7 +3526,7 @@ pre {
           <a class="star-btn-primary" href="https://github.com/Timonx-xx/miaomo" target="_blank" rel="noopener noreferrer">★ 点个 Star 支持</a>
         </div>
       </div>
-      <p><strong>Miaomo 新手图文入门手册</strong> · 适用版本 v0.2.150 · 2026 年 12 月 31 日</p>
+      <p><strong>Miaomo 新手图文入门手册</strong> · 适用版本 v0.2.151 · 2026 年 12 月 31 日</p>
     </footer>
   </main>
 </div>
