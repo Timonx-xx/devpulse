@@ -2068,6 +2068,16 @@ impl HubStreamManager {
                         for frame in parser.push_bytes(&bytes) {
                             match frame.event.as_str() {
                                 "private_bot.pending" => crate::private_bots::SIGNAL.notify_one(),
+                                "private_bot.revoked" => {
+                                    if let Ok(v) = serde_json::from_str::<Value>(&frame.data)
+                                        && let Some(bot_id) = v["bot_id"].as_str().map(str::to_owned)
+                                    {
+                                        let eng = self.engine.clone();
+                                        tauri::async_runtime::spawn(async move {
+                                            crate::private_bots::on_remote_revoked(&eng, &bot_id).await;
+                                        });
+                                    }
+                                }
                                 "ready" => {
                                     got_ready = true;
                                     backoff_secs = 1;

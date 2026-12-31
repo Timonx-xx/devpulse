@@ -7,21 +7,76 @@ import { Group, Row } from "./Form";
 import { Icon } from "./Icon";
 import { confirmDialog } from "./Modals";
 
+export type WakeHistoryItem = {
+  id: string;
+  as_role?: string | null;
+  intent: string;
+  status_code?: number | null;
+  latency_ms?: number | null;
+  ok: number;
+  error?: string | null;
+  created_at: number;
+};
+
+export type WakeSummary = {
+  url: string;
+  allow_private?: boolean;
+  has_auth_header?: boolean;
+  as_role?: string;
+};
+
 export type Binding = {
   id: string;
   space?: string;
+  mode?: string;
   enabled: number;
   endpoint: string;
   sas?: string;
   seen?: number;
+  fingerprint?: string;
+  device_slug?: string;
+  all_projects?: number;
   wake_configured?: boolean;
+  wake_summary?: WakeSummary | null;
+  wake_history?: WakeHistoryItem[];
   profile: { name?: string; sub_roles?: string[] };
   projects: { id: string; remote: number }[];
 };
+
+export type AccountBotDevice = {
+  device_id: string;
+  device_slug: string;
+  os?: string;
+  online?: boolean;
+  last_seen_at?: number;
+  grant_version?: number;
+};
+
+export type AccountBot = {
+  id: string;
+  space: string;
+  bot_pub_key?: string | null;
+  fingerprint?: string | null;
+  bot_name?: string;
+  confirmed: boolean;
+  authorized_locally: boolean;
+  devices: AccountBotDevice[];
+};
+
 type Timing = { task: string; frozen?: number; lease?: number };
 type ChannelMode = "local" | "lan" | `relay:${string}`;
 
 const request = <T,>(action: string, data: object = {}) => invoke<T>("private_bot", { action, data });
+
+function genWakeSecret(): string {
+  const bytes = new Uint8Array(24);
+  if (typeof crypto !== "undefined" && crypto.getRandomValues) {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
 
 export function useBotAccess(open: boolean) {
   const [bots, setBots] = useState<Binding[]>([]);
@@ -49,7 +104,8 @@ export function useBotTimes(active: boolean) {
 function channelBadge(b: Binding, spaces: { id: string; name: string }[]): string | null {
   if (b.space) {
     const name = spaces.find((s) => s.id === b.space)?.name;
-    return name ? `${name} · 加密中继` : "加密中继";
+    const suffix = b.mode === "hub_v2" ? "双向加密邮局 v2" : "加密中继";
+    return name ? `${name} · ${suffix}` : suffix;
   }
   // 默认本机直连不暴露 127.0.0.1
   if (b.endpoint && b.endpoint !== "127.0.0.1") {
@@ -63,6 +119,8 @@ export function PrivateBots() {
   const spaces = useStore((s) => s.spaces) ?? [];
   const teamSpaces = spaces.filter((s) => s.kind === "team");
   const [bindings, setBindings] = useState<Binding[]>([]);
+  const [accountBots, setAccountBots] = useState<AccountBot[]>([]);
+  const [deviceSlug, setDeviceSlug] = useState<string>("");
   const [editing, setEditing] = useState<Binding>();
   const [selected, setSelected] = useState<string[]>([]);
   const [channel, setChannel] = useState<ChannelMode>("local");
@@ -72,14 +130,32 @@ export function PrivateBots() {
   const [busy, setBusy] = useState(false);
   const [showAdvancedConn, setShowAdvancedConn] = useState(false);
   const [expandedAdv, setExpandedAdv] = useState<Record<string, boolean>>({});
+  const [wakeEditorBot, setWakeEditorBot] = useState<string | null>(null);
+  const [wakeUrl, setWakeUrl] = useState("");
+  const [wakeSecret, setWakeSecret] = useState("");
+  const [wakeAuth, setWakeAuth] = useState("");
+  const [wakeAllowPrivate, setWakeAllowPrivate] = useState(false);
 
-  const refresh = () => request<Binding[]>("list").then((list) => setBindings(list ?? []));
+  const refresh = async () => {
+    const list = await request<Binding[]>("list");
+    setBindings(list ?? []);
+    const info = await request<{ device_slug?: string }>("device_info").catch(() => null);
+    if (info?.device_slug) setDeviceSlug(info.device_slug);
+    if (teamSpaces.length > 0) {
+      const results = await Promise.all(
+        teamSpaces.map((sp) =>
+          request<AccountBot[]>("account_bots", { space: sp.id }).catch(() => [] as AccountBot[]),
+        ),
+      );
+      setAccountBots(results.flat().filter((b) => b && b.confirmed && b.bot_pub_key));
+    }
+  };
 
   useEffect(() => {
     void refresh().catch(() => {});
     const timer = setInterval(() => void refresh().catch(() => {}), 3000);
     return () => clearInterval(timer);
-  }, []);
+  }, [teamSpaces.length]);
 
   const toggleProject = (projectId: string, checked: boolean) => {
     setSelected((prev) =>
@@ -99,6 +175,69 @@ export function PrivateBots() {
     setSelected([]);
     setRemote(false);
   };
+
+  const openWakeEditor = (b: Binding) => {
+    if (wakeEditorBot === b.id) {
+      setWakeEditorBot(null);
+      return;
+    }
+    setWakeEditorBot(b.id);
+    setWakeUrl(b.wake_summary?.url ?? "");
+    setWakeSecret(genWakeSecret());
+    setWakeAuth("");
+    setWakeAllowPrivate(Boolean(b.wake_summary?.allow_private));
+  };
+
+  async function saveWakeConfig(b: Binding) {
+    if (!wakeUrl.trim()) {
+      toast("请填写唤醒地址", "输入 Webhook URL（支持本机/Tailscale 或公网 HTTPS）", "warn");
+      return;
+    }
+    setBusy(true);
+    try {
+      await request("wake_config", {
+        id: b.id,
+        url: wakeUrl.trim(),
+        secret: wakeSecret.trim(),
+        auth_header: wakeAuth.trim() || null,
+        allow_private: wakeAllowPrivate,
+      });
+      toast("唤醒配置已保存", "现在可点击「测试」校验送达", "success");
+      setWakeEditorBot(null);
+      await refresh();
+    } catch (e) {
+      toastError(e);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function authorizeExisting(ab: AccountBot) {
+    const chosen = selected.length > 0 ? selected : projects.map((p) => p.id);
+    if (chosen.length === 0) {
+      toast("请先登记项目", "请先在「设置 → 项目」添加本机代码仓库后再一键授权", "warn");
+      return;
+    }
+    setBusy(true);
+    try {
+      await request("authorize_local", {
+        id: ab.id,
+        space: ab.space,
+        bot_pub_key: ab.bot_pub_key,
+        bot_name: ab.bot_name || "私人 Bot",
+        projects: chosen,
+        remote,
+        all_projects: false,
+      });
+      toast("已授权控制本机", `「${ab.bot_name || "私人 Bot"}」已接入本机，Bot 端无需重配`, "success");
+      await refresh();
+      await actions.refreshAgents();
+    } catch (e) {
+      toastError(e);
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function reset(b: Binding) {
     if (
@@ -135,8 +274,19 @@ export function PrivateBots() {
     if (
       action === "revoke" &&
       !(await confirmDialog(
-        "吊销这个 Bot？",
-        "会立即断开连接、停止该 Bot 尚未完成的任务（包含它在本机发起的任务）并删除授权，之后如需使用要重新配对。",
+        b?.mode === "hub_v2" ? "全局吊销这个 Bot？" : "吊销这个 Bot？",
+        b?.mode === "hub_v2"
+          ? "会从你的账号彻底删除这个 Bot，并通知名下所有在线设备立即断开连接、终止未完成任务。"
+          : "会立即断开连接、停止该 Bot 尚未完成的任务（包含它在本机发起的任务）并删除授权，之后如需使用要重新配对。",
+      ))
+    ) {
+      return;
+    }
+    if (
+      action === "ungrant_local" &&
+      !(await confirmDialog(
+        "仅停用本机访问？",
+        "只会收回这个 Bot 对当前电脑的授权并停止本机未完任务，不影响它继续控制你名下的其他电脑。",
       ))
     ) {
       return;
@@ -165,6 +315,10 @@ export function PrivateBots() {
         cancelEditing();
       } else if (action === "confirm") {
         toast("配对已确认", "现在可以向这个 Bot 派活", "success");
+      } else if (action === "ungrant_local") {
+        toast("已停用本机访问", "其他设备的授权保持不变", "success");
+        if (editing?.id === b?.id) cancelEditing();
+        setGuide("");
       } else if (action === "revoke") {
         toast("已吊销 Bot", "连接已断开，权限已收回", "success");
         if (editing?.id === b?.id) cancelEditing();
@@ -186,15 +340,60 @@ export function PrivateBots() {
   const connOptions = [
     { value: "local", label: "本机直连（默认）" },
     { value: "lan", label: "局域网或 Tailscale" },
-    ...teamSpaces.map((s) => ({ value: `relay:${s.id}`, label: `${s.name} · 加密中继` })),
+    ...teamSpaces.map((s) => ({ value: `relay:${s.id}`, label: `${s.name} · 双向加密邮局 v2` })),
   ];
+  const pendingAccountBots = accountBots.filter((ab) => !ab.authorized_locally);
 
   return (
     <div className="bot-page">
+      {pendingAccountBots.length > 0 && (
+        <Group
+          title="同账号其他设备已绑定的 Bot"
+          note="首台设备完成配对后，其余电脑无需再在 Bot 端运行配对命令；核对指纹后点「允许控制本机」即刻接入（默认授权下方勾选的项目，未勾则授权全部已登记项目）。"
+        >
+          {pendingAccountBots.map((ab) => (
+            <div key={`${ab.space}:${ab.id}`} className="bot-card" data-testid={`account-bot-${ab.id}`}>
+              <div className="bot-card-head">
+                <div className="bot-card-title">
+                  <span className="bot-card-name">{ab.bot_name || "私人 Bot"}</span>
+                  {ab.fingerprint && <span className="pill">指纹 {ab.fingerprint}</span>}
+                  {ab.devices.map((d) => (
+                    <span key={d.device_id} className={"pill " + (d.online ? "team-st-ok" : "team-st-muted")}>
+                      {d.device_slug} · {d.online ? "在线" : "离线"}
+                    </span>
+                  ))}
+                </div>
+                <div className="bot-card-acts">
+                  <button
+                    type="button"
+                    className="btn primary small"
+                    disabled={busy}
+                    onClick={() => void authorizeExisting(ab)}
+                  >
+                    允许控制本机
+                  </button>
+                </div>
+              </div>
+              <div className="bot-perm-meta">
+                <span>已在 {ab.devices.length} 台设备授权 · 0 次 CLI 操作一键接入本机</span>
+              </div>
+            </div>
+          ))}
+        </Group>
+      )}
+
       <Group
         title="已绑定的 Bot"
         note="仅你本人可用。每个 Bot 只能接触勾选的白名单项目，所有危险操作审批始终留在桌面确认。"
       >
+        {deviceSlug && (
+          <div className="bot-dev-bar">
+            <span>本机寻址标识：</span>
+            <span className="bot-dev-slug">{deviceSlug}</span>
+            <span className="bot-perm-dot" aria-hidden="true">·</span>
+            <span>多设备可用 <code>{deviceSlug}/&lt;项目名&gt;</code> 精准路由</span>
+          </div>
+        )}
         {bindings.length === 0 ? (
           <Row
             label="还没有绑定 Bot"
@@ -209,6 +408,8 @@ export function PrivateBots() {
             const extraChannel = channelBadge(b, teamSpaces);
             const advOpen = !!expandedAdv[b.id];
             const isEditingThis = editing?.id === b.id;
+            const isHubV2 = b.mode === "hub_v2";
+            const matchedAccount = accountBots.find((ab) => ab.id === b.id);
 
             return (
               <div key={b.id} className={"bot-card" + (isEditingThis ? " is-editing" : "")} data-testid={`bot-card-${b.id}`}>
@@ -218,10 +419,16 @@ export function PrivateBots() {
                     <span className={"pill " + (b.enabled ? "team-st-ok" : "team-st-warn")}>
                       {b.enabled ? "已连接" : "待确认六位码"}
                     </span>
+                    {b.fingerprint && <span className="pill">指纹 {b.fingerprint}</span>}
                     {b.profile.sub_roles?.map((r) => (
                       <span key={r} className="pill">{r}</span>
                     ))}
                     {extraChannel && <span className="pill">{extraChannel}</span>}
+                    {matchedAccount?.devices.map((d) => (
+                      <span key={d.device_id} className={"pill " + (d.online ? "team-st-ok" : "team-st-muted")}>
+                        {d.device_slug}
+                      </span>
+                    ))}
                   </div>
                   <div className="bot-card-acts">
                     {!b.enabled && b.sas && (
@@ -234,8 +441,13 @@ export function PrivateBots() {
                         {isEditingThis ? "正在修改" : "修改权限"}
                       </button>
                     )}
+                    {!!b.enabled && isHubV2 && (
+                      <button type="button" className="btn small" disabled={busy} onClick={() => void run("ungrant_local", b)}>
+                        停用本机
+                      </button>
+                    )}
                     <button type="button" className="btn small danger" disabled={busy} onClick={() => void run("revoke", b)}>
-                      吊销
+                      {isHubV2 ? "全局吊销" : "吊销"}
                     </button>
                   </div>
                 </div>
@@ -268,25 +480,97 @@ export function PrivateBots() {
                       <span>高级操作</span>
                     </button>
                     {advOpen && (
-                      <div className="bot-card-adv-body">
-                        <button type="button" className="btn small" disabled={busy} onClick={() => void run("wake", b)}>
-                          配置唤醒
-                        </button>
-                        <button
-                          type="button"
-                          className="btn small"
-                          disabled={busy || b.wake_configured === false}
-                          title={b.wake_configured === false ? "尚未配置唤醒 Webhook，请先点击「配置唤醒」" : "发送一次测试唤醒请求"}
-                          onClick={() => void run("test", b)}
-                        >
-                          测试
-                        </button>
-                        {b.space && (
-                          <button type="button" className="btn small" disabled={busy} onClick={() => void reset(b)}>
-                            重置加密通道
+                      <>
+                        <div className="bot-card-adv-body">
+                          <button type="button" className="btn small" disabled={busy} onClick={() => openWakeEditor(b)}>
+                            配置唤醒
                           </button>
+                          <button
+                            type="button"
+                            className="btn small"
+                            disabled={busy || b.wake_configured === false}
+                            title={b.wake_configured === false ? "尚未配置唤醒 Webhook，请先点击「配置唤醒」" : "发送一次测试唤醒请求"}
+                            onClick={() => void run("test", b)}
+                          >
+                            测试
+                          </button>
+                          <button type="button" className="btn ghost small" disabled={busy} onClick={() => void run("wake", b)}>
+                            生成 CLI 唤醒命令
+                          </button>
+                          {b.space && (
+                            <button type="button" className="btn small" disabled={busy} onClick={() => void reset(b)}>
+                              重置加密通道
+                            </button>
+                          )}
+                        </div>
+
+                        {wakeEditorBot === b.id && (
+                          <div className="bot-wake-panel" data-testid={`bot-wake-panel-${b.id}`}>
+                            <div className="bot-wake-grid">
+                              <span className="bot-wake-lbl">Webhook 地址</span>
+                              <input
+                                className="input"
+                                aria-label="唤醒 Webhook 地址"
+                                placeholder="https://example.com/wake 或 http://127.0.0.1:8787/wake"
+                                value={wakeUrl}
+                                onChange={(e) => setWakeUrl(e.target.value)}
+                              />
+                              <span className="bot-wake-lbl">签名密钥</span>
+                              <input
+                                className="input"
+                                aria-label="唤醒签名密钥"
+                                value={wakeSecret}
+                                onChange={(e) => setWakeSecret(e.target.value)}
+                              />
+                              <span className="bot-wake-lbl">Authorization</span>
+                              <input
+                                className="input"
+                                aria-label="唤醒 Authorization 头"
+                                placeholder="可选，如 Bearer <token>"
+                                value={wakeAuth}
+                                onChange={(e) => setWakeAuth(e.target.value)}
+                              />
+                            </div>
+                            <label className="bot-wake-check">
+                              <input
+                                type="checkbox"
+                                aria-label="允许唤醒本机回环或局域网 / Tailscale 地址"
+                                checked={wakeAllowPrivate}
+                                onChange={(e) => setWakeAllowPrivate(e.target.checked)}
+                              />
+                              <span>允许唤醒本机回环（127.0.0.1 / ::1）或局域网 / Tailscale 地址</span>
+                            </label>
+                            <div className="bot-wake-acts">
+                              <button
+                                type="button"
+                                className="btn primary small"
+                                disabled={busy || !wakeUrl.trim() || wakeSecret.trim().length < 16}
+                                onClick={() => void saveWakeConfig(b)}
+                              >
+                                保存唤醒配置
+                              </button>
+                              <button type="button" className="btn small" onClick={() => setWakeEditorBot(null)}>
+                                取消
+                              </button>
+                            </div>
+                          </div>
                         )}
-                      </div>
+
+                        {b.wake_history && b.wake_history.length > 0 && (
+                          <div className="bot-wake-hist" data-testid={`bot-wake-hist-${b.id}`}>
+                            <span>最近唤醒记录：</span>
+                            {b.wake_history.slice(0, 5).map((h) => (
+                              <div key={h.id} className="bot-wake-hist-row">
+                                <span className={"pill " + (h.ok ? "team-st-ok" : "team-st-danger")}>
+                                  {h.ok ? `HTTP ${h.status_code ?? 200}` : h.error || "失败"}
+                                </span>
+                                <span>{h.intent}</span>
+                                {h.latency_ms != null && <span>{h.latency_ms} ms</span>}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </>
                     )}
                   </div>
                 )}
@@ -383,12 +667,12 @@ export function PrivateBots() {
                   ? "本机直连"
                   : channel === "lan"
                     ? "局域网 / Tailscale"
-                    : "加密中继"}
+                    : "双向加密邮局 v2"}
               </span>
             </button>
             {showAdvancedConn && (
               <div className="bot-adv-body">
-                <Row label="连接方式" desc="同一台电脑保持本机直连即可；跨设备可选局域网地址或团队加密中继。">
+                <Row label="连接方式" desc="同一台电脑保持本机直连即可；跨设备可选局域网地址（--join 聚合多机）或团队双向加密邮局 v2（1 次配对全设备一键授权）。">
                   <Select
                     label="连接方式"
                     value={channel}

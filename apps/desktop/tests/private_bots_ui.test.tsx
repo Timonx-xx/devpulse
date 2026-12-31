@@ -88,6 +88,12 @@ beforeEach(() => {
           },
         ];
       }
+      if (payload?.action === "device_info") {
+        return { device_id: "dev-mac", device_slug: "timonx-mac-mini" };
+      }
+      if (payload?.action === "account_bots") {
+        return [];
+      }
       if (payload?.action === "invite") {
         return "miaomo-bot pair http://127.0.0.1:17880/api/bot/v1 --bot b1 --ticket dpp_abc --peer-key pk1";
       }
@@ -237,6 +243,131 @@ test("Bot 支持修改项目白名单、开关本机开任务以及确认后吊�
     expect.objectContaining({
       action: "revoke",
       data: expect.objectContaining({ id: "bot-1" }),
+    }),
+  );
+});
+
+test("第 2 台设备自动发现同账号已绑定的 Bot，点「允许控制本机」免 CLI 一键授权并支持单机停用", async () => {
+  mocks.invoke.mockImplementation(async (cmd: string, payload?: { action?: string }) => {
+    if (cmd === "private_bot") {
+      if (payload?.action === "list") {
+        return [
+          {
+            id: "bot-hub-1",
+            space: "sp-team",
+            mode: "hub_v2",
+            enabled: 1,
+            endpoint: "https://hub.example.com",
+            fingerprint: "ab12 cd34",
+            wake_configured: true,
+            wake_history: [
+              { id: "w1", intent: "news.turn_done", status_code: 200, latency_ms: 38, ok: 1, created_at: 1000 },
+            ],
+            profile: { name: "Muse" },
+            projects: [{ id: "p-1", remote: 1 }],
+          },
+        ];
+      }
+      if (payload?.action === "device_info") {
+        return { device_id: "dev-win", device_slug: "timonx-pc" };
+      }
+      if (payload?.action === "account_bots") {
+        return [
+          {
+            id: "bot-hub-2",
+            space: "sp-team",
+            bot_pub_key: "a".repeat(128),
+            fingerprint: "ef56 7890",
+            bot_name: "GrokOps",
+            confirmed: true,
+            authorized_locally: false,
+            devices: [{ device_id: "dev-mac", device_slug: "timonx-mac-mini", online: true }],
+          },
+        ];
+      }
+      return true;
+    }
+    return null;
+  });
+
+  await act(async () => {
+    root.render(<PrivateBots />);
+  });
+
+  // 发现同账号其他设备已绑定的 Bot，展示公钥短指纹和在线状态，点一键授权调用 authorize_local
+  const accountCard = container.querySelector('[data-testid="account-bot-bot-hub-2"]');
+  expect(accountCard).not.toBeNull();
+  expect(accountCard!.textContent).toContain("GrokOps");
+  expect(accountCard!.textContent).toContain("ef56 7890");
+  expect(accountCard!.textContent).toContain("timonx-mac-mini · 在线");
+
+  const authBtn = [...accountCard!.querySelectorAll<HTMLButtonElement>("button")].find(
+    (b) => b.textContent === "允许控制本机",
+  )!;
+  await act(async () => authBtn.click());
+  expect(mocks.invoke).toHaveBeenCalledWith(
+    "private_bot",
+    expect.objectContaining({
+      action: "authorize_local",
+      data: expect.objectContaining({
+        id: "bot-hub-2",
+        space: "sp-team",
+        bot_name: "GrokOps",
+        projects: ["p-1", "p-2"],
+      }),
+    }),
+  );
+
+  // hub_v2 已绑定卡片区分「停用本机」与「全局吊销」，并展示 Wake 2.0 图形配置与响铃历史
+  const hubCard = container.querySelector('[data-testid="bot-card-bot-hub-1"]')!;
+  const ungrantBtn = [...hubCard.querySelectorAll<HTMLButtonElement>("button")].find(
+    (b) => b.textContent === "停用本机",
+  )!;
+  await act(async () => ungrantBtn.click());
+  expect(mocks.invoke).toHaveBeenCalledWith(
+    "private_bot",
+    expect.objectContaining({
+      action: "ungrant_local",
+      data: expect.objectContaining({ id: "bot-hub-1" }),
+    }),
+  );
+
+  // 展开高级操作 -> 打开 Wake 2.0 图形配置（允许本机/Tailscale + Bearer）
+  const advBtn = hubCard.querySelector<HTMLButtonElement>(".bot-card-adv button.bot-adv-toggle")!;
+  await act(async () => advBtn.click());
+  expect(container.querySelector('[data-testid="bot-wake-hist-bot-hub-1"]')?.textContent).toContain("HTTP 200");
+
+  const wakeBtn = [...hubCard.querySelectorAll<HTMLButtonElement>("button")].find(
+    (b) => b.textContent === "配置唤醒",
+  )!;
+  await act(async () => wakeBtn.click());
+  const urlInput = container.querySelector<HTMLInputElement>('input[aria-label="唤醒 Webhook 地址"]')!;
+  const authInput = container.querySelector<HTMLInputElement>('input[aria-label="唤醒 Authorization 头"]')!;
+  const privCheck = container.querySelector<HTMLInputElement>('input[aria-label="允许唤醒本机回环或局域网 / Tailscale 地址"]')!;
+
+  await act(async () => {
+    const setVal = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    setVal.call(urlInput, "http://127.0.0.1:8787/wake");
+    urlInput.dispatchEvent(new Event("input", { bubbles: true }));
+    setVal.call(authInput, "Bearer demo-wake");
+    authInput.dispatchEvent(new Event("input", { bubbles: true }));
+    privCheck.click();
+  });
+
+  const saveWakeBtn = [...container.querySelectorAll<HTMLButtonElement>("button")].find(
+    (b) => b.textContent === "保存唤醒配置",
+  )!;
+  await act(async () => saveWakeBtn.click());
+  expect(mocks.invoke).toHaveBeenCalledWith(
+    "private_bot",
+    expect.objectContaining({
+      action: "wake_config",
+      data: expect.objectContaining({
+        id: "bot-hub-1",
+        url: "http://127.0.0.1:8787/wake",
+        auth_header: "Bearer demo-wake",
+        allow_private: true,
+      }),
     }),
   );
 });
