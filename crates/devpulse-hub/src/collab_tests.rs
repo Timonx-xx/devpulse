@@ -572,8 +572,8 @@ fn v9_database_upgrades_with_backup_and_keeps_single_capsules() {
         db.query_row("SELECT is_parent,parent_id,status FROM capsules WHERE id='c'", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
     assert_eq!(row, (0, None, "accepted".into()));
     assert!(project_enabled(&db, "p"), "升级后默认开启");
-    assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 10);
-    assert!(std::fs::read_dir(&dir).unwrap().any(|f| f.unwrap().file_name().to_string_lossy().contains("pre-v10")));
+    assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), crate::upgrade::VERSION);
+    assert!(std::fs::read_dir(&dir).unwrap().any(|f| f.unwrap().file_name().to_string_lossy().contains(&format!("pre-v{}", crate::upgrade::VERSION))));
     drop(db);
     drop(h);
     std::fs::remove_dir_all(dir).unwrap();
