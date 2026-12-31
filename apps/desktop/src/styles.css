@@ -2865,7 +2865,7 @@ button.kbh-row:hover:not(:disabled), button.kbh-stale:hover:where(:not(:disabled
 @container pane (max-width: 760px) {
   .taskpage:is(.with-info, .with-panel) { grid-template-columns: minmax(0, 1fr); }
   .taskpage > .side-resizer, .conv-split { display: none; }
-  .taskpage > .sidepanel { position: absolute; z-index: 6; inset: var(--bar-h) 0 0 auto; width: min(400px, calc(100% - 28px)); margin: 0; border: 0; border-left: 1px solid var(--border-default); border-radius: 0; background: var(--bg-canvas); box-shadow: var(--shadow-drawer); }
+  .taskpage > .sidepanel { position: absolute; z-index: 6; inset: var(--bar-h) 0 0 auto; width: min(360px, max(240px, calc(100% - 72px))); margin: 0; border: 0; border-left: 1px solid var(--border-default); border-radius: 0; background: var(--bg-canvas); box-shadow: var(--shadow-drawer); }
   .taskpage > .pane-scrim { display: block; position: absolute; z-index: 5; inset: var(--bar-h) 0 0; background: var(--bg-scrim); }
   .thread { max-width: none; }
   .cscroll { padding-left: 16px; padding-right: 16px; }
@@ -2874,6 +2874,10 @@ button.kbh-row:hover:not(:disabled), button.kbh-stale:hover:where(:not(:disabled
   .nt-stage { max-width: 100%; }
 }
 .slot-picker-b { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 12px; width: min(440px, 100%); margin: 0 auto; padding: 24px 20px; } .slot-picker-b > .btn { justify-content: center; }
+.task-load-error { display: flex; flex-direction: column; align-items: center; gap: 8px; max-width: 420px; padding: 24px 20px; text-align: center; }
+.task-load-error > b { font-size: var(--fs-body); font-weight: var(--fw-strong); color: var(--text-primary); }
+.task-load-error > p { margin: 0; word-break: break-word; }
+.task-load-error-acts { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 8px; }
 .slot-picker-b .side-filter { flex: none; height: 32px; }
 .slot-list { flex: 1; min-height: 0; overflow-y: auto; margin: 0 -8px; } .slot-list > p { padding: 0 8px; }
 .slot-item { display: flex; align-items: center; gap: 8px; width: 100%; height: 36px; padding: 0 8px; border: 0; border-radius: var(--r-md); background: none; color: var(--text-primary); text-align: left; transition: background var(--t-fast) var(--ease); }

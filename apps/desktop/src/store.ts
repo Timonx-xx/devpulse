@@ -103,6 +103,8 @@ interface State {
   projects: ProjectView[];
   view: View;
   details: Record<string, TaskDetail>;
+  /** 任务详情加载失败时的错误信息，避免任务页/分屏永久停在加载中 */
+  detailErrors: Record<string, string>;
   live: Record<string, Live>;
   /** 任务的作业记录，打开任务时加载，之后由事件更新 */
   jobs: Record<string, TaskJob[]>;
@@ -181,6 +183,7 @@ let state: State = {
   split: null,
   soloSlotId: newSlotId(),
   details: {},
+  detailErrors: {},
   live: {},
   jobs: {},
   unread: {},
@@ -906,10 +909,22 @@ export const actions = {
     if (state.split) applySplit(state.split);
   },
   async loadDetail(id: string) {
+    set((s) => {
+      if (!(id in s.detailErrors)) return {};
+      const nextErr = { ...s.detailErrors };
+      delete nextErr[id];
+      return { detailErrors: nextErr };
+    });
     try {
       const d = await api.taskDetail(id);
-      set((s) => ({ details: { ...s.details, [id]: d } }));
+      set((s) => {
+        const nextErr = { ...s.detailErrors };
+        delete nextErr[id];
+        return { details: { ...s.details, [id]: d }, detailErrors: nextErr };
+      });
     } catch (e) {
+      const message = errText(e);
+      set((s) => ({ detailErrors: { ...s.detailErrors, [id]: message } }));
       toastError(e, "加载任务失败");
     }
   },

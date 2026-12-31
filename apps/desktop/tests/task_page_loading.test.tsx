@@ -2,9 +2,17 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { PaneContext, type Pane } from "../src/pane";
 import { TaskPage } from "../src/pages/TaskPage";
 
 let mockState: any = {};
+const storeActions = vi.hoisted(() => ({
+  loadDetail: vi.fn(),
+  loadJobs: vi.fn(),
+  go: vi.fn(),
+  replaceSlot: vi.fn(),
+  closeSlot: vi.fn(),
+}));
 
 vi.mock("@tauri-apps/plugin-opener", () => ({ openPath: vi.fn() }));
 vi.mock("@tauri-apps/api/webview", () => ({
@@ -19,15 +27,21 @@ vi.mock("../src/api", () => ({
     taskGlance: vi.fn().mockResolvedValue({ files: 0 }),
     gitWorkspaceSplitCheck: vi.fn().mockResolvedValue({ should_split: false }),
     listModels: vi.fn().mockResolvedValue([]),
+    sidechatList: vi.fn().mockResolvedValue([]),
   },
+  onSideChatEvent: vi.fn().mockResolvedValue(() => {}),
+  timeAgo: () => "刚刚",
   errText: (e: unknown) => String(e),
 }));
 vi.mock("../src/store", () => ({
   useStore: (sel: (s: any) => any) => sel(mockState),
   getState: () => mockState,
   activeTeamOf: () => null,
+  activeSpaceOf: () => undefined,
+  scopedTasksOf: (s: any) => s.tasks ?? [],
+  scopedProjectsOf: (s: any) => s.projects ?? [],
   liveOf: (s: any, id: string) => s.live[id],
-  actions: { loadDetail: vi.fn(), loadJobs: vi.fn(), go: vi.fn() },
+  actions: storeActions,
   toast: vi.fn(),
   toastError: vi.fn(),
 }));
@@ -55,8 +69,10 @@ const detail = {
   items: [],
   usage: [],
 };
-const stateWith = (d: unknown) => ({
+const stateWith = (d: unknown, detailErrors: Record<string, string> = {}) => ({
   details: d ? { "task-1": d } : {},
+  detailErrors,
+  tasks: [{ id: "task-1", title: "异步加载的任务" }],
   live: { "task-1": { deltas: {}, running: {}, plan: { plan: [{ step: "定位根因", status: "inProgress" }] }, progress: null, diffTick: 0 } },
   jobs: {},
   pendingApprovals: new Set(),
@@ -65,9 +81,16 @@ const stateWith = (d: unknown) => ({
   devices: { "dev-local": "本机" },
   discoveredAgents: [],
 });
-const renderWith = async (d: unknown) => {
-  mockState = stateWith(d);
-  await act(async () => root.render(<TaskPage taskId="task-1" />));
+const renderWith = async (d: unknown, detailErrors: Record<string, string> = {}, pane?: Pane) => {
+  mockState = stateWith(d, detailErrors);
+  const el = pane ? (
+    <PaneContext.Provider value={pane}>
+      <TaskPage taskId="task-1" />
+    </PaneContext.Provider>
+  ) : (
+    <TaskPage taskId="task-1" />
+  );
+  await act(async () => root.render(el));
 };
 
 beforeEach(() => {
@@ -98,4 +121,41 @@ test("任务详情异步到达、会话暂缺与详情被清空时 hooks 数量�
 
   await renderWith(null);
   expect(container.textContent).not.toContain("异步加载的任务");
+});
+
+test("分屏加载任务失败时展示错误兜底与重试/切换/关闭按钮（B4 回归）", async () => {
+  const splitPane: Pane = { slotId: "slot-2", count: 2, focused: true, primary: false, maximized: false };
+  await renderWith(null, { "task-1": "sqlite: unknown enum direct" }, splitPane);
+
+  const errBox = container.querySelector("[data-testid=task-load-error]");
+  expect(errBox).not.toBeNull();
+  expect(errBox?.textContent).toContain("加载任务失败");
+  expect(errBox?.textContent).toContain("sqlite: unknown enum direct");
+  expect(container.textContent).not.toContain("加载中");
+  expect(storeActions.loadDetail).not.toHaveBeenCalled();
+
+  const retryBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "重试加载")!;
+  await act(async () => retryBtn.click());
+  expect(storeActions.loadDetail).toHaveBeenCalledWith("task-1");
+
+  const pickBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "选择其他会话")!;
+  await act(async () => pickBtn.click());
+  expect(storeActions.replaceSlot).toHaveBeenCalledWith("slot-2", { kind: "picker" });
+
+  const closeBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "关闭窗格")!;
+  await act(async () => closeBtn.click());
+  expect(storeActions.closeSlot).toHaveBeenCalledWith("slot-2");
+});
+
+test("单屏打开边聊后进入分屏时自动收起边聊避免遮挡主任务区（B3 回归）", async () => {
+  const soloPane: Pane = { slotId: null, count: 1, focused: true, primary: true, maximized: false };
+  const splitPane: Pane = { slotId: "slot-1", count: 2, focused: true, primary: true, maximized: false };
+
+  await renderWith(detail, {}, soloPane);
+  const sideChatBtn = container.querySelector<HTMLButtonElement>('button[aria-label="边聊"]')!;
+  await act(async () => sideChatBtn.click());
+  expect(container.querySelector("[data-testid=sidechat-panel]")).not.toBeNull();
+
+  await renderWith(detail, {}, splitPane);
+  expect(container.querySelector("[data-testid=sidechat-panel]")).toBeNull();
 });

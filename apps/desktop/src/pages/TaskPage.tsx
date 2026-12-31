@@ -65,6 +65,8 @@ const sidePanelWidth = (el: HTMLElement) => {
 
 export function TaskPage({ taskId }: { taskId: string }) {
   const detail = useStore((s) => s.details[taskId]);
+  const detailError = useStore((s) => s.detailErrors?.[taskId]);
+  const taskMeta = useStore((s) => s.tasks?.find((t) => t.id === taskId));
   const live = useStore((s) => liveOf(s, taskId));
   const jobs = useStore((s) => s.jobs?.[taskId]);
   const runningJobs = jobs?.filter((j) => j.status === "running").length ?? 0;
@@ -125,8 +127,8 @@ export function TaskPage({ taskId }: { taskId: string }) {
   }, [taskId]);
 
   useEffect(() => {
-    if (!detail) actions.loadDetail(taskId);
-  }, [taskId, detail]);
+    if (!detail && !detailError) actions.loadDetail(taskId);
+  }, [taskId, detail, detailError]);
   useEffect(() => { actions.loadJobs?.(taskId); }, [taskId]);
 
   useEffect(() => {
@@ -155,10 +157,14 @@ export function TaskPage({ taskId }: { taskId: string }) {
   useEffect(() => {
     if (panel && !split) return layout.acquirePanel();
   }, [!!panel, split]);
-  // 进入分屏后每格变窄，默认展开的会话信息先收起，把空间留给对话
+  // 进入分屏或新增分屏窗格时，自动收起已打开的侧栏面板（含边聊、信息、改动等），避免遮挡变窄后的主任务区
+  const prevPaneCount = useRef(pane.count);
   useEffect(() => {
-    if (split) setPanel((p) => (p === "info" ? null : p));
-  }, [split]);
+    if (split && pane.count > prevPaneCount.current) {
+      setPanel(null);
+    }
+    prevPaneCount.current = pane.count;
+  }, [split, pane.count]);
   // 切换到本格时把光标放进输入框
   const wasFocused = useRef(pane.focused);
   const root = useRef<HTMLDivElement>(null);
@@ -393,6 +399,47 @@ export function TaskPage({ taskId }: { taskId: string }) {
   );
 
   // 所有 hooks 必须在此行之前调用：详情异步到达前后 hooks 数量须一致，否则 React 抛 310 号错误导致整页崩溃。
+  if (!detail && detailError) {
+    return (
+      <div className="page">
+        <Toolbar title={taskMeta?.title ?? "加载任务失败"} />
+        <div className="center">
+          <div className="task-load-error" data-testid="task-load-error" role="alert">
+            <Icon name="alert" size={24} className="empty-i" />
+            <b>加载任务失败</b>
+            <p className="muted small">{detailError}</p>
+            <div className="task-load-error-acts">
+              <button type="button" className="btn primary small" onClick={() => void actions.loadDetail(taskId)}>
+                重试加载
+              </button>
+              {split && pane.slotId ? (
+                <>
+                  <button
+                    type="button"
+                    className="btn small"
+                    onClick={() => actions.replaceSlot?.(pane.slotId!, { kind: "picker" })}
+                  >
+                    选择其他会话
+                  </button>
+                  <button
+                    type="button"
+                    className="btn small"
+                    onClick={() => actions.closeSlot?.(pane.slotId!)}
+                  >
+                    关闭窗格
+                  </button>
+                </>
+              ) : (
+                <button type="button" className="btn small" onClick={() => actions.go({ kind: "new" })}>
+                  返回工作台
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
   if (!detail || !session) return <div className="page"><Toolbar /><div className="center"><Loading /></div></div>;
   const task = detail.task;
   const lastTurn = detail.turns[detail.turns.length - 1];
