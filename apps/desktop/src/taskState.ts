@@ -24,7 +24,7 @@ export function isTerminalTask(task: Pick<Task, "status" | "archived_at">): bool
 
 export function resolveTaskExecutionView(
   task: Pick<Task, "status" | "archived_at">,
-  session?: Pick<Session, "status"> | null,
+  session?: Pick<Session, "status"> & Partial<Pick<Session,"engine">> | null,
   lastTurn?: Pick<Turn, "status"> | null,
   live?: Live | null,
   brief?: Pick<TaskBrief, "turn_status"> | null,
@@ -44,7 +44,9 @@ export function resolveTaskExecutionView(
     ((task.status === "active" && !lastTurn) ||
       (!!live?.progress && !["done", "stopped"].includes(live.progress.stage)));
   const isActiveOrStopping = isStopping || isRunning || isPreparing;
-  const shouldTick = isActiveOrStopping && !isStopping && lastTurn?.status!=="queued";
+  const bot = session?.engine?.startsWith("bot:");
+  const queued = bot && lastTurn?.status === "queued";
+  const shouldTick = isActiveOrStopping && !isStopping && !queued;
 
   let statusLabel: string;
   if (task.archived_at) {
@@ -62,11 +64,11 @@ export function resolveTaskExecutionView(
     session?.status === "waiting_input" ||
     brief?.turn_status === "waiting_input"
   ) {
-    statusLabel = "等待审批";
+    statusLabel = bot ? "等待回答" : "等待审批";
   } else if (task.status === "attention") {
     statusLabel = "待处理";
   } else {
-    statusLabel = lastTurn?.status==="queued" ? "待唤醒" : "进行中";
+    statusLabel = queued ? "待唤醒" : "进行中";
   }
 
   return {

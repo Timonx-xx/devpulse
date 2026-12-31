@@ -7,7 +7,7 @@ import { Group, Row } from "./Form";
 import { confirmDialog } from "./Modals";
 
 export type Binding = {
-  id: string; enabled: number; endpoint: string; sas?: string; seen?: number;
+  id: string; space?: string; enabled: number; endpoint: string; sas?: string; seen?: number;
   profile: {name?: string; sub_roles?: string[]};
   projects: {id: string; remote: number}[];
 };
@@ -51,6 +51,21 @@ export function PrivateBots(){
     const timer=setInterval(()=>void refresh().catch(()=>{}),3000);
     return ()=>clearInterval(timer);
   },[]);
+  async function reset(b:Binding){
+    if(!b.space || !await confirmDialog("重置私人 Bot 加密通道","这会删除旧中继信箱和未读密文、终止外部回合并生成新的配对命令。请重新核对六位码。")) return;
+    setBusy(true);
+    setGuide("");
+    try {
+      await request("revoke",{id:b.id});
+      setEditing(undefined);
+      setGuide(await request<string>("invite",{space:b.space,projects:b.projects.map(p=>p.id),remote:b.projects.every(p=>!!p.remote)}));
+    } catch(e){toastError(e)}
+    finally {
+      setBusy(false);
+      void refresh().catch(toastError);
+      void actions.refreshAgents();
+    }
+  }
   async function run(action:string,b?:Binding){
     if(action==="revoke" && !await confirmDialog("吊销私人 Bot","将终止未完成的外部回合并删除绑定。重新使用时需要重新配对。")) return;
     setBusy(true);
@@ -67,6 +82,7 @@ export function PrivateBots(){
     {bindings.map(b=><Row key={b.id} label={b.profile.name||"等待配对"} desc={[b.endpoint,b.profile.sub_roles?.join(" · "),b.projects.map(p=>projects.find(x=>x.id===p.id)?.name+(p.remote?"（双向）":"")).join("、"),b.seen?new Date(b.seen).toLocaleString():""].filter(Boolean).join(" · ")}>
       {!b.enabled && b.sas && <button className="btn primary small" disabled={busy} onClick={()=>void run("confirm",b)}>核对并确认 {b.sas}</button>}
       {!!b.enabled && <><button className="btn small" onClick={()=>{setEditing(b);setSelected(b.projects.map(p=>p.id));setRemote(b.projects.some(p=>!!p.remote));setGuide("")}}>授权</button><button className="btn small" onClick={()=>void run("wake",b)}>配置唤醒</button><button className="btn small" onClick={()=>void run("test",b)}>测试</button></>}
+      {b.space && !!b.enabled && <button className="btn small" disabled={busy} onClick={()=>void reset(b)}>重置加密通道</button>}
       <button className="btn small" disabled={busy} onClick={()=>void run("revoke",b)}>吊销</button>
     </Row>)}
     {!editing && <Row label="连接方式">
@@ -107,7 +123,7 @@ export function BotFeedback({detail,handoff}:{detail:TaskDetail;handoff:()=>void
     setPicked(prev=>q?.multiple?(prev.includes(value)?prev.filter(x=>x!==value):[...prev,value]):[value]);
   }
   useEffect(()=>{
-    if(!q) return;
+    if(!q) { setPicked([]); setExtra(""); return; }
     const key=(e:KeyboardEvent)=>{
       if(e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement || e.metaKey || e.ctrlKey || e.altKey)return;
       if(/^[1-4]$/.test(e.key)&&options[+e.key-1]) choose(options[+e.key-1]);

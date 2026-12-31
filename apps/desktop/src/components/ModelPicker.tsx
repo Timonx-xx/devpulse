@@ -254,7 +254,12 @@ export function AgentPicker({
   const label = value ? (current?.name ?? agentDisplayName(value, agents)) : "选择 Agent";
 
   const statusTagOf = (id: string): string => {
-    if(id.startsWith("bot:")) return "离线可排队";
+    if (id.startsWith("bot:")) {
+      const seen = access.find(b => "bot:" + b.id === id)?.seen;
+      if (!seen) return "离线可排队";
+      const age = Math.max(0, Date.now() - seen);
+      return age < 60000 ? "最近在线" : `离线可排队 · ${Math.floor(age / 60000)} 分钟前在线`;
+    }
     const disc = discovered.find((d) => d.id === id);
     const pr = probes[id];
     if (disc && !disc.found) return "未安装";
