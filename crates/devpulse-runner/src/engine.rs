@@ -54,7 +54,8 @@ pub enum EngineEvent {
     /// 赛马进度或结果有变化；详情按需查询。
     RaceUpdated { race_id: String, status: String },
     /// 接力状态有变化；详情按需查询。
-    RelayUpdated { task_id: String },
+    /// `done` 表示整条接力刚刚完成，界面据此回写关联胶囊。
+    RelayUpdated { task_id: String, done: bool },
     /// 额度有变化；不带内容，界面需要时再查询。
     QuotaChanged,
     ItemAppended { task_id: String, item: TurnItem },
@@ -8201,6 +8202,9 @@ impl Engine {
         let session_engine = session.engine.clone();
         // 先拍棒后快照再放行后续操作，快照里不会混进别的改动
         let relay = self.relay_turn_settled(task_id, Some(turn_id), effective_status, effective_failure);
+        // 接力会自己往下走：任务仍算进行中，不逐棒打扰
+        let moving = self.relay_moving(task_id);
+        let task = if moving { lock(&self.store).set_task_status(task_id, TaskStatus::Active)? } else { task };
         self.task_exit_notify.notify_waiters();
         self.emit(EngineEvent::TurnUpdated { task_id: task_id.into(), turn: turn.clone() });
         self.emit(EngineEvent::SessionUpdated { task_id: task_id.into(), session });
@@ -8218,7 +8222,7 @@ impl Engine {
         };
         self.emit(EngineEvent::TaskUpdated { task });
         let (title, level) = relay.unwrap_or_else(|| (title.into(), level));
-        if !self.race_lane_settled(task_id) && guardrail_pause.is_none() {
+        if !self.race_lane_settled(task_id) && guardrail_pause.is_none() && !moving {
             self.emit(EngineEvent::Notify {
                 task_id: task_id.into(),
                 title,

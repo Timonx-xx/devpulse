@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS relay_chains (
   status         TEXT NOT NULL DEFAULT 'running'
                  CHECK (status IN ('running','awaiting','done','ended')),
   current        INTEGER NOT NULL DEFAULT 1,
+  auto           INTEGER NOT NULL DEFAULT 1 CHECK (auto IN (0,1)),
   spec_json      TEXT NOT NULL,
   verify_json    TEXT,
   rollbacks_json TEXT NOT NULL DEFAULT '[]',
@@ -236,6 +237,10 @@ pub struct LegState {
     pub note: String,
     /// 用户明确接受了越界改动
     pub accepted_violations: bool,
+    /// 全自动放行，用户没有看过
+    pub auto_passed: bool,
+    /// 全自动在本棒停下的原因
+    pub hold: Option<String>,
     /// 本棒此前被回退或中断的尝试
     pub past: Vec<RuledOut>,
     pub failure_kind: Option<String>,
@@ -310,6 +315,8 @@ pub struct RelayChain {
     /// `running` / `awaiting` / `done` / `ended`
     pub status: String,
     pub current: i64,
+    /// 全自动：棒末没有问题就直接交给下一棒；关闭后每棒都等用户放行
+    pub auto: bool,
     pub spec: RelaySpec,
     pub verify: Option<VerifyRun>,
     pub rollbacks: Vec<Rollback>,
@@ -356,7 +363,7 @@ fn parsed<T: DeserializeOwned>(r: &Row<'_>, i: usize) -> rusqlite::Result<T> {
     })
 }
 
-const CHAIN_SELECT: &str = "SELECT id,task_id,status,current,spec_json,COALESCE(verify_json,'null'),rollbacks_json,created_at,updated_at FROM relay_chains";
+const CHAIN_SELECT: &str = "SELECT id,task_id,status,current,spec_json,COALESCE(verify_json,'null'),rollbacks_json,created_at,updated_at,auto FROM relay_chains";
 
 fn row_chain(r: &Row<'_>) -> rusqlite::Result<RelayChain> {
     Ok(RelayChain {
@@ -369,13 +376,19 @@ fn row_chain(r: &Row<'_>) -> rusqlite::Result<RelayChain> {
         rollbacks: parsed(r, 6)?,
         created_at: r.get(7)?,
         updated_at: r.get(8)?,
+        auto: r.get(9)?,
         legs: Vec::new(),
     })
 }
 
 /// 应用重启后，上次还在跑的棒不可能还活着；工作区原样保留，等用户决定。
-pub(super) fn converge_running(conn: &Connection) -> Result<()> {
+/// 返回受影响的任务。
+pub(super) fn converge_running(conn: &Connection) -> Result<Vec<String>> {
     let now = now_ms();
+    let tasks = conn
+        .prepare("SELECT task_id FROM relay_chains WHERE status='running'")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
     conn.execute(
         "UPDATE relay_legs SET status='interrupted', updated_at=?1,
              state_json=json_set(state_json,'$.failure_kind','agent_crashed','$.failure','应用重启，本棒已中断','$.ended_at',?1)
@@ -386,7 +399,7 @@ pub(super) fn converge_running(conn: &Connection) -> Result<()> {
         "UPDATE relay_chains SET status='awaiting', updated_at=?1 WHERE status='running'",
         [now],
     )?;
-    Ok(())
+    Ok(tasks)
 }
 
 impl Store {
@@ -395,6 +408,7 @@ impl Store {
         task_id: &str,
         spec: &RelaySpec,
         legs: &[NewRelayLeg],
+        auto: bool,
     ) -> Result<RelayChain> {
         if !(MIN_LEGS..=MAX_LEGS).contains(&legs.len()) {
             return Err(StoreError::Invalid(format!(
@@ -409,8 +423,8 @@ impl Store {
         let (id, now) = (new_id(), now_ms());
         let tx = self.conn.transaction()?;
         tx.execute(
-            "INSERT INTO relay_chains(id,task_id,status,current,spec_json,created_at,updated_at) VALUES (?1,?2,'awaiting',1,?3,?4,?4)",
-            params![id, task_id, json(spec)?, now],
+            "INSERT INTO relay_chains(id,task_id,status,current,spec_json,created_at,updated_at,auto) VALUES (?1,?2,'awaiting',1,?3,?4,?4,?5)",
+            params![id, task_id, json(spec)?, now, auto],
         )?;
         for (i, l) in legs.iter().enumerate() {
             insert_leg(&tx, &id, i as i64 + 1, l, now)?;
@@ -486,7 +500,16 @@ impl Store {
         Ok(ids)
     }
 
-    /// 写回链本身的状态（不含各棒）。
+    /// 切换全自动 / 半自动。单独成列，运行中切换不会被其他写回覆盖。
+    pub fn set_relay_auto(&mut self, id: &str, auto: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE relay_chains SET auto=?2,updated_at=?3 WHERE id=?1",
+            params![id, auto, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// 写回链本身的状态（不含各棒，也不含全自动开关）。
     pub fn save_relay(&mut self, c: &RelayChain) -> Result<()> {
         let verify = c.verify.as_ref().map(json).transpose()?;
         self.conn.execute(
@@ -615,7 +638,7 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            s.create_relay(&tid, &spec, &[leg(RelayRole::Plan, "a")])
+            s.create_relay(&tid, &spec, &[leg(RelayRole::Plan, "a")], true)
                 .is_err(),
             "单棒不是接力"
         );
@@ -624,10 +647,10 @@ mod tests {
             leg(RelayRole::Execute, "claude"),
             leg(RelayRole::Review, "grok"),
         ];
-        let mut c = s.create_relay(&tid, &spec, &legs).unwrap();
+        let mut c = s.create_relay(&tid, &spec, &legs, true).unwrap();
         assert!(s.has_open_relay(&tid).unwrap());
         assert!(
-            s.create_relay(&tid, &spec, &legs).is_err(),
+            s.create_relay(&tid, &spec, &legs, true).is_err(),
             "同一任务只能有一条进行中的接力"
         );
 
@@ -640,8 +663,11 @@ mod tests {
             ..Default::default()
         });
         s.save_relay_leg(&c.id, &first).unwrap();
-        converge_running(&s.conn).unwrap();
+        s.set_relay_auto(&c.id, false).unwrap();
+        s.save_relay(&c).unwrap();
+        assert_eq!(converge_running(&s.conn).unwrap(), [tid.clone()]);
         let c = s.open_relay(&tid).unwrap().unwrap();
+        assert!(!c.auto, "写回旧状态不能覆盖刚切换的模式");
         assert_eq!(c.status, "awaiting");
         let l = c.current_leg().unwrap();
         assert_eq!(l.status, "interrupted");

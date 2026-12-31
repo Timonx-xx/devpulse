@@ -88,6 +88,7 @@ impl Rig {
     fn plan(&self) -> RelayPlan {
         let leg = |role, e: &str| NewRelayLeg { role, engine: format!("mock-{e}"), model: None, effort: None, instruction: String::new() };
         RelayPlan {
+            auto: false,
             legs: vec![leg(RelayRole::Plan, "carbon"), leg(RelayRole::Execute, "opus"), leg(RelayRole::Review, "grok")],
             criteria: vec!["a 改成 ONE".into()],
             allowed_paths: vec!["src/".into()],
@@ -97,9 +98,17 @@ impl Rig {
     }
 
     async fn create(&self) -> (String, PathBuf) {
+        self.create_with(self.plan()).await
+    }
+
+    async fn create_auto(&self) -> (String, PathBuf) {
+        self.create_with(RelayPlan { auto: true, ..self.plan() }).await
+    }
+
+    async fn create_with(&self, plan: RelayPlan) -> (String, PathBuf) {
         let input = NewTask { project_id: Some(self.project.clone()), ..Default::default() };
         let first = DispatchInput { text: "把 one 改成 ONE；禁止动 keep.txt".into(), ..Default::default() };
-        let d = self.engine.relay_create(input, first, self.plan()).await.unwrap();
+        let d = self.engine.relay_create(input, first, plan).await.unwrap();
         let cwd = self.engine.relay_cwd(&d.task.id).unwrap();
         (d.task.id, cwd)
     }
@@ -414,5 +423,96 @@ async fn stop_keeps_site_and_rejects_without_git_or_bad_plan() {
     let p = lock(rig.engine.store()).add_project("plain", &plain.to_string_lossy(), None).unwrap().project.id;
     assert!(rig.engine.relay_create(NewTask { project_id: Some(p), ..Default::default() }, first(), rig.plan()).await.is_err(), "非 Git 目录不能接力");
     assert_eq!(lock(rig.engine.store()).list_tasks().unwrap().len(), n, "失败不留空任务");
+    rig.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn auto_chain_runs_to_the_end_without_confirmation() {
+    let rig = Rig::new(HAPPY);
+    let (id, cwd) = rig.create_auto().await;
+    let v = rig.settle(&id).await;
+    assert_eq!((v.chain.status.as_str(), rig.status(&id), read(&cwd, "src/a.txt").as_str()), ("done", TaskStatus::Done, "ONE\ntwo\n"), "{:?}", v.chain);
+    assert!(v.chain.legs.iter().all(|l| l.status == "confirmed" && l.state.auto_passed && l.state.hold.is_none()));
+    assert!(v.verify_fresh && v.chain.verify.as_ref().unwrap().results[0].passed());
+    let sent = rig.sent();
+    assert_eq!(sent.iter().map(|s| s.0.as_str()).collect::<Vec<_>>(), ["carbon", "opus", "grok"]);
+    assert!(sent[1].1.contains("用户没有看过") && !sent[1].1.contains("由用户确认"), "不能把自动放行说成用户确认\n{}", sent[1].1);
+    rig.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn auto_reworks_until_review_passes_or_gives_up() {
+    // 第一次执行没改对，检查打回，自动返工后通过
+    let rework = r#"
+if role == "执行":
+    open("src/a.txt","w").write("ONE\ntwo\n" if "要补的" in text else "TWO\n")
+    block = {"summary":"已改","acceptance":[{"id":"AC-1","status":"met","evidence":"src/a.txt:1"}]}
+elif role == "检查":
+    good = open("src/a.txt").read().startswith("ONE")
+    block = {"summary":"结论","verdict":"pass" if good else "rework","steps":[] if good else ["要补的"],"acceptance":[{"id":"AC-1","status":"met" if good else "not_met","evidence":""}]}
+"#;
+    let rig = Rig::new(rework);
+    let (id, _) = rig.create_auto().await;
+    let v = rig.settle(&id).await;
+    assert_eq!((v.chain.status.as_str(), v.chain.legs.len()), ("done", 5), "{:?}", v.chain);
+    assert_eq!(rig.sent().iter().map(|s| s.0.as_str()).collect::<Vec<_>>(), ["carbon", "opus", "grok", "opus", "grok"]);
+
+    // 一直不过：两轮后停下，不会无限消耗额度
+    let rig = Rig::new(&rework.replace("good = ", "good = False and "));
+    let (id, _) = rig.create_auto().await;
+    let v = rig.settle(&id).await;
+    let l = v.chain.current_leg().unwrap();
+    assert_eq!((v.chain.status.as_str(), v.chain.legs.len(), l.status.as_str(), rig.status(&id)), ("awaiting", 7, "awaiting", TaskStatus::Attention));
+    assert!(l.state.hold.as_deref().unwrap().contains("返工 2 轮"), "{:?}", l.state.hold);
+    rig.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn auto_stops_when_a_human_is_needed() {
+    let on_exec = |body: &str| HAPPY.replace("open(\"src/a.txt\",\"w\").write(\"ONE\\ntwo\\n\")", body);
+    let cases = [
+        (on_exec("open('keep.txt','w').write('x')"), 2, "越界"),
+        (HAPPY.replace("\"summary\":\"已改\"", "\"summary\":\"停\",\"blocked\":\"源码里没有这个函数\""), 2, "方案与源码不符"),
+        ("body = '没按格式'\nblock = None\n".into(), 1, "交接内容"),
+        // 检查棒说通过，但 Runner 跑的验证没过
+        (on_exec("open('src/a.txt','w').write('uno\\n')"), 3, "验证命令没有通过"),
+        (HAPPY.replace("\"verdict\":\"pass\",\"acceptance\":[{\"id\":\"AC-1\",\"status\":\"met\"", "\"verdict\":\"pass\",\"acceptance\":[{\"id\":\"AC-1\",\"status\":\"unknown\""), 3, "验收标准"),
+    ];
+    for (act, at, why) in cases {
+        let rig = Rig::new(&act);
+        let (id, _) = rig.create_auto().await;
+        let v = rig.settle(&id).await;
+        let l = v.chain.current_leg().unwrap();
+        assert_eq!((v.chain.status.as_str(), v.chain.current, l.status.as_str(), rig.status(&id)), ("awaiting", at, "awaiting", TaskStatus::Attention), "{why}：{l:?}");
+        assert!(l.state.hold.as_deref().is_some_and(|h| h.contains(why)), "{why}：{:?}", l.state.hold);
+        rig.engine.shutdown().await;
+    }
+
+    // 额度耗尽：保留现场停下，换 Agent 接着做之后继续自动往下走
+    let rig = Rig::new(&format!("{HAPPY}\nif me == 'opus':\n    fail = \"You've hit your usage limit. Resets 5pm\"\n"));
+    let (id, _) = rig.create_auto().await;
+    let v = rig.settle(&id).await;
+    let l = v.chain.current_leg().unwrap();
+    assert_eq!((v.chain.current, l.status.as_str(), l.state.failure_kind.as_deref(), rig.status(&id)), (2, "interrupted", Some("quota_exhausted"), TaskStatus::Attention));
+    rig.engine.relay_run(&id, RelayRunMode::Continue, Some(RelayAgent { engine: "mock-grok".into(), ..Default::default() })).await.unwrap();
+    assert_eq!(rig.settle(&id).await.chain.status, "done");
+    rig.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn mode_can_be_switched_midway() {
+    let rig = Rig::new(&format!("import time\ntime.sleep(0.4)\n{HAPPY}"));
+    let (id, _) = rig.create_auto().await;
+    // 第 1 棒还在跑时改成半自动：跑完停下
+    assert!(!rig.engine.relay_set_auto(&id, false).await.unwrap().chain.auto);
+    let v = rig.settle(&id).await;
+    let l = v.chain.current_leg().unwrap();
+    assert_eq!((v.chain.current, l.status.as_str(), l.state.hold.as_ref(), rig.status(&id)), (1, "awaiting", None, TaskStatus::Attention));
+    // 改回全自动不会替用户放行当前这一棒，之后各棒自动
+    rig.engine.relay_set_auto(&id, true).await.unwrap();
+    assert_eq!(rig.settle(&id).await.chain.current, 1);
+    let v = rig.confirm(&id, 1).await;
+    assert_eq!(v.chain.status, "done");
+    assert_eq!(v.chain.legs.iter().map(|l| l.state.auto_passed).collect::<Vec<_>>(), [false, true, true]);
     rig.engine.shutdown().await;
 }

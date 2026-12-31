@@ -83,10 +83,11 @@ export async function syncCompletedTurnToCapsule(
   taskId: string,
   turn: Turn,
   detailOverride?: TaskDetail | null,
-  opts?: { force?: boolean; onToast?: (title: string, body: string, level: "success" | "warn") => void },
+  opts?: { force?: boolean; relayDone?: boolean; onToast?: (title: string, body: string, level: "success" | "warn") => void },
 ): Promise<CapsuleAutoSyncRecord | null> {
   if (turn.status !== "completed" || !turn.ended_at) return null;
-  if (!opts?.force && (inFlightTurns.has(turn.id) || isTurnAlreadySynced(turn.id))) {
+  // 接力末棒的回合事件可能还在处理中，完成回写不能被它挡掉
+  if (!opts?.force && ((!opts?.relayDone && inFlightTurns.has(turn.id)) || isTurnAlreadySynced(turn.id))) {
     return lastSyncByTask.get(taskId) ?? null;
   }
 
@@ -103,9 +104,9 @@ export async function syncCompletedTurnToCapsule(
     const lane = opts?.force ? undefined : (await Promise.resolve(api.raceMemberships?.()).catch(() => undefined))?.[taskId];
     if (lane && lane.status !== "abandoned" && lane.disposition !== "winner") return null;
 
-    // 接力中途的一棒不是最终结果，全部完成后由接力卡片触发回写
-    const relay = opts?.force ? undefined : await Promise.resolve(api.relayView?.(taskId)).catch(() => undefined);
-    if (relay && relayOpen(relay.chain?.status)) return null;
+    // 接力里的一棒不是最终结果，整条完成后由 syncRelayResultToCapsule 回写
+    const relay = opts?.force || opts?.relayDone ? undefined : await Promise.resolve(api.relayView?.(taskId)).catch(() => undefined);
+    if (relay && (relayOpen(relay.chain?.status) || relay.chain?.legs?.some((l) => l.turn_id === turn.id))) return null;
 
     const capsuleNo = src?.capsule_no ?? null;
     const label = capsuleNo ? `#H-${capsuleNo}` : "关联胶囊";
@@ -164,4 +165,13 @@ export async function syncCompletedTurnToCapsule(
   } finally {
     inFlightTurns.delete(turn.id);
   }
+}
+
+/** 整条接力完成后回写一次。末棒多为只读检查，按正式结果回写，而不是分析评论。 */
+export async function syncRelayResultToCapsule(taskId: string, onToast?: (title: string, body: string, level: "success" | "warn") => void) {
+  const detail = await api.taskDetail(taskId).catch(() => null);
+  const turn = detail?.turns.filter((t) => t.status === "completed").at(-1);
+  if (!detail || !turn) return null;
+  const items = detail.items.filter((i) => !(i.turn_id === turn.id && i.kind === "notice" && i.payload?.type === "phase"));
+  return syncCompletedTurnToCapsule(taskId, turn, { ...detail, items }, { relayDone: true, onToast });
 }

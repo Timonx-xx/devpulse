@@ -1714,6 +1714,11 @@ async fn relay_run(st: State<'_, AppState>, task_id: String, mode: relay::RelayR
 }
 
 #[tauri::command]
+async fn relay_set_auto(st: State<'_, AppState>, task_id: String, auto: bool) -> CmdResult<relay::RelayView> {
+    st.engine.relay_set_auto(&task_id, auto).await.map_err(err)
+}
+
+#[tauri::command]
 async fn relay_verify(st: State<'_, AppState>, task_id: String, commands: Option<Vec<String>>) -> CmdResult<relay::RelayView> {
     st.engine.relay_verify(&task_id, commands).await.map_err(err)
 }
@@ -4440,6 +4445,7 @@ pub fn run() {
             relay_view,
             relay_confirm,
             relay_run,
+            relay_set_auto,
             relay_verify,
             relay_stop_verify,
             relay_rollback,

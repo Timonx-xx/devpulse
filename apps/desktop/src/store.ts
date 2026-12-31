@@ -5,7 +5,7 @@ import { cleanDeviceName, resolveLocalDeviceName } from "./deviceName";
 import { recordClientDiagnosticEvent } from "./diagnostics";
 import { markTaskViewed } from "./newTaskLayout";
 import { LOCAL_SNAPSHOTS_ENABLED } from "./localSnapshots";
-import { syncCompletedTurnToCapsule } from "./capsuleAutoSync";
+import { syncCompletedTurnToCapsule, syncRelayResultToCapsule } from "./capsuleAutoSync";
 import {
   clampRatio, closeSlot, dropTasks, focusedSlot, focusSlot, isCanvasView, MAX_PANES, newSlotId, openInFocused, parseSplit, replaceSlot,
   moveEdge, orderedSlots, serializeSplit, splitKey, splitWith, taskIdsOf, viewOfSlot, visibleTaskIds,
@@ -1115,6 +1115,7 @@ export const actions = {
       case "relay_updated":
         set((s) => ({ relayTick: { ...s.relayTick, [e.task_id]: (s.relayTick[e.task_id] ?? 0) + 1 } }));
         refreshBriefs();
+        if (e.done) void syncRelayResultToCapsule(e.task_id, (title, body, level) => toast(title, body, level, e.task_id));
         break;
       case "race_updated":
         set((s) => ({ raceTick: { ...s.raceTick, [e.race_id]: (s.raceTick[e.race_id] ?? 0) + 1 } }));

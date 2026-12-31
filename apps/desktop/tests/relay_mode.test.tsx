@@ -12,7 +12,8 @@ vi.mock("../src/api", async (orig) => ({
   api: new Proxy({}, { get: (_, k: string) => async (...a: unknown[]) => { calls.push([k, ...a]); return known[k]?.(...a) ?? null; } }),
 }));
 
-import type { AgentConfig, ModelInfo, RelayLeg, RelayView } from "../src/api";
+import type { AgentConfig, ModelInfo, RelayLeg, RelayView, Turn } from "../src/api";
+import { syncCompletedTurnToCapsule, syncRelayResultToCapsule } from "../src/capsuleAutoSync";
 import { resetPilotPageCaches } from "../src/agentReadiness";
 import { askAgentDefaults } from "../src/components/AgentDefaults";
 import { ModalHost } from "../src/components/Modals";
@@ -130,6 +131,7 @@ test("输入 @ 弹出候选，键盘选中填入；写好的接力先核对再�
   const [, input, first, plan] = named("relayCreate")[0];
   expect([input.project_id, first.text]).toEqual(["p", "修复登录超时"]);
   expect(plan.legs.map((l: any) => [l.role, l.engine, l.model])).toEqual([["plan", "antigravity", "gemini-4-carbon-high"], ["execute", "claude", "opus"], ["review", "grok", null]]);
+  expect(plan.auto, "默认全自动").toBe(true);
   expect(plan.verify_commands, "沿用项目上次的验证命令").toEqual(["make test"]);
 });
 
@@ -139,7 +141,7 @@ const leg = (o: Partial<RelayLeg>): RelayLeg => ({
 });
 const view = (current: number, legs: RelayLeg[], o: Partial<RelayView> = {}): RelayView => ({
   busy: false, verifying: false, verify_fresh: false, drifted: [], in_place: false, ...o,
-  chain: { id: "r", task_id: "t", status: "awaiting", current, spec: { goal: "g", background: null, criteria: [{ id: "AC-1", text: "返回 0" }], allowed_paths: [], forbidden_paths: [], verify_commands: ["make test"] }, verify: null, rollbacks: [], legs, created_at: 1, updated_at: 1 },
+  chain: { id: "r", task_id: "t", status: "awaiting", current, auto: false, spec: { goal: "g", background: null, criteria: [{ id: "AC-1", text: "返回 0" }], allowed_paths: [], forbidden_paths: [], verify_commands: ["make test"] }, verify: null, rollbacks: [], legs, created_at: 1, updated_at: 1 },
 });
 const chain3 = (at: number, o: Partial<RelayLeg>) => [leg({ ordinal: 1, status: at > 1 ? "confirmed" : "pending" }), leg({ ordinal: 2, role: "execute", status: at > 2 ? "confirmed" : "pending" }), leg({ ordinal: 3, role: "review", engine: "grok" })].map((l) => (l.ordinal === at ? { ...l, ...o } : l));
 const card = (v: RelayView) => mount(<RelayCard taskId="t" view={v} onView={() => {}} onShowChanges={() => {}} />);
@@ -199,4 +201,39 @@ test("接入 Agent 时选默认模型与思考强度，也可以跟随 Agent 设
   await click(btn("暂不设置"));
   await done;
   expect(named("agentsSave")).toHaveLength(1);
+});
+
+test("可切半自动；全自动停下时写明原因，运行中能随时切换", async () => {
+  await mount(<NewTaskPage />);
+  const box = $<HTMLTextAreaElement>(".nt-prompt")!;
+  await type(box, "@opus执行→@grok检查 修复登录超时");
+  await click($(".btn.send"));
+  expect($(".relay-mode .on")!.textContent).toBe("全自动");
+  await click(btn("半自动"));
+  known.relayCreate = () => ({ task: { id: "t1" } });
+  await click($(".btn.send"));
+  expect(named("relayCreate")[0][3].auto).toBe(false);
+
+  const v = view(3, chain3(3, { status: "awaiting", hold: "验证命令没有通过", packet: { ...emptyPacket, summary: "通过", verdict: "pass" } }));
+  v.chain.auto = true;
+  known.relaySetAuto = () => ({ ...v, chain: { ...v.chain, auto: false } });
+  await card(v);
+  expect(el.textContent).toContain("全自动已停下：验证命令没有通过");
+  await click($(".relay-card .relay-mode button:last-child"));
+  expect(named("relaySetAuto")[0]).toEqual(["relaySetAuto", "t", false]);
+});
+
+test("接力里的回合不单独回写胶囊，整条完成后按正式结果回写一次", async () => {
+  const turn = { id: "u3", status: "completed", ended_at: 2 } as Turn;
+  const v = view(3, chain3(3, { turn_id: "u3", status: "confirmed" }));
+  v.chain.status = "done";
+  const phase = { id: "i1", turn_id: "u3", kind: "notice", payload: { type: "phase", read_only: true } };
+  known.relayView = () => v;
+  known.taskDetail = () => ({ sessions: [], turns: [turn], source: { capsule_id: "c1", space_id: "s1" }, items: [phase, { id: "i2", turn_id: "u3", kind: "agent_message", payload: { text: "两条都满足" } }] });
+  expect(await syncCompletedTurnToCapsule("t", turn)).toBeNull();
+  expect(named("hub")).toHaveLength(0);
+  await syncRelayResultToCapsule("t");
+  expect(named("hub")).toEqual([["hub", "POST", "/api/capsules/c1/status", { status: "done", note: "两条都满足" }, "s1"]]);
+  await syncRelayResultToCapsule("t");
+  expect(named("hub"), "不重复回写").toHaveLength(1);
 });

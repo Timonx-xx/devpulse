@@ -157,7 +157,7 @@ export function parseRelay(text: string, targets: MentionTarget[]): ParsedRelay 
 
 export interface LegDraft { key: string; role: RelayRole; engine: string; choice: ModelChoice; instruction: string; /** 没认出来的原文，提示用户选择 */ unknown?: string }
 /** 列表类字段一行一条。 */
-export interface RelayDraft { legs: LegDraft[]; criteria: string; allowed: string; forbidden: string; verify: string }
+export interface RelayDraft { auto: boolean; legs: LegDraft[]; criteria: string; allowed: string; forbidden: string; verify: string }
 
 let seq = 0;
 export const newLeg = (role: RelayRole, engine: string, choice: ModelChoice = FOLLOW): LegDraft => ({ key: `leg-${++seq}`, role, engine, choice, instruction: "" });
@@ -171,11 +171,12 @@ export function draftOf(parsed: ParsedRelay | null, agents: AgentConfig[], first
   const legs = parsed
     ? parsed.legs.map((l) => ({ ...newLeg(l.role, l.target?.engine ?? "", l.target?.choice), instruction: l.instruction, ...(l.target ? {} : { unknown: l.mention }) }))
     : [newLeg("plan", main, first.choice), newLeg("execute", main, first.choice), newLeg("review", other)];
-  return { legs, criteria: criteria.join("\n"), allowed: "", forbidden: "", verify: "" };
+  return { auto: true, legs, criteria: criteria.join("\n"), allowed: "", forbidden: "", verify: "" };
 }
 
 export const legInput = (l: LegDraft): NewRelayLeg => ({ role: l.role, engine: l.engine, model: l.choice.model, effort: l.choice.effort, instruction: l.instruction.trim() });
 export const planOf = (d: RelayDraft): RelayPlan => ({
+  auto: d.auto,
   legs: d.legs.map(legInput),
   criteria: linesOf(d.criteria), allowed_paths: linesOf(d.allowed), forbidden_paths: linesOf(d.forbidden), verify_commands: linesOf(d.verify),
 });
@@ -205,8 +206,8 @@ export const AC_LABEL: Record<string, string> = { met: "满足", not_met: "不�
 
 export const legStatus = (l: RelayLeg): { text: string; tone: "run" | "wait" | "ok" | "bad" | "idle" } =>
   l.status === "running" ? { text: "运行中", tone: "run" }
-    : l.status === "awaiting" ? { text: "待确认", tone: "wait" }
-      : l.status === "confirmed" ? { text: "已确认", tone: "ok" }
+    : l.status === "awaiting" ? { text: l.hold ? "待处理" : "待确认", tone: "wait" }
+      : l.status === "confirmed" ? { text: l.auto_passed ? "已完成" : "已确认", tone: "ok" }
         : l.status === "interrupted" ? { text: l.failure_kind === "quota_exhausted" ? "额度耗尽" : "已中断", tone: "bad" }
           : { text: "未开始", tone: "idle" };
 

@@ -42,7 +42,7 @@ function relayView(current, o = {}) {
   return {
     busy: false, verifying: false, verify_fresh: !!verified, drifted: [], in_place: false,
     chain: {
-      id: "rl1", task_id: "t3", status: "awaiting", current, verify: verified, rollbacks: [], created_at: 1, updated_at: 1,
+      id: "rl1", task_id: "t3", status: "awaiting", current, auto: true, verify: verified, rollbacks: [], created_at: 1, updated_at: 1,
       spec: { goal: "支付回调超时后会重复入账，补齐幂等键", background: null, criteria, allowed_paths: ["src/", "tests/"], forbidden_paths: ["src/risk/"], verify_commands: ["cargo test -p pay"] },
       legs: legs.map((l, i) => ({
         ordinal: i + 1, status: i + 1 < current ? "confirmed" : i + 1 === current ? "awaiting" : "pending", turn_id: i + 1 <= current ? "u1" : null, effort: null, instruction: "", attempt: 1, output: i + 1 <= current ? "已完成" : "",
@@ -52,6 +52,8 @@ function relayView(current, o = {}) {
     },
   };
 }
+/** 半自动：每棒停下等放行。 */
+const manual = (v) => ({ ...v, chain: { ...v.chain, auto: false } });
 const quota = { status: "interrupted", packet: null, failure_kind: "quota_exhausted", failure: "本周期额度已用完，约 3 小时后恢复。" };
 
 const disabled = (list) => list.map((a) => (a.id === "claude" ? { ...a, enabled: false } : a));
@@ -66,10 +68,10 @@ export function relayScenes() {
     ["relay-mention-fuzzy", fresh, type(".nt-prompt", "@gem"), { cmd: base }],
     ["relay-found", fresh, type(".nt-prompt", WRITTEN), { cmd: base }],
     ["relay-plan", fresh, [type(".nt-prompt", WRITTEN), `document.querySelector(".btn.send")?.click()`], { cmd: base }],
-    ["relay-confirm", t3, toCard, at(relayView(1))],
-    ["relay-violation", t3, toCard, at(relayView(2))],
+    ["relay-confirm", t3, toCard, at(manual(relayView(1)))],
+    ["relay-violation", t3, toCard, at(relayView(2, { hold: "本棒有越界改动" }))],
     ["relay-quota", t3, toCard, at(relayView(2, quota))],
-    ["relay-review", t3, toCard, at(relayView(3))],
+    ["relay-review", t3, toCard, at(manual(relayView(3)))],
     ["agent-defaults", { kind: "settings", pane: "engine" }, `document.querySelector('input.switch[aria-label*="Claude"]:not(:checked)')?.click()`, { cmd: { ...base, ...off, agents_toggle: agents } }],
   ];
 }

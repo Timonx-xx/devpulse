@@ -35,7 +35,7 @@ pub fn contract(role: RelayRole, criteria: &[Criterion]) -> String {
 - `must_read` 只列动手前必须看的代码段并给出行号，Runner 会把内容直接附给下一棒；其余放 `optional_read`。",
         RelayRole::Execute => "\
 - 按上方定稿实现，只改允许范围内的文件。不要提交、切换分支、stash 或 reset。\n\
-- 动手前先对照源码：若定稿的前提与源码不符且影响做法，停止改动，在 `blocked` 里写明不符之处，由用户决定，不要自行改道。\n\
+- 动手前先对照源码：若定稿的前提与源码不符且影响做法，停止改动，在 `blocked` 里写明不符之处，交由用户决定，不要自行改道。\n\
 - 可以自己跑测试，但是否通过以 Runner 代跑的结果为准。",
         RelayRole::Review => "\
 - 只读：不修改任何文件，也不要自己跑测试，测试结果见「确定性事实」。\n\
@@ -96,7 +96,7 @@ pub fn follow_up_reminder(role: RelayRole, criteria: &[Criterion]) -> String {
 
 pub const READ_ONLY_PHASE: &str = "\n\n## 当前阶段：接力只读棒（严禁修改任何文件）\n\
 - 严禁修改、新建、删除文件，严禁执行写操作命令或 git commit/checkout/reset/stash。\n\
-- 按上方「本棒职责」完成分析，并以约定的 relay-handoff 代码块结尾；是否进入下一棒由用户在确认卡上决定，正文里不必询问。\n\
+- 按上方「本棒职责」完成分析，并以约定的 relay-handoff 代码块结尾；之后由接力流程交给下一棒，正文里不必询问。\n\
 - 终端命令可能被拦截。被拦截时改用读文件、搜索工具，仍要给出完整结论，不要就此结束。";
 
 /// 回合正常结束却没有交接块时，Runner 自动补问一次的内容。
@@ -398,6 +398,12 @@ fn prior_leg(cwd: &Path, l: &RelayLeg, latest: bool) -> String {
     if !s.note.trim().is_empty() {
         out.push_str(&format!("\n**用户确认时的补充（优先于下文）**：{}\n", s.note.trim()));
     }
+    if s.auto_passed {
+        out.push_str("\n本棒由全自动放行，用户没有看过这份内容。\n");
+        if s.packet.as_ref().is_some_and(|p| !p.questions.is_empty()) {
+            out.push_str("其中的待定问题用户没有答复：按最稳妥、最容易改回来的做法处理，并在 inferences 里写明所作假设；若不同答案会让做法完全不同，停下并在 `blocked` 里说明。\n");
+        }
+    }
     if s.accepted_violations {
         out.push_str("\n用户已接受本棒的越界改动。\n");
     }
@@ -473,7 +479,7 @@ pub fn render(i: &RenderInput) -> String {
 
     let done: Vec<&RelayLeg> = c.legs.iter().filter(|l| l.ordinal < i.leg.ordinal && l.status == "confirmed").collect();
     if let Some(last) = done.last() {
-        out.push_str("\n## 前面各棒（已由用户确认）\n");
+        out.push_str("\n## 前面各棒\n");
         for l in &done {
             out.push_str(&prior_leg(i.cwd, l, l.ordinal == last.ordinal));
         }
@@ -604,6 +610,7 @@ mod tests {
         let refs = vec![RefCheck { path: "src/a.rs".into(), source: "inference".into(), exists: true, read: "none".into(), changed: false }];
         let plan = LegState { output: "定稿正文".into(), packet: Some(packet), checks: Some(LegChecks { refs, ..Default::default() }), note: "别动接口".into(), ..Default::default() };
         let chain = RelayChain {
+            auto: false,
             id: "r".into(),
             task_id: "t".into(),
             status: "awaiting".into(),

@@ -12,6 +12,20 @@ export const ROLE_OPTIONS = [
   { value: "review", label: "检查", hint: "只读，核对改动与测试结果" },
 ];
 
+const MODES = [
+  { auto: true, label: "全自动", hint: "自动交棒，越界、额度耗尽或检查没过时停下" },
+  { auto: false, label: "半自动", hint: "每棒停下，你看过交接内容再放行" },
+];
+export const modeHint = (auto: boolean) => MODES.find((m) => m.auto === auto)!.hint;
+
+export function RelayMode({ auto, onChange }: { auto: boolean; onChange: (auto: boolean) => void }) {
+  return (
+    <div className="seg relay-mode" role="group" aria-label="接力方式">
+      {MODES.map((m) => <button key={m.label} type="button" className={m.auto === auto ? "on" : ""} aria-pressed={m.auto === auto} title={m.hint} onClick={() => { if (m.auto !== auto) onChange(m.auto); }}>{m.label}</button>)}
+    </div>
+  );
+}
+
 /** 编排各棒、验收标准、改动范围与验证命令。 */
 export function RelayPlanEditor({ draft, onChange, projectId, blocked, onClear }: {
   draft: RelayDraft; onChange: (d: RelayDraft) => void; projectId: string | null; blocked: string | null; onClear?: () => void;
@@ -41,7 +55,8 @@ export function RelayPlanEditor({ draft, onChange, projectId, blocked, onClear }
     <div className="race-roster relay-plan" data-testid="relay-plan" role="group" aria-label="接力编排">
       <div className="race-roster-h">
         <b>接力（{draft.legs.length} 棒）</b>
-        <span className={blocked ? "bad" : ""}>{blocked ?? "同一工作区依次进行，每棒结束由你确认后再交棒"}</span>
+        <span className={blocked ? "bad" : ""}>{blocked ?? modeHint(draft.auto)}</span>
+        <RelayMode auto={draft.auto} onChange={(auto) => onChange({ ...draft, auto })} />
         {onClear && <button type="button" className="link" onClick={onClear}>取消接力</button>}
       </div>
       <div className="race-lanes">

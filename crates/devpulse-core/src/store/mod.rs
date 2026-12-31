@@ -152,9 +152,14 @@ impl Store {
         };
         converge_after_restart(&mut conn, &device_id)?;
         sidechat::converge_streaming(&conn)?;
-        relay::converge_running(&conn)?;
+        let relays = relay::converge_running(&conn)?;
         backfill_legacy_feishu_task_titles(&mut conn, &device_id)?;
-        Ok(Self { conn, device_id, local_space_id })
+        let mut store = Self { conn, device_id, local_space_id };
+        for id in relays {
+            // 停在两棒之间时没有回合可收敛，任务也要回到待处理
+            let _ = store.set_task_status(&id, TaskStatus::Attention);
+        }
+        Ok(store)
     }
 
     pub fn device_id(&self) -> &str {

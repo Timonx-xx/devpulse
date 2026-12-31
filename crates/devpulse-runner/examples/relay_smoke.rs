@@ -1,7 +1,8 @@
-//! 真实接力冒烟：临时仓库里由三家真实 Agent 依次规划 → 执行 → 检查，每棒自动确认，验证命令由 Runner 运行。
+//! 真实接力冒烟：临时仓库里由三家真实 Agent 依次规划 → 执行 → 检查，默认逐棒确认，验证命令由 Runner 运行。
 //! 运行：cargo run -p devpulse-runner --example relay_smoke
 //!
 //! - `DP_RELAY_LEGS=antigravity:gemini-4-carbon-high,claude:opus,grok` 指定三棒的 Agent 与模型
+//! - `DP_RELAY_MODE=auto` 全自动：中途不做任何确认，直到完成或自己停下
 //! - `DP_RELAY_MODE=handoff` 执行棒改到一半时停下，保留现场换第三棒的 Agent 接着做（模拟额度耗尽后换人）
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -97,7 +98,9 @@ async fn main() {
     });
 
     let project = store.lock().unwrap().add_project("cart", &repo.to_string_lossy(), None).unwrap().project.id;
+    let auto = std::env::var("DP_RELAY_MODE").as_deref() == Ok("auto");
     let plan = RelayPlan {
+        auto,
         legs,
         criteria: vec!["满减面额大于小计时 total 返回 0".into(), "百分比折扣结果不变".into(), "新增一条覆盖该情况的测试".into()],
         allowed_paths: vec!["cart.py".into(), "test_cart.py".into()],
@@ -110,6 +113,20 @@ async fn main() {
     println!("临时目录 {}", root.display());
 
     let v = settle(&engine, &id).await;
+    if auto {
+        for l in &v.chain.legs {
+            let mut one = v.clone();
+            one.chain.current = l.ordinal;
+            show(&root, &one);
+            println!("自动放行 {}，停下原因 {:?}", l.state.auto_passed, l.state.hold);
+        }
+        println!("验证 {:?}，仍对应当前内容 {}", v.chain.verify.as_ref().map(|r| r.results.iter().map(|r| r.exit_code).collect::<Vec<_>>()), v.verify_fresh);
+        println!("=== 接力 {}，任务 {:?}", v.chain.status, store.lock().unwrap().get_task(&id).unwrap().status);
+        let cwd = store.lock().unwrap().current_session(&id).unwrap().cwd.unwrap();
+        println!("{}", git::run(Path::new(&cwd), &["diff", "HEAD"]).unwrap());
+        engine.shutdown().await;
+        return;
+    }
     show(&root, &v);
     confirm(&engine, &id, 1).await;
 
@@ -160,7 +177,7 @@ async fn settle(engine: &Arc<Engine>, id: &str) -> RelayView {
         if !v.busy && v.chain.status != "running" {
             return v;
         }
-        assert!(begin.elapsed() < Duration::from_secs(600), "单棒超过 10 分钟");
+        assert!(begin.elapsed() < Duration::from_secs(900), "等待超过 15 分钟");
     }
 }
 

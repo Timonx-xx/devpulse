@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { agentDisplayName } from "../agent";
 import { api, type HandoffPacket, type NewRelayLeg, type RelayDecision, type RelayLeg, type RelayRole, type RelayView } from "../api";
-import { syncCompletedTurnToCapsule } from "../capsuleAutoSync";
 import type { ModelChoice } from "../modelChoice";
 import { AC_LABEL, emptyPacket, legStatus, linesOf, parseRelay, draftOf, draftProblem, planOf, READ_LABEL, relayOpen, ROLE_LABEL, type RelayDraft } from "../relay";
 import { getState, toast, toastError, useStore } from "../store";
@@ -12,7 +11,7 @@ import { Markdown } from "./Markdown";
 import { useMention } from "./MentionInput";
 import { confirmDialog } from "./Modals";
 import { AgentPicker, ModelPicker } from "./ModelPicker";
-import { Lines, RelayPlanEditor } from "./RelayPlanEditor";
+import { Lines, RelayMode, RelayPlanEditor } from "./RelayPlanEditor";
 
 /** 任务的接力状态；没有接力时为 null。`stamp` 变化（改动、回合结束）时重新读取。 */
 export function useRelay(taskId: string, on: boolean, stamp: string): [RelayView | null, (v: RelayView) => void] {
@@ -55,12 +54,13 @@ export function RelayCard({ taskId, view, onView, onShowChanges }: { taskId: str
           {chain.legs.map((l) => (
             <li key={l.ordinal}>
               <button type="button" aria-pressed={l.ordinal === shown.ordinal} className={l.ordinal === shown.ordinal ? "on" : ""} onClick={() => setPicked(l.ordinal)}
-                title={`第 ${l.ordinal} 棒 · ${ROLE_LABEL[l.role]} · ${legStatus(l).text}`}>
-                <span className={`race-dot ${legStatus(l).tone}`} /><AgentMark engine={l.engine} />{ROLE_LABEL[l.role]}<small>{agentDisplayName(l.engine, agents)}</small>
+                title={`第 ${l.ordinal} 棒 · ${ROLE_LABEL[l.role]} · ${agentDisplayName(l.engine, agents)} · ${legStatus(l).text}`}>
+                <span className={`race-dot ${legStatus(l).tone}`} /><AgentMark engine={l.engine} />{ROLE_LABEL[l.role]}{(l.ordinal === shown.ordinal || chain.legs.length < 3) && <small>{agentDisplayName(l.engine, agents)}</small>}
               </button>
             </li>
           ))}
         </ol>
+        {open && <RelayMode auto={chain.auto} onChange={(auto) => void api.relaySetAuto(taskId, auto).then(onView).catch((e) => toastError(e, "切换失败"))} />}
         <span className="relay-st">{chain.status === "done" ? "已完成" : chain.status === "ended" ? "已结束" : view.verifying ? "正在验证" : view.busy ? "处理中" : legStatus(current).text}</span>
       </div>
       {shown !== current ? <div className="relay-b"><Handoff leg={shown} chain={chain} /></div>
@@ -188,9 +188,6 @@ function Confirm({ taskId, view, onView, onShowChanges, leg, undo }: {
     const v = await act(() => api.relayConfirm(taskId, d), "确认失败");
     if (v?.chain.status !== "done") return;
     toast("接力已完成", undefined, "success", taskId);
-    // 中途各棒不回写胶囊，全部完成后写最后一次
-    const detail = await api.taskDetail(taskId).catch(() => null), turn = detail?.turns.filter((t) => t.status === "completed").at(-1);
-    if (detail && turn) void syncCompletedTurnToCapsule(taskId, { ...turn }, relayAsResult(detail, turn.id), { onToast: (t, b, l) => toast(t, b, l, taskId) });
   };
   const undoBar = undo && (
     <p className="relay-undo">{undo.partial ? "已还原越界文件" : `已回退到第 ${undo.ordinal} 棒开始前`}。
@@ -202,7 +199,7 @@ function Confirm({ taskId, view, onView, onShowChanges, leg, undo }: {
     return (
       <div className="relay-b">
         {view.verifying ? <Verify view={view} act={act} commands={chain.spec.verify_commands} />
-          : <p className="muted"><span className="spin" />{leg.status === "running" ? `第 ${leg.ordinal} 棒正在运行，结束后在这里确认。` : "正在准备：保存快照并整理交接内容…"}</p>}
+          : <p className="muted"><span className="spin" />{leg.status === "running" ? `第 ${leg.ordinal} 棒正在运行，${chain.auto ? (next ? "没有问题会自动交给下一棒。" : "没有问题会自动完成。") : "结束后在这里确认。"}` : "正在准备：保存快照并整理交接内容…"}</p>}
       </div>
     );
   }
@@ -222,6 +219,8 @@ function Confirm({ taskId, view, onView, onShowChanges, leg, undo }: {
   }
 
   const bad = !!c?.violations.length || !!c?.snapshot_error;
+  // 越界、受阻、缺交接内容各有自己的提示，不重复
+  const held = leg.hold && !bad && p && !p.blocked ? leg.hold : null;
   const violated = c?.violations.filter((v) => v.path) ?? [];
   const problems = (
     <>
@@ -269,8 +268,9 @@ function Confirm({ taskId, view, onView, onShowChanges, leg, undo }: {
   return (
     <div className="relay-b">
       {p?.blocked && <div className="relay-warn" role="alert"><b>执行棒停下了：方案与源码不符</b><p>{p.blocked}</p></div>}
-      {rework && <div className="relay-warn"><b>检查未通过，建议返工</b></div>}
+      {rework && !held && <div className="relay-warn"><b>检查未通过，建议返工</b></div>}
       {!p && <div className="relay-warn"><b>{leg.output ? "没有给出合格的交接内容" : "本棒没有任何产出"}</b><p>{leg.output ? `${leg.packet_error ?? ""}。下一棒会直接收到答复原文；也可以在下方输入框让它补上。` : "请重做或换 Agent，也可以写明补充说明后继续。"}</p></div>}
+      {held && <div className="relay-warn" role="alert"><b>全自动已停下：{held}</b></div>}
       {problems}
       {p && <Lines label={leg.role === "review" ? "检查结论" : "结论"} value={form.summary} onChange={(summary) => setForm({ ...form, summary })} />}
       {(p?.steps.length || form.steps) ? <Lines label={leg.role === "review" ? "需要返工" : "步骤"} note="每行一条，可直接修改" value={form.steps} onChange={(steps) => setForm({ ...form, steps })} /> : null}
@@ -302,11 +302,6 @@ function Confirm({ taskId, view, onView, onShowChanges, leg, undo }: {
   );
 }
 
-/** 最后一棒多为只读检查；整条接力完成时按正式结果回写，而不是分析评论。 */
-function relayAsResult(detail: NonNullable<Awaited<ReturnType<typeof api.taskDetail>>>, turnId: string) {
-  return { ...detail, items: detail.items.filter((i) => !(i.turn_id === turnId && i.kind === "notice" && i.payload?.type === "phase")) };
-}
-
 /** 在已有任务上发起接力。 */
 export function RelayStartDialog({ taskId, projectId, engine, choice, text, attachments, onClose, onStarted }: {
   taskId: string; projectId: string | null; engine: string; choice: ModelChoice; text: string; attachments: string[]; onClose: () => void; onStarted: (v: RelayView) => void;
@@ -322,7 +317,7 @@ export function RelayStartDialog({ taskId, projectId, engine, choice, text, atta
     // 带着写好的接力打开时立即套用；之后在输入框里改写，离开输入框再套用，不打断输入
     if (!parsed || !mention.targets.length || (seeded.current && document.activeElement === ref.current)) return;
     seeded.current = true;
-    setDraft((d) => ({ ...draftOf(parsed, getState().agents ?? [], { engine, choice }), criteria: d.criteria, allowed: d.allowed, forbidden: d.forbidden, verify: d.verify }));
+    setDraft((d) => ({ ...draftOf(parsed, getState().agents ?? [], { engine, choice }), auto: d.auto, criteria: d.criteria, allowed: d.allowed, forbidden: d.forbidden, verify: d.verify }));
     setGoal(parsed.goal);
   });
   const problem = draftProblem(draft);

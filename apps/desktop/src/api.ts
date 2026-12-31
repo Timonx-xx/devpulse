@@ -2952,7 +2952,7 @@ export type EngineEvent =
   | { type: "turn_updated"; task_id: string; turn: Turn }
   | { type: "quota_changed" }
   | { type: "race_updated"; race_id: string; status: RaceGroup["status"] }
-  | { type: "relay_updated"; task_id: string }
+  | { type: "relay_updated"; task_id: string; done?: boolean }
   | { type: "usage_updated"; task_id: string; usage: TurnUsage }
   | { type: "item_appended"; task_id: string; item: TurnItem }
   | { type: "job_updated"; task_id: string; job: TaskJob }
@@ -3112,7 +3112,8 @@ export interface CreateRaceRequest {
 
 export type RelayRole = "plan" | "execute" | "review";
 export interface NewRelayLeg { role: RelayRole; engine: string; model: string | null; effort: string | null; instruction: string }
-export interface RelayPlan { legs: NewRelayLeg[]; criteria: string[]; allowed_paths: string[]; forbidden_paths: string[]; verify_commands: string[] }
+/** `auto` 缺省即全自动 */
+export interface RelayPlan { auto?: boolean; legs: NewRelayLeg[]; criteria: string[]; allowed_paths: string[]; forbidden_paths: string[]; verify_commands: string[] }
 export interface FilePointer { path: string; lines: string | null; why: string }
 /** 前棒按固定格式产出的交接内容 */
 export interface HandoffPacket {
@@ -3131,12 +3132,12 @@ export interface RelayLeg {
   ordinal: number; role: RelayRole; engine: string; model: string | null; effort: string | null;
   status: "pending" | "running" | "awaiting" | "interrupted" | "confirmed"; turn_id: string | null;
   instruction: string; attempt: number; before: { tree: string } | null; after: { tree: string } | null; output: string;
-  packet: HandoffPacket | null; packet_error: string | null; checks: RelayChecks | null; note: string; accepted_violations: boolean;
+  packet: HandoffPacket | null; packet_error: string | null; checks: RelayChecks | null; note: string; accepted_violations: boolean; auto_passed?: boolean; /** 全自动在本棒停下的原因 */ hold?: string | null;
   failure_kind: string | null; failure: string | null; started_at: number | null; ended_at: number | null;
 }
 export interface RelayVerifyRun { tree: string; results: { command: string; exit_code: number | null; note: string | null; duration_ms: number; output: string }[]; mutated: string[]; at: number }
 export interface RelayChain {
-  id: string; task_id: string; status: "running" | "awaiting" | "done" | "ended"; current: number;
+  id: string; task_id: string; status: "running" | "awaiting" | "done" | "ended"; current: number; auto: boolean;
   spec: { goal: string; background: string | null; criteria: { id: string; text: string }[]; allowed_paths: string[]; forbidden_paths: string[]; verify_commands: string[] };
   verify: RelayVerifyRun | null; rollbacks: { ordinal: number; saved: { reference: string }; files: string[]; at: number; undone: boolean; partial: boolean }[];
   legs: RelayLeg[]; created_at: number; updated_at: number;
@@ -3360,6 +3361,7 @@ export const api = {
   relayView: (taskId: string) => invoke<RelayView | null>("relay_view", { taskId }),
   relayConfirm: (taskId: string, decision: RelayDecision) => invoke<RelayView>("relay_confirm", { taskId, decision }),
   relayRun: (taskId: string, mode: "start" | "continue" | "redo", agent: { engine: string; model: string | null; effort: string | null } | null) => invoke<RelayView>("relay_run", { taskId, mode, agent }),
+  relaySetAuto: (taskId: string, auto: boolean) => invoke<RelayView>("relay_set_auto", { taskId, auto }),
   relayVerify: (taskId: string, commands: string[] | null) => invoke<RelayView>("relay_verify", { taskId, commands }),
   relayStopVerify: (taskId: string) => invoke<void>("relay_stop_verify", { taskId }),
   relayRollback: (taskId: string, ordinal: number, onlyViolations: boolean) => invoke<RelayView>("relay_rollback", { taskId, ordinal, onlyViolations }),

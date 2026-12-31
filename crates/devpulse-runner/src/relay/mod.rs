@@ -1,6 +1,8 @@
 //! 接力模式：同一任务、同一工作区，由多个 Agent 依次完成规划 → 执行 → 检查。
 //!
-//! - 每一棒结束都停在确认卡，由用户决定交给下一棒、返工、换人续做或回退，不自动流转；
+//! - 默认全自动：棒末核对没有问题就直接交给下一棒，检查不通过自动返工（有轮数上限）；
+//!   越界、中断、额度耗尽、方案受阻、没有交接内容、验证不通过时停在确认卡，写明原因；
+//! - 半自动：每一棒都停在确认卡，由用户看过交接内容后放行；
 //! - 交接内容由前棒按固定格式产出，Runner 只补可核对的事实，不用模型总结模型；
 //! - 棒前棒后各拍一次完整树快照，棒末核对越界改动；回退前先保存当前内容，额度耗尽时默认保留现场；
 //! - 写入前拦截不可靠（工作区内的写入多数驱动不发审批），因此承诺是「棒末发现、停下、可还原」。
@@ -37,8 +39,8 @@ pub(crate) struct RelayRuns {
     busy: Mutex<HashMap<String, Busy>>,
     /// 回合收尾处只有 `&self`，后台补问需要持有引擎
     engine: Mutex<Weak<Engine>>,
-    /// 正等着自动补问的任务
-    nudging: Mutex<HashSet<String>>,
+    /// 正等着自动进入下一步（补问、交棒）的任务
+    moving: Mutex<HashSet<String>>,
 }
 
 struct Busy {
@@ -51,14 +53,15 @@ struct BusyGuard {
     task_id: String,
 }
 
-struct NudgeGuard {
+struct MoveGuard {
     engine: Arc<Engine>,
     task_id: String,
 }
 
-impl Drop for NudgeGuard {
+impl Drop for MoveGuard {
     fn drop(&mut self) {
-        lock(&self.engine.relay_runs.nudging).remove(&self.task_id);
+        lock(&self.engine.relay_runs.moving).remove(&self.task_id);
+        self.engine.relay_rest(&self.task_id);
         self.engine.emit_relay(&self.task_id);
     }
 }
@@ -66,13 +69,24 @@ impl Drop for NudgeGuard {
 impl Drop for BusyGuard {
     fn drop(&mut self) {
         lock(&self.engine.relay_runs.busy).remove(&self.task_id);
+        self.engine.relay_rest(&self.task_id);
         self.engine.emit_relay(&self.task_id);
     }
+}
+
+/// 自动返工的轮数上限，超过后交给用户判断。
+const AUTO_REWORKS: usize = 2;
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct RelayPlan {
     pub legs: Vec<NewRelayLeg>,
+    /// 全自动（默认）；`false` 为半自动，每棒等用户放行
+    #[serde(default = "yes")]
+    pub auto: bool,
     #[serde(default)]
     pub criteria: Vec<String>,
     #[serde(default)]
@@ -99,6 +113,9 @@ pub struct RelayDecision {
     pub append: Vec<NewRelayLeg>,
     /// 调整下一棒的 Agent、模型与要求
     pub next: Option<NewRelayLeg>,
+    /// 由全自动放行，不是用户点的
+    #[serde(skip)]
+    pub auto: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -276,13 +293,60 @@ fn chain_diff(cwd: &Path, base: &TreeSnapshot, head: &TreeSnapshot) -> Result<Op
     Ok(Some(packet::ChainDiff { base: base.commit.clone(), head: head.commit.clone(), files, patch: Some(patch), total_lines, sensitive }))
 }
 
+/// 全自动在这一棒之后怎么走。
+enum AutoStep {
+    Next(Vec<NewRelayLeg>),
+    Hold(String),
+}
+
+/// 棒末能否不经用户直接往下走。只看 Runner 核对的事实与约定字段，拿不准就停下。
+fn auto_step(c: &RelayChain, leg: &RelayLeg) -> AutoStep {
+    let hold = |s: &str| AutoStep::Hold(s.into());
+    match &leg.state.checks {
+        Some(k) if k.snapshot_error.is_some() => return hold("未能核对本棒的改动"),
+        Some(k) if !k.violations.is_empty() => return hold("本棒有越界改动"),
+        Some(_) => {}
+        None => return hold("未能核对本棒的改动"),
+    }
+    let Some(p) = &leg.state.packet else { return hold("本棒没有给出合格的交接内容") };
+    if p.blocked.is_some() {
+        return hold("方案与源码不符，需要你决定");
+    }
+    let next = c.leg(leg.ordinal + 1);
+    if leg.role == RelayRole::Review {
+        match p.verdict.as_deref() {
+            Some("rework") if next.is_some_and(|n| n.role == RelayRole::Execute) => return AutoStep::Next(vec![]),
+            Some("rework") => {
+                let rounds = c.legs.iter().filter(|l| l.ordinal < leg.ordinal && l.role == RelayRole::Review && l.state.packet.as_ref().is_some_and(|p| p.verdict.as_deref() == Some("rework"))).count();
+                if rounds >= AUTO_REWORKS {
+                    return AutoStep::Hold(format!("已自动返工 {AUTO_REWORKS} 轮，检查仍未通过"));
+                }
+                let Some(fix) = c.legs.iter().rev().find(|l| l.ordinal < leg.ordinal && l.role == RelayRole::Execute) else { return hold("检查未通过，前面没有可返工的执行棒") };
+                if c.legs.len() + 2 > MAX_LEGS {
+                    return hold("检查未通过，棒数已到上限");
+                }
+                let again = |l: &RelayLeg| NewRelayLeg { role: l.role, engine: l.engine.clone(), model: l.model.clone(), effort: l.effort.clone(), instruction: String::new() };
+                return AutoStep::Next(vec![again(fix), again(leg)]);
+            }
+            Some(_) => {}
+            None => return hold("检查棒没有给出通过或返工的结论"),
+        }
+    }
+    // 后面还有人把关时先往下走；要收尾时，每条验收标准都得有「满足」的交代
+    let met = |id: &str| p.acceptance.iter().any(|a| a.id.trim().eq_ignore_ascii_case(id) && a.status == "met");
+    if next.is_none() && leg.role != RelayRole::Plan && c.spec.criteria.iter().any(|a| !met(&a.id)) {
+        return hold("还有验收标准没有确认满足");
+    }
+    AutoStep::Next(vec![])
+}
+
 impl Engine {
     fn relay_db(&self) -> MutexGuard<'_, Store> {
         lock(self.store())
     }
 
     pub(crate) fn emit_relay(&self, task_id: &str) {
-        self.emit_public(EngineEvent::RelayUpdated { task_id: task_id.to_string() });
+        self.emit_public(EngineEvent::RelayUpdated { task_id: task_id.to_string(), done: false });
     }
 
     fn relay_hold(self: &Arc<Self>, task_id: &str) -> Result<BusyGuard> {
@@ -299,6 +363,39 @@ impl Engine {
 
     pub(crate) fn relay_busy(&self, task_id: &str) -> bool {
         lock(&self.relay_runs.busy).contains_key(task_id)
+    }
+
+    /// 接力正要自己进入下一步（补问或交棒）。
+    pub(crate) fn relay_moving(&self, task_id: &str) -> bool {
+        lock(&self.relay_runs.moving).contains(task_id)
+    }
+
+    /// 后台处理结束却没有接着跑：接力停在卡片上，任务回到待处理。
+    fn relay_rest(&self, task_id: &str) {
+        if self.relay_moving(task_id) || self.relay_busy(task_id) {
+            return;
+        }
+        let rested = {
+            let mut s = self.relay_db();
+            let parked = s.open_relay(task_id).ok().flatten().is_some_and(|c| c.status == "awaiting");
+            let idle = parked && !s.is_task_busy(task_id).unwrap_or(true) && s.get_task(task_id).is_ok_and(|t| t.status == TaskStatus::Active);
+            idle && s.set_task_status(task_id, TaskStatus::Attention).is_ok()
+        };
+        if rested {
+            self.emit_task(task_id);
+        }
+    }
+
+    /// 切换全自动 / 半自动，运行中也可以；从下一次交棒起生效。
+    pub async fn relay_set_auto(self: &Arc<Self>, task_id: &str, auto: bool) -> Result<RelayView> {
+        {
+            let mut s = self.relay_db();
+            s.ensure_local_exec(task_id)?;
+            let c = s.open_relay(task_id)?.ok_or_else(|| invalid("这个任务没有进行中的接力"))?;
+            s.set_relay_auto(&c.id, auto)?;
+        }
+        self.emit_relay(task_id);
+        self.relay_view_now(task_id).await
     }
 
     /// 停止正在运行的验证命令。
@@ -382,7 +479,7 @@ impl Engine {
             if !git::is_repo(&self.relay_cwd(&id)?) {
                 return Err(invalid("项目目录不是 Git 仓库：没有 Git 就无法拍快照和回退，不能接力"));
             }
-            self.relay_db().create_relay(&id, &spec, &legs)?;
+            self.relay_db().create_relay(&id, &spec, &legs, plan.auto)?;
             Ok(())
         }
         .await;
@@ -426,7 +523,7 @@ impl Engine {
         }
         spec.goal = goal;
         spec.background = background(&detail);
-        self.relay_db().create_relay(task_id, &spec, &legs)?;
+        self.relay_db().create_relay(task_id, &spec, &legs, plan.auto)?;
         self.remember_verify(detail.task.project_id.as_deref(), &spec.verify_commands);
         let me = self.clone();
         let id = task_id.to_string();
@@ -554,7 +651,7 @@ impl Engine {
         let st = &mut leg.state;
         (st.after, st.packet, st.packet_error, st.failure, st.failure_kind, st.ended_at) = (None, None, None, None, None, None);
         st.output.clear();
-        st.accepted_violations = false;
+        (st.accepted_violations, st.auto_passed, st.hold) = (false, false, None);
         st.started_at = Some(now_ms());
         let mut c = chain.clone();
         c.status = "running".into();
@@ -686,33 +783,47 @@ impl Engine {
         }
         let clean = leg.state.checks.as_ref().is_some_and(|c| c.violations.is_empty() && c.snapshot_error.is_none());
         let nudge = done && clean && leg.state.packet.is_none() && !leg.state.nudged;
-        if nudge {
-            self.relay_nudge(task_id, &chain.id, leg.ordinal);
-        }
+        let pass = !nudge && done && chain.auto && {
+            match auto_step(&chain, &leg) {
+                AutoStep::Next(_) => true,
+                AutoStep::Hold(why) => {
+                    leg.state.hold = Some(why);
+                    false
+                }
+            }
+        };
         {
             let mut s = self.relay_db();
             let _ = s.save_relay_leg(&chain.id, &leg);
             let _ = s.save_relay(&RelayChain { status: "awaiting".into(), ..chain.clone() });
+        }
+        if nudge || pass {
+            self.relay_follow(task_id, &chain.id, leg.ordinal, nudge);
         }
         self.emit_relay(task_id);
         let at = format!("第 {}/{} 棒 · {}", leg.ordinal, chain.legs.len(), leg.role.label());
         let bad = leg.state.checks.as_ref().is_some_and(|c| !c.violations.is_empty() || c.snapshot_error.is_some());
         Some(match (&leg.state, done) {
             _ if nudge => (format!("{at}正在补交接内容"), "info"),
+            _ if pass => (format!("{at}已完成"), "info"),
             (_, true) if bad => (format!("{at}改动越界 · 待你处理"), "warn"),
             (s, true) if s.packet.as_ref().is_some_and(|p| p.blocked.is_some()) => (format!("{at}已停下 · 方案与源码不符"), "warn"),
+            (s, true) if s.hold.is_some() => (format!("{at}已停下 · {}", s.hold.as_deref().unwrap_or_default()), "warn"),
             (_, true) => (format!("{at}已完成 · 待你确认"), "success"),
             (s, false) if s.failure_kind.as_deref() == Some("quota_exhausted") => (format!("{at}额度耗尽 · 现场已保留"), "warn"),
             _ => (format!("{at}已中断 · 现场已保留"), "warn"),
         })
     }
 
-    /// 有的 Agent 遇到被拦截的操作会不留结论就结束。自动请它收尾一次，仍没有才交给用户处理。
-    fn relay_nudge(&self, task_id: &str, relay_id: &str, ordinal: i64) {
+    /// 等上一回合收尾后自动进入下一步。
+    ///
+    /// `nudge`：有的 Agent 遇到被拦截的操作会不留结论就结束，自动请它收尾一次，仍没有才交给用户处理；
+    /// 否则为全自动交棒。
+    fn relay_follow(&self, task_id: &str, relay_id: &str, ordinal: i64, nudge: bool) {
         let (Some(me), Ok(rt)) = (lock(&self.relay_runs.engine).upgrade(), tokio::runtime::Handle::try_current()) else { return };
         let (task_id, relay_id) = (task_id.to_string(), relay_id.to_string());
-        lock(&self.relay_runs.nudging).insert(task_id.clone());
-        let guard = NudgeGuard { engine: me.clone(), task_id: task_id.clone() };
+        lock(&self.relay_runs.moving).insert(task_id.clone());
+        let guard = MoveGuard { engine: me.clone(), task_id: task_id.clone() };
         rt.spawn(async move {
             let _guard = guard;
             // 等上一回合收尾；用户在此期间自己操作了就不再打扰
@@ -721,21 +832,75 @@ impl Engine {
                 let ready = {
                     let mut s = me.relay_db();
                     let Ok(Some(c)) = s.open_relay(&task_id) else { return };
-                    let Some(mut l) = c.current_leg().filter(|l| c.id == relay_id && l.ordinal == ordinal && l.status == "awaiting" && !l.state.nudged).cloned() else { return };
+                    let Some(mut l) = c.current_leg().filter(|l| c.id == relay_id && l.ordinal == ordinal && l.status == "awaiting" && !(nudge && l.state.nudged)).cloned() else { return };
                     let idle = !s.is_task_busy(&task_id).unwrap_or(true) && !me.is_task_runtime_busy(&task_id) && !me.relay_busy(&task_id);
-                    if idle {
+                    if idle && nudge {
                         l.state.nudged = true;
                         l.state.draft = l.state.output.clone();
                         let _ = s.save_relay_leg(&c.id, &l);
                     }
                     idle
                 };
+                if ready && !nudge {
+                    if let Err(why) = me.relay_pass(&task_id, ordinal).await {
+                        me.relay_hold_at(&task_id, ordinal, &why);
+                    }
+                    return;
+                }
                 if ready {
                     let _ = me.dispatch(&task_id, DispatchInput { text: packet::NUDGE.into(), ..Default::default() }).await;
                     return;
                 }
             }
         });
+    }
+
+    /// 全自动放行一棒。`Err` 是停下的原因。
+    async fn relay_pass(self: &Arc<Self>, task_id: &str, ordinal: i64) -> std::result::Result<(), String> {
+        let load = || self.relay_db().open_relay(task_id).ok().flatten().and_then(|c| c.current_leg().filter(|l| l.ordinal == ordinal).cloned().map(|l| (c, l)));
+        let Some((c, leg)) = load() else { return Ok(()) };
+        // 等待期间改成了半自动
+        if !c.auto {
+            return Ok(());
+        }
+        let append = match auto_step(&c, &leg) {
+            AutoStep::Next(v) => v,
+            AutoStep::Hold(why) => return Err(why),
+        };
+        let last = append.is_empty() && c.leg(ordinal + 1).is_none();
+        if last && !c.spec.verify_commands.is_empty() {
+            // 收尾前的结果必须对应最终内容；检查棒没改动时沿用已有结果
+            let hold = self.relay_hold(task_id).map_err(|e| e.to_string())?;
+            let ran = self.relay_run_verify(task_id, false).await;
+            drop(hold);
+            if !ran.map_err(|e| format!("验证没能运行：{e}"))? {
+                return Err("验证已停止".into());
+            }
+            let Some((c, _)) = load() else { return Ok(()) };
+            if !c.auto {
+                return Ok(());
+            }
+            if c.verify.as_ref().is_none_or(|v| v.results.iter().any(|r| !r.passed())) {
+                return Err("验证命令没有通过".into());
+            }
+        }
+        let v = self.relay_confirm(task_id, RelayDecision { ordinal, append, auto: true, ..Default::default() }).await.map_err(|e| e.to_string())?;
+        if v.chain.status == "done" {
+            let title = self.relay_db().get_task(task_id).map(|t| t.title).unwrap_or_default();
+            self.emit_public(EngineEvent::notify(task_id, "接力已完成", title, "success"));
+        }
+        Ok(())
+    }
+
+    fn relay_hold_at(&self, task_id: &str, ordinal: i64, why: &str) {
+        let mut s = self.relay_db();
+        let Ok(Some(c)) = s.open_relay(task_id) else { return };
+        let Some(mut l) = c.leg(ordinal).filter(|l| l.status == "awaiting").cloned() else { return };
+        l.state.hold = Some(why.to_string());
+        let _ = s.save_relay_leg(&c.id, &l);
+        let title = s.get_task(task_id).map(|t| t.title).unwrap_or_default();
+        drop(s);
+        self.emit_public(EngineEvent::notify(task_id, format!("第 {}/{} 棒 · {}已停下 · {why}", ordinal, c.legs.len(), l.role.label()), title, "warn"));
     }
 
     /// 拍棒后快照并核对改动。快照失败时如实记录，确认时会要求用户明确放行。
@@ -811,7 +976,7 @@ impl Engine {
                 chain = me.relay_db().get_relay(&chain.id)?;
             }
             let (busy, verifying) = lock(&me.relay_runs.busy).get(&id).map_or((false, false), |b| (true, b.verifying));
-            let busy = busy || lock(&me.relay_runs.nudging).contains(&id);
+            let busy = busy || me.relay_moving(&id);
             let session = me.relay_db().current_session(&id)?;
             let mut view = RelayView { busy, verifying, verify_fresh: false, drifted: vec![], in_place: session.workspace_mode == WorkspaceMode::InPlace, chain };
             if view.chain.status != "running"
@@ -868,6 +1033,7 @@ impl Engine {
             c.spec.verify_commands = verify::clean_commands(v).map_err(invalid)?;
         }
         leg.status = "confirmed".into();
+        (leg.state.auto_passed, leg.state.hold) = (d.auto, None);
         leg.state.note = d.note.trim().to_string();
         leg.state.accepted_violations = d.accept_violations && (!checks.violations.is_empty() || checks.snapshot_error.is_some());
         if let Some(p) = d.packet {
@@ -888,6 +1054,7 @@ impl Engine {
             c.status = "done".into();
             self.relay_db().save_relay(&c)?;
             self.relay_finish_task(task_id);
+            self.emit_public(EngineEvent::RelayUpdated { task_id: task_id.to_string(), done: true });
             drop(hold);
             return self.relay_view_now(task_id).await;
         };
@@ -908,7 +1075,7 @@ impl Engine {
     fn relay_finish_task(&self, task_id: &str) {
         {
             let mut s = self.relay_db();
-            if s.get_task(task_id).is_ok_and(|t| t.status == TaskStatus::Attention) {
+            if s.get_task(task_id).is_ok_and(|t| matches!(t.status, TaskStatus::Attention | TaskStatus::Active)) {
                 let _ = s.set_task_status(task_id, TaskStatus::Done);
             }
         }
@@ -918,11 +1085,26 @@ impl Engine {
     /// 后台启动一棒；检查棒先补齐对应当前内容的验证结果。
     fn relay_advance(self: &Arc<Self>, hold: BusyGuard, task_id: &str, ordinal: i64, resuming: bool) {
         let (me, id) = (self.clone(), task_id.to_string());
+        {
+            // 跑验证、拍快照期间也算进行中
+            let mut s = self.relay_db();
+            if let Ok(Some(mut c)) = s.open_relay(task_id) {
+                c.status = "running".into();
+                let _ = s.save_relay(&c);
+                let _ = s.set_task_status(task_id, TaskStatus::Active);
+            }
+        }
+        self.emit_task(task_id);
         tokio::spawn(async move {
             let _hold = hold;
             let review = me.relay_db().open_relay(&id).ok().flatten().is_some_and(|c| c.leg(ordinal).is_some_and(|l| l.role == RelayRole::Review));
             if review && !me.relay_run_verify(&id, false).await.unwrap_or(true) {
                 // 用户停止了验证：停在卡片上，由用户决定重跑还是直接开始
+                let mut s = me.relay_db();
+                if let Ok(Some(mut c)) = s.open_relay(&id) {
+                    c.status = "awaiting".into();
+                    let _ = s.save_relay(&c);
+                }
                 return;
             }
             let _ = me.relay_launch(&id, ordinal, resuming, None).await;
