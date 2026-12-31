@@ -34,8 +34,8 @@ const Bead = ({ x, y, n, done, gradId }: { x: number; y: number; n: number; grad
 export const legKey = (taskId: string, ordinal: number) => `${taskId}#${ordinal}`;
 
 /** 小组件接力：猫尾发力，毛线球沿抛物线从上一棒飞进当前棒；停下时球定在弧顶，全程只动 transform 与 opacity。 */
-export function RelayStage({ task, animate, isDark, sphereGradId, codexGradId, hoveredKey, onHover, onLeave, onClick }: {
-  task: WidgetTaskItem; animate: boolean; isDark: boolean; sphereGradId: string; codexGradId: string; hoveredKey: string | null;
+export function RelayStage({ task, animate, sphereGradId, codexGradId, hoveredKey, onHover, onLeave, onClick }: {
+  task: WidgetTaskItem; animate: boolean; sphereGradId: string; codexGradId: string; hoveredKey: string | null;
   onHover: (key: string, el: SVGGElement) => void; onLeave: () => void; onClick: (taskId: string) => void;
 }) {
   const blocked = task.status === "attention";
@@ -81,7 +81,7 @@ export function RelayStage({ task, animate, isDark, sphereGradId, codexGradId, h
             onMouseEnter={(e) => onHover(key, e.currentTarget)} onMouseLeave={onLeave} onClick={(e) => { e.stopPropagation(); onClick(task.id); }}>
             {own && animate && <circle r={radius} className="relay-ripple" />}
             <g className={own && animate ? "relay-catch" : undefined}>
-              <YarnBallGlyph radius={radius} hovered={hoveredKey === key} isDark={isDark} sphereGradId={sphereGradId} codexGradId={codexGradId} dashed={n.state === "idle" || n.state === "next"}
+              <YarnBallGlyph radius={radius} hovered={hoveredKey === key} codexGradId={codexGradId} dashed={n.state === "idle" || n.state === "next"}
                 task={{ ...task, engine: n.engine, status, progress_done: own ? task.progress_done : null, progress_total: own ? task.progress_total : null }} />
               {n.state === "bad" && <path className="yarn-fail-thread" d="M 96 66 C 150 104 200 60 262 112" fill="none" strokeWidth="15" strokeLinecap="round" opacity="0.88" />}
               {n.state === "ok" && status !== "unread" && (

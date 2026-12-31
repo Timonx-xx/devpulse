@@ -84,9 +84,9 @@ function relayOverview(now, picks) {
   };
 }
 const widgetTask = (id, status, relay, o = {}) => ({ id, space_id: "s", title: "重做链路图动效", engine: relay?.legs[relay.current - 1].engine ?? "codex", status, step: "编写 SVG 动画", started_at: 1, ended_at: null, progress_done: 3, progress_total: 5, additions: null, deletions: null, files_changed: null, exit_code: null, is_bot: false, updated_at: 1, relay, ...o });
-function widgetScene(name, tasks, hover, size = "md") {
-  const dims = { sm: [452, 162], md: [496, 186], lg: [552, 220] }[size];
-  const state = { config: { enabled: true, size, popover_style: "cloud", always_on_top: true, x: null, y: null }, popover_side: "left", window_width: dims[0], window_height: dims[1] };
+function widgetScene(name, tasks, hover, size = "md", style = "cloud", side = "left") {
+  const dims = { sm: [454, 164], md: [498, 192], lg: [556, 228] }[size];
+  const state = { config: { enabled: true, size, popover_style: style, always_on_top: true, x: null, y: null }, popover_side: side, window_width: dims[0], window_height: dims[1] };
   return [name, null, hover ? `document.querySelector('[data-testid="widget-ball-${hover}"]').dispatchEvent(new MouseEvent("mouseover", { bubbles: true }))` : null, { widget: dims, cmd: { widget_ready: { state, snapshot: { theme: "system", tasks, updated_at: 1 } } } }];
 }
 /** 推进动画对象核对抛物线：起点在上一棒、中途到弧顶、落点在当前棒。后台标签页的时间轴会冻结，不能靠等待。 */
@@ -106,6 +106,12 @@ export function relayMotionScenes(now) {
     ["relay-overview", { kind: "overview" }, null, { cmd: relayOverview(now, ["run", "wait"]) }],
     ["relay-overview-more", { kind: "overview" }, null, { cmd: relayOverview(now, ["long", "quota", "first"]) }],
     toss,
+    widgetScene("widget-tail-tag", [w("a", "attention", null, { engine: "claude" })], "a", "md", "hangtag", "right"),
+    widgetScene("widget-tail-cloud", [w("a", "unread", null, { ended_at: now, files_changed: 3, additions: 142, deletions: 28 })], "a"),
+    widgetScene("widget-tail-failed", [w("a", "failed", null, { engine: "cursor" })], "a", "sm", "hangtag"),
+    widgetScene("widget-tail-running", [w("a", "running", null, { engine: "gemini", started_at: now - 134000 })], "a", "lg"),
+    widgetScene("widget-tail-mixed", ["codex", "claude", "gemini", "kiro", "cursor", "amp"].map((engine, i) =>
+      w(String(i), ["running", "running", "running", "attention", "failed", "running"][i], null, { engine, started_at: now - 134000 })), "0"),
     widgetScene("widget-relay-hover", [w("a", "running", RELAYS.run, { started_at: now - 138e3 })], "a#2"),
     widgetScene("widget-relay-first", [w("a", "running", RELAYS.first)]),
     widgetScene("widget-relay-wait", [w("a", "attention", { ...RELAYS.wait, legs: chain(2, "awaiting", three).legs, current: 2 })]),

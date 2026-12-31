@@ -1,4 +1,4 @@
-//! Miaomo 桌面状态小组件（v5 有机云泡 / 手作毛线吊牌）：
+//! Miaomo 桌面状态小组件（v5 浮云 / 吊牌）：
 //! - 跨平台（macOS + Windows）无边框、透明、无系统阴影、跳过任务栏的异形悬浮窗
 //! - 基于 Rust 命中区（HitRegion）的自适应低耗点击穿透（空白区 100% 穿透，悬停猫身/毛球瞬时接管）
 //! - 禁用或隐藏时彻底销毁 WebView 窗口与命中轮询任务，实现零内存/零 CPU 占用
@@ -992,7 +992,7 @@ pub fn widget_show_context_menu(app: AppHandle, rt: State<'_, WidgetRuntime>) ->
     let style_cloud = CheckMenuItem::with_id(
         &app,
         "widget_ctx_style_cloud",
-        "有机云泡（默认）",
+        "浮云（默认）",
         true,
         cfg.popover_style == WidgetPopoverStyle::Cloud,
         None::<&str>,
@@ -1001,7 +1001,7 @@ pub fn widget_show_context_menu(app: AppHandle, rt: State<'_, WidgetRuntime>) ->
     let style_hangtag = CheckMenuItem::with_id(
         &app,
         "widget_ctx_style_hangtag",
-        "手作毛线吊牌",
+        "吊牌",
         true,
         cfg.popover_style == WidgetPopoverStyle::Hangtag,
         None::<&str>,

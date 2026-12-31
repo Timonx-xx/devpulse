@@ -287,7 +287,17 @@ async function capture(theme, [name, view, action, scene = {}]) {
       await tab.eval(`document.body.style.cssText += ";background:${theme === "dark" ? "#1b1d24" : "#eaf0fa"} !important"`);
       await sleep(300);
       for (const step of [action ?? []].flat()) { await tab.eval(step); await sleep(400); }
-      if (!(await tab.eval("!!document.querySelector('[data-testid=widget-relay]')"))) failures.push(`${name}/${theme}: 小组件没有画出接力`);
+      if (name.startsWith("widget-tail-")) {
+        const ok = await tab.eval(`(() => {
+          const tip = document.querySelector("[data-tip]");
+          const pop = document.querySelector(".wgt-pop-wrap")?.getBoundingClientRect();
+          return !!tip?.getAttribute("d") && !!document.querySelector("[data-ball-core]") &&
+            !!pop && pop.left >= 0 && pop.top >= 0 && pop.right <= innerWidth && pop.bottom <= innerHeight;
+        })()`);
+        if (!ok) failures.push(`${name}/${theme}: 猫尾、球体缺失或悬停卡越界`);
+      } else if (!(await tab.eval("!!document.querySelector('[data-testid=widget-relay]')"))) {
+        failures.push(`${name}/${theme}: 小组件没有画出接力`);
+      }
       const file = path.join(outDir, `${name}-${theme}.png`);
       if (engine === "webkit") { await tab.shot(file); return; }
       await tab.send("Page.bringToFront");

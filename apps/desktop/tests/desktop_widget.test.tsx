@@ -1,4 +1,7 @@
 // @vitest-environment happy-dom
+import { tailPose } from "../src/widget/tailMotion";
+import { agentAsset } from "../src/components/agentAssets";
+import { KNOWN_AGENT_YARN_TONES, WIDGET_STAGE_METRICS } from "../src/widget/widgetModel";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
@@ -474,5 +477,71 @@ describe("WidgetApp v5 cloud & hangtag UI interactions", () => {
     expect(failCloud.textContent).toContain("同步 Apifox 接口摘要");
     expect(failCloud.textContent).toContain("退出码 1");
     expect(failCloud.textContent).toContain("看报错");
+  });
+});
+
+describe("猫尾抛接与品牌毛线球", () => {
+  it("起抛、落回和卸力共用尾尖接触点", () => {
+    for (let ms = 0; ms <= 1860; ms += 5) {
+      const { balls: [ball], y } = tailPose(ms, 1, "running");
+      if (ms > 280 && ms < 840) expect(ball.y).toBeLessThan(y);
+      else expect(ball.y).toBeCloseTo(y);
+    }
+    expect(tailPose(840, 1, "running").y).toBeLessThan(tailPose(980, 1, "running").y);
+    expect(tailPose(0, 1, "running")).toEqual(tailPose(1860, 1, "running"));
+  });
+
+  it("最大尺寸下，悬停放大也不会裁掉球顶", () => {
+    const {winH, svgH} = WIDGET_STAGE_METRICS.lg;
+    const top = winH - svgH - 6;
+    let min = Infinity;
+    for (let ms = 0; ms < 1860; ms++) {
+      const {balls, radius} = tailPose(ms, 1, "running");
+      min = Math.min(min, top + (balls[0].y + 35 - radius * 1.035) * svgH / 935);
+    }
+    expect(min).toBeGreaterThan(0);
+  });
+
+  it("2、3 颗球轮流接触尾尖，球体在周期内互不重叠", () => {
+    for (const count of [2, 3]) {
+      for (let ms = 0; ms < count * 780; ms += 10) {
+        const { balls, radius, y } = tailPose(ms, count, "running");
+        if (ms % 780 === 0) expect(balls.some(b => Math.abs(b.y - y) < .01)).toBe(true);
+        for (let i = 0; i < balls.length; i++) {
+          const a = balls[i], b = balls[(i + 1) % count];
+          expect(Math.hypot(a.x - b.x, a.y - b.y)).toBeGreaterThan(2 * radius);
+        }
+      }
+    }
+  });
+
+  it("各尺寸和展开方向的球心均可被原生窗口命中", () => {
+    for (const size of ["sm", "md", "lg"] as const) {
+      const m = WIDGET_STAGE_METRICS[size];
+      for (const side of ["left", "right"] as const) {
+        const regions = computeHitRegions({size, side, hasActiveBalls: true, hasHeadBall: true, hasPopover: false});
+        const points = [{x:284,y:90}, {x:522,y:90}, {x:754,y:85}];
+        for (let t = 0; t < 2340; t += 20) {
+          for (const n of [1,2,3]) points.push(...tailPose(t,n,"running").balls);
+        }
+        const missed = points.filter(p => {
+          const dx = 8 + (p.x - 130) * m.svgW / 1160;
+          const x = side === "left" ? m.winW - dx : dx;
+          const y = m.winH - 6 - m.svgH + (p.y + 35) * m.svgH / 935;
+          return !regions.some(r => r.kind === "circle" ? Math.hypot(r.cx-x,r.cy-y) <= r.r
+            : x >= r.x && x <= r.x+r.w && y >= r.y && y <= r.y+r.h);
+        });
+        expect(missed).toEqual([]);
+      }
+    }
+  });
+
+  it("共用主界面图标并保留自定义引擎缩写", async () => {
+    for (const engine of KNOWN_AGENT_YARN_TONES) expect(agentAsset(engine)).toBeTruthy();
+    await act(async () => root.render(<WidgetApp previewState={mkState()}
+      previewSnapshot={{ theme:"dark", tasks:[mkTask({ id:"external", engine:"bot:qa-runner", status:"attention" })], updated_at:1 }} />));
+    expect(host.querySelector(".wgt-agent-fallback")?.textContent).toBe("QA");
+    expect(host.querySelector(".wool-status.attention + .wool-symbol")).not.toBeNull();
+    expect(host.querySelector("[data-tip]")?.getAttribute("d")).toBeTruthy();
   });
 });

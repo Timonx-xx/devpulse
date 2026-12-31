@@ -482,8 +482,8 @@ function DesktopExperienceSection({ children }: { children: ReactNode }) {
               value={widgetCfg?.popover_style ?? "cloud"}
               onChange={(v) => updateWidget({ popover_style: v as WidgetPopoverStyle }, "已切换悬停浮窗形态")}
               options={[
-                { value: "cloud", label: "有机云泡（默认）", hint: "蓬松手绘云轮廓，呼应蜷云猫气质" },
-                { value: "hangtag", label: "手作毛线吊牌", hint: "穿绳孔眼微倾吊牌，干练克制" },
+                { value: "cloud", label: "浮云（默认）", hint: "蓬松手绘云轮廓，呼应蜷云猫气质" },
+                { value: "hangtag", label: "吊牌", hint: "毛线从球侧垂落，穿过吊牌孔眼" },
               ]}
             />
           </Row>

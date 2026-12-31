@@ -203,10 +203,10 @@ export function WidgetApp({
     const targetEl = rootRef.current.querySelector<SVGGElement>(selector);
     if (!targetEl) return;
     const rootRect = rootRef.current.getBoundingClientRect();
-    const targetRect = targetEl.getBoundingClientRect();
+    const targetRect = (targetEl.querySelector("[data-ball-core]") ?? targetEl).getBoundingClientRect();
     if (targetRect.width > 0 && targetRect.height > 0) {
       if (hoveredKey === "__idle__") {
-        // 空闲猫：牵引毛线从靠浮窗侧的猫身外轮廓轻柔牵出，不压猫身内部
+        // 空闲猫以外轮廓定位，避免浮窗压住猫身
         setAnchor({
           x:
             side === "left"
@@ -219,7 +219,7 @@ export function WidgetApp({
         setAnchor({
           x: targetRect.left - rootRect.left + targetRect.width * 0.5,
           y: targetRect.top - rootRect.top + targetRect.height * 0.5,
-          r: Math.min(targetRect.width, targetRect.height) * 0.36,
+          r: Math.min(targetRect.width, targetRect.height) * 0.5,
         });
       }
     }
@@ -229,85 +229,37 @@ export function WidgetApp({
   const popW = isSmall ? 272 : 296;
   const popH = styleKind === "hangtag" ? (isSmall ? 88 : 96) : isSmall ? 98 : 106;
 
-  // 计算猫舞台与猫身左/右外缘的逻辑坐标，让云泡/吊牌始终紧贴猫与球（不飘远、不压猫身）
-  const stageLeft = side === "left" ? metrics.winW - metrics.svgW - 8 : 8;
-  const stageTop = metrics.winH - metrics.svgH - 6;
-  const catBodyShiftSvg =
-    scene.mode === "idle"
-      ? 144
-      : scene.mode === "unread_only" || scene.mode === "failed_only"
-        ? side === "left"
-          ? 148
-          : 20
-        : 0;
-  const catLeftEdge = stageLeft + ((202 + catBodyShiftSvg - 130) / 1160) * metrics.svgW;
-  const catRightEdge = stageLeft + ((822 + catBodyShiftSvg - 130) / 1160) * metrics.svgW;
-  const catEarTopY = stageTop + ((202 - -35) / 935) * metrics.svgH;
+  // A single layout feeds the SVG, HTML overlay and native hit regions.
+  const left = side === "left";
+  const edge = left ? metrics.winW - metrics.svgW - 8 : metrics.svgW + 8;
+  const ball = anchor ?? { x: edge, y: metrics.winH / 2, r: 0 };
+  const cloud = styleKind === "cloud";
+  const gap = cloud ? 20 : 6;
+  const innerEdge = left ? Math.min(edge + 4, ball.x - ball.r - gap)
+                         : Math.max(edge - 4, ball.x + ball.r + gap);
+  const popLeft = Math.round(Math.max(6, Math.min(metrics.winW - popW - 6, innerEdge - (left ? popW : 0))));
+  const popTop = Math.round(Math.max(6, Math.min(metrics.winH - popH - 9,
+    ball.y - (cloud ? popH * .9 : 0))));
 
-  const popLeft = useMemo(() => {
-    const isIdlePop = hoveredTarget?.kind === "idle";
-    const isNearLowBall =
-      hoveredTarget?.kind === "task" &&
-      (scene.mode === "unread_only" || scene.mode === "failed_only");
-    if (side === "left") {
-      // 靠左展开：空闲态贴紧猫左缘 ~22px；单态近球贴紧球左缘 ~22px；抛球态贴紧猫左缘且留出优雅弧线空间
-      const rightTarget = isIdlePop
-        ? catLeftEdge - 22
-        : isNearLowBall && anchor
-          ? Math.min(catLeftEdge - 14, anchor.x - anchor.r - 18)
-          : catLeftEdge - 14;
-      const desired = Math.round(rightTarget - popW);
-      return Math.max(4, Math.min(metrics.winW - popW - 4, desired));
-    }
-    const leftTarget = isIdlePop
-      ? catRightEdge + 22
-      : isNearLowBall && anchor
-        ? Math.max(catRightEdge + 14, anchor.x + anchor.r + 18)
-        : catRightEdge + 14;
-    return Math.max(4, Math.min(metrics.winW - popW - 4, Math.round(leftTarget)));
-  }, [anchor, catLeftEdge, catRightEdge, hoveredTarget?.kind, metrics.winW, popW, scene.mode, side]);
-
-  const isLowerFarBall = useMemo(() => {
-    if (!hoveredTarget || hoveredTarget.kind === "idle" || !anchor) return false;
-    return (
-      ((side === "left" && anchor.x > catLeftEdge + 24) || (side === "right" && anchor.x < catRightEdge - 24)) &&
-      anchor.y > catEarTopY + 14
-    );
-  }, [anchor, catEarTopY, catLeftEdge, catRightEdge, hoveredTarget, side]);
-
-  const popTop = useMemo(() => {
-    const eyeletRatio = styleKind === "hangtag" ? 48 / 96 : 56 / 106;
-    if (hoveredTarget?.kind === "idle") {
-      // 空闲云泡/吊牌居中贴靠猫身中上部，像一只陪伴标签
-      return Math.max(10, Math.min(metrics.winH - popH - 16, Math.round(metrics.winH - popH - 22)));
-    }
-    if (hoveredTarget?.kind === "task" && (scene.mode === "unread_only" || scene.mode === "failed_only")) {
-      // 近侧未读/失败球：浮窗贴合球上方偏左，毛线短而顺滑
-      const baseY = anchor ? anchor.y - popH * 0.72 : metrics.winH - popH - 24;
-      return Math.max(8, Math.min(metrics.winH - popH - 14, Math.round(baseY)));
-    }
-    if (isLowerFarBall) {
-      // 跨猫身另一侧的低位球：浮窗抬升至猫耳上方清晰空域，确保毛线自然绕耳绝不穿猫
-      return 8;
-    }
-    // 抛球 / 待审批 / 接力：孔眼与被指球自然平齐（高位球紧贴顶部留白，呼应 v5 构图）
-    const baseY = anchor ? anchor.y - popH * eyeletRatio : 12;
-    return Math.max(8, Math.min(metrics.winH - popH - 16, Math.round(baseY)));
-  }, [anchor, hoveredTarget?.kind, isLowerFarBall, metrics.winH, popH, scene.mode, styleKind]);
+  const hitOptions = useMemo(() => ({
+    size,
+    side,
+    hasActiveBalls: scene.totalCount > 0,
+    relay: !!scene.relay,
+    singleToss: scene.juggleBalls.length === 1,
+    hasHeadBall: !!(scene.attentionBall || scene.failedBall || scene.unreadBall || scene.overflowTasks.length),
+  }), [size, side, scene]);
 
   // 同步命中区至 Rust 层，确保空白区 100% 系统级点击穿透
   useEffect(() => {
     if (isPreview || typeof api.widgetSetHitRegions !== "function") return;
     const regions = computeHitRegions({
-      size,
-      side,
-      hasActiveBalls: scene.totalCount > 0,
-      hasHeadBall: !!scene.relay && !!scene.attentionBall,
+      ...hitOptions,
       hasPopover: hoveredTarget !== null,
       popoverRect: hoveredTarget ? { x: popLeft, y: popTop, w: popW, h: popH } : null,
     });
     api.widgetSetHitRegions(regions, false).catch(() => {});
-  }, [isPreview, size, side, scene, hoveredTarget, popLeft, popTop, popW, popH]);
+  }, [isPreview, hitOptions, hoveredTarget, popLeft, popTop, popW, popH]);
 
   const clearLeaveTimer = useCallback(() => {
     if (leaveTimerRef.current) {
@@ -321,12 +273,12 @@ export function WidgetApp({
       clearLeaveTimer();
       setCatHovered(false);
       const rootRect = rootRef.current?.getBoundingClientRect();
-      const ballRect = el.getBoundingClientRect();
+      const ballRect = (el.querySelector("[data-ball-core]") ?? el).getBoundingClientRect();
       if (rootRect && ballRect.width > 0 && ballRect.height > 0) {
         setAnchor({
           x: ballRect.left - rootRect.left + ballRect.width * 0.5,
           y: ballRect.top - rootRect.top + ballRect.height * 0.5,
-          r: Math.min(ballRect.width, ballRect.height) * 0.36,
+          r: Math.min(ballRect.width, ballRect.height) * 0.5,
         });
       }
       setHoveredKey(key);
@@ -336,7 +288,7 @@ export function WidgetApp({
 
   const handleHoverCat = useCallback(
     (el: SVGGElement) => {
-      clearLeaveTimer();
+      if (scene.mode === "idle") clearLeaveTimer();
       setCatHovered(true);
       if (scene.mode === "idle") {
         const rootRect = rootRef.current?.getBoundingClientRect();
@@ -362,7 +314,7 @@ export function WidgetApp({
     leaveTimerRef.current = setTimeout(() => {
       setHoveredKey(null);
       setCatHovered(false);
-    }, 130);
+    }, 300);
   }, [clearLeaveTimer]);
 
   const handleOpenTask = useCallback(
@@ -397,13 +349,7 @@ export function WidgetApp({
             .startDragging()
             .catch(() => {})
             .finally(() => {
-              const regions = computeHitRegions({
-                size,
-                side,
-                hasActiveBalls: scene.totalCount > 0,
-      hasHeadBall: !!scene.relay && !!scene.attentionBall,
-                hasPopover: false,
-              });
+              const regions = computeHitRegions({ ...hitOptions, hasPopover: false });
               api.widgetSetHitRegions?.(regions, false).catch(() => {});
             });
         }
@@ -416,7 +362,7 @@ export function WidgetApp({
       window.addEventListener("mousemove", onMove);
       window.addEventListener("mouseup", onUp);
     },
-    [isPreview, scene, side, size],
+    [isPreview, hitOptions],
   );
 
   const handleCatClick = useCallback(() => {
@@ -443,88 +389,20 @@ export function WidgetApp({
     [isPreview],
   );
 
-  // 计算从被指毛球外缘（绝不戳进 Agent 图标）或空闲猫外缘牵向云泡/吊牌孔眼的自然棉线弧线，绝不横穿猫身
-  const tether = useMemo(() => {
-    if (!hoveredTarget) return null;
-    const isIdlePop = hoveredTarget.kind === "idle";
-    const defaultBallX =
-      side === "left"
-        ? isIdlePop
-          ? catLeftEdge + 4
-          : metrics.winW - metrics.svgW * 0.36
-        : isIdlePop
-          ? catRightEdge - 4
-          : metrics.svgW * 0.36;
-    const defaultBallY = isIdlePop ? metrics.winH - metrics.svgH * 0.36 : metrics.winH - metrics.svgH * 0.68;
-    const cx = anchor?.x ?? defaultBallX;
-    const cy = anchor?.y ?? defaultBallY;
-    const br = anchor?.r ?? (isIdlePop ? 0 : 18);
-
-    const eyeletX =
-      styleKind === "hangtag"
-        ? side === "left"
-          ? popLeft + Math.round(popW * (262 / 296))
-          : popLeft + Math.round(popW * (34 / 296))
-        : side === "left"
-          ? popLeft + Math.round(popW * (282 / 296))
-          : popLeft + Math.round(popW * (14 / 296));
-    const eyeletY = popTop + Math.round(popH * (styleKind === "hangtag" ? 48 / 96 : 56 / 106));
-
-    // 判断被指球是否在猫身另一侧且位置低于猫耳（例如三球杂耍里的低位接球）：若是，毛线从球上缘自然高拱绕过猫耳上方空域，绝不横切猫脸
-    const crossesCatBody =
-      !isIdlePop &&
-      ((side === "left" && cx > catLeftEdge + 24) || (side === "right" && cx < catRightEdge - 24)) &&
-      cy > catEarTopY + 14;
-
-    let sx: number;
-    let sy: number;
-    let c1x: number;
-    let c1y: number;
-    let c2x: number;
-    let c2y: number;
-
-    if (crossesCatBody) {
-      const dirX = side === "left" ? -1 : 1;
-      sx = cx + dirX * br * 0.35;
-      sy = cy - br * 0.94;
-      const skyY = Math.max(6, Math.min(eyeletY - 18, catEarTopY - 36));
-      c1x = sx + dirX * Math.max(16, Math.abs(sx - eyeletX) * 0.24);
-      c1y = skyY;
-      c2x = eyeletX - dirX * Math.max(24, Math.abs(sx - eyeletX) * 0.36);
-      c2y = Math.max(8, Math.min(eyeletY - 4, catEarTopY - 24));
-    } else if (isIdlePop) {
-      sx = cx;
-      sy = cy;
-      const dx = eyeletX - sx;
-      c1x = sx + dx * 0.38;
-      c1y = sy + 6;
-      c2x = sx + dx * 0.68;
-      c2y = eyeletY + 4;
-    } else {
-      // 从毛球朝向孔眼的外缘切出（轻微自然上抬起笔 + 柔顺棉线悬垂 S 弧，复刻 v5 质感）
-      const dx = eyeletX - cx;
-      const dy = eyeletY - cy;
-      const dist = Math.max(1, Math.hypot(dx, dy));
-      sx = cx + (dx / dist) * br;
-      sy = cy + (dy / dist) * br;
-      const span = Math.abs(eyeletX - sx);
-      const lift = Math.min(18, span * 0.18);
-      const sag = Math.min(12, span * 0.12);
-      c1x = sx + (eyeletX - sx) * 0.34;
-      c1y = sy - lift;
-      c2x = sx + (eyeletX - sx) * 0.68;
-      c2y = eyeletY + sag;
-    }
-
-    const path = `M ${sx.toFixed(1)} ${sy.toFixed(1)} C ${c1x.toFixed(1)} ${c1y.toFixed(1)}, ${c2x.toFixed(1)} ${c2y.toFixed(1)}, ${eyeletX.toFixed(1)} ${eyeletY.toFixed(1)}`;
-    const toneClass =
-      hoveredTarget.kind === "task"
-        ? yarnToneClassFor(hoveredTarget.leg ? hoveredTarget.task.relay!.legs[hoveredTarget.leg - 1].engine : hoveredTarget.task.engine, hoveredTarget.task.status)
-        : hoveredTarget.kind === "idle"
-          ? "wgt-tone-idle"
-          : "wgt-tone-unread";
-    return { path, toneClass };
-  }, [anchor, catEarTopY, catLeftEdge, catRightEdge, hoveredTarget, metrics.svgH, metrics.svgW, metrics.winH, metrics.winW, popH, popLeft, popTop, popW, side, styleKind]);
+  const engine = hoveredTarget?.kind === "task"
+    ? hoveredTarget.leg ? hoveredTarget.task.relay!.legs[hoveredTarget.leg - 1].engine : hoveredTarget.task.engine
+    : null;
+  const dir = left ? -1 : 1;
+  const eyeX = popLeft + popW * (left ? 262 : 34) / 296;
+  const eyeY = popTop + popH * 30 / 96;
+  const sx = ball.x + dir * ball.r * .94;
+  const sy = ball.y - ball.r * .22;
+  // A far-side notification must clear the other balls and the ears.
+  const far = Math.abs(eyeX - sx) > metrics.svgW * .61;
+  const wire = far
+    ? `M${ball.x} ${ball.y - ball.r} C${ball.x} 2 ${eyeX} 2 ${eyeX} ${eyeY}`
+    : `M${sx} ${sy} Q${eyeX} ${sy - 16} ${eyeX} ${eyeY}`;
+  const cloudEdge = popLeft + (left ? popW - 13 : 13);
 
   return (
     <div
@@ -533,17 +411,25 @@ export function WidgetApp({
       data-testid="widget-root"
       style={{ width: metrics.winW, height: metrics.winH }}
     >
-      {/* 仅在悬停毛球或空闲猫时按需挂载毛线牵引线与有机云泡 / 手作吊牌，平时零 DOM 消耗 */}
-      {hoveredTarget && tether && (
+      {/* 仅在悬停毛球或空闲猫时按需挂载毛线牵引线与浮云 / 吊牌，平时零 DOM 消耗 */}
+      {hoveredTarget && anchor && (
+        <svg className="wgt-tether-svg hover-layer" aria-hidden="true">
+          <path d={`M${sx} ${sy} L${cloud ? cloudEdge : eyeX} ${popTop + popH / 2}`}
+            className="hover-bridge" onMouseEnter={clearLeaveTimer} onMouseLeave={handleScheduleLeave} />
+        </svg>
+      )}
+      {hoveredTarget && hoveredTarget.kind !== "idle" && anchor && (
         <svg
-          className={`wgt-tether-svg ${tether.toneClass}`}
+          className={`wgt-tether-svg ${yarnToneClassFor(engine)}`}
           viewBox={`0 0 ${metrics.winW} ${metrics.winH}`}
           width={metrics.winW}
           height={metrics.winH}
           aria-hidden="true"
         >
-          <path className="tether-casing" d={tether.path} />
-          <path className="tether-line" d={tether.path} />
+          {cloud ? [.32, .68].map(f => (
+            <circle key={f} className="cloud-dot" r={f < .5 ? 3 : 5}
+              cx={sx + (cloudEdge - sx) * f} cy={sy + (popTop + popH * .55 - sy) * f} />
+          )) : <path className="tether-line" d={wire} />}
         </svg>
       )}
 

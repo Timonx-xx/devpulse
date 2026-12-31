@@ -1,4 +1,19 @@
-/* ========== Miaomo 桌面状态小组件 v5（有机云泡 / 手作毛线吊牌 · 透明异形窗 · 品牌色对齐） ========== */
+/* Local variable fonts keep label widths and weights stable without network access. */
+@font-face {
+  font-family: "Widget Noto";
+  src: url("@fontsource-variable/noto-sans-sc/files/noto-sans-sc-chinese-simplified-wght-normal.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Widget Noto";
+  src: url("@fontsource-variable/noto-sans-sc/files/noto-sans-sc-latin-wght-normal.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
+  unicode-range: U+0000-00FF;
+}
+
+/* ========== Miaomo 桌面状态小组件 （浮云 / 吊牌 · 透明异形窗 · 品牌色对齐） ========== */
 
 html.widget-window,
 html.widget-window body,
@@ -11,11 +26,12 @@ html.widget-window #root {
   overflow: hidden;
   user-select: none;
   -webkit-user-select: none;
-  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", "Microsoft YaHei", sans-serif;
+  font-family: "Widget Noto", -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", "Microsoft YaHei", sans-serif;
   -webkit-font-smoothing: antialiased;
 }
 
 .wgt-root {
+  font-family: "Widget Noto", "PingFang SC", "Microsoft YaHei", sans-serif;
   --text-primary: #18181b;
   --text-secondary: #4a4a52;
   --text-tertiary: #60606a;
@@ -175,14 +191,6 @@ html.widget-window #root {
   color: var(--accent-text);
 }
 
-.juggle-trail {
-  fill: none;
-  stroke: var(--trail-stroke);
-  stroke-width: 11;
-  stroke-linecap: round;
-  stroke-dasharray: 24 26;
-}
-
 .jball-hit {
   cursor: pointer;
 }
@@ -194,7 +202,7 @@ html.widget-window #root {
 }
 
 .jball-spin.is-hov-pop {
-  transform: scale(1.13);
+  transform: scale(1.035);
 }
 
 /* Hover 毛球瞬间原位定格：无需追着飞行球点击；移开无缝续抛 */
@@ -216,7 +224,7 @@ html.widget-window #root {
 }
 
 .anim-tail-idle {
-  animation: wgt-idle-tail-wag 1.45s ease-in-out infinite;
+  animation: wgt-idle-tail-wag .48s ease-out both;
   will-change: transform;
 }
 
@@ -224,49 +232,6 @@ html.widget-window #root {
   0%   { transform: rotate(-10deg); }
   45%  { transform: rotate(2deg); }
   100% { transform: rotate(-10deg); }
-}
-
-.anim-tail-n3 {
-  animation: wgt-tail-beat 0.80s infinite;
-  animation-delay: -0.06s;
-  will-change: transform;
-}
-
-.juggle-3-x {
-  animation: wgt-cascade-x 2.40s infinite;
-  will-change: transform;
-}
-
-.juggle-3-y {
-  animation: wgt-cascade-y 2.40s infinite;
-  will-change: transform;
-}
-
-.anim-tail-n2 {
-  animation: wgt-tail-beat 1.05s infinite;
-  animation-delay: -0.06s;
-  will-change: transform;
-}
-
-.juggle-2-x {
-  animation: wgt-cascade-x 2.10s infinite;
-  will-change: transform;
-}
-
-.juggle-2-y {
-  animation: wgt-cascade-y 2.10s infinite;
-  will-change: transform;
-}
-
-.anim-tail-n1 {
-  animation: wgt-tail-beat 1.55s infinite;
-  animation-delay: -0.06s;
-  will-change: transform;
-}
-
-.juggle-1-y {
-  animation: wgt-solo-bounce-y 1.55s infinite;
-  will-change: transform;
 }
 
 /* ========== 接力：毛线球沿抛物线从上一棒抛进当前棒（2.0s，直线位移与拱高分两层） ========== */
@@ -325,36 +290,6 @@ html.widget-window #root {
   100%      { transform: rotate(3deg); }
 }
 
-@keyframes wgt-tail-beat {
-  0%   { transform: rotate(5deg);   animation-timing-function: cubic-bezier(0.18, 1, 0.32, 1); }
-  22%  { transform: rotate(-14deg); animation-timing-function: cubic-bezier(0.37, 0, 0.63, 1); }
-  56%  { transform: rotate(-3deg);  animation-timing-function: ease-in-out; }
-  86%  { transform: rotate(6deg);   animation-timing-function: ease-out; }
-  100% { transform: rotate(5deg); }
-}
-
-@keyframes wgt-cascade-x {
-  0%   { transform: translateX(0px);    animation-timing-function: cubic-bezier(0.37, 0, 0.63, 1); }
-  25%  { transform: translateX(-168px); animation-timing-function: cubic-bezier(0.37, 0, 0.63, 1); }
-  50%  { transform: translateX(-6px);   animation-timing-function: cubic-bezier(0.37, 0, 0.63, 1); }
-  75%  { transform: translateX(174px);  animation-timing-function: cubic-bezier(0.37, 0, 0.63, 1); }
-  100% { transform: translateX(0px); }
-}
-
-@keyframes wgt-cascade-y {
-  0%   { transform: translateY(10px);   animation-timing-function: cubic-bezier(0.16, 0.86, 0.30, 1); }
-  48%  { transform: translateY(-426px); animation-timing-function: cubic-bezier(0.58, 0.06, 0.72, 0.22); }
-  93%  { transform: translateY(14px);   animation-timing-function: ease-out; }
-  100% { transform: translateY(10px); }
-}
-
-@keyframes wgt-solo-bounce-y {
-  0%   { transform: translateY(14px);   animation-timing-function: cubic-bezier(0.16, 0.88, 0.30, 1); }
-  48%  { transform: translateY(-262px); animation-timing-function: cubic-bezier(0.56, 0.06, 0.70, 0.20); }
-  91%  { transform: translateY(18px);   animation-timing-function: ease-out; }
-  100% { transform: translateY(14px); }
-}
-
 /* ========== 毛线牵引线（位于猫与毛球外缘、浮窗孔眼之下，绝不遮压文字与图标） ========== */
 .wgt-tether-svg {
   position: absolute;
@@ -363,20 +298,13 @@ html.widget-window #root {
   height: 100%;
   pointer-events: none;
   overflow: visible;
-  z-index: 5;
-}
-
-.tether-casing {
-  fill: none;
-  stroke: var(--tether-casing);
-  stroke-width: 5;
-  stroke-linecap: round;
+  z-index: 11;
 }
 
 .tether-line {
   fill: none;
   stroke: var(--ball-yarn, var(--accent));
-  stroke-width: 2.2;
+  stroke-width: 2.8;
   stroke-linecap: round;
 }
 
@@ -403,7 +331,7 @@ html.widget-window #root {
 
 .wgt-pop-shadow-flood { flood-color: var(--pop-shadow-color); }
 
-.wgt-agent-fallback { fill: var(--text-primary); }
+.wgt-agent-fallback { fill: #222230; }
 .yarn-ring-track { stroke: var(--yarn-track); }
 .yarn-ring-fill { stroke: var(--accent); }
 .yarn-att-glow { fill: var(--light-attention); }
@@ -426,7 +354,7 @@ html.widget-window #root {
 .wgt-tone-chatgpt     { --ball-yarn: #10a37f; }
 .wgt-tone-claude      { --ball-yarn: #d97757; }
 .wgt-tone-antigravity { --ball-yarn: #3186ff; }
-.wgt-tone-gemini      { --ball-yarn: #3186ff; }
+.wgt-tone-gemini      { --ball-yarn: #138b88; }
 .wgt-tone-grok        { --ball-yarn: #64748b; }
 .wgt-tone-opencode    { --ball-yarn: #6366f1; }
 .wgt-tone-cursor      { --ball-yarn: #52525b; }
@@ -445,7 +373,7 @@ html.widget-window #root {
 .wgt-tone-junie       { --ball-yarn: #22c55e; }
 .wgt-tone-aider       { --ball-yarn: #14b8a6; }
 
-/* ========== 方案 A：毛线牵出有机云泡（零矩形卡片框、零分隔线、WKWebView 稳定绘制） ========== */
+/* ========== 方案 A：浮云（零矩形卡片框、零分隔线、WKWebView 稳定绘制） ========== */
 .wgt-pop-wrap {
   position: absolute;
   z-index: 10;
@@ -484,20 +412,6 @@ html.widget-window #root {
 .cloud-pop.tone-danger .cloud-shape { fill: var(--cloud-danger-fill); stroke: var(--cloud-danger-stroke); }
 .cloud-pop.tone-unread .cloud-shape { fill: var(--cloud-unread-fill); stroke: var(--cloud-unread-stroke); }
 
-.cloud-eyelet { fill: var(--cloud-fill); stroke: var(--cloud-stroke); stroke-width: 1.6; }
-.cloud-knot   { fill: var(--accent); }
-.cloud-pop.tone-idle .cloud-eyelet   { fill: var(--cloud-idle-fill); stroke: var(--cloud-stroke); }
-.cloud-pop.tone-warn .cloud-eyelet   { fill: var(--cloud-warn-fill); stroke: var(--light-attention); }
-.cloud-pop.tone-warn .cloud-knot     { fill: var(--light-attention); }
-.cloud-pop.tone-danger .cloud-eyelet { fill: var(--cloud-danger-fill); stroke: var(--light-failed); }
-.cloud-pop.tone-danger .cloud-knot   { fill: var(--light-failed); }
-.cloud-pop.tone-unread .cloud-eyelet { fill: var(--cloud-unread-fill); stroke: var(--light-unread); }
-.cloud-pop.tone-unread .cloud-knot   { fill: var(--light-unread); }
-
-.cloud-paw-wm {
-  color: var(--paw-wm);
-}
-
 .cloud-content {
   position: relative;
   z-index: 2;
@@ -514,14 +428,14 @@ html.widget-window #root {
   padding: 25px 28px 19px 30px;
 }
 
-/* ========== 方案 B：圆润手作毛线吊牌（饱满圆弧端 + 穿绳孔眼 + -1° 柔和悬垂，零卡片框、零分隔线） ========== */
+/* ========== 方案 B：吊牌（短线、穿绳孔眼与缝线） ========== */
 .tag-pop {
   position: relative;
   width: 296px;
   height: 96px;
   cursor: pointer;
   flex: none;
-  transform: rotate(-1.0deg);
+
 }
 
 .wgt-root.size-sm .tag-pop {
@@ -529,9 +443,7 @@ html.widget-window #root {
   height: 88px;
 }
 
-.tag-pop.is-right {
-  transform: rotate(1.0deg);
-}
+
 
 .tag-bg-svg {
   position: absolute;
@@ -547,20 +459,6 @@ html.widget-window #root {
   stroke: var(--cloud-stroke);
   stroke-width: 1.5;
 }
-
-.tag-pop.tone-idle .tag-shape   { fill: var(--cloud-idle-fill);   stroke: var(--cloud-idle-stroke); }
-.tag-pop.tone-warn .tag-shape   { fill: var(--cloud-warn-fill);   stroke: var(--cloud-warn-stroke); }
-.tag-pop.tone-danger .tag-shape { fill: var(--cloud-danger-fill); stroke: var(--cloud-danger-stroke); }
-.tag-pop.tone-unread .tag-shape { fill: var(--cloud-unread-fill); stroke: var(--cloud-unread-stroke); }
-
-.tag-grommet { fill: none; stroke: var(--cloud-stroke); stroke-width: 1.8; }
-.tag-hole    { fill: var(--tag-hole-fill); stroke: var(--cloud-stroke); stroke-width: 1.1; }
-.tag-pop.tone-warn .tag-grommet   { stroke: var(--light-attention); }
-.tag-pop.tone-warn .tag-hole      { stroke: var(--light-attention); }
-.tag-pop.tone-danger .tag-grommet { stroke: var(--light-failed); }
-.tag-pop.tone-danger .tag-hole    { stroke: var(--light-failed); }
-.tag-pop.tone-unread .tag-grommet { stroke: var(--light-unread); }
-.tag-pop.tone-unread .tag-hole    { stroke: var(--light-unread); }
 
 .tag-content {
   position: relative;
@@ -668,7 +566,7 @@ html.widget-window #root {
 .hp-diff {
   display: inline-flex;
   gap: 4px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: "Widget Noto", monospace; font-variant-numeric: tabular-nums;
   font-size: 12px;
   font-weight: 700;
 }
@@ -729,4 +627,51 @@ html.widget-window #root {
   color: var(--accent-text);
   margin-left: 2px;
   font-variant-numeric: tabular-nums;
+}
+
+/* One neutral cloth patch keeps brand contrast independent of wallpaper/theme. */
+.wgt-stage { color: #1d1c29; }
+.wgt-stage .cat-halo { stroke-width: 16; }
+.theme-dark .wgt-stage { color: #f8f7fc; }
+.cat-halo [data-tip] { stroke: var(--cat-halo-stroke); stroke-width: 128; }
+.wool-patch { fill: #fffaf1; }
+.wool-symbol { fill: none; stroke: white; }
+.wool-status { stroke: white; stroke-width: 7; }
+.wool-status.attention { fill: #c3670b; }
+.wool-status.failed { fill: #c73746; }
+.wool-status.unread { fill: #12836c; }
+.cloud-dot { fill: var(--cloud-fill); stroke: var(--cloud-stroke); }
+.tag-pop {
+  --text-primary: #272335;
+  --text-secondary: #555165;
+  --text-tertiary: #645e6d;
+  --warning-text: #8a4407;
+  --accent-text: #364ccb;
+  --danger-text: #ac2231;
+  --success-text: #12603e;
+}
+.tag-pop .tag-shape { fill: #fff7ea; stroke: #efdfca; }
+.tag-stitch { fill: none; stroke: #d2b58f; stroke-dasharray: 4 3; stroke-width: 1; }
+.tag-grommet { fill: #d9a661; stroke: #b78141; }
+.tag-hole { fill: #694328; }
+@media (prefers-reduced-motion: no-preference) {
+  .tag-pop { animation: tag-drop 210ms ease-out; transform-origin: 88.51% 31.25%; }
+  .tag-pop.is-right { transform-origin: 11.49% 31.25%; }
+  .cloud-pop { animation: cloud-rise 160ms ease-out; }
+}
+@keyframes tag-drop {
+  from { opacity: 0; transform: rotate(-4deg) scale(.9); }
+  70% { transform: rotate(1deg); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes cloud-rise {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: none; }
+}
+.wgt-tether-svg.hover-layer { z-index: 3; }
+.hover-bridge {
+  fill: none;
+  stroke: transparent;
+  stroke-width: 22;
+  pointer-events: stroke;
 }

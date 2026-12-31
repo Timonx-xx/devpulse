@@ -244,6 +244,9 @@ export function CloudPopover({
     if (paws && t.status !== "attention" && t.status !== "failed") row2Right = <PawPips pips={paws.pips} label={paws.label} />;
   }
 
+  const brand = target.kind === "task" && !relay && target.task.status !== "unread"
+    ? agentDisplayName(target.task.engine.replace(/^bot:/i, "")).replace(/ (CLI|Code|Agent)$/, "") : null;
+
   const content = (
     <div className={styleKind === "hangtag" ? "tag-content" : "cloud-content"}>
       <div className="cl-row1">
@@ -251,7 +254,7 @@ export function CloudPopover({
         <span className="cl-r1">{row1Right}</span>
       </div>
       <div className="cl-row2">
-        <span className="cl-l2">{row2Left}</span>
+        <span className="cl-l2">{brand && <span>{brand} · </span>}{row2Left}</span>
         <span className="cl-r2">{row2Right}</span>
       </div>
     </div>
@@ -303,11 +306,9 @@ export function CloudPopover({
             {shadowFilter}
             <g transform={isRight ? "translate(296 0) scale(-1 1)" : undefined}>
               <path d={ORGANIC_HANGTAG_PATH} className="tag-shape" filter={`url(#${shadowId})`} />
-              <circle cx="262" cy="48" r="8.5" className="tag-grommet" />
-              <circle cx="262" cy="48" r="4.2" className="tag-hole" />
-              <g className="cloud-paw-wm" transform="translate(18 62) rotate(-16) scale(0.66)">
-                <MiaomoPawGlyph />
-              </g>
+              <circle cx="262" cy="30" r="8.5" className="tag-grommet" />
+              <circle cx="262" cy="30" r="4.2" className="tag-hole" />
+              <path d={ORGANIC_HANGTAG_PATH} className="tag-stitch" transform="translate(9 6) scale(.94 .875)" />
             </g>
           </svg>
           {content}
@@ -326,11 +327,6 @@ export function CloudPopover({
             {shadowFilter}
             <g transform={isRight ? "translate(296 0) scale(-1 1)" : undefined}>
               <path d={ORGANIC_CLOUD_PATH} className="cloud-shape" filter={`url(#${shadowId})`} />
-              <g className="cloud-paw-wm" transform="translate(236 24) rotate(16) scale(0.72)">
-                <MiaomoPawGlyph />
-              </g>
-              <circle cx="282" cy="56" r="5.5" className="cloud-eyelet" />
-              <circle cx="282" cy="56" r="2.6" className="cloud-knot" />
             </g>
           </svg>
           {content}

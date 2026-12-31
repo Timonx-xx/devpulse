@@ -1,7 +1,7 @@
 /**
- * Miaomo 桌面状态小组件纯模型层（v5 有机云泡 / 手作毛线吊牌）：
+ * Miaomo 桌面状态小组件纯模型层（浮云 / 吊牌）：
  * - 任务状态归类与优先级（进行中 / 待审批 / 执行失败 / 刚完成未读 / 全部空闲）
- * - 多任务小丑式空中抛接编排（1 球独颠 / 2 球 180° 交替 / 3 球 120° 杂耍 / 5+ 溢出 +N 结球 / 混合态离轨凸显）
+ * - 多任务抛接编排（1 球独颠 / 2 球 180° 交替 / 3 球 120° 杂耍 / 5+ 溢出 +N 结球 / 混合态离轨凸显）
  * - 21+ 内置 Agent 毛线球配色映射与两行呼吸信息格式化
  * - 逻辑坐标命中区（HitRegion）计算，供 Rust 层执行空白区系统级点击穿透
  */
@@ -323,19 +323,22 @@ export function computeHitRegions(opts: {
   size: WidgetSize;
   side: PopoverSide;
   hasActiveBalls: boolean;
-  /** 接力时待审批球悬在猫头上方，另补一块命中区 */
+  /** 提醒球和溢出标记使用猫头上方的静态位置 */
   hasHeadBall?: boolean;
+  relay?: boolean;
+  singleToss?: boolean;
   hasPopover: boolean;
   popoverRect?: { x: number; y: number; w: number; h: number } | null;
 }): HitRegion[] {
   const m = WIDGET_STAGE_METRICS[opts.size];
-  const padRight = 10;
-  const padBottom = 8;
+  const padRight = 8;
+  const padBottom = 6;
   const stageLeft = opts.side === "left" ? m.winW - m.svgW - padRight : padRight;
   const stageTop = m.winH - m.svgH - padBottom;
 
   // 猫身核心圆区（空闲态猫略靠右居中，活动态居中偏左；略带容错边缘便于平滑移入与拖拽）
-  const catCx = stageLeft + m.svgW * (opts.hasActiveBalls ? 0.39 : 0.50);
+  const flip = opts.side === "left" && !opts.relay;
+  const catCx = stageLeft + m.svgW * (opts.hasActiveBalls ? (flip ? .67 : .33) : .50);
   const catCy = stageTop + m.svgH * 0.64;
   const catR = m.svgH * 0.38;
   const regions: HitRegion[] = [{ kind: "circle", cx: catCx, cy: catCy, r: catR }];
@@ -344,20 +347,28 @@ export function computeHitRegions(opts: {
     // 尾尖空中抛接与离轨提醒球覆盖区
     regions.push({
       kind: "circle",
-      cx: stageLeft + m.svgW * 0.72,
+      cx: stageLeft + m.svgW * (flip ? .22 : .78),
       cy: stageTop + m.svgH * 0.42,
       r: m.svgH * 0.44,
     });
-    // 脚旁失败球 / +N 溢出球区
+    // 抛到最高处时球体上缘超出主轨道圆，原生穿透区也需覆盖。
+    if (opts.singleToss) regions.push({
+      kind: "circle", cx: stageLeft + m.svgW * (flip ? .30 : .70),
+      cy: stageTop + m.svgH * .07, r: m.svgH * .16,
+    });
+    // 尾尖及接力提醒球
     regions.push({
       kind: "circle",
-      cx: stageLeft + m.svgW * 0.84,
+      cx: stageLeft + m.svgW * (flip ? .16 : .84),
       cy: stageTop + m.svgH * 0.78,
       r: m.svgH * 0.24,
     });
   }
 
-  if (opts.hasHeadBall) regions.push({ kind: "circle", cx: stageLeft + m.svgW * 0.41, cy: stageTop + m.svgH * 0.115, r: m.svgH * 0.13 });
+  if (opts.hasHeadBall || opts.relay) regions.push({
+    kind: "rect", x: stageLeft + (flip ? m.svgW * .39 : 0), y: stageTop,
+    w: m.svgW * .61, h: m.svgH * .26,
+  });
 
   if (opts.hasPopover && opts.popoverRect) {
     const p = opts.popoverRect;
@@ -369,14 +380,11 @@ export function computeHitRegions(opts: {
       h: p.h + 16,
     });
     // 毛线牵引桥接走廊，防止鼠标从猫身或毛球滑向云泡途中瞬间穿透失焦
-    const bridgeLeft = Math.min(p.x + p.w - 14, catCx - catR * 0.5);
-    const bridgeRight = Math.max(p.x + 14, opts.hasActiveBalls ? stageLeft + m.svgW * 0.78 : catCx + catR * 0.4);
+    const from = opts.side === "left" ? p.x + p.w - 10 : stageLeft + m.svgW * .45;
+    const to = opts.side === "left" ? stageLeft + m.svgW * .55 : p.x + 10;
     regions.push({
-      kind: "rect",
-      x: Math.max(0, bridgeLeft),
-      y: Math.min(p.y, stageTop + 6),
-      w: Math.max(24, bridgeRight - bridgeLeft),
-      h: Math.max(p.h + 12, m.svgH * 0.72),
+      kind: "rect", x: Math.min(from, to), y: Math.min(p.y, stageTop),
+      w: Math.abs(to - from), h: Math.max(p.y + p.h, stageTop + m.svgH * .86) - Math.min(p.y, stageTop),
     });
   }
 
