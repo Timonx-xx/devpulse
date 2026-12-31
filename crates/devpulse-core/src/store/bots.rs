@@ -12,7 +12,7 @@ CREATE TABLE external_bot_projects(bot TEXT REFERENCES external_bots(id) ON DELE
  project TEXT REFERENCES projects(id), remote INTEGER NOT NULL DEFAULT 0, slot TEXT UNIQUE NOT NULL,PRIMARY KEY(bot,project));
 CREATE TABLE bot_tasks(task TEXT PRIMARY KEY,bot TEXT NOT NULL,remote INTEGER NOT NULL,trace TEXT UNIQUE);
 CREATE TABLE bot_turn_state(turn TEXT PRIMARY KEY,task TEXT NOT NULL,bot TEXT NOT NULL,role TEXT,
- event_seq INTEGER NOT NULL DEFAULT 0,lease INTEGER,frozen INTEGER,terminal INTEGER NOT NULL DEFAULT 0,readonly INTEGER NOT NULL);
+ event_seq INTEGER NOT NULL DEFAULT 0,lease INTEGER,probed INTEGER,frozen INTEGER,terminal INTEGER NOT NULL DEFAULT 0,readonly INTEGER NOT NULL);
 CREATE TABLE bot_inbox(seq INTEGER PRIMARY KEY AUTOINCREMENT,bot TEXT NOT NULL,turn TEXT NOT NULL,
  role TEXT,slot TEXT NOT NULL,kind TEXT NOT NULL,body TEXT NOT NULL,acked INTEGER DEFAULT 0,woken INTEGER DEFAULT 0);
 CREATE TRIGGER bot_owner_status AFTER UPDATE OF status ON turns
@@ -469,6 +469,10 @@ impl Store {
             "UPDATE bot_turn_state SET event_seq=?,lease=? WHERE turn=?",
             params![seq, now_ms() + 180000, turn],
         )?;
+        tx.execute(
+            "UPDATE bot_inbox SET acked=1 WHERE turn=? AND kind='turn.ping' AND NOT acked",
+            [turn],
+        )?;
         if !status.is_empty() {
             state(&tx, turn, status, now_ms())?;
         }
@@ -496,6 +500,17 @@ impl Store {
     }
     pub fn bot_tick(&mut self) -> Result<Vec<String>> {
         let tx = self.conn.transaction()?;
+        // At most one probe per expired lease, even across restarts.
+        let now = now_ms();
+        tx.execute(
+            "INSERT INTO bot_inbox(bot,turn,role,slot,kind,body)
+            SELECT b.bot,b.turn,b.role,p.slot,'turn.ping','{}'
+            FROM bot_turn_state b JOIN tasks t ON b.task=t.id
+            JOIN external_bot_projects p ON p.bot=b.bot AND p.project=t.project_id
+            WHERE NOT b.terminal AND b.frozen IS NULL AND b.lease<=? AND b.probed IS NOT b.lease",
+            [now],
+        )?;
+        tx.execute("UPDATE bot_turn_state SET probed=lease WHERE NOT terminal AND frozen IS NULL AND lease<=? AND probed IS NOT lease",[now])?;
         let ids = tx
             .prepare(
                 "SELECT turn FROM bot_turn_state WHERE NOT terminal AND (frozen<=? OR lease<=?)",
@@ -621,6 +636,14 @@ mod tests {
         s.bot_ack(&bot, inbox[0]["cmd_seq"].as_i64().unwrap())
             .unwrap();
         assert!(s.get_turn(&t.id).unwrap().started_at.is_some());
+        s.conn
+            .execute("UPDATE bot_turn_state SET lease=lease-181000", [])
+            .unwrap();
+        s.bot_tick().unwrap();
+        s.bot_tick().unwrap();
+        let probes = s.bot_pull(&bot, None, 0).unwrap();
+        assert_eq!(probes.len(), 1);
+        assert_eq!(probes[0]["kind"], "turn.ping");
         for _ in 0..2 {
             s.bot_event(&bot, &t.id, 1, "question", &json!({"text":"ok?"}))
                 .unwrap();
