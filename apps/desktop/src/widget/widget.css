@@ -1,4 +1,4 @@
-/* ========== Miaomo 桌面状态小组件 v5（有机云泡 / 手作毛线吊牌 · 透明异形窗） ========== */
+/* ========== Miaomo 桌面状态小组件 v5（有机云泡 / 手作毛线吊牌 · 透明异形窗 · 品牌色对齐） ========== */
 
 html.widget-window,
 html.widget-window body,
@@ -27,11 +27,10 @@ html.widget-window #root {
   --light-attention: #d97706;
   --light-failed: #dc2626;
   --light-unread: #3655f5;
+  --light-idle: #8b8b96;
 
-  --cat-fill: url(#wgt-cat-grad-light);
   --cat-halo-stroke: #ffffff;
-  --cat-shadow: rgba(18, 22, 36, 0.17);
-  --yarn-sphere-fill: url(#wgt-yarn-sphere-light);
+  --cat-shadow: rgba(18, 18, 24, 0.14);
   --yarn-track: rgba(24, 24, 27, 0.10);
   --trail-stroke: rgba(54, 85, 245, 0.22);
   --tether-casing: rgba(255, 255, 255, 0.88);
@@ -39,16 +38,18 @@ html.widget-window #root {
   --paw-todo: rgba(24, 24, 27, 0.22);
   --badge-cut: #ffffff;
 
-  /* 温润羊绒瓷白（零卡片灰框感，纯矢量实色，零 backdrop-filter） */
+  /* 温润羊绒瓷白（对齐 v5 与 Miaomo 品牌色，零卡片灰框感，纯矢量实色，零 backdrop-filter） */
   --cloud-fill: #fffefc;
-  --cloud-stroke: rgba(54, 85, 245, 0.28);
+  --cloud-stroke: rgba(54, 85, 245, 0.26);
+  --cloud-idle-fill: #fffefc;
+  --cloud-idle-stroke: rgba(24, 24, 27, 0.16);
   --cloud-warn-fill: #fff9ef;
-  --cloud-warn-stroke: rgba(217, 119, 6, 0.48);
+  --cloud-warn-stroke: rgba(217, 119, 6, 0.46);
   --cloud-danger-fill: #fff5f6;
-  --cloud-danger-stroke: rgba(220, 38, 38, 0.42);
+  --cloud-danger-stroke: rgba(220, 38, 38, 0.40);
   --cloud-unread-fill: #f7f9ff;
-  --cloud-unread-stroke: rgba(54, 85, 245, 0.36);
-  --cloud-shadow: drop-shadow(0 10px 22px rgba(20, 26, 44, 0.14)) drop-shadow(0 2px 5px rgba(20, 26, 44, 0.06));
+  --cloud-unread-stroke: rgba(54, 85, 245, 0.34);
+  --pop-shadow-color: #141a2c;
   --tag-hole-fill: #dde4f0;
   --paw-wm: rgba(54, 85, 245, 0.08);
 
@@ -60,22 +61,21 @@ html.widget-window #root {
 }
 
 .wgt-root.theme-dark {
-  --text-primary: #f0f0f5;
-  --text-secondary: #c0c2cc;
-  --text-tertiary: #9a9da8;
+  --text-primary: #ececef;
+  --text-secondary: #babac2;
+  --text-tertiary: #9a9aa4;
   --accent: #3b59f8;
-  --accent-text: #a3b4ff;
+  --accent-text: #9eb0ff;
   --success-text: #4ad890;
   --warning-text: #f5b55c;
   --danger-text: #ff8f98;
   --light-attention: #f59e0b;
   --light-failed: #f87171;
   --light-unread: #5c78ff;
+  --light-idle: #787882;
 
-  --cat-fill: url(#wgt-cat-grad-dark);
-  --cat-halo-stroke: #13151c;
-  --cat-shadow: rgba(0, 0, 0, 0.56);
-  --yarn-sphere-fill: url(#wgt-yarn-sphere-dark);
+  --cat-halo-stroke: #14151a;
+  --cat-shadow: rgba(0, 0, 0, 0.48);
   --yarn-track: rgba(236, 236, 239, 0.14);
   --trail-stroke: rgba(140, 166, 255, 0.24);
   --tether-casing: rgba(15, 17, 24, 0.84);
@@ -83,33 +83,35 @@ html.widget-window #root {
   --paw-todo: rgba(236, 236, 239, 0.22);
   --badge-cut: #181a22;
 
-  --cloud-fill: #232631;
-  --cloud-stroke: rgba(138, 162, 255, 0.38);
+  --cloud-fill: #24262f;
+  --cloud-stroke: rgba(138, 162, 255, 0.36);
+  --cloud-idle-fill: #24262f;
+  --cloud-idle-stroke: rgba(236, 236, 239, 0.20);
   --cloud-warn-fill: #2b241b;
-  --cloud-warn-stroke: rgba(245, 158, 11, 0.52);
+  --cloud-warn-stroke: rgba(245, 158, 11, 0.50);
   --cloud-danger-fill: #2c1e22;
-  --cloud-danger-stroke: rgba(248, 113, 113, 0.48);
-  --cloud-unread-fill: #212638;
-  --cloud-unread-stroke: rgba(118, 146, 255, 0.48);
-  --cloud-shadow: drop-shadow(0 14px 28px rgba(0, 0, 0, 0.54)) drop-shadow(0 2px 6px rgba(0, 0, 0, 0.34));
+  --cloud-danger-stroke: rgba(248, 113, 113, 0.46);
+  --cloud-unread-fill: #202536;
+  --cloud-unread-stroke: rgba(118, 146, 255, 0.46);
+  --pop-shadow-color: #000000;
   --tag-hole-fill: #151822;
-  --paw-wm: rgba(163, 180, 255, 0.09);
+  --paw-wm: rgba(158, 176, 255, 0.09);
 }
 
 /* ========== 雕塑蜷猫与多球空中抛接（纯 CSS 合成器 transform，零 Canvas/WebGL） ========== */
 .wgt-stage {
   position: absolute;
-  bottom: 8px;
+  bottom: 6px;
   z-index: 4;
   line-height: 0;
 }
 
 .wgt-stage.side-left {
-  right: 10px;
+  right: 8px;
 }
 
 .wgt-stage.side-right {
-  left: 10px;
+  left: 8px;
 }
 
 .wgt-sc-cat {
@@ -125,25 +127,32 @@ html.widget-window #root {
   cursor: grabbing;
 }
 
-.cat-body-fill {
-  fill: var(--cat-fill);
+/* 空闲 Hover 猫轻反馈：微微抬头看你；平时静止 0 FPS */
+.wgt-cat-pose {
+  transform-origin: 512px 830px;
+  transition: transform 0.26s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
+.wgt-cat-pose.is-perked {
+  transform: translateY(-18px) rotate(-3.2deg);
+}
+
+.wgt-cat-pose.is-nudged {
+  transform: translateY(-6px) rotate(-1.2deg);
+}
+
+/* 精致细腻外护边（收窄为 24 避免挤窄内螺旋与廉价贴纸白边） */
 .cat-halo {
   fill: none;
   stroke: var(--cat-halo-stroke);
-  stroke-width: 34;
+  stroke-width: 24;
   stroke-linejoin: round;
   stroke-linecap: round;
-  opacity: 0.94;
+  opacity: 0.90;
 }
 
 .cat-floor-shadow {
   fill: var(--cat-shadow);
-}
-
-.yarn-sphere {
-  fill: var(--yarn-sphere-fill);
 }
 
 .badge-cutout {
@@ -153,6 +162,11 @@ html.widget-window #root {
 .idle-paws,
 .done-paws {
   color: var(--text-primary);
+  transition: opacity 0.22s ease;
+}
+
+.idle-paws.is-awake {
+  color: var(--accent-text);
 }
 
 .juggle-trail {
@@ -167,23 +181,23 @@ html.widget-window #root {
   cursor: pointer;
 }
 
+/* 球心即本地坐标 (0,0)，直接绕原点放大，避免 WebKit 下 fill-box 偏移抖动 */
 .jball-spin {
   transition: transform 0.16s cubic-bezier(0.22, 1, 0.36, 1);
-  transform-box: fill-box;
-  transform-origin: center;
+  transform-origin: 0px 0px;
 }
 
 .jball-spin.is-hov-pop {
   transform: scale(1.13);
 }
 
-/* Hover 瞬间原位定格：无需追着飞行球点击；移开无缝续抛 */
+/* Hover 毛球瞬间原位定格：无需追着飞行球点击；移开无缝续抛 */
 .wgt-stage.is-paused * {
   animation-play-state: paused !important;
 }
 
-/* 非运行态与隐藏态：严格 0 FPS 硬停帧 */
-.wgt-stage.st-quiet *,
+/* 非运行态与隐藏态：严格 0 FPS 硬停帧（空闲 Hover 时仅允许尾巴轻摆） */
+.wgt-stage.st-quiet:not(.is-idle-hov) *,
 .wgt-stage.is-hidden * {
   animation: none !important;
 }
@@ -193,6 +207,17 @@ html.widget-window #root {
     animation: none !important;
     transition: none !important;
   }
+}
+
+.anim-tail-idle {
+  animation: wgt-idle-tail-wag 1.45s ease-in-out infinite;
+  will-change: transform;
+}
+
+@keyframes wgt-idle-tail-wag {
+  0%   { transform: rotate(-10deg); }
+  45%  { transform: rotate(2deg); }
+  100% { transform: rotate(-10deg); }
 }
 
 .anim-tail-n3 {
@@ -248,24 +273,24 @@ html.widget-window #root {
 
 @keyframes wgt-cascade-x {
   0%   { transform: translateX(0px);    animation-timing-function: cubic-bezier(0.37, 0, 0.63, 1); }
-  25%  { transform: translateX(-200px); animation-timing-function: cubic-bezier(0.37, 0, 0.63, 1); }
-  50%  { transform: translateX(-10px);  animation-timing-function: cubic-bezier(0.37, 0, 0.63, 1); }
-  75%  { transform: translateX(188px);  animation-timing-function: cubic-bezier(0.37, 0, 0.63, 1); }
+  25%  { transform: translateX(-168px); animation-timing-function: cubic-bezier(0.37, 0, 0.63, 1); }
+  50%  { transform: translateX(-6px);   animation-timing-function: cubic-bezier(0.37, 0, 0.63, 1); }
+  75%  { transform: translateX(174px);  animation-timing-function: cubic-bezier(0.37, 0, 0.63, 1); }
   100% { transform: translateX(0px); }
 }
 
 @keyframes wgt-cascade-y {
-  0%   { transform: translateY(12px);   animation-timing-function: cubic-bezier(0.16, 0.86, 0.30, 1); }
-  48%  { transform: translateY(-448px); animation-timing-function: cubic-bezier(0.58, 0.06, 0.72, 0.22); }
-  93%  { transform: translateY(16px);   animation-timing-function: ease-out; }
-  100% { transform: translateY(12px); }
+  0%   { transform: translateY(10px);   animation-timing-function: cubic-bezier(0.16, 0.86, 0.30, 1); }
+  48%  { transform: translateY(-426px); animation-timing-function: cubic-bezier(0.58, 0.06, 0.72, 0.22); }
+  93%  { transform: translateY(14px);   animation-timing-function: ease-out; }
+  100% { transform: translateY(10px); }
 }
 
 @keyframes wgt-solo-bounce-y {
-  0%   { transform: translateY(16px);   animation-timing-function: cubic-bezier(0.16, 0.88, 0.30, 1); }
-  48%  { transform: translateY(-270px); animation-timing-function: cubic-bezier(0.56, 0.06, 0.70, 0.20); }
-  91%  { transform: translateY(20px);   animation-timing-function: ease-out; }
-  100% { transform: translateY(16px); }
+  0%   { transform: translateY(14px);   animation-timing-function: cubic-bezier(0.16, 0.88, 0.30, 1); }
+  48%  { transform: translateY(-262px); animation-timing-function: cubic-bezier(0.56, 0.06, 0.70, 0.20); }
+  91%  { transform: translateY(18px);   animation-timing-function: ease-out; }
+  100% { transform: translateY(14px); }
 }
 
 /* ========== 毛线牵引线 ========== */
@@ -293,19 +318,28 @@ html.widget-window #root {
   stroke-linecap: round;
 }
 
-/* ========== SVG 渐变停靠点与 21+ 官方 Agent 毛线色系（零 TS 硬编码色值） ========== */
-.wgt-cat-l0 { stop-color: #2b2d36; }
-.wgt-cat-l1 { stop-color: #181920; }
-.wgt-cat-l2 { stop-color: #0f1014; }
+/* ========== SVG 渐变停靠点与 21+ 官方 Agent 毛线色系（严格对齐 Miaomo 官方品牌色） ========== */
+/* 浅色品牌墨黑（对齐 brand/light.svg #0B0B0E 与 palette.css #18181b） */
+.wgt-cat-l0 { stop-color: #27272c; }
+.wgt-cat-l1 { stop-color: #16161a; }
+.wgt-cat-l2 { stop-color: #0b0b0e; }
+/* 深色品牌纯云白（对齐 brand/dark.svg #FFFFFF） */
 .wgt-cat-d0 { stop-color: #ffffff; }
-.wgt-cat-d1 { stop-color: #eef0f6; }
-.wgt-cat-d2 { stop-color: #d7dbe6; }
+.wgt-cat-d1 { stop-color: #f4f5f9; }
+.wgt-cat-d2 { stop-color: #e4e7f0; }
+/* 毛线球陶瓷光泽 */
 .wgt-sph-l0 { stop-color: #ffffff; }
-.wgt-sph-l1 { stop-color: #f7f8fc; }
-.wgt-sph-l2 { stop-color: #e7ebf5; }
-.wgt-sph-d0 { stop-color: #363946; }
+.wgt-sph-l1 { stop-color: #f8f9fc; }
+.wgt-sph-l2 { stop-color: #e9edf7; }
+.wgt-sph-d0 { stop-color: #343642; }
 .wgt-sph-d1 { stop-color: #262832; }
 .wgt-sph-d2 { stop-color: #1d1f28; }
+/* Codex 无白底纯渐变徽标 */
+.wgt-codex-0 { stop-color: #b1a7ff; }
+.wgt-codex-1 { stop-color: #7a9dff; }
+.wgt-codex-2 { stop-color: #3941ff; }
+
+.wgt-pop-shadow-flood { flood-color: var(--pop-shadow-color); }
 
 .wgt-agent-fallback { fill: var(--text-primary); }
 .yarn-ring-track { stroke: var(--yarn-track); }
@@ -321,6 +355,7 @@ html.widget-window #root {
 .badge-dot-unread { fill: var(--light-unread); }
 
 .wgt-tone-default     { --ball-yarn: var(--accent); }
+.wgt-tone-idle        { --ball-yarn: var(--accent); }
 .wgt-tone-attention   { --ball-yarn: var(--light-attention); }
 .wgt-tone-failed      { --ball-yarn: var(--light-failed); }
 .wgt-tone-unread      { --ball-yarn: var(--light-unread); }
@@ -348,31 +383,23 @@ html.widget-window #root {
 .wgt-tone-junie       { --ball-yarn: #22c55e; }
 .wgt-tone-aider       { --ball-yarn: #14b8a6; }
 
-/* ========== 方案 A：毛线牵出有机云泡（零矩形卡片框、零分隔线） ========== */
+/* ========== 方案 A：毛线牵出有机云泡（零矩形卡片框、零分隔线、WKWebView 稳定绘制） ========== */
 .wgt-pop-wrap {
   position: absolute;
   z-index: 10;
-  animation: wgt-pop-in 0.14s cubic-bezier(0.22, 1, 0.36, 1) both;
-}
-
-@keyframes wgt-pop-in {
-  from {
-    opacity: 0;
-    transform: translateY(4px) scale(0.98);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0) scale(1);
-  }
 }
 
 .cloud-pop {
   position: relative;
-  width: 298px;
-  height: 110px;
-  filter: var(--cloud-shadow);
+  width: 292px;
+  height: 106px;
   cursor: pointer;
   flex: none;
+}
+
+.wgt-root.size-sm .cloud-pop {
+  width: 276px;
+  height: 104px;
 }
 
 .cloud-bg-svg {
@@ -390,12 +417,14 @@ html.widget-window #root {
   stroke-width: 1.5;
 }
 
+.cloud-pop.tone-idle .cloud-shape   { fill: var(--cloud-idle-fill);   stroke: var(--cloud-idle-stroke); }
 .cloud-pop.tone-warn .cloud-shape   { fill: var(--cloud-warn-fill);   stroke: var(--cloud-warn-stroke); }
 .cloud-pop.tone-danger .cloud-shape { fill: var(--cloud-danger-fill); stroke: var(--cloud-danger-stroke); }
 .cloud-pop.tone-unread .cloud-shape { fill: var(--cloud-unread-fill); stroke: var(--cloud-unread-stroke); }
 
 .cloud-eyelet { fill: var(--cloud-fill); stroke: var(--cloud-stroke); stroke-width: 1.6; }
 .cloud-knot   { fill: var(--accent); }
+.cloud-pop.tone-idle .cloud-eyelet   { fill: var(--cloud-idle-fill); stroke: var(--cloud-stroke); }
 .cloud-pop.tone-warn .cloud-eyelet   { fill: var(--cloud-warn-fill); stroke: var(--light-attention); }
 .cloud-pop.tone-warn .cloud-knot     { fill: var(--light-attention); }
 .cloud-pop.tone-danger .cloud-eyelet { fill: var(--cloud-danger-fill); stroke: var(--light-failed); }
@@ -411,27 +440,31 @@ html.widget-window #root {
   position: relative;
   z-index: 2;
   height: 100%;
-  padding: 28px 34px 22px 32px;
+  padding: 27px 34px 21px 30px;
   display: flex;
   flex-direction: column;
   justify-content: center;
-  gap: 7px;
+  gap: 6px;
   box-sizing: border-box;
 }
 
 .cloud-pop.is-right .cloud-content {
-  padding: 28px 32px 22px 36px;
+  padding: 27px 30px 21px 36px;
 }
 
 /* ========== 方案 B：手作毛线吊牌（穿绳孔眼 + -2.2° 轻悬微倾，零卡片框、零分隔线） ========== */
 .tag-pop {
   position: relative;
-  width: 298px;
-  height: 102px;
-  filter: var(--cloud-shadow);
+  width: 292px;
+  height: 98px;
   cursor: pointer;
   flex: none;
   transform: rotate(-2.2deg);
+}
+
+.wgt-root.size-sm .tag-pop {
+  width: 276px;
+  height: 96px;
 }
 
 .tag-pop.is-right {
@@ -453,6 +486,7 @@ html.widget-window #root {
   stroke-width: 1.5;
 }
 
+.tag-pop.tone-idle .tag-shape   { fill: var(--cloud-idle-fill);   stroke: var(--cloud-idle-stroke); }
 .tag-pop.tone-warn .tag-shape   { fill: var(--cloud-warn-fill);   stroke: var(--cloud-warn-stroke); }
 .tag-pop.tone-danger .tag-shape { fill: var(--cloud-danger-fill); stroke: var(--cloud-danger-stroke); }
 .tag-pop.tone-unread .tag-shape { fill: var(--cloud-unread-fill); stroke: var(--cloud-unread-stroke); }
@@ -470,16 +504,16 @@ html.widget-window #root {
   position: relative;
   z-index: 2;
   height: 100%;
-  padding: 22px 48px 20px 26px;
+  padding: 20px 46px 18px 24px;
   display: flex;
   flex-direction: column;
   justify-content: center;
-  gap: 7px;
+  gap: 6px;
   box-sizing: border-box;
 }
 
 .tag-pop.is-right .tag-content {
-  padding: 22px 26px 20px 48px;
+  padding: 20px 24px 18px 46px;
 }
 
 /* ========== 云内 / 牌内两行呼吸排版（全字号 >= 12px，高对比易读） ========== */
@@ -541,6 +575,13 @@ html.widget-window #root {
   gap: 3px;
 }
 
+.txt-idle {
+  color: var(--text-tertiary);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
 .txt-warn {
   color: var(--warning-text);
   display: inline-flex;
@@ -586,6 +627,10 @@ html.widget-window #root {
   border-radius: 50%;
   display: inline-block;
   flex: none;
+}
+
+.dot-idle {
+  background: var(--light-idle);
 }
 
 .dot-att {

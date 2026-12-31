@@ -213,9 +213,9 @@ impl WidgetRuntime {
 /// 按小组件尺寸档位返回固定逻辑窗口尺寸（宽度包含猫与抛球区 + 异侧云泡/吊牌区，避免悬停时缩放窗口造成闪烁）。
 pub fn window_logical_size(size: WidgetSize) -> (f64, f64) {
     match size {
-        WidgetSize::Sm => (486.0, 186.0),
-        WidgetSize::Md => (536.0, 214.0),
-        WidgetSize::Lg => (594.0, 246.0),
+        WidgetSize::Sm => (452.0, 162.0),
+        WidgetSize::Md => (496.0, 186.0),
+        WidgetSize::Lg => (552.0, 220.0),
     }
 }
 
@@ -223,8 +223,8 @@ pub fn window_logical_size(size: WidgetSize) -> (f64, f64) {
 pub fn cat_stage_width(size: WidgetSize) -> f64 {
     match size {
         WidgetSize::Sm => 148.0,
-        WidgetSize::Md => 192.0,
-        WidgetSize::Lg => 246.0,
+        WidgetSize::Md => 186.0,
+        WidgetSize::Lg => 240.0,
     }
 }
 
@@ -1001,7 +1001,7 @@ pub fn widget_show_context_menu(app: AppHandle, rt: State<'_, WidgetRuntime>) ->
     let size_sm = CheckMenuItem::with_id(
         &app,
         "widget_ctx_size_sm",
-        "小（72px）",
+        "小（轻巧）",
         true,
         cfg.size == WidgetSize::Sm,
         None::<&str>,
@@ -1010,7 +1010,7 @@ pub fn widget_show_context_menu(app: AppHandle, rt: State<'_, WidgetRuntime>) ->
     let size_md = CheckMenuItem::with_id(
         &app,
         "widget_ctx_size_md",
-        "中（96px · 默认）",
+        "中（默认）",
         true,
         cfg.size == WidgetSize::Md,
         None::<&str>,
@@ -1019,7 +1019,7 @@ pub fn widget_show_context_menu(app: AppHandle, rt: State<'_, WidgetRuntime>) ->
     let size_lg = CheckMenuItem::with_id(
         &app,
         "widget_ctx_size_lg",
-        "大（124px）",
+        "大（醒目）",
         true,
         cfg.size == WidgetSize::Lg,
         None::<&str>,
@@ -1118,14 +1118,14 @@ mod tests {
 
     #[test]
     fn clamp_and_side_flip_across_monitors() {
-        let (x, y) = clamp_window_position(2200.0, 1200.0, 536.0, 214.0, 0.0, 0.0, 1920.0, 1040.0);
-        assert_eq!(x, 1920.0 - 536.0);
-        assert_eq!(y, 1040.0 - 214.0);
-        assert_eq!(resolve_popover_side(x, 536.0, 0.0, 1920.0), PopoverSide::Left);
+        let (x, y) = clamp_window_position(2200.0, 1200.0, 496.0, 186.0, 0.0, 0.0, 1920.0, 1040.0);
+        assert_eq!(x, 1920.0 - 496.0);
+        assert_eq!(y, 1040.0 - 186.0);
+        assert_eq!(resolve_popover_side(x, 496.0, 0.0, 1920.0), PopoverSide::Left);
 
-        let (lx, ly) = clamp_window_position(-100.0, -20.0, 536.0, 214.0, 0.0, 0.0, 1920.0, 1040.0);
+        let (lx, ly) = clamp_window_position(-100.0, -20.0, 496.0, 186.0, 0.0, 0.0, 1920.0, 1040.0);
         assert_eq!((lx, ly), (0.0, 0.0));
-        assert_eq!(resolve_popover_side(lx, 536.0, 0.0, 1920.0), PopoverSide::Right);
+        assert_eq!(resolve_popover_side(lx, 496.0, 0.0, 1920.0), PopoverSide::Right);
     }
 
     #[test]

@@ -65,8 +65,8 @@ function mkState(overrides?: Partial<WidgetStatePayload>): WidgetStatePayload {
       y: null,
     },
     popover_side: "left",
-    window_width: 536,
-    window_height: 214,
+    window_width: 496,
+    window_height: 186,
     ...overrides,
   };
 }
@@ -353,7 +353,43 @@ describe("WidgetApp v5 cloud & hangtag UI interactions", () => {
     await act(async () => {
       cloud.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     });
-    expect(onOpen).toHaveBeenCalledWith("t-codex");
+    expect(onOpen).toHaveBeenCalledWith("t-codex", null);
+  });
+
+  it("shows idle hover light feedback (perk-up + tail wag + idle cloud) and opens new task on click", async () => {
+    const onOpen = vi.fn();
+    await act(async () => {
+      root.render(
+        <WidgetApp
+          previewState={mkState()}
+          previewSnapshot={{ theme: "light", tasks: [], updated_at: 1 }}
+          onPreviewOpenTask={onOpen}
+        />,
+      );
+    });
+
+    const stage = host.querySelector('[data-testid="widget-cat-stage"]')!;
+    expect(stage.getAttribute("data-idle-hover")).toBe("false");
+    expect(host.querySelector('[data-testid="widget-popover-cloud"]')).toBeNull();
+
+    const catBody = host.querySelector('[data-testid="widget-cat-body"]')!;
+    await act(async () => {
+      catBody.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+      catBody.dispatchEvent(new MouseEvent("mouseenter", { bubbles: false }));
+    });
+
+    expect(stage.getAttribute("data-idle-hover")).toBe("true");
+    expect(stage.className).toContain("is-idle-hov");
+    const idleCloud = host.querySelector('[data-testid="widget-popover-cloud"]')!;
+    expect(idleCloud).not.toBeNull();
+    expect(idleCloud.textContent).toContain("Miaomo 蜷在静处");
+    expect(idleCloud.textContent).toContain("空闲中");
+    expect(idleCloud.textContent).toContain("去派活");
+
+    await act(async () => {
+      idleCloud.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    expect(onOpen).toHaveBeenCalledWith(null, "new_task");
   });
 
   it("renders handmade yarn hangtag mode for attention state and opens clicked ball directly", async () => {
@@ -388,7 +424,7 @@ describe("WidgetApp v5 cloud & hangtag UI interactions", () => {
     await act(async () => {
       ball.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     });
-    expect(onOpen).toHaveBeenCalledWith("t-att");
+    expect(onOpen).toHaveBeenCalledWith("t-att", null);
   });
 
   it("renders unread completed cloud with +/- diff lines and failed cloud with exit code", async () => {

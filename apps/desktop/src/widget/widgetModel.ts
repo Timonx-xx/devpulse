@@ -91,14 +91,14 @@ export interface WidgetScene {
   totalCount: number;
 }
 
-/** 各尺寸档位对应的猫+抛球 SVG 画布逻辑尺寸（对应 72px / 96px / 124px 猫身） */
+/** 各尺寸档位对应的猫+抛球 SVG 画布逻辑尺寸（贴合桌面角落不显高，lg 1:1 还原 v5 展示尺度） */
 export const WIDGET_STAGE_METRICS: Record<
   WidgetSize,
   { winW: number; winH: number; svgW: number; svgH: number; catPx: number }
 > = {
-  sm: { winW: 486, winH: 186, svgW: 152, svgH: 124, catPx: 72 },
-  md: { winW: 536, winH: 214, svgW: 196, svgH: 160, catPx: 96 },
-  lg: { winW: 594, winH: 246, svgW: 250, svgH: 204, catPx: 124 },
+  sm: { winW: 452, winH: 162, svgW: 148, svgH: 118, catPx: 68 },
+  md: { winW: 496, winH: 186, svgW: 186, svgH: 148, catPx: 86 },
+  lg: { winW: 552, winH: 220, svgW: 240, svgH: 192, catPx: 112 },
 };
 
 /** 21+ 内置 Agent 对应的毛线球色系键名（具体色值统一定义在 widget.css，遵守设计系统零 TS 硬编码色值规范） */
@@ -305,10 +305,10 @@ export function computeHitRegions(opts: {
   const stageLeft = opts.side === "left" ? m.winW - m.svgW - padRight : padRight;
   const stageTop = m.winH - m.svgH - padBottom;
 
-  // 猫身核心圆区（略带 8px 容错边缘便于平滑移入与拖拽）
-  const catCx = stageLeft + m.svgW * 0.40;
-  const catCy = stageTop + m.svgH * 0.62;
-  const catR = m.svgH * 0.40;
+  // 猫身核心圆区（空闲态猫略靠右居中，活动态居中偏左；略带容错边缘便于平滑移入与拖拽）
+  const catCx = stageLeft + m.svgW * (opts.hasActiveBalls ? 0.39 : 0.50);
+  const catCy = stageTop + m.svgH * 0.64;
+  const catR = m.svgH * 0.38;
   const regions: HitRegion[] = [{ kind: "circle", cx: catCx, cy: catCy, r: catR }];
 
   if (opts.hasActiveBalls) {
@@ -316,7 +316,7 @@ export function computeHitRegions(opts: {
     regions.push({
       kind: "circle",
       cx: stageLeft + m.svgW * 0.72,
-      cy: stageTop + m.svgH * 0.44,
+      cy: stageTop + m.svgH * 0.42,
       r: m.svgH * 0.44,
     });
     // 脚旁失败球 / +N 溢出球区
@@ -337,15 +337,15 @@ export function computeHitRegions(opts: {
       w: p.w + 16,
       h: p.h + 16,
     });
-    // 毛线牵引桥接走廊，防止鼠标从毛球滑向云泡途中瞬间穿透失焦
-    const bridgeLeft = Math.min(p.x + p.w - 10, stageLeft + 10);
-    const bridgeRight = Math.max(p.x + 10, stageLeft + m.svgW * 0.78);
+    // 毛线牵引桥接走廊，防止鼠标从猫身或毛球滑向云泡途中瞬间穿透失焦
+    const bridgeLeft = Math.min(p.x + p.w - 14, catCx - catR * 0.5);
+    const bridgeRight = Math.max(p.x + 14, opts.hasActiveBalls ? stageLeft + m.svgW * 0.78 : catCx + catR * 0.4);
     regions.push({
       kind: "rect",
-      x: bridgeLeft,
+      x: Math.max(0, bridgeLeft),
       y: Math.min(p.y, stageTop + 6),
-      w: Math.max(20, bridgeRight - bridgeLeft),
-      h: Math.max(p.h, m.svgH * 0.66),
+      w: Math.max(24, bridgeRight - bridgeLeft),
+      h: Math.max(p.h + 12, m.svgH * 0.72),
     });
   }
 

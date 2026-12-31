@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
+import { MiaomoPawGlyph, ORGANIC_CLOUD_PATH, ORGANIC_HANGTAG_PATH } from "./CatStage";
 import {
   computePawPips,
   formatCompletedMeta,
@@ -30,7 +31,8 @@ function ArrowUpRight() {
 
 export type PopoverTarget =
   | { kind: "task"; task: WidgetTaskItem }
-  | { kind: "overflow"; tasks: WidgetTaskItem[] };
+  | { kind: "overflow"; tasks: WidgetTaskItem[] }
+  | { kind: "idle" };
 
 interface CloudPopoverProps {
   target: PopoverTarget;
@@ -38,12 +40,14 @@ interface CloudPopoverProps {
   side: PopoverSide;
   left: number;
   top: number;
+  isDark: boolean;
   onMouseEnter: () => void;
   onMouseLeave: () => void;
-  onOpenTask: (taskId: string) => void;
+  onOpenTask: (taskId: string | null, action?: string | null) => void;
 }
 
 function toneClassOf(target: PopoverTarget): string {
+  if (target.kind === "idle") return "tone-idle";
   const status = target.kind === "task" ? target.task.status : target.tasks[0]?.status;
   if (status === "attention") return "tone-warn";
   if (status === "failed") return "tone-danger";
@@ -53,6 +57,7 @@ function toneClassOf(target: PopoverTarget): string {
 
 /**
  * 方案 A（有机云泡）与方案 B（手作毛线吊牌）：
+ * - 全部 SVG 路径与软阴影内联在当前 SVG 内部（零跨 SVG <use>、零 HTML filter: drop-shadow WebKit 丢层坑）
  * - 纯矢量实色单路径，零矩形卡片框、零顶底栏、零横分隔线
  * - 仅在悬停时挂载，平时零 DOM 与计时器消耗
  */
@@ -62,10 +67,13 @@ export function CloudPopover({
   side,
   left,
   top,
+  isDark,
   onMouseEnter,
   onMouseLeave,
   onOpenTask,
 }: CloudPopoverProps) {
+  const uid = useId().replace(/[^a-zA-Z0-9_-]/g, "");
+  const shadowId = `${uid}-pop-sh`;
   const isRunningTask = target.kind === "task" && target.task.status === "running";
   const [nowMs, setNowMs] = useState(() => Date.now());
 
@@ -75,18 +83,40 @@ export function CloudPopover({
     if (!isRunningTask) return;
     const id = setInterval(() => setNowMs(Date.now()), 1000);
     return () => clearInterval(id);
-  }, [isRunningTask, target.kind === "task" ? target.task.id : "overflow"]);
+  }, [isRunningTask, target.kind === "task" ? target.task.id : target.kind]);
 
   const tone = toneClassOf(target);
   const isRight = side === "right";
-  const clickTaskId = target.kind === "task" ? target.task.id : target.tasks[0]?.id;
+
+  const handleActivate = () => {
+    if (target.kind === "idle") {
+      onOpenTask(null, "new_task");
+      return;
+    }
+    const id = target.kind === "task" ? target.task.id : target.tasks[0]?.id ?? null;
+    onOpenTask(id, null);
+  };
 
   let title = "";
   let row1Right: React.ReactNode = null;
   let row2Left = "";
   let row2Right: React.ReactNode = null;
 
-  if (target.kind === "overflow") {
+  if (target.kind === "idle") {
+    title = "Miaomo 蜷在静处";
+    row1Right = (
+      <span className="txt-idle">
+        <i className="dot dot-idle" />
+        空闲中
+      </span>
+    );
+    row2Left = "暂无进行中任务，随时开工";
+    row2Right = (
+      <span className="txt-run">
+        去派活 <ArrowUpRight />
+      </span>
+    );
+  } else if (target.kind === "overflow") {
     const first = target.tasks[0];
     const attCount = target.tasks.filter((t) => t.status === "attention").length;
     const failCount = target.tasks.filter((t) => t.status === "failed").length;
@@ -129,7 +159,7 @@ export function CloudPopover({
               style={{ transform: `rotate(${PAW_ROTATIONS[i % PAW_ROTATIONS.length]}deg)` }}
               aria-hidden="true"
             >
-              <use href="#wgt-miaomo-paw" />
+              <MiaomoPawGlyph />
             </svg>
           ))}
           <em className="paw-num">{paws.label}</em>
@@ -200,22 +230,35 @@ export function CloudPopover({
     </div>
   );
 
+  // 原生 SVG 柔和阴影（替代 HTML CSS filter: drop-shadow，彻底消除 macOS WKWebView 透明窗丢层隐身问题）
+  const shadowFilter = (
+    <defs>
+      <filter id={shadowId} x="-18%" y="-24%" width="136%" height="160%">
+        <feDropShadow
+          dx="0"
+          dy={isDark ? "9" : "7"}
+          stdDeviation={isDark ? "10" : "8"}
+          floodOpacity={isDark ? "0.42" : "0.13"}
+          className="wgt-pop-shadow-flood"
+        />
+      </filter>
+    </defs>
+  );
+
   return (
     <div
       className="wgt-pop-wrap"
       style={{ left, top }}
       onMouseEnter={onMouseEnter}
       onMouseLeave={onMouseLeave}
-      onClick={() => {
-        if (clickTaskId) onOpenTask(clickTaskId);
-      }}
+      onClick={handleActivate}
       role="button"
       tabIndex={0}
-      aria-label={`打开任务 ${title}`}
+      aria-label={target.kind === "idle" ? "打开 Miaomo 新建任务" : `打开任务 ${title}`}
       onKeyDown={(e) => {
-        if ((e.key === "Enter" || e.key === " ") && clickTaskId) {
+        if (e.key === "Enter" || e.key === " ") {
           e.preventDefault();
-          onOpenTask(clickTaskId);
+          handleActivate();
         }
       }}
     >
@@ -230,12 +273,13 @@ export function CloudPopover({
             preserveAspectRatio="none"
             aria-hidden="true"
           >
+            {shadowFilter}
             <g transform={isRight ? "translate(300 0) scale(-1 1)" : undefined}>
-              <use href="#wgt-organic-hangtag" className="tag-shape" />
+              <path d={ORGANIC_HANGTAG_PATH} className="tag-shape" filter={`url(#${shadowId})`} />
               <circle cx="268" cy="54" r="9" className="tag-grommet" />
               <circle cx="268" cy="54" r="4.6" className="tag-hole" />
               <g className="cloud-paw-wm" transform="translate(22 68) rotate(-18) scale(0.72)">
-                <use href="#wgt-miaomo-paw" />
+                <MiaomoPawGlyph />
               </g>
             </g>
           </svg>
@@ -252,10 +296,11 @@ export function CloudPopover({
             preserveAspectRatio="none"
             aria-hidden="true"
           >
+            {shadowFilter}
             <g transform={isRight ? "translate(300 0) scale(-1 1)" : undefined}>
-              <use href="#wgt-organic-cloud" className="cloud-shape" />
+              <path d={ORGANIC_CLOUD_PATH} className="cloud-shape" filter={`url(#${shadowId})`} />
               <g className="cloud-paw-wm" transform="translate(242 22) rotate(18) scale(0.76)">
-                <use href="#wgt-miaomo-paw" />
+                <MiaomoPawGlyph />
               </g>
               <circle cx="277" cy="60" r="5.5" className="cloud-eyelet" />
               <circle cx="277" cy="60" r="2.6" className="cloud-knot" />

@@ -486,9 +486,9 @@ function DesktopExperienceSection({ children }: { children: ReactNode }) {
                 value={widgetCfg?.size ?? "md"}
                 onChange={(v) => updateWidget({ size: v as WidgetSize }, "已调整小组件尺寸")}
                 options={[
-                  { value: "sm", label: "小（72px）" },
-                  { value: "md", label: "中（96px · 默认）" },
-                  { value: "lg", label: "大（124px）" },
+                  { value: "sm", label: "小（轻巧）" },
+                  { value: "md", label: "中（默认）" },
+                  { value: "lg", label: "大（醒目）" },
                 ]}
               />
               <button

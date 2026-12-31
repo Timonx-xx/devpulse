@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { api } from "../api";
-import { CatStage, WidgetSvgDefs } from "./CatStage";
+import { CatStage } from "./CatStage";
 import { CloudPopover, type PopoverTarget } from "./CloudPopover";
 import {
   buildWidgetScene,
@@ -32,6 +32,15 @@ const DEFAULT_CONFIG: WidgetConfig = {
   y: null,
 };
 
+function readStoredThemePref(): string {
+  try {
+    const v = localStorage.getItem("dp.theme");
+    return v === "light" || v === "dark" ? v : "system";
+  } catch {
+    return "system";
+  }
+}
+
 function resolveDark(themePref: string, systemDark: boolean): boolean {
   if (themePref === "dark") return true;
   if (themePref === "light") return false;
@@ -43,7 +52,7 @@ export interface WidgetAppProps {
   previewState?: WidgetStatePayload;
   previewSnapshot?: WidgetSnapshot;
   previewHoverKey?: string | null;
-  onPreviewOpenTask?: (taskId: string | null) => void;
+  onPreviewOpenTask?: (taskId: string | null, action?: string | null) => void;
 }
 
 export function WidgetApp({
@@ -63,7 +72,7 @@ export function WidgetApp({
       },
   );
   const [snapshot, setSnapshot] = useState<WidgetSnapshot>(
-    () => previewSnapshot ?? { theme: "system", tasks: [], updated_at: 0 },
+    () => previewSnapshot ?? { theme: readStoredThemePref(), tasks: [], updated_at: 0 },
   );
   const [systemDark, setSystemDark] = useState(() =>
     typeof window !== "undefined" && window.matchMedia
@@ -79,6 +88,7 @@ export function WidgetApp({
     typeof document !== "undefined" ? document.visibilityState === "hidden" : false,
   );
   const [hoveredKey, setHoveredKey] = useState<string | null>(previewHoverKey ?? null);
+  const [catHovered, setCatHovered] = useState<boolean>(() => previewHoverKey === "__idle__");
   const [anchor, setAnchor] = useState<AnchorPoint | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const leaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -93,7 +103,10 @@ export function WidgetApp({
   }, [previewSnapshot]);
 
   useEffect(() => {
-    if (previewHoverKey !== undefined) setHoveredKey(previewHoverKey);
+    if (previewHoverKey !== undefined) {
+      setHoveredKey(previewHoverKey);
+      setCatHovered(previewHoverKey === "__idle__");
+    }
   }, [previewHoverKey]);
 
   useEffect(() => {
@@ -121,7 +134,11 @@ export function WidgetApp({
       .then((res) => {
         if (!alive || !res) return;
         setWidgetState(res.state);
-        setSnapshot(res.snapshot);
+        if (res.snapshot) {
+          // 兜底快照主题为 system 时优先沿用本地已保存偏好，避免首帧闪错色
+          const theme = res.snapshot.theme === "system" ? readStoredThemePref() : res.snapshot.theme;
+          setSnapshot({ ...res.snapshot, theme });
+        }
       })
       .catch(() => {});
 
@@ -145,9 +162,12 @@ export function WidgetApp({
   const styleKind: WidgetPopoverStyle = widgetState.config.popover_style;
   const metrics = WIDGET_STAGE_METRICS[size];
 
-  // 根据当前 hoveredKey 解析目标任务（若任务消失则自动收起浮窗）
+  // 根据当前 hoveredKey 解析目标（任务球 / +N 溢出球 / 空闲猫轻反馈云泡）
   const hoveredTarget: PopoverTarget | null = useMemo(() => {
     if (!hoveredKey) return null;
+    if (hoveredKey === "__idle__") {
+      return scene.mode === "idle" ? { kind: "idle" } : null;
+    }
     if (hoveredKey === "__overflow__") {
       return scene.overflowTasks.length > 0 ? { kind: "overflow", tasks: scene.overflowTasks } : null;
     }
@@ -161,32 +181,49 @@ export function WidgetApp({
     return hit ? { kind: "task", task: hit } : null;
   }, [hoveredKey, scene]);
 
-  // 当 hoveredKey 变化或窗口尺寸/展开方向更新时，精确测量被指毛球当前定格中心，使毛线牵引丝严丝合缝
+  // 当 hoveredKey 变化或窗口尺寸/展开方向更新时，精确测量被指毛球（或空闲猫肩/耳缘）的锚点
   useLayoutEffect(() => {
     if (!hoveredKey || !rootRef.current) return;
     const selector =
-      hoveredKey === "__overflow__"
-        ? '[data-testid="widget-ball-overflow"]'
-        : `[data-testid="widget-ball-${CSS.escape(hoveredKey)}"]`;
-    const ballEl = rootRef.current.querySelector<SVGGElement>(selector);
-    if (!ballEl) return;
+      hoveredKey === "__idle__"
+        ? '[data-testid="widget-cat-body"]'
+        : hoveredKey === "__overflow__"
+          ? '[data-testid="widget-ball-overflow"]'
+          : `[data-testid="widget-ball-${CSS.escape(hoveredKey)}"]`;
+    const targetEl = rootRef.current.querySelector<SVGGElement>(selector);
+    if (!targetEl) return;
     const rootRect = rootRef.current.getBoundingClientRect();
-    const ballRect = ballEl.getBoundingClientRect();
-    if (ballRect.width > 0 && ballRect.height > 0) {
-      setAnchor({
-        x: ballRect.left - rootRect.left + ballRect.width * 0.5,
-        y: ballRect.top - rootRect.top + ballRect.height * 0.5,
-      });
+    const targetRect = targetEl.getBoundingClientRect();
+    if (targetRect.width > 0 && targetRect.height > 0) {
+      if (hoveredKey === "__idle__") {
+        // 空闲猫：牵引毛线从靠浮窗侧的猫耳外缘轻柔牵出，不压猫身内部
+        setAnchor({
+          x:
+            side === "left"
+              ? targetRect.left - rootRect.left + targetRect.width * 0.06
+              : targetRect.left - rootRect.left + targetRect.width * 0.94,
+          y: targetRect.top - rootRect.top + targetRect.height * 0.34,
+        });
+      } else {
+        setAnchor({
+          x: targetRect.left - rootRect.left + targetRect.width * 0.5,
+          y: targetRect.top - rootRect.top + targetRect.height * 0.5,
+        });
+      }
     }
   }, [hoveredKey, size, side, scene]);
 
-  const popW = 298;
-  const popH = styleKind === "hangtag" ? 102 : 110;
+  const popW = size === "sm" ? 276 : 292;
+  const popH = styleKind === "hangtag" ? 98 : 106;
   const popLeft = side === "left" ? 6 : metrics.winW - popW - 6;
   const popTop = useMemo(() => {
-    const baseY = anchor ? anchor.y - popH * 0.54 : 18;
+    if (hoveredTarget?.kind === "idle") {
+      // 空闲云泡居中略偏上悬浮，与低卧蜷猫形成舒适呼吸感
+      return Math.max(10, Math.round(metrics.winH - popH - 36));
+    }
+    const baseY = anchor ? Math.min(anchor.y - popH * 0.48, metrics.winH - popH - 36) : 14;
     return Math.max(8, Math.min(metrics.winH - popH - 12, Math.round(baseY)));
-  }, [anchor, metrics.winH, popH]);
+  }, [anchor, hoveredTarget?.kind, metrics.winH, popH]);
 
   // 同步命中区至 Rust 层，确保空白区 100% 系统级点击穿透
   useEffect(() => {
@@ -211,6 +248,7 @@ export function WidgetApp({
   const handleHoverBall = useCallback(
     (key: string, el: SVGGElement) => {
       clearLeaveTimer();
+      setCatHovered(false);
       const rootRect = rootRef.current?.getBoundingClientRect();
       const ballRect = el.getBoundingClientRect();
       if (rootRect && ballRect.width > 0 && ballRect.height > 0) {
@@ -224,21 +262,45 @@ export function WidgetApp({
     [clearLeaveTimer],
   );
 
+  const handleHoverCat = useCallback(
+    (el: SVGGElement) => {
+      clearLeaveTimer();
+      setCatHovered(true);
+      if (scene.mode === "idle") {
+        const rootRect = rootRef.current?.getBoundingClientRect();
+        const catRect = el.getBoundingClientRect();
+        if (rootRect && catRect.width > 0 && catRect.height > 0) {
+          setAnchor({
+            x:
+              side === "left"
+                ? catRect.left - rootRect.left + catRect.width * 0.06
+                : catRect.left - rootRect.left + catRect.width * 0.94,
+            y: catRect.top - rootRect.top + catRect.height * 0.34,
+          });
+        }
+        setHoveredKey("__idle__");
+      }
+    },
+    [clearLeaveTimer, scene.mode, side],
+  );
+
   const handleScheduleLeave = useCallback(() => {
     clearLeaveTimer();
     leaveTimerRef.current = setTimeout(() => {
       setHoveredKey(null);
-    }, 120);
+      setCatHovered(false);
+    }, 130);
   }, [clearLeaveTimer]);
 
   const handleOpenTask = useCallback(
-    (taskId: string | null) => {
+    (taskId: string | null, action: string | null = null) => {
       setHoveredKey(null);
+      setCatHovered(false);
       if (onPreviewOpenTask) {
-        onPreviewOpenTask(taskId);
+        onPreviewOpenTask(taskId, action);
         return;
       }
-      api.widgetOpenTask?.(taskId, null).catch(() => {});
+      api.widgetOpenTask?.(taskId, action).catch(() => {});
     },
     [onPreviewOpenTask],
   );
@@ -255,6 +317,7 @@ export function WidgetApp({
         if (dx * dx + dy * dy >= 16) {
           start.dragged = true;
           setHoveredKey(null);
+          setCatHovered(false);
           cleanup();
           api.widgetSetHitRegions?.([], true).catch(() => {});
           getCurrentWindow()
@@ -286,60 +349,76 @@ export function WidgetApp({
     const start = dragStartRef.current;
     dragStartRef.current = null;
     if (start?.dragged) return;
+    if (scene.mode === "idle") {
+      handleOpenTask(null, "new_task");
+      return;
+    }
     // 点击猫身优先直达最紧急的待审批或失败任务，否则唤起主窗口
     const urgent = scene.attentionBall ?? scene.failedBall ?? scene.unreadBall ?? scene.juggleBalls[0] ?? null;
-    handleOpenTask(urgent ? urgent.id : null);
+    handleOpenTask(urgent ? urgent.id : null, null);
   }, [handleOpenTask, scene]);
 
   const handleContextMenu = useCallback(
     (e: ReactMouseEvent) => {
       e.preventDefault();
       setHoveredKey(null);
+      setCatHovered(false);
       if (isPreview) return;
       api.widgetShowContextMenu?.().catch(() => {});
     },
     [isPreview],
   );
 
-  // 计算从被指毛球中心牵向云泡孔眼 / 吊牌穿绳孔眼的有机贝塞尔毛线
+  // 计算从被指毛球（或空闲猫）牵向云泡/吊牌孔眼的有机贝塞尔毛线（智能微拱绕过猫耳，绝不横切猫脸）
   const tether = useMemo(() => {
     if (!hoveredTarget) return null;
-    const defaultBallX = side === "left" ? metrics.winW - metrics.svgW * 0.36 : metrics.svgW * 0.36;
-    const defaultBallY = metrics.winH - metrics.svgH * 0.64;
+    const isIdlePop = hoveredTarget.kind === "idle";
+    const defaultBallX =
+      side === "left"
+        ? metrics.winW - metrics.svgW * (isIdlePop ? 0.56 : 0.36)
+        : metrics.svgW * (isIdlePop ? 0.56 : 0.36);
+    const defaultBallY = metrics.winH - metrics.svgH * (isIdlePop ? 0.42 : 0.68);
     const bx = anchor?.x ?? defaultBallX;
     const by = anchor?.y ?? defaultBallY;
     const eyeletX =
       styleKind === "hangtag"
         ? side === "left"
-          ? popLeft + 266
-          : popLeft + 32
+          ? popLeft + Math.round(popW * (268 / 300))
+          : popLeft + Math.round(popW * (32 / 300))
         : side === "left"
-          ? popLeft + 275
-          : popLeft + 23;
-    const eyeletY = popTop + (styleKind === "hangtag" ? 51 : 59);
+          ? popLeft + Math.round(popW * (277 / 300))
+          : popLeft + Math.round(popW * (23 / 300));
+    const eyeletY = popTop + Math.round(popH * (styleKind === "hangtag" ? 54 / 108 : 60 / 112));
     const midX = (bx + eyeletX) * 0.5;
+    const isLowFarBall = !isIdlePop && by > metrics.winH * 0.58 && Math.abs(bx - eyeletX) > 110;
     const c1x = bx + (eyeletX - bx) * 0.34;
-    const c1y = by - 22;
-    const c2x = midX + (eyeletX - midX) * 0.35;
-    const c2y = eyeletY + 14;
+    const c1y = isLowFarBall
+      ? metrics.winH - 4
+      : isIdlePop
+        ? Math.min(by, eyeletY) - 10
+        : Math.min(by, eyeletY) - 24;
+    const c2x = midX + (eyeletX - midX) * 0.38;
+    const c2y = isLowFarBall
+      ? Math.min(metrics.winH - 8, eyeletY + 52)
+      : eyeletY + (isIdlePop ? 8 : 10);
     const path = `M ${bx.toFixed(1)} ${by.toFixed(1)} C ${c1x.toFixed(1)} ${c1y.toFixed(1)}, ${c2x.toFixed(1)} ${c2y.toFixed(1)}, ${eyeletX.toFixed(1)} ${eyeletY.toFixed(1)}`;
     const toneClass =
       hoveredTarget.kind === "task"
         ? yarnToneClassFor(hoveredTarget.task.engine, hoveredTarget.task.status)
-        : "wgt-tone-unread";
+        : hoveredTarget.kind === "idle"
+          ? "wgt-tone-idle"
+          : "wgt-tone-unread";
     return { path, toneClass };
-  }, [anchor, hoveredTarget, metrics.svgH, metrics.svgW, metrics.winH, metrics.winW, popLeft, popTop, side, styleKind]);
+  }, [anchor, hoveredTarget, metrics.svgH, metrics.svgW, metrics.winH, metrics.winW, popH, popLeft, popTop, popW, side, styleKind]);
 
   return (
     <div
       ref={rootRef}
-      className={`wgt-root ${isDark ? "theme-dark" : "theme-light"}`}
+      className={`wgt-root ${isDark ? "theme-dark" : "theme-light"} size-${size}`}
       data-testid="widget-root"
       style={{ width: metrics.winW, height: metrics.winH }}
     >
-      <WidgetSvgDefs />
-
-      {/* 仅在悬停毛球时按需挂载毛线牵引线与有机云泡 / 手作吊牌，平时零 DOM 消耗 */}
+      {/* 仅在悬停毛球或空闲猫时按需挂载毛线牵引线与有机云泡 / 手作吊牌，平时零 DOM 消耗 */}
       {hoveredTarget && tether && (
         <svg
           className={`wgt-tether-svg ${tether.toneClass}`}
@@ -360,6 +439,7 @@ export function WidgetApp({
           side={side}
           left={popLeft}
           top={popTop}
+          isDark={isDark}
           onMouseEnter={clearLeaveTimer}
           onMouseLeave={handleScheduleLeave}
           onOpenTask={handleOpenTask}
@@ -370,14 +450,17 @@ export function WidgetApp({
         scene={scene}
         size={size}
         side={side}
-        paused={hoveredTarget !== null}
-        hidden={docHidden}
+        paused={hoveredTarget !== null && hoveredTarget.kind !== "idle"}
+        hidden={isPreview ? false : docHidden}
         reducedMotion={reducedMotion}
         isDark={isDark}
         hoveredKey={hoveredKey}
+        catHovered={catHovered}
         onHoverBall={handleHoverBall}
         onLeaveBall={handleScheduleLeave}
-        onClickBall={handleOpenTask}
+        onClickBall={(id) => handleOpenTask(id, null)}
+        onHoverCat={handleHoverCat}
+        onLeaveCat={handleScheduleLeave}
         onCatMouseDown={handleCatMouseDown}
         onCatClick={handleCatClick}
         onContextMenu={handleContextMenu}
