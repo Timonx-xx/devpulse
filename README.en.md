@@ -63,6 +63,12 @@ A local-first desktop workbench for dispatching coding agents, picking up ticket
     </td>
   </tr>
   <tr>
+    <td colspan="2">
+      <img src="docs/assets/usage-card.png" alt="Usage view with the Miaomo usage card" />
+      <br /><sub><strong>Usage card</strong>: local token usage by vendor, model, reasoning effort, and project. Export everything as one long image; project names are masked by default.</sub>
+    </td>
+  </tr>
+  <tr>
     <td width="50%">
       <img src="docs/assets/capsules-pool.png" alt="Collaboration capsule detail with release-to-pool and restore" />
       <br /><sub><strong>Handoff Capsules &amp; Pool</strong>: claim, restore an isolated workspace, release back to the pool, cancel, or archive to the knowledge base.</sub>
@@ -146,6 +152,7 @@ It does not provide models or resell quota. Solo use needs no server. Teams can 
 
 - Press **Ctrl+K** (**⌘K** on macOS) to search tasks, capsules, pending Feishu items, knowledge docs, and Shared Center listings.
 - Notification center groups updates by time with agent icons and `+/-` line counts, while transient in-app toasts appear uniformly at the top-right below the toolbar across macOS and Windows. Both platforms share the streamlined layout (Workspace sidebar group, In-Progress/Finished task sections, flattened right inspector); Overview adds an execution-device column to the collapsible route graph and running task cards, and personal multi-device sync is now always available in Settings without enabling Expert Mode.
+- **Overview → Usage** counts tokens recorded on this machine, with presets from today to 365 days or a custom range. It covers runs started from DevPulse only and does not estimate cost.
 - Share rules, Skills, and MCP templates across [25 product layouts](crates/devpulse-core/src/agent_layouts.json) with dual-side security scanning; MCP secrets stay strictly in the local OS credential store. See [store-install.md](docs/store-install.md).
 
 ## Architecture

@@ -63,6 +63,12 @@
     </td>
   </tr>
   <tr>
+    <td colspan="2">
+      <img src="docs/assets/usage-card.png" alt="概览用量页与 Miaomo 用量纪念卡" />
+      <br /><sub><strong>用量纪念卡</strong>：按模型、思考强度和项目统计本机 Token，一键导出长图，项目名默认脱敏。</sub>
+    </td>
+  </tr>
+  <tr>
     <td width="50%">
       <img src="docs/assets/capsules-pool.png" alt="协作胶囊详情、释放回待认领池与恢复任务" />
       <br /><sub><strong>协作胶囊接力与闭环</strong>：统一流转提单、认领、恢复隔离工作区、释放回待认领池、取消与沉淀知识词条。</sub>
@@ -177,7 +183,7 @@ DevPulse 调用你电脑上已安装并登录的编码 Agent 命令行工具（C
 ### 规则治理与额度保护
 
 - 查看本机 Agent 规则、Skills 和 MCP 的生效范围与冲突裁决；Skills 与连接器可按项目启停。
-- 派活前可核对上下文账单；本机统计 Token 用量并展示部分 Agent 官方额度窗口；内置无进展暂停与只读分析调用上限。
+- 派活前可核对上下文账单；「概览 → 用量」按模型厂家、模型、思考强度和项目统计本机 Token，可导出项目名默认脱敏的 Miaomo 长图；展示部分 Agent 官方额度窗口；内置无进展暂停与只读分析调用上限。
 
 ## 技术要点
 
