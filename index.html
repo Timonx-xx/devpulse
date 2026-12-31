@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>DevPulse 新手图文入门手册（v0.2.142）</title>
+<title>DevPulse 新手图文入门手册（v0.2.143）</title>
 <style>
 :root {
   --bg: #f8fafc;
@@ -779,7 +779,7 @@ pre {
       <span class="brand-badge">&lt;/&gt;</span>
       <span>DevPulse 新手入门</span>
     </a>
-    <span class="ver-pill">v0.2.142</span>
+    <span class="ver-pill">v0.2.143</span>
   </div>
   <div class="topbar-right">
     <a class="gh-btn" href="https://github.com/Timonx-xx/devpulse" target="_blank" rel="noopener noreferrer" title="返回 DevPulse GitHub 仓库并点个 Star">
@@ -840,10 +840,10 @@ pre {
     <a class="toc-sub" href="#ref-docs">↳ 知识库 4 页签与飞书文档</a>
     <a href="#sec-ref-team"><span class="toc-num">16</span>团队管理全部 8 个标签页</a>
     <a class="toc-sub" href="#ref-team-storage">↳ 存储治理、邀请码与动态</a>
-    <a href="#sec-ref-settings"><span class="toc-num">17</span>设置逐项参考（10 子页）</a>
+    <a href="#sec-ref-settings"><span class="toc-num">17</span>设置逐项参考（11 子页）</a>
     <a class="toc-sub" href="#ref-expert">↳ 专家模式 5 项详解</a>
     <a class="toc-sub" href="#ref-set-rules">↳ 规范知识库与运行保护</a>
-    <a class="toc-sub" href="#ref-set-storage">↳ 数据目录、连接器与同步</a>
+    <a class="toc-sub" href="#ref-set-storage">↳ 数据目录、连接器、插件与同步</a>
   </nav>
 
   <main>
@@ -881,7 +881,7 @@ pre {
         </ol>
       </div>
       <div class="hero-meta">
-        <span>对应版本：DevPulse v0.2.142（私人 Bot 直连无需 Hub，启用加密中继需升级至 Schema v11）</span>
+        <span>对应版本：DevPulse v0.2.143（本机标准插件与私人 Bot 直连均无需 Hub；私人 Bot 加密中继需 Schema v11，团队共享插件与渠道托管需升级至 Schema v12）</span>
         <span>截图来自演示环境，人名、项目、群名都是虚构的；图 14-0 为 macOS 界面，其余为 Windows 界面，用量页为 v0.2.142 截图，新任务页为 v0.2.140 截图，其余为 v0.2.139 截图；图 7-12、7-13 是飞书里的卡片，沿用此前截图</span>
       </div>
     </div>
@@ -2459,24 +2459,25 @@ pre {
     <section class="chapter" id="sec-store">
       <div class="chap-head">
         <span class="chap-num">9</span>
-        <h2>共享中心：把好用的规则、技能和 MCP 分享给同事</h2>
+        <h2>共享中心：把好用的规则、技能、MCP 和标准插件分享给同事</h2>
       </div>
 
       <p>
-        每个同事在日常用 AI 时，都会摸索出一些很顺手的提示词规范、自动化技能（Skill）或者外部工具模板（MCP）。
+        每个同事在日常用 AI 时，都会摸索出一些很顺手的提示词规范、自动化技能（Skill）、外部工具模板（MCP）或标准插件（<code>.mpkg</code>）。
         在 <span class="ui">团队管理 → 共享中心</span> 里，大家可以把这些好东西上架共享，其他同事点几下就能装到自己电脑里。
       </p>
 
-      <h3>三类可共享内容</h3>
+      <h3>四类可共享内容</h3>
       <ul>
         <li><strong>规则（Rule）</strong>：团队或项目通用的编码约束、提交规范等。</li>
         <li><strong>技能（Skill）</strong>：带 <code>SKILL.md</code> 说明的可复用操作流程（支持从本机 Agent 目录直接导入）。</li>
         <li><strong>MCP 模板</strong>：外部服务或本地工具的连接模板（支持表单填写或导入 JSON，<strong>绝不上传任何密钥明文</strong>，安装后由每位成员在自己电脑的系统凭据库里填写）。</li>
+        <li><strong>标准插件（<code>.mpkg</code>，需 Hub v0.2.143+ / Schema v12）</strong>：由 <code>miaomo-plugin pack --sign</code> 签名打包的进程外扩展（≤ 15 MiB，可提供钉钉/Webhook 等提单渠道、MCP 工具、外部只读知识源、Agent 驱动或提交前钩子）。安装前强制核验 Ed25519 数字签名、钉扎作者公钥并展示最小权限清单；若管理员标记某插件存在安全风险，成员桌面端同步时会自动停止进程并禁用该插件。</li>
       </ul>
 
       <h3>怎么安装同事分享的条目？</h3>
       <ol class="steps">
-        <li>进入 <span class="ui">团队管理 → 共享中心</span>，按顶部标签筛选 <span class="ui">规则</span> / <span class="ui">技能</span> / <span class="ui">MCP</span> 或按范围切换「通用 / 某项目专属」（专属条目只有该项目成员能看到）。</li>
+        <li>进入 <span class="ui">团队管理 → 共享中心</span>，按顶部标签筛选 <span class="ui">规则</span> / <span class="ui">技能</span> / <span class="ui">MCP</span> / <span class="ui">插件</span> 或按范围切换「通用 / 某项目专属」（专属条目只有该项目成员能看到）。</li>
         <li>点开条目，查看<strong>文件预览、版本差异与安全扫描结果</strong>（桌面端和团队中心入库前都会做两道安全扫描，发现疑似密钥、硬编码用户路径或危险命令会直接拦截或告警）。</li>
         <li>点击 <span class="ui">安装第 … 版</span>，选择你要装给哪个产品（Codex、Claude 等常见 AI 产品都支持），核对将要写入的本机路径后确认安装。</li>
         <li>在 <span class="ui">安装记录</span> 中可以查看自己装过的所有版本，支持<strong>钉住版本</strong>、手动核对更新（永不偷偷自动覆盖）或干净卸载。</li>
@@ -3209,11 +3210,11 @@ pre {
       </figure>
     </section>
 
-    <!-- ==================== 17. 设置逐项参考（全部 10 个子页 + 专家模式 5 项详解） ==================== -->
+    <!-- ==================== 17. 设置逐项参考（全部 11 个子页 + 专家模式 5 项详解） ==================== -->
     <section class="chapter" id="sec-ref-settings">
       <div class="chap-head">
         <span class="chap-num">17</span>
-        <h2>设置逐项参考：全部 10 个子页与专家模式 5 项详解</h2>
+        <h2>设置逐项参考：全部 11 个子页与专家模式 5 项详解</h2>
       </div>
 
       <p>
@@ -3412,6 +3413,20 @@ pre {
         </figcaption>
       </figure>
 
+      <!-- 17.8b 插件 -->
+      <h3 id="ref-set-plugins">17.8b 插件（进程外标准插件管理与开发热重载）</h3>
+      <p>单人本机使用无需部署或连接 Hub；支持导入本地签名的 <code>.mpkg</code> 插件包、粘贴 HTTPS 下载地址安装，或打开「开发者模式」直接挂载本地插件目录免打包联调（自写插件参考仓库 <code>docs/plugin-api.md</code> 与 <code>@miaomo/plugin-sdk</code>）：</p>
+      <div class="table-wrap compact-table">
+        <table>
+          <thead><tr><th>操作与设置项</th><th>类型</th><th>默认值</th><th>作用与安全边界</th></tr></thead>
+          <tbody>
+            <tr><td><span class="ui">导入 .mpkg</span> / <span class="ui">从 HTTPS 安装</span></td><td>按钮 + 弹窗预览</td><td>—</td><td>安装前强制校验 Ed25519 数字签名（首次按插件代号钉扎作者公钥，公钥变更直接拦截）并预览文件、出站域名、进程与密钥槽位权限，确认后才落盘</td></tr>
+            <tr><td><span class="ui">开发者模式</span> + <span class="ui">挂载本地开发目录</span> / <span class="ui">热重载</span></td><td>开关 + 按钮</td><td>开发者模式默认<strong>关</strong></td><td>免打包直接运行本地开发中的插件目录，改完代码点「热重载」（或按 <code>⌘K</code> / <code>Ctrl+K</code> 搜索插件执行重载）立即重启子进程生效</td></tr>
+            <tr><td>插件卡片：启停开关 / <span class="ui">配置与凭据</span> / <span class="ui">同步知识</span> / <span class="ui">查看日志</span> / <span class="ui">卸载</span></td><td>开关 + 抽屉表单</td><td>新装按确认状态</td><td>根据 <code>plugin.toml</code> 的 <code>config_schema</code> 自动生成表单；凭据槽位加密存入系统凭据库（HTTP MCP 支持宿主网关代注入请求头，零明文进子进程）；单轮全部插件动态上下文硬封顶 <strong>≤ 1,200 Token</strong></td></tr>
+          </tbody>
+        </table>
+      </div>
+
       <!-- 17.9 多设备同步 -->
       <h3 id="ref-set-sync">17.9 多设备同步（设置常驻，侧栏仅在异常时提示）</h3>
       <p>面向个人多台电脑（如公司机 + 家用机）同步任务元数据和状态，走你自己建的 GitHub <strong>私有仓库</strong>（代码、对话正文和本机路径永不上传）：</p>
@@ -3464,7 +3479,7 @@ pre {
           <a class="star-btn-primary" href="https://github.com/Timonx-xx/devpulse" target="_blank" rel="noopener noreferrer">★ 点个 Star 支持</a>
         </div>
       </div>
-      <p><strong>DevPulse 新手图文入门手册</strong> · 适用版本 v0.2.142 · 2026 年 12 月 31 日</p>
+      <p><strong>DevPulse 新手图文入门手册</strong> · 适用版本 v0.2.143 · 2026 年 12 月 31 日</p>
     </footer>
   </main>
 </div>
