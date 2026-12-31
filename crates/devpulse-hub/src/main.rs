@@ -313,6 +313,7 @@ pub(crate) fn run_all_migrations(
 ) -> Result<(), String> {
     conn.execute_batch(SCHEMA).map_err(|e| format!("初始化基础表失败：{e}"))?;
     conn.execute_batch(private_bots::SCHEMA).map_err(|e| e.to_string())?;
+    conn.execute_batch(private_bots::SCHEMA_V2).map_err(|e| e.to_string())?;
     conn.execute_batch(ACCESS_SCHEMA).map_err(|e| format!("初始化权限表失败：{e}"))?;
     conn.execute_batch(feishu::FEISHU_SCHEMA).map_err(|e| format!("初始化飞书表失败：{e}"))?;
     feishu::ensure_feishu_bot_columns(conn).map_err(|e| format!("升级飞书配置表失败：{e}"))?;
@@ -563,7 +564,7 @@ fn create_user(hub: &Hub, req: &SetupReq, setup: bool) -> Result<Json<Value>, Ap
 }
 
 /// 本程序具备的可选能力，桌面端据此判断功能是否可用；新增能力时追加。
-const FEATURES: &[&str] = &["private_bots", "owner", "audit", "store", "store_mcp", "store_scan", "store_history", "store_layouts", "store_plugins", "replica_backup", "backup_restore", "hub_migration", "feishu_intake_mapping", "dispatch_hold", "agent_readiness_guard", "capsule_subtasks", "password_reset"];
+const FEATURES: &[&str] = &["private_bots", "private_bots_v2", "owner", "audit", "store", "store_mcp", "store_scan", "store_history", "store_layouts", "store_plugins", "replica_backup", "backup_restore", "hub_migration", "feishu_intake_mapping", "dispatch_hold", "agent_readiness_guard", "capsule_subtasks", "password_reset"];
 
 /// 双读环境变量：优先新命名 `MIAOMO_*`，兼容回退旧命名 `DEVPULSE_*`。
 pub(crate) fn env_dual(miaomo_key: &str, legacy_key: &str) -> Option<String> {
@@ -3693,6 +3694,7 @@ fn app(hub: Hub) -> Router {
         .route("/api/activity", get(team_activity))
         .route("/api/events", get(events))
         .route("/api/bot/v1/{*action}", post(private_bots::route))
+        .route("/api/bot/v2/{*action}", post(private_bots::route_v2))
         .route("/api/stream", get(stream::sse_stream))
         .route("/api/feishu/capabilities", get(feishu::capabilities))
         .route(
