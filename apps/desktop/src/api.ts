@@ -2821,7 +2821,9 @@ export interface PluginManifest {
 
 export interface PluginRuntimeCheck {
   runtime: string;
-  found: boolean;
+  available?: boolean;
+  found?: boolean;
+  resolved_binary?: string | null;
   resolved_path?: string | null;
   hint?: string | null;
 }

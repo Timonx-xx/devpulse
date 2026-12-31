@@ -27,6 +27,7 @@ pub struct KbSyncDoc {
     pub category: String,
     #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(alias = "markdown")]
     pub body: String,
 }
 

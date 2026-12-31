@@ -530,7 +530,11 @@ impl ProcessSupervisor {
                 .await
             {
                 Ok(res) => {
-                    if let Some(peer_ver) = res.get("api_version").and_then(Value::as_str) {
+                    if let Some(peer_ver) = res
+                        .get("api_version")
+                        .or_else(|| res.get("protocol_version"))
+                        .and_then(Value::as_str)
+                    {
                         match parse_api_version(peer_ver) {
                             Some((maj, _)) if maj == HOST_PLUGIN_API_MAJOR => {}
                             _ => {

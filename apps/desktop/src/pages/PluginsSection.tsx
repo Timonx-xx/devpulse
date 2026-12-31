@@ -68,7 +68,7 @@ export function pluginStatusSummary(p: PluginView): { tone: "ok" | "warn" | "off
   if (!p.enabled) {
     return { tone: "off", text: "已停用" };
   }
-  if (p.runtime_check && !p.runtime_check.found) {
+  if (p.runtime_check && !(p.runtime_check.available ?? p.runtime_check.found ?? true)) {
     return { tone: "warn", text: `缺少运行环境 ${p.runtime_check.runtime}` };
   }
   const missingSecret = p.secrets_status.find((s) => s.required && !s.configured);
@@ -116,8 +116,8 @@ export function PermissionSummaryBlock({
             </div>
             {runtimeCheck && (
               <div className="small">
-                {runtimeCheck.found ? (
-                  <span>已检测到本机环境：{runtimeCheck.resolved_path ?? runtimeCheck.runtime}</span>
+                {(runtimeCheck.available ?? runtimeCheck.found ?? true) ? (
+                  <span>已检测到本机环境：{runtimeCheck.resolved_binary ?? runtimeCheck.resolved_path ?? runtimeCheck.runtime}</span>
                 ) : (
                   <span>{runtimeCheck.hint ?? `未检测到 ${runtimeCheck.runtime}，请先在本机安装`}</span>
                 )}

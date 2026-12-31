@@ -1,0 +1,44 @@
+schema_version = 1
+slug = "dingtalk-webhook-channel"
+name = "钉钉群机器人渠道示例"
+version = "0.1.0"
+plugin_api_version = "1.0"
+summary = "最小可运行的钉钉 / Webhook 渠道插件示例：验签入站提单、未绑定身份取消与脱敏回卡"
+author = "Miaomo SDK Examples"
+activation_events = ["onChannel:dingtalk"]
+
+[permissions]
+fs = ["plugin_data"]
+net = ["oapi.dingtalk.com"]
+
+[[permissions.secrets]]
+key = "DINGTALK_WEBHOOK_TOKEN"
+label = "钉钉自定义机器人 access_token"
+required = true
+
+[[permissions.secrets]]
+key = "DINGTALK_SIGN_SECRET"
+label = "钉钉机器人加签密钥（SEC...）"
+required = false
+
+[permissions.process]
+runtime = "node"
+entrypoint = "index.mjs"
+args = []
+
+[[contributes.channels]]
+id = "dingtalk"
+title = "钉钉群机器人"
+supports_cards = true
+supports_webhook = true
+
+[config_schema.properties.default_project_slug]
+type = "string"
+title = "默认归属项目标识"
+description = "群消息未显式写 #项目名 时的默认项目 slug"
+default = ""
+
+[config_schema.properties.card_prefix]
+type = "string"
+title = "回卡标题前缀"
+default = "[研发工作台]"

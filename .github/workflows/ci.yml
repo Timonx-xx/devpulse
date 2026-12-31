@@ -40,7 +40,7 @@ jobs:
         with:
           shared-key: devpulse-rust-crates
 
-      - name: Run cargo clippy (core / feishu / hub / runner)
+      - name: Run cargo clippy (core / feishu / hub / runner / bot / plugin-sdk)
         run: >
           cargo clippy --locked
           -p devpulse-core
@@ -48,9 +48,10 @@ jobs:
           -p devpulse-hub
           -p devpulse-runner
           -p devpulse-bot
+          -p miaomo-plugin-sdk
           --all-targets
 
-      - name: Run cargo test (core / feishu / hub / runner)
+      - name: Run cargo test (core / feishu / hub / runner / bot / plugin-sdk)
         run: >
           cargo test --locked
           -p devpulse-core
@@ -58,6 +59,7 @@ jobs:
           -p devpulse-hub
           -p devpulse-runner
           -p devpulse-bot
+          -p miaomo-plugin-sdk
 
   e2e-simulation:
     name: Full-Chain E2E Simulation (Fake Feishu + Sandbox Hub + Fake Agent)
