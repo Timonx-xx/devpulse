@@ -1319,9 +1319,9 @@ pub fn format_unavailable_reason(
             ("macos", "aarch64") => format!(
                 "版本 {tag_name} 的更新清单（latest.json）暂未包含 macOS（Apple Silicon）自动更新包（可能仍在构建中或本次发布缺少 macOS 产物），请稍后重试检查，或点击「手动下载安装包」前往 GitHub Releases 获取。"
             ),
-            ("macos", "x86_64") => {
-                "当前设备为 Intel Mac（macos/x86_64），暂未提供预编译自动更新包，请参考文档从源码运行或查看 GitHub Releases。".into()
-            }
+            ("macos", "x86_64") => format!(
+                "版本 {tag_name} 的更新清单（latest.json）暂未包含 macOS（Intel）自动更新包（可能仍在构建中或该历史版本缺少 Intel 产物），请稍后重试检查，或点击「手动下载安装包」前往 GitHub Releases 获取。"
+            ),
             ("windows", "x86_64") => format!(
                 "版本 {tag_name} 的更新清单（latest.json）暂未包含 Windows（x64）自动更新包（可能仍在构建中），请稍后重试检查，或点击「手动下载安装包」前往 GitHub Releases 获取。"
             ),
@@ -1346,7 +1346,7 @@ pub fn format_updater_error(err: &UpdaterError, os: &str, arch: &str) -> String 
                 "最新版本的更新清单（latest.json）中暂未包含 macOS（Apple Silicon）自动更新包（可能仍在构建中或本次发布缺少 macOS 产物），请稍后重试，或点击下方「手动下载」前往 GitHub Release 查看。".into()
             }
             ("macos", "x86_64") => {
-                "当前设备为 Intel Mac（macos/x86_64），官方暂未提供预编译自动更新包，请参考文档从源码运行或点击下方「手动下载」查看 GitHub Release。".into()
+                "最新版本的更新清单（latest.json）中暂未包含 macOS（Intel）自动更新包（可能仍在构建中或本次发布缺少 macOS 产物），请稍后重试，或点击下方「手动下载」前往 GitHub Release 查看。".into()
             }
             _ => format!(
                 "最新版本的更新清单中暂未包含当前系统（{os}/{arch}）的自动更新包，请点击下方「手动下载」前往 GitHub Release 获取对应安装包。"
@@ -2294,6 +2294,10 @@ mod tests {
                 "darwin-aarch64": {
                     "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IG1hYwo=",
                     "url": "https://github.com/Timonx-xx/devpulse/releases/download/v0.2.29-v2-rust.abc1234/DevPulse_0.2.29-v2-rust.abc1234_aarch64.app.tar.gz"
+                },
+                "darwin-x86_64": {
+                    "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IG1hYy14NjQK",
+                    "url": "https://github.com/Timonx-xx/devpulse/releases/download/v0.2.29-v2-rust.abc1234/DevPulse_0.2.29-v2-rust.abc1234_x64.app.tar.gz"
                 }
             }
         });
@@ -2306,6 +2310,14 @@ mod tests {
         assert_eq!(
             manifest.signature("darwin-aarch64").unwrap(),
             "dW50cnVzdGVkIGNvbW1lbnQ6IG1hYwo="
+        );
+        assert_eq!(
+            manifest.download_url("darwin-x86_64").unwrap().as_str(),
+            "https://github.com/Timonx-xx/devpulse/releases/download/v0.2.29-v2-rust.abc1234/DevPulse_0.2.29-v2-rust.abc1234_x64.app.tar.gz"
+        );
+        assert_eq!(
+            manifest.signature("darwin-x86_64").unwrap(),
+            "dW50cnVzdGVkIGNvbW1lbnQ6IG1hYy14NjQK"
         );
         assert!(manifest.download_url("linux-x86_64").is_err());
 
@@ -3008,8 +3020,15 @@ mod tests {
         assert!(arm_mac.contains("latest.json"));
 
         let intel_mac = format_unavailable_reason(Some(&missing_target), "v0.2.147", "macos", "x86_64");
-        assert!(intel_mac.contains("Intel Mac"));
-        assert!(intel_mac.contains("从源码运行"));
+        assert!(intel_mac.contains("v0.2.147"));
+        assert!(intel_mac.contains("macOS（Intel）"));
+        assert!(intel_mac.contains("latest.json"));
+        assert!(!intel_mac.contains("从源码运行"));
+
+        let intel_err = format_updater_error(&missing_target, "macos", "x86_64");
+        assert!(intel_err.contains("macOS（Intel）"));
+        assert!(intel_err.contains("latest.json"));
+        assert!(!intel_err.contains("从源码运行"));
 
         let win = format_unavailable_reason(Some(&missing_target), "v0.2.147", "windows", "x86_64");
         assert!(win.contains("Windows"));

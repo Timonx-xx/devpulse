@@ -298,6 +298,53 @@ test("latest.json 缺少 darwin-aarch64 条目时弹窗与关于页展示明确�
   expect(container.textContent).toContain("Apple Silicon");
 });
 
+test("latest.json 缺少 darwin-x86_64 条目时弹窗与关于页展示 Intel 缺失原因而非提示仅支持源码运行", async () => {
+  const releaseUrl = "https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.149";
+  const reason =
+    "版本 v0.2.149 的更新清单（latest.json）暂未包含 macOS（Intel）自动更新包（可能仍在构建中或该历史版本缺少 Intel 产物），请稍后重试检查，或点击「手动下载安装包」前往 GitHub Releases 获取。";
+  vi.mocked(api.updateConfig).mockResolvedValueOnce({
+    repo: "Timonx-xx/miaomo",
+    default_repo: "Timonx-xx/miaomo",
+    include_prerelease: false,
+    auto_check: true,
+    check_interval_hours: 6,
+    dismissed_tag: null,
+    manual_download_url: "https://github.com/Timonx-xx/miaomo/releases/latest",
+  });
+  vi.mocked(api.updateCheck).mockResolvedValueOnce({
+    current_version: "0.2.148",
+    current_tag: "v0.2.148",
+    current_commit: "d89d3d4",
+    repo: "Timonx-xx/miaomo",
+    include_prerelease: false,
+    has_update: true,
+    dismissed: false,
+    checked_at: Date.now(),
+    manual_download_url: releaseUrl,
+    latest: {
+      tag_name: "v0.2.149",
+      version: "0.2.149",
+      name: "Miaomo v0.2.149",
+      body: "- 发版测试",
+      html_url: releaseUrl,
+      published_at: "2026-12-31T13:15:00Z",
+      prerelease: false,
+      asset: null,
+      unavailable_reason: reason,
+    },
+  });
+
+  await act(async () => {
+    await actions.checkUpdate(false);
+    root.render(<><UpdateUi /><About onOpenStorage={vi.fn()} /></>);
+  });
+
+  expect(dialog()?.textContent).toContain("macOS（Intel）");
+  expect(dialog()?.textContent).toContain("latest.json");
+  expect(dialog()?.textContent).not.toContain("从源码运行");
+  expect(container.textContent).toContain("macOS（Intel）");
+});
+
 test("关于页固定只读展示更新源 Timonx-xx/miaomo（无仓库输入框与保存按钮），默认关闭预发布并仅在手动开启后切换", async () => {
   const formalUrl = "https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.36-v2-rust.726173c0";
   vi.mocked(api.updateConfig).mockResolvedValueOnce({
