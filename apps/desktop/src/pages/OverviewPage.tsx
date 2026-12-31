@@ -1,5 +1,5 @@
 import { DiffCount } from "../components/DeliveryCard";
-import { RunCard } from "../overview/RunCard";
+import { RunBoard, RunCard } from "../overview/RunCard";
 import { needsConfirmation } from "../taskGroups";
 import { useEffect, useState, type ReactNode } from "react";
 import { api, timeAgo, type SyncStatus, type Task, type TaskBrief } from "../api";
@@ -11,7 +11,7 @@ import type { ActivityScope } from "../activityFeed";
 import { Toolbar } from "../components/Toolbar";
 import { clock, useNow } from "../time";
 import { LinkMap, type Pick } from "../overview/LinkMap";
-import { bucketName, bucketOf, indexProjects, orderedSpaces } from "../overview/linkModel";
+import { bucketName, bucketOf, indexProjects, matchesPick, orderedSpaces } from "../overview/linkModel";
 import { SkeletonList } from "../components/Status";
 import { Tag } from "../components/Tag";
 import { cleanDeviceName } from "../deviceName";
@@ -61,15 +61,15 @@ export function OverviewPage() {
 /** 历史分组默认只列最近几条，标题写真实总数，可就地展开。 */
 const RECENT = 5;
 
-function Group({ title, tasks, limit = Infinity, cards, children }: { title: string; tasks: Task[]; limit?: number; cards?: boolean; children: (t: Task) => ReactNode }) {
+function Group({ title, tasks, limit = Infinity, children }: { title: string; tasks: Task[]; limit?: number; children: (t: Task) => ReactNode }) {
   const [all, setAll] = useState(false);
   if (!tasks.length) return null;
   return (
     <div className="ov-group" role="group" aria-label={title}>
-      <h3>{title}<span>{tasks.length}</span>
+      <h3>{title} · {tasks.length}
         {tasks.length > limit && <button type="button" className="link" aria-expanded={all} onClick={() => setAll(!all)}>{all ? "收起" : "显示全部"}</button>}
       </h3>
-      {cards ? <div className="run-cards">{tasks.map(children)}</div> : (all ? tasks : tasks.slice(0, limit)).map(children)}
+      {(all ? tasks : tasks.slice(0, limit)).map(children)}
     </div>
   );
 }
@@ -91,6 +91,7 @@ function LiveView() {
   const [sync, setSync] = useState<SyncStatus | null>(null);
   const [activityScope, setActivityScope] = useState<ActivityScope>("mine");
   const [picked, setPick] = useState<Pick>(null);
+  const [scope, setScope] = useState<string | null>(null);
   useEffect(() => onPulse((p) => { if (p.kind === "sync") api.syncStatus().then(setSync).catch(() => {}); }), []);
   useEffect(() => {
     api.syncStatus().then(setSync).catch(() => {});
@@ -104,12 +105,13 @@ function LiveView() {
   const spaceName = new Map(order.map((s) => [s.id, s.name]));
   const rank = (t: Task) => (t.space_id === activeId ? -1 : order.findIndex((s) => s.id === t.space_id));
   const index = indexProjects(projects);
-  const matches = (t: Task) => !pick || (t.space_id === pick.spaceId && bucketOf(t, index) === pick.id);
+  const matches = (t: Task) => matchesPick(t, pick, index);
+  const onDevice = (t: Task) => !scope || (briefs[t.id]?.exec_device || localId) === scope;
 
   const tasks = allTasks.filter((t) => !t.archived_at && (spaceName.has(t.space_id) || t.space_id === activeId)).sort((a, b) => rank(a) - rank(b));
   const own = tasks.filter((t) => t.space_id === activeId && matches(t));
   const attention = tasks.filter((t) => needsConfirmation(t, briefs[t.id]));
-  const working = tasks.filter((t) => t.status === "active" && matches(t));
+  const working = tasks.filter((t) => t.status === "active" && matches(t) && onDevice(t));
   const other = own.filter((t) => t.status === "attention" && !needsConfirmation(t, briefs[t.id]));
   const done = own.filter((t) => t.status === "done");
   const stopped = own.filter((t) => t.status === "stopped");
@@ -125,11 +127,12 @@ function LiveView() {
     const device = b && b.exec_device !== localId ? cleanDeviceName(devices[b.exec_device], b.exec_device) : null;
     return [bucketName(bucketOf(t, index), index), device, b?.branch].filter(Boolean).join(" · ");
   };
-  /** 运行卡写明「项目 · 设备」，与侧栏一致；分支单独一行。 */
+  /** 运行卡写明「空间 · 设备」；项目在卡头，分支单独一行。 */
   const where = (t: Task) => {
     const d = briefs[t.id]?.exec_device;
-    return [bucketName(bucketOf(t, index), index), d && (d === localId ? "本机" : cleanDeviceName(devices[d], d) ?? "其他设备")].filter(Boolean).join(" · ");
+    return [spaceName.get(t.space_id), d && (cleanDeviceName(devices[d], d) ?? (d === localId ? "本机" : "其他设备"))].filter(Boolean).join(" · ");
   };
+  const filterName = pick && (pick.id === null ? spaceName.get(pick.spaceId) ?? "当前空间" : bucketName(pick.id, index));
   const tag = (t: Task) => t.space_id !== activeId && order.length > 1 && <Tag title={`所属空间：${spaceName.get(t.space_id)}`}>{spaceName.get(t.space_id)}</Tag>;
   /** 打开其他空间的任务时先切换过去，避免侧栏与正文属于不同空间。 */
   const open = (t: Task) => {
@@ -138,14 +141,16 @@ function LiveView() {
   };
   const onPick = (p: Pick) => {
     setPick(p);
+    if (p) setScope((d) => (d && !tasks.some((t) => matchesPick(t, p, index) && (briefs[t.id]?.exec_device || localId) === d) ? null : d));
     if (p && p.spaceId !== activeId) actions.selectSpace(p.spaceId);
   };
 
+  const history = other.length + done.length + stopped.length > 0;
   const empty = () => {
     if (!tasksLoaded) return <SkeletonList rows={2} label="正在加载任务" />;
     const line = (text: string, action: string, onClick: () => void) =>
       <div className="ov-line"><span>{text}</span><button type="button" className="link" onClick={onClick}>{action}</button></div>;
-    if (pick) return line(own.length ? `「${bucketName(pick.id, index)}」的任务都在待处理中` : `「${bucketName(pick.id, index)}」还没有任务`, "显示全部", () => setPick(null));
+    if (pick) return line(own.length ? `「${filterName}」的任务都在待处理中` : `「${filterName}」还没有任务`, "显示全部", () => setPick(null));
     if (own.length) return line("任务都在待处理中，处理后会继续执行。", "新建任务", () => actions.go({ kind: "new" }));
     if (!projects.some((p) => p.space_id === activeId)) return line("添加一个本地仓库后，就能在这里派活。", "添加项目", addProjectFlow);
     return line("还没有任务。选一个项目，把要做的事交给 Agent。", "新建任务", () => actions.go({ kind: "new" }));
@@ -157,32 +162,31 @@ function LiveView() {
         {hub && !hub.connected ? "团队中心离线，本机任务可继续。" : "同步失败，其他设备状态可能已过期。"}
       </div>}
       {attention.length > 0 && (
-        <section aria-label="待处理">
-          <h2 className="ov-sec">待处理<span>{attention.length}</span></h2>
-          <div className="ov-panel"><div className="ov-group">
-            {attention.map((t) => <AttentionRow key={t.id} t={t} b={briefs[t.id]} place={place(t)} tag={tag(t)} onOpen={() => open(t)} />)}
-          </div></div>
+        <section className="ov-panel" aria-label="待处理">
+          <div className="ov-group">
+            <h3>待处理 · {attention.length}<span className="ov-badge">等待确认</span></h3>
+            {attention.map((t) => <AttentionRow key={t.id} t={t} b={briefs[t.id]} project={bucketName(bucketOf(t, index), index)} place={place(t)} tag={tag(t)} onOpen={() => open(t)} />)}
+          </div>
         </section>
       )}
       <LinkMap tasks={tasks} briefs={briefs} projects={projects} spaces={spaces} hubSpaces={hubSpaces} activeSpaceId={activeId}
         devices={devices} syncDevices={sync?.enabled ? sync.devices : undefined} localId={localId} engines={agents.filter((a) => a.enabled).map((a) => a.id)}
-        pick={pick} onPick={onPick} onOpenSpace={(id) => actions.selectSpace(id)} onAddProject={addProjectFlow} />
-      <section aria-label="任务">
-        <h2 className="ov-sec">任务<button type="button" className="link" onClick={() => actions.go({ kind: "new" })}>新建任务</button></h2>
-        <div className="ov-panel">
-          {!(working.length || other.length || done.length || stopped.length) && empty()}
-          <Group title="进行中" tasks={working} cards>
-            {(t) => <RunCard key={t.id} t={t} b={briefs[t.id]} place={where(t)} tag={tag(t)} now={now} onOpen={() => open(t)} />}
-          </Group>
+        pick={pick} onPick={onPick} scope={scope} onScope={(id) => { setScope(id); setPick(null); }} onAddProject={addProjectFlow}>
+        <RunBoard key={`${pick?.spaceId}|${pick?.id}|${scope}`} tasks={working} filter={filterName} onClear={() => setPick(null)}
+          empty={history ? <div className="ov-line"><span>没有运行中的任务</span><button type="button" className="link" onClick={() => actions.go({ kind: "new" })}>新建任务</button></div> : empty()}>
+          {(t, list) => <RunCard key={t.id} t={t} b={briefs[t.id]} project={bucketName(bucketOf(t, index), index)} place={where(t)} list={list} now={now} onOpen={() => open(t)} />}
+        </RunBoard>
+      </LinkMap>
+      {history && <section className="ov-panel" aria-label="任务记录">
           <Group key={`other|${activeId}|${pick?.id}`} title="异常与中断" tasks={other}>
-            {(t) => <AttentionRow key={t.id} t={t} b={briefs[t.id]} place={place(t)} onOpen={() => open(t)} />}
+            {(t) => <AttentionRow key={t.id} t={t} b={briefs[t.id]} project={bucketName(bucketOf(t, index), index)} place={place(t)} onOpen={() => open(t)} />}
           </Group>
           <Group key={`done|${activeId}|${pick?.id}`} title="最近完成" tasks={done} limit={RECENT}>
             {(t) => {
               const b = briefs[t.id], d = diffTotals[t.id];
               return (
                 <button key={t.id} type="button" className="lrow" onClick={() => open(t)}>
-                  <Icon name="check" size={18} className="ok" />
+                  <span className="tile ok"><Icon name="check" /></span>
                   <span className="lrow-t"><b>{t.title}</b><small>{place(t)}{b?.started_at && b.ended_at ? ` · 用时 ${clock(b.ended_at - b.started_at)}` : ""}</small></span>
                   {!!d && d.additions + d.deletions > 0 && <DiffCount add={d.additions} del={d.deletions} />}
                   <time>{timeAgo(t.last_activity_at)}</time>
@@ -193,14 +197,13 @@ function LiveView() {
           <Group key={`stopped|${activeId}|${pick?.id}`} title="已停止" tasks={stopped} limit={RECENT}>
             {(t) => (
               <button key={t.id} type="button" className="lrow" onClick={() => open(t)}>
-                <Icon name="stop" size={14} className="s-stopped" />
+                <span className="tile"><Icon name="stop" /></span>
                 <span className="lrow-t"><b>{t.title}</b><small>{place(t)} · 手动停止</small></span>
                 <time>{timeAgo(t.last_activity_at)}</time>
               </button>
             )}
           </Group>
-        </div>
-      </section>
+      </section>}
       {hub && (
         <TeamActivityFeed
           items={activity.items}
@@ -220,7 +223,7 @@ function LiveView() {
 }
 
 /** 待处理：需要审批的可直接在此答复；失败的给出原因。 */
-function AttentionRow({ t, b, place, tag, onOpen }: { t: Task; b?: TaskBrief; place: string; tag?: ReactNode; onOpen: () => void }) {
+function AttentionRow({ t, b, project, place, tag, onOpen }: { t: Task; b?: TaskBrief; project: string; place: string; tag?: ReactNode; onOpen: () => void }) {
   const pending = useStore((s) => s.pendingApprovals);
   const [ask, setAsk] = useState<any>(null);
   const [busy, setBusy] = useState(false);
@@ -239,16 +242,16 @@ function AttentionRow({ t, b, place, tag, onOpen }: { t: Task; b?: TaskBrief; pl
     try { await api.respondApproval(ask.approvalId, d); } catch (e) { toastError(e); } finally { setBusy(false); }
   };
   const cmd = ask?.params?.command;
+  const waiting = needsConfirmation(t, b);
+  const why = failed ? `失败：${b?.failure_message ?? "未提供原因"}` : cmd ? <code>{cmd}</code> : ask ? (ask.method?.includes("fileChange") ? "请求修改文件" : "请求额外权限") : null;
   return (
-    <div className="lrow static">
-      <span className={"tile " + (failed ? "bad" : "warn")}><Icon name={failed ? "x" : "shield"} /></span>
-      <span className="lrow-t">
-        <b>{t.title}</b>
-        <small>{failed ? `失败：${b?.failure_message ?? "未提供原因"}` : cmd ? <>请求执行 <code>{cmd}</code></> : ask ? (ask.method?.includes("fileChange") ? "请求修改文件" : "请求额外权限") : needsConfirmation(t, b) ? `${place} · 等待确认` : place}</small>
-      </span>
+    <div className="lrow">
+      <button type="button" className="lrow-hit" aria-label={`打开任务：${t.title}`} onClick={onOpen} />
+      <span className={"tile " + (waiting ? "warn" : "bad")}><Icon name={waiting ? "shield" : "alert"} /></span>
+      <span className="lrow-t"><b>{t.title}</b><small>{why ? <>{project} · {why}</> : waiting ? `${place} · 等待确认` : place}</small></span>
       {tag}
-      {ask && <><button className="btn" disabled={busy} onClick={() => answer("decline")}>拒绝</button><button className="btn primary" disabled={busy} onClick={() => answer("accept")}>允许一次</button></>}
-      <button className="btn" onClick={onOpen}>打开任务</button>
+      {ask ? <><button type="button" className="btn primary" disabled={busy} onClick={() => answer("accept")}>允许一次</button><button type="button" className="btn" disabled={busy} onClick={() => answer("decline")}>拒绝</button></>
+        : <button type="button" className="btn" onClick={onOpen}>打开任务</button>}
     </div>
   );
 }

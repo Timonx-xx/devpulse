@@ -160,7 +160,7 @@ test("概览链路图不出现多设备同步入口，只在设置页提供", as
   await act(async () => {
     root.render(
       <LinkMap tasks={[]} briefs={{}} projects={[]} spaces={[]} hubSpaces={[]} activeSpaceId={null} devices={{}} localId="dev-1"
-        engines={["codex"]} pick={null} onPick={() => {}} onOpenSpace={() => {}} onAddProject={() => {}} />,
+        engines={["codex"]} pick={null} onPick={() => {}} onAddProject={() => {}} />,
     );
   });
   expect(el.textContent).toContain("任务链路");

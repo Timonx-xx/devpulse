@@ -78,7 +78,6 @@ const S3B_CARD_SELECTORS = [
   ".kb-cats .on",
   ".hl-card.active",
   ".mig-step-btn.on",
-  ".route-node[aria-pressed=true]",
 ] as const;
 
 describe("全站双轨选中态体系与对比度回归守护", () => {

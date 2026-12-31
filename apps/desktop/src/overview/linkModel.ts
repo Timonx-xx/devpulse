@@ -5,8 +5,8 @@ import { formatDeviceName } from "../deviceName";
 
 type Briefs = Record<string, TaskBrief>;
 
-/** 链路图筛选：某个空间下的项目，或该空间里没有关联项目的任务。 */
-export type Pick = { spaceId: string; id: string } | null;
+/** 链路图筛选：整个空间（id 为 null）、空间下的项目，或该空间里没有关联项目的任务。 */
+export type Pick = { spaceId: string; id: string | null } | null;
 
 /** 临时会话与未关联项目的任务没有项目 ID，用固定键归组。 */
 export const SCRATCH = "scratch";
@@ -15,26 +15,32 @@ export const NO_PROJECT = "none";
 export type LinkState = "" | "running" | "waiting";
 export interface LinkCounts { running: number; waiting: number; label: string }
 
-export interface OriginNode { key: string; source: TaskSource | null; name: string; caption: string; counts: LinkCounts; edge: LinkState }
-export interface SpaceNode { id: string; name: string; team: boolean; current: boolean; offline: boolean; failed: number; counts: LinkCounts; edge: LinkState }
-export interface ProjectNode {
-  key: string; spaceId: string; id: string; name: string; project: boolean; spaceName: string | null;
-  lastAt: number | null; engines: string[]; counts: LinkCounts; edge: LinkState; picked: boolean;
-}
+export interface OriginNode { key: string; source: TaskSource | null; name: string; caption: string; counts: LinkCounts }
 /** 执行设备。只有本机能确定在线；其他设备只知道最近一次同步时间。 */
-export interface DeviceNode { id: string; name: string; local: boolean; syncedAt: number | null; counts: LinkCounts; edge: LinkState }
-/** 两列节点间的连线。off 为中心离线，或对端设备没有正在进行的任务、在线状态未知。 */
-export interface Link { from: string; to: string; state: LinkState; off: boolean }
+export interface DeviceNode { id: string; name: string; local: boolean; syncedAt: number | null; spaces: number; counts: LinkCounts }
+export interface ProjectNode { id: string; name: string; project: boolean; lastAt: number | null; engines: string[]; counts: LinkCounts; picked: boolean }
+export interface SpaceNode {
+  id: string; name: string; team: boolean; current: boolean; offline: boolean; failed: number; counts: LinkCounts; picked: boolean;
+  /** 空间在整体顺序里的位置，用来取固定的文件夹颜色。 */
+  tone: number; total: number; projects: Column<ProjectNode>;
+}
+/** 两个节点间的连线，两端为节点键。off 为中心离线，或对端设备没有正在进行的任务、在线状态未知；lit 为 false 表示被筛选熄灭。 */
+export interface Wire { from: string; to: string; state: LinkState; off: boolean; lit: boolean }
 /** 收起的节点只汇总数量，待确认与运行中不能被藏起来。 */
 export interface Column<T> { shown: T[]; hidden: number; hiddenCounts: LinkCounts; expandable: boolean }
 export interface LinkGraph {
-  counts: LinkCounts; liveSpaces: number; multi: boolean;
-  origins: Column<OriginNode>; spaces: Column<SpaceNode>; devices: Column<DeviceNode>; projects: Column<ProjectNode>;
-  /** 发起方 → 中心 → 设备 → 项目 */
-  links: { origin: Link[]; center: Link[]; project: Link[] };
+  counts: LinkCounts; origins: Column<OriginNode>; devices: Column<DeviceNode>; spaces: Column<SpaceNode>;
+  /** 发起方 → 设备 → 空间 → 项目桶 */
+  wires: Wire[];
+  totals: { devices: number; spaces: number; projects: number };
 }
 
+/** 节点键：连线两端与 DOM 上的 data-node 用同一套。收起的节点统一接到该列的「还有 N 个」。 */
+export const nodeKey = (kind: "o" | "d" | "s" | "p", id: string) => `${kind}:${id}`;
+export const MORE = "+";
+
 export const COLUMN_SLOTS = 4;
+export const PROJECT_SLOTS = 2;
 
 export function linkCounts(tasks: Task[], briefs: Briefs): LinkCounts {
   const running = tasks.filter((t) => !t.archived_at && t.status === "active").length;
@@ -75,39 +81,46 @@ export function orderedSpaces(spaces: Space[], hubSpaces: HubSpaceState[]) {
   ];
 }
 
+const summed = (rest: { counts: LinkCounts }[]): LinkCounts => {
+  const running = rest.reduce((n, x) => n + x.counts.running, 0), waiting = rest.reduce((n, x) => n + x.counts.waiting, 0);
+  return { running, waiting, label: [running && `${running} 运行中`, waiting && `${waiting} 待确认`].filter(Boolean).join(" · ") };
+};
+
 /** 每列最多 `COLUMN_SLOTS` 个位置；放不下时最后一个位置留给「还有 N 个」。 */
 function fit<T extends { counts: LinkCounts }>(ranked: T[], expanded: boolean, order: (a: T, b: T) => number): Column<T> {
   const over = ranked.length > COLUMN_SLOTS;
   const shown = over && !expanded ? ranked.slice(0, COLUMN_SLOTS - 1) : ranked;
   const rest = ranked.slice(shown.length);
-  const running = rest.reduce((n, x) => n + x.counts.running, 0);
-  const waiting = rest.reduce((n, x) => n + x.counts.waiting, 0);
-  return {
-    shown: [...shown].sort(order), hidden: rest.length, expandable: over,
-    hiddenCounts: { running, waiting, label: [running && `${running} 运行中`, waiting && `${waiting} 待确认`].filter(Boolean).join(" · ") },
-  };
+  return { shown: [...shown].sort(order), hidden: rest.length, expandable: over, hiddenCounts: summed(rest) };
 }
 
-export function buildLinkGraph({ tasks: all, briefs, projects, spaces, hubSpaces, activeSpaceId, devices, syncDevices = {}, localId, pick, expanded }: {
+/** 任务是否命中筛选。 */
+export const matchesPick = (t: Task, pick: Pick, index: ProjectIndex) =>
+  !pick || (t.space_id === pick.spaceId && (pick.id === null || bucketOf(t, index) === pick.id));
+
+export function buildLinkGraph({ tasks: all, briefs, projects, spaces, hubSpaces, activeSpaceId, devices, syncDevices = {}, localId, pick, scope = null, expanded }: {
   tasks: Task[]; briefs: Briefs; projects: ProjectView[]; spaces: Space[]; hubSpaces: HubSpaceState[]; activeSpaceId: string | null;
-  devices: Record<string, string>; localId: string | null; pick: Pick; expanded: { origins?: boolean; spaces?: boolean; devices?: boolean; projects?: boolean };
+  devices: Record<string, string>; localId: string | null; pick: Pick;
+  /** 只看某台设备：图上只留它和它正在服务的空间、项目。 */
+  scope?: string | null;
+  /** 展开的列（origins / devices / spaces），或展开项目的空间 ID。 */
+  expanded: Record<string, boolean | undefined>;
   /** 多设备同步里的设备，未启用时为空。 */
   syncDevices?: Record<string, { name: string; last_push_at: number }>;
 }): LinkGraph {
   const list = orderedSpaces(spaces, hubSpaces);
-  const rank = new Map(list.map((s, i) => [s.id, i]));
   const spaceOf = new Map(list.map((s) => [s.id, s]));
-  const tasks = all.filter((t) => !t.archived_at && rank.has(t.space_id));
+  const here = localId ?? "local";
+  const deviceOf = (t: Task) => briefs[t.id]?.exec_device || here;
+  const tasks = all.filter((t) => !t.archived_at && spaceOf.has(t.space_id) && (!scope || deviceOf(t) === scope));
   const known = indexProjects(projects);
   const live = tasks.filter((t) => isLive(t, briefs[t.id]));
-  const multi = list.length > 1;
-  const picked = (t: Task) => !pick || (t.space_id === pick.spaceId && bucketOf(t, known) === pick.id);
-  // 筛选只改变连线与数量，不改变节点、顺序和位置。
-  const edgeOf = (ts: Task[]) => stateOf(linkCounts(ts.filter(picked), briefs));
+  const hit = (t: Task) => matchesPick(t, pick, known);
+  const home = activeSpaceId && spaceOf.has(activeSpaceId) ? activeSpaceId : list[0]?.id ?? "";
 
   // 发起方：当前空间的全部任务，加上其他空间正在进行的任务；本人跨空间合并为一个节点。
   const origins = new Map<string, { source: TaskSource | null; name: string; caption: string; tasks: Task[] }>();
-  origins.set("me", { source: null, name: "我", caption: "桌面端", tasks: [] });
+  origins.set("me", { source: null, name: "我", caption: "发起方", tasks: [] });
   for (const t of tasks) {
     const b = briefs[t.id];
     if (t.space_id !== activeSpaceId && !isLive(t, b)) continue;
@@ -127,100 +140,99 @@ export function buildLinkGraph({ tasks: all, briefs, projects, spaces, hubSpaces
     });
     origins.get(key)!.tasks.push(t);
   }
-  const originNodes: OriginNode[] = [...origins].map(([key, o]) => ({
-    key, source: o.source, name: o.name, caption: o.caption, counts: linkCounts(o.tasks, briefs), edge: edgeOf(o.tasks),
-  }));
-  const [self, ...others] = originNodes;
+  const [self, ...others]: OriginNode[] = [...origins].map(([key, o]) => ({ key, source: o.source, name: o.name, caption: o.caption, counts: linkCounts(o.tasks, briefs) }));
   const rankedOrigins = [self, ...others.sort((a, b) => urgency(b.counts) - urgency(a.counts))];
 
   // 执行设备：本机始终在；其他设备来自多设备同步，或正有任务在上面执行。
-  const here = localId ?? "local";
-  const deviceOf = (t: Task) => briefs[t.id]?.exec_device || here;
-  const deviceIds = new Set([here, ...Object.keys(syncDevices), ...live.map(deviceOf)]);
-  const deviceNodes: DeviceNode[] = [...deviceIds].map((id) => {
+  const deviceIds = [...new Set([here, ...Object.keys(syncDevices), ...live.map(deviceOf)])].filter((id) => !scope || id === scope);
+  const deviceNodes: DeviceNode[] = deviceIds.map((id) => {
     const on = live.filter((t) => deviceOf(t) === id);
     const local = id === here;
     return {
       id, local, name: formatDeviceName(devices[id] ?? syncDevices[id]?.name, { id, isLocal: local }),
-      syncedAt: local ? null : syncDevices[id]?.last_push_at || null, counts: linkCounts(on, briefs), edge: edgeOf(on),
+      syncedAt: local ? null : syncDevices[id]?.last_push_at || null, spaces: new Set(on.map((t) => t.space_id)).size, counts: linkCounts(on, briefs),
     };
   });
-  const rankedDevices = [deviceNodes[0], ...deviceNodes.slice(1).sort((a, b) => urgency(b.counts) - urgency(a.counts) || (b.syncedAt ?? 0) - (a.syncedAt ?? 0))];
+  const rankedDevices = [...deviceNodes].sort((a, b) => Number(b.local) - Number(a.local) || urgency(b.counts) - urgency(a.counts) || (b.syncedAt ?? 0) - (a.syncedAt ?? 0));
 
-  // 空间
-  const spaceNodes: SpaceNode[] = list.map((s) => {
+  // 空间与项目桶：每个空间列出自己的项目，有任务的在前；只看某台设备时只留它正在服务的空间与项目。
+  const busy = new Set(live.map((t) => t.space_id));
+  const spaceNodes: SpaceNode[] = list.map((s, tone) => {
     const own = tasks.filter((t) => t.space_id === s.id);
+    const buckets = new Map<string, Task[]>();
+    if (!scope) for (const p of projects) if (p.space_id === s.id) buckets.set(p.id, []);
+    for (const t of own) if (isLive(t, briefs[t.id])) buckets.set(bucketOf(t, known), []);
+    for (const t of own) buckets.get(bucketOf(t, known))?.push(t);
+    const nodes: ProjectNode[] = [...buckets].map(([id, ts]) => ({
+      id, name: bucketName(id, known), project: known.has(id),
+      lastAt: ts.length ? Math.max(...ts.map((t) => t.last_activity_at)) : null,
+      engines: [...new Set(ts.filter((t) => isLive(t, briefs[t.id])).map((t) => briefs[t.id]?.engine).filter((e): e is string => !!e))],
+      counts: linkCounts(ts, briefs), picked: pick?.spaceId === s.id && pick.id === id,
+    })).sort((a, b) => urgency(b.counts) - urgency(a.counts) || (b.lastAt ?? 0) - (a.lastAt ?? 0));
+    const shown = expanded[s.id] ? nodes : nodes.slice(0, PROJECT_SLOTS);
+    const rest = nodes.slice(shown.length);
     return {
-      id: s.id, name: s.name, team: s.team, current: s.id === activeSpaceId, offline: s.offline,
+      id: s.id, name: s.name, team: s.team, current: s.id === activeSpaceId, offline: s.offline, tone, total: nodes.length,
       failed: own.filter((t) => t.status === "attention" && !needsConfirmation(t, briefs[t.id])).length,
-      counts: linkCounts(own, briefs), edge: edgeOf(own),
+      counts: linkCounts(own, briefs), picked: pick?.spaceId === s.id && pick.id === null,
+      projects: { shown, hidden: rest.length, expandable: nodes.length > PROJECT_SLOTS, hiddenCounts: summed(rest) },
     };
-  });
+  }).filter((s) => !scope || busy.has(s.id) || (!busy.size && s.id === home));
   const rankedSpaces = [...spaceNodes].sort((a, b) => Number(b.current) - Number(a.current) || urgency(b.counts) - urgency(a.counts));
 
-  // 项目：其他空间只在有进行中任务时出现；当前空间补上最近使用的项目。
-  const buckets = new Map<string, { spaceId: string; id: string; tasks: Task[] }>();
-  const bucket = (spaceId: string, id: string) => {
-    const key = `${spaceId}/${id}`;
-    if (!buckets.has(key)) buckets.set(key, { spaceId, id, tasks: [] });
-    return buckets.get(key)!;
+  // 设备按其服务空间的平均位置排，减少连线交叉；没有任务的设备放在最后。
+  const center = (d: DeviceNode) => {
+    const at = [...new Set(live.filter((t) => deviceOf(t) === d.id).map((t) => t.space_id))].map((id) => list.findIndex((s) => s.id === id));
+    return at.length ? at.reduce((a, b) => a + b, 0) / at.length : Infinity;
   };
-  for (const p of projects) if (p.space_id === activeSpaceId) bucket(p.space_id, p.id);
-  for (const t of live) bucket(t.space_id, bucketOf(t, known));
-  for (const t of tasks) buckets.get(`${t.space_id}/${bucketOf(t, known)}`)?.tasks.push(t);
-  const projectNodes: ProjectNode[] = [...buckets].map(([key, b]) => {
-    const active = b.tasks.filter((t) => isLive(t, briefs[t.id]));
-    return {
-      key, spaceId: b.spaceId, id: b.id, project: known.has(b.id), spaceName: null,
-      name: bucketName(b.id, known),
-      lastAt: b.tasks.length ? Math.max(...b.tasks.map((t) => t.last_activity_at)) : null,
-      engines: [...new Set(active.map((t) => briefs[t.id]?.engine).filter((e): e is string => !!e))].slice(0, 3),
-      counts: linkCounts(b.tasks, briefs), edge: edgeOf(b.tasks), picked: pick?.spaceId === b.spaceId && pick.id === b.id,
-    };
-  });
-  const byUrgency = (a: ProjectNode, b: ProjectNode) => urgency(b.counts) - urgency(a.counts) || (b.lastAt ?? 0) - (a.lastAt ?? 0);
-  const ranked = [...projectNodes].sort(byUrgency);
-  // 每个有进行中任务的空间先占一个位置，避免被某一个繁忙空间挤掉。
-  const lead = new Set<ProjectNode>();
-  const led = new Set<string>();
-  for (const p of ranked) if (urgency(p.counts) && !led.has(p.spaceId)) { led.add(p.spaceId); lead.add(p); }
-  const rankedProjects = [...lead, ...ranked.filter((p) => !lead.has(p))];
-  const projectsCol = fit(rankedProjects, !!expanded.projects, (a, b) => rank.get(a.spaceId)! - rank.get(b.spaceId)! || byUrgency(a, b));
-  const seen = new Map<string, number>();
-  for (const p of projectsCol.shown) seen.set(p.name, (seen.get(p.name) ?? 0) + 1);
-  for (const p of projectsCol.shown) if (multi && seen.get(p.name)! > 1) p.spaceName = spaceOf.get(p.spaceId)!.name;
+  const centers = new Map(deviceNodes.map((d) => [d.id, center(d)]));
+  const byCenter = (a: DeviceNode, b: DeviceNode) => {
+    const x = centers.get(a.id)!, y = centers.get(b.id)!;
+    return x === y ? rankedDevices.indexOf(a) - rankedDevices.indexOf(b) : x - y;
+  };
+  const cols = {
+    origins: fit(rankedOrigins, !!expanded.origins, (a, b) => rankedOrigins.indexOf(a) - rankedOrigins.indexOf(b)),
+    devices: fit(rankedDevices, !!expanded.devices, byCenter),
+    spaces: fit(rankedSpaces, !!expanded.spaces, (a, b) => a.tone - b.tone),
+  };
 
-  // 连线：没有进行中任务时只画默认去向（当前空间、本机），有任务时按任务的真实去向补齐。
-  const home = activeSpaceId && rank.has(activeSpaceId) ? activeSpaceId : list[0]?.id ?? "";
-  const connect = (ts: Task[], from: (t: Task) => string, to: (t: Task) => string, base: [string, string][], off: (from: string, to: string) => boolean): Link[] => {
-    const by = new Map<string, { from: string; to: string; tasks: Task[] }>();
-    const at = (a: string, b: string) => { const k = JSON.stringify([a, b]); if (!by.has(k)) by.set(k, { from: a, to: b, tasks: [] }); return by.get(k)!; };
-    for (const [a, b] of base) at(a, b);
-    for (const t of ts) at(from(t), to(t)).tasks.push(t);
-    return [...by.values()].map((l) => ({ from: l.from, to: l.to, state: edgeOf(l.tasks), off: off(l.from, l.to) }));
+  // 连线：按任务的真实去向画；没有任务时只画默认去向（我 → 设备，本机 → 空间）。
+  const at = {
+    o: (id: string) => nodeKey("o", cols.origins.shown.some((o) => o.key === id) ? id : MORE),
+    d: (id: string) => nodeKey("d", cols.devices.shown.some((d) => d.id === id) ? id : MORE),
+    s: (id: string) => nodeKey("s", cols.spaces.shown.some((s) => s.id === id) ? id : MORE),
   };
+  const by = new Map<string, Wire & { tasks: Task[] }>();
+  const join = (from: string, to: string, off: boolean, t?: Task) => {
+    const k = JSON.stringify([from, to]);
+    const w = by.get(k) ?? { from, to, state: "" as LinkState, off, lit: true, tasks: [] };
+    if (!off) w.off = false;
+    if (t) w.tasks.push(t);
+    by.set(k, w);
+  };
+  const away = (id: string) => id !== here && !live.some((t) => deviceOf(t) === id);
   const cut = (id: string) => !!spaceOf.get(id)?.offline;
-  const away = new Set(deviceNodes.filter((d) => !d.local && !d.counts.running && !d.counts.waiting).map((d) => d.id));
-  const personal = list.find((s) => !s.team)?.id ?? home;
-  const links = {
-    origin: [...origins].flatMap(([key, o]) => {
-      const on = o.tasks.filter((t) => isLive(t, briefs[t.id]));
-      return connect(on, () => key, (t) => t.space_id, on.length ? [] : [[key, home]], (_, to) => cut(to));
-    }),
-    center: connect(live, (t) => t.space_id, deviceOf, [
-      ...list.map((s): [string, string] => [s.id, here]), ...[...away].map((d): [string, string] => [personal, d]),
-    ], (from, to) => cut(from) || away.has(to)),
-    project: projectNodes.flatMap((p) => {
-      const on = buckets.get(p.key)!.tasks.filter((t) => isLive(t, briefs[t.id]));
-      return connect(on, deviceOf, () => p.key, on.length ? [] : [[here, p.key]], () => false);
-    }),
-  };
+  for (const d of deviceNodes) join(at.o("me"), at.d(d.id), away(d.id));
+  for (const [key, o] of origins) {
+    const on = o.tasks.filter((t) => isLive(t, briefs[t.id]));
+    for (const t of on) join(at.o(key), at.d(deviceOf(t)), false, t);
+    if (!on.length && key !== "me") join(at.o(key), at.d(o.tasks[0] ? deviceOf(o.tasks[0]) : here), false);
+  }
+  for (const t of live) join(at.d(deviceOf(t)), at.s(t.space_id), cut(t.space_id), t);
+  const base = deviceNodes.find((d) => d.local) ?? deviceNodes[0];
+  for (const s of spaceNodes) if (!busy.has(s.id) && base) join(at.d(base.id), at.s(s.id), cut(s.id));
+  for (const s of cols.spaces.shown) {
+    join(at.s(s.id), nodeKey("p", s.id), s.offline);
+    for (const t of live) if (t.space_id === s.id) join(at.s(s.id), nodeKey("p", s.id), s.offline, t);
+  }
+  // 筛选只熄灭连线，不改变节点、顺序和位置。
+  const wires = [...by.values()].map(({ tasks: ts, ...w }): Wire => {
+    const on = ts.filter(hit);
+    return { ...w, state: stateOf(linkCounts(on, briefs)), lit: !pick || on.length > 0 || w.from === nodeKey("s", pick.spaceId) };
+  });
 
   return {
-    links, devices: fit(rankedDevices, !!expanded.devices, (a, b) => rankedDevices.indexOf(a) - rankedDevices.indexOf(b)),
-    counts: linkCounts(tasks.filter(picked), briefs), multi, liveSpaces: new Set(live.map((t) => t.space_id)).size,
-    origins: fit(rankedOrigins, !!expanded.origins, (a, b) => rankedOrigins.indexOf(a) - rankedOrigins.indexOf(b)),
-    spaces: fit(rankedSpaces, !!expanded.spaces, (a, b) => rank.get(a.id)! - rank.get(b.id)!),
-    projects: projectsCol,
+    ...cols, wires, counts: linkCounts(tasks.filter(hit), briefs),
+    totals: { devices: deviceNodes.length, spaces: spaceNodes.length, projects: spaceNodes.reduce((n, s) => n + s.total, 0) },
   };
 }

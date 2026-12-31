@@ -69,7 +69,7 @@ describe("全站 SVG 图标资产与容器防裁切/尺寸/object-fit 门禁", (
 
     // 全局搜索与引导卡中的 AgentMark、链路图中的 SourceMark 清除多余右边距避免偏移
     expect(stylesCss).toMatch(/:is\([^)]*\.sp-ic[^)]*\.ob-choice-top[^)]*\)\s*\.agent-mark\s*\{\s*margin-right:\s*0;\s*\}/);
-    expect(stylesCss).toMatch(/\.route-node\s+\.source-mark\s*\{[^}]*margin-right:\s*0;/);
+    expect(readFileSync(new URL("../src/workbench.css", import.meta.url), "utf8")).toMatch(/\.map-node\s+\.source-mark\s*\{[^}]*margin-right:\s*0;/);
 
     // 侧栏品牌徽标禁止在 flex 窄栏下被挤压；列表行图标保持正方形
     expect(stylesCss).toMatch(/\.side-brand::before\s*\{[^}]*flex:\s*none;/);

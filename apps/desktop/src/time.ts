@@ -8,6 +8,9 @@ export function clock(ms: number): string {
   return h ? `${h}:${p(Math.floor(s / 60) % 60)}:${p(s % 60)}` : `${Math.floor(s / 60)}:${p(s % 60)}`;
 }
 
+/** 等宽的运行时长：00:12:34，用于并排的运行卡。 */
+export const clockHms = (ms: number) => ["00", ...clock(ms).split(":")].slice(-3).map((x) => x.padStart(2, "0")).join(":");
+
 /** 累计时长：45 秒 / 12 分钟 / 3.5 小时。 */
 export function span(ms: number): string {
   if (ms < 60_000) return `${Math.round(ms / 1000)} 秒`;

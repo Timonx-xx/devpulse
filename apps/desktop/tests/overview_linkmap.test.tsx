@@ -4,7 +4,7 @@ import { act, type ComponentProps } from "react";
 import { createRoot } from "react-dom/client";
 import type { HubSpaceState, ProjectView, Space, Task, TaskBrief } from "../src/api";
 import { cleanDeviceName, formatDeviceName, isBareDeviceId, resolveLocalDeviceName } from "../src/deviceName";
-import { canvasHeight, LinkMap, midlines } from "../src/overview/LinkMap";
+import { LinkMap, wirePath } from "../src/overview/LinkMap";
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -103,86 +103,77 @@ type Props = ComponentProps<typeof LinkMap>;
 async function show(p: Partial<Props>) {
   const props: Props = {
     tasks: [], briefs: {}, projects: [], spaces: [LOCAL], hubSpaces: [], activeSpaceId: "local", devices: { [LOCAL_ID]: "开发机 A" }, localId: LOCAL_ID,
-    engines: ["codex"], pick: null, onPick: vi.fn(), onOpenSpace: vi.fn(), onAddProject: vi.fn(), ...p,
+    engines: ["codex"], pick: null, onPick: vi.fn(), onScope: vi.fn(), onAddProject: vi.fn(), ...p,
   };
   await act(async () => root.render(<LinkMap {...props} />));
   return props;
 }
-const nodes = (kind: string) => [...el.querySelectorAll<HTMLElement>(`.route-node.${kind}`)];
+const nodes = (kind: string) => [...el.querySelectorAll<HTMLElement>(kind === "project" ? ".map-proj" : `.map-node.${kind}`)];
 const names = (kind: string) => nodes(kind).map((n) => n.querySelector("b")!.textContent);
-const captions = (kind: string) => nodes(kind).map((n) => n.querySelector("small")!.textContent);
+const captions = (kind: string, i = 0) => nodes(kind).map((n) => n.querySelectorAll("small")[i]?.textContent ?? null);
 const node = (kind: string, name: string) => nodes(kind).find((n) => n.querySelector("b")!.textContent === name)!;
+const bucket = (space: string) => [...el.querySelectorAll<HTMLElement>(`[aria-label="${space}的项目"] .map-proj`)].map((n) => `${n.querySelector("b")!.textContent} ${n.querySelector(".map-qty, small")?.textContent}`);
+const wires = (sel = "") => [...el.querySelectorAll(`.wire${sel}`)].map((w) => `${w.getAttribute("data-from")} → ${w.getAttribute("data-to")}`);
+const sum = () => el.querySelector(".chain-sum")!.textContent;
 const click = (n: Element) => act(async () => (n as HTMLElement).click());
+const D = `d:${LOCAL_ID}`, R = `d:${REMOTE_ID_1}`;
 
-describe("链路图排版", () => {
-  test("任意行数下各列垂直居中，节点不重叠、不出界", () => {
-    for (const a of [1, 2, 3, 4, 5]) for (const b of [1, 2, 3, 4, 5]) for (const c of [0, 1, 4, 5]) {
-      const h = canvasHeight(a, b, c);
-      expect(h).toBeGreaterThanOrEqual(104);
-      for (const n of [a, b, c]) {
-        const ys = midlines(n, h);
-        if (!n) continue;
-        expect(ys[0] - 22).toBeGreaterThanOrEqual(0);
-        expect(ys[0] - 22).toBeCloseTo(h - (ys[n - 1] + 22));
-        ys.slice(1).forEach((y, i) => expect(y - ys[i]).toBe(52));
-      }
-    }
-  });
+test("连线从左节点右边缘中点接到右节点左边缘中点", () => {
+  expect(wirePath({ left: 0, right: 100, mid: 30 }, { left: 200, right: 300, mid: 90 })).toBe("M100 30 C150 30 150 90 200 90");
 });
 
 describe("只有个人空间", () => {
-  test("四列：发起方、个人空间、本机、项目；没启用同步时不出现其他设备与同步入口", async () => {
+  test("四列依次为我、设备、空间、项目；没启用同步时不出现其他设备与同步入口", async () => {
     await show({
       tasks: [mkTask("t1", "p1")], briefs: { t1: mkBrief("t1", LOCAL_ID, "codex") },
       projects: [mkProject("p1", "devpulse"), mkProject("p2", "orbitly")],
-      devices: { [LOCAL_ID]: "开发机 A", [REMOTE_ID_1]: "书房主机" }, engines: ["codex", "claude", "antigravity", "gemini", "grok", "kimi", "qwen"],
+      devices: { [LOCAL_ID]: "开发机 A", [REMOTE_ID_1]: "书房主机" }, engines: ["codex", "kimi"],
     });
-    expect(el.querySelector(".route-hub b")!.textContent).toBe("个人空间");
+    expect(names("origin")).toEqual(["我"]);
     expect(names("device")).toEqual(["开发机 A"]);
-    expect(captions("device")).toEqual(["本机 · 1 运行中"]);
-    expect(node("device", "开发机 A").querySelector(".dot-ok")!.getAttribute("aria-label")).toBe("在线");
-    expect(nodes("space")).toHaveLength(0);
-    expect(names("project")).toEqual(["devpulse", "orbitly"]);
-    expect(captions("project")).toEqual(["1 运行中", "暂无任务"]);
-    expect(el.querySelector(".route-sum")!.textContent).toBe("1 运行中");
-    const agents = node("device", "开发机 A").querySelector(".route-agents")!;
-    expect(agents.querySelectorAll(".agent-mark")).toHaveLength(3);
-    expect(agents.textContent).toBe("+4");
-    expect(agents.getAttribute("aria-label")).toContain("Kimi");
-    expect(el.textContent).not.toMatch(/书房主机|成员设备|同步设置|在线|默认模型/);
-    expect(el.querySelectorAll(".route-edges path.running")).toHaveLength(3);
+    expect([captions("device"), captions("device", 1)]).toEqual([["本机 · 在线"], ["1 空间 · 1 任务"]]);
+    expect(names("space")).toEqual(["个人空间"]);
+    expect(captions("space")).toEqual(["2 项目 · 1 任务"]);
+    expect(bucket("个人空间")).toEqual(["devpulse 1", "orbitly 暂无任务"]);
+    expect(sum()).toBe("1 台设备 · 1 个空间 · 2 个项目 · 1 个任务运行中");
+    expect(node("device", "开发机 A").title).toContain("Kimi");
+    expect(el.textContent).not.toMatch(/书房主机|成员设备|同步设置|默认模型/);
+    expect(wires(".running")).toEqual([`o:me → ${D}`, `${D} → s:local`, "s:local → p:local"]);
   });
 
   test("本机名为裸 ID 时回退为「本机」", async () => {
     await show({ devices: { [LOCAL_ID]: "设备 67a1e0" }, projects: [mkProject("p1", "devpulse")] });
-    expect(el.innerHTML).not.toContain("67a1e0");
+    expect(el.textContent).not.toContain("67a1e0");
     expect(names("device")).toEqual(["本机"]);
-    expect(captions("device")).toEqual(["空闲"]);
+    expect([captions("device"), captions("device", 1)]).toEqual([["在线"], ["空闲"]]);
+    expect(sum()).toBe("1 台设备 · 1 个空间 · 1 个项目 · 空闲");
   });
 
-  test("启用同步后列出其他设备：只写最近同步时间，不冒充在线，连线为灰虚线", async () => {
+  test("启用同步后列出其他设备：只写最近同步时间，不冒充在线，连线为虚线", async () => {
     await show({
       projects: [mkProject("p1", "devpulse")], syncDevices: { [LOCAL_ID]: { name: "开发机 A", last_push_at: Date.now() }, [REMOTE_ID_1]: { name: "书房主机", last_push_at: Date.now() - 3 * 36e5 } },
     });
     expect(names("device")).toEqual(["开发机 A", "书房主机"]);
     expect(captions("device")[1]).toBe("3 小时前同步");
-    expect(node("device", "书房主机").querySelector(".dot-off")!.getAttribute("aria-label")).toBe("在线状态未知");
-    expect(el.querySelectorAll(".route-edges path.off")).toHaveLength(1);
+    expect(node("device", "书房主机").querySelector(".dot-ok")).toBeNull();
+    expect(node("device", "书房主机").title).toContain("在线状态未知");
+    expect(wires(".off")).toEqual([`o:me → ${R}`]);
   });
 
-  test("默认展开；收起后仍留摘要，并在重新打开后保持", async () => {
+  test("默认展开；收起后仍留摘要与运行中任务，并在重新打开后保持", async () => {
     localStorage.clear();
-    const p = { projects: [mkProject("p1", "devpulse")], tasks: [mkTask("t1", "p1")], briefs: { t1: mkBrief("t1", LOCAL_ID) } };
+    const p = { projects: [mkProject("p1", "devpulse")], tasks: [mkTask("t1", "p1")], briefs: { t1: mkBrief("t1", LOCAL_ID) }, children: <i id="runs" /> };
     await show(p);
-    expect(el.querySelector(".route-map")).not.toBeNull();
-    await click(el.querySelector(".route-fold")!);
-    expect(el.querySelector(".route-map")).toBeNull();
-    expect(el.querySelector(".route-sum")!.textContent).toBe("1 运行中");
+    expect(el.querySelector(".chain-map")).not.toBeNull();
+    await click(el.querySelector(".chain-fold")!);
+    expect(el.querySelector(".chain-map")).toBeNull();
+    expect(el.querySelector("#runs")).not.toBeNull();
+    expect(sum()).toContain("1 个任务运行中");
     await act(async () => root.render(null));
     await show(p);
-    expect(el.querySelector(".route-map")).toBeNull();
-    await click(el.querySelector(".route-fold")!);
-    expect(el.querySelector(".route-map")).not.toBeNull();
+    expect(el.querySelector(".chain-map")).toBeNull();
+    await click(el.querySelector(".chain-fold")!);
+    expect(el.querySelector(".chain-map")).not.toBeNull();
   });
 
   test("没有项目时右侧为添加项目", async () => {
@@ -202,51 +193,50 @@ describe("只有个人空间", () => {
       },
     });
     expect(names("origin")).toEqual(["我", "小满", "飞书成员", "阿青"]);
-    expect(captions("origin")).toEqual(["桌面端", "飞书群「前端反馈群」", "飞书提单", "来自协作胶囊"]);
+    expect(captions("origin")).toEqual(["发起方", "飞书群「前端反馈群」", "飞书提单", "来自协作胶囊"]);
     expect(el.textContent).not.toMatch(/桌面手动|胶囊认领/);
   });
 
-  test("超过四个项目时收起其余并写明其中的状态，可展开和收起", async () => {
+  test("每个空间先列两个项目，其余写明数量与状态，可展开和收起", async () => {
     const projects = Array.from({ length: 7 }, (_, i) => mkProject(`p${i}`, `项目${i}`));
     const tasks = projects.slice(0, 5).map((p, i) => mkTask(`t${i}`, p.id));
-    const briefs = Object.fromEntries(tasks.map((t, i) => [t.id, mkBrief(t.id, LOCAL_ID)]));
-    await show({ projects, tasks, briefs });
-    expect(nodes("project")).toHaveLength(3);
-    const more = el.querySelector(".route-more")!;
-    expect(more.textContent).toBe("还有 4 个项目 · 2 运行中");
+    await show({ projects, tasks, briefs: Object.fromEntries(tasks.map((t) => [t.id, mkBrief(t.id, LOCAL_ID)])) });
+    expect(nodes("project")).toHaveLength(2);
+    const more = el.querySelector(".map-rest")!;
+    expect(more.textContent).toBe("其余 5 个项目 · 3 运行中");
     await click(more);
     expect(nodes("project")).toHaveLength(7);
-    expect(more.textContent).toBe("收起");
+    expect(more.textContent).toBe("收起项目");
   });
 
-  test("筛选不改变节点、顺序和位置，只熄灭无关连线", async () => {
+  test("筛选不改变节点与顺序，只熄灭无关连线；再点一次取消", async () => {
     const base = {
       projects: [mkProject("p1", "A"), mkProject("p2", "B")], tasks: [mkTask("t1", "p1"), mkTask("t2", "p2")],
-      briefs: { t1: mkBrief("t1", LOCAL_ID), t2: waitingBrief("t2") },
+      briefs: { t1: mkBrief("t1", LOCAL_ID), t2: { ...waitingBrief("t2"), exec_device: REMOTE_ID_1 } }, devices: { [LOCAL_ID]: "开发机 A", [REMOTE_ID_1]: "书房主机" },
     };
     base.tasks[1].status = "attention";
     const p = await show(base);
-    const before = [names("origin"), names("project")];
-    const d = () => [...el.querySelectorAll(".route-edges path")].map((x) => x.getAttribute("d")).sort();
-    const paths = d();
+    const before = [names("origin"), names("device"), names("project"), wires().sort()];
+    expect(wires(".waiting")).toHaveLength(3);
     await click(node("project", "A"));
     expect(p.onPick).toHaveBeenCalledWith({ spaceId: "local", id: "p1" });
-    await show({ ...base, pick: { spaceId: "local", id: "p1" } });
-    expect([names("origin"), names("project")]).toEqual(before);
-    expect(d()).toEqual(paths);
+    const q = await show({ ...base, pick: { spaceId: "local", id: "p1" } });
+    expect([names("origin"), names("device"), names("project"), wires().sort()]).toEqual(before);
     expect(node("project", "A").getAttribute("aria-pressed")).toBe("true");
-    expect(el.querySelectorAll(".route-edges path.waiting")).toHaveLength(0);
-    expect(el.querySelector(".route-sum")!.textContent).toBe("1 运行中");
+    expect(wires(".dim").sort()).toEqual([`o:me → ${R}`, `${R} → s:local`].sort());
+    expect(wires(".waiting")).toHaveLength(0);
+    expect(sum()).toContain("1 个任务运行中");
+    await click(node("project", "A"));
+    expect(q.onPick).toHaveBeenCalledWith(null);
   });
 
   test("已合并项目的旧 ID 仍归到现行项目", async () => {
     await show({ projects: [{ ...mkProject("p1", "A"), merged_ids: ["old"] }], tasks: [mkTask("t1", "old")], briefs: { t1: mkBrief("t1", LOCAL_ID) } });
-    expect(names("project")).toEqual(["A"]);
-    expect(captions("project")).toEqual(["1 运行中"]);
+    expect(bucket("个人空间")).toEqual(["A 1"]);
   });
 });
 
-describe("个人与多个团队同时有任务", () => {
+describe("多空间与多设备同一张图", () => {
   const spaces = [LOCAL, { id: "a", kind: "team", name: "我的团队" } as Space, { id: "b", kind: "team", name: "外包协作组" } as Space];
   const base = {
     spaces, hubSpaces: [team("a", "我的团队"), team("b", "外包协作组", false)], activeSpaceId: "a",
@@ -255,48 +245,57 @@ describe("个人与多个团队同时有任务", () => {
     briefs: { t0: mkBrief("t0", LOCAL_ID), t1: mkBrief("t1", LOCAL_ID), t3: waitingBrief("t3"), t4: { ...mkBrief("t4", LOCAL_ID), turn_status: "failed" } } as Record<string, TaskBrief>,
   };
 
-  test("空间列按固定顺序展示状态，其他空间只露出正在进行的项目", async () => {
+  test("一台设备服务多个空间：空间按固定顺序，各自带项目桶与状态", async () => {
     await show(base);
     expect(names("space")).toEqual(["个人空间", "我的团队", "外包协作组"]);
-    expect(captions("space")).toEqual(["1 运行中", "1 运行中", "中心离线 · 1 待确认 · 1 异常"]);
+    expect(captions("space")).toEqual(["1 项目 · 1 任务", "2 项目 · 1 任务", "2 项目 · 1 任务"]);
+    expect(captions("space", 1)).toEqual([null, null, "中心离线 · 1 待确认 · 1 异常"]);
     expect(node("space", "我的团队").getAttribute("aria-current")).toBe("true");
-    expect(names("project")).toEqual(["个人站", "devpulse", "空闲项目", "商城"]);
-    expect(el.querySelector(".route-sum")!.textContent).toBe("3 个空间 · 2 运行中 · 1 待确认");
-    expect(names("origin")).toEqual(["我"]);
-    // 中心离线的空间连线变灰，有任务的仍按任务状态着色
+    expect(bucket("个人空间")).toEqual(["个人站 1"]);
+    expect(bucket("我的团队")).toEqual(["devpulse 1", "空闲项目 暂无任务"]);
+    expect(bucket("外包协作组")[0]).toBe("商城 1");
+    expect(sum()).toBe("1 台设备 · 3 个空间 · 5 个项目 · 2 个任务运行中 · 1 个待确认");
+    expect(captions("device", 1)).toEqual(["3 空间 · 3 任务 · 1 待确认"]);
     expect(node("space", "外包协作组").classList.contains("off")).toBe(true);
+    expect(wires(".waiting")).toContain(`${D} → s:b`);
   });
 
-  test("点其他空间切换空间，点其他空间的项目带上所属空间", async () => {
+  test("点空间筛选整个空间，点项目带上所属空间", async () => {
     const p = await show(base);
     await click(node("space", "外包协作组"));
-    expect(p.onOpenSpace).toHaveBeenCalledWith("b");
+    expect(p.onPick).toHaveBeenLastCalledWith({ spaceId: "b", id: null });
     await click(node("project", "商城"));
-    expect(p.onPick).toHaveBeenCalledWith({ spaceId: "b", id: "p3" });
+    expect(p.onPick).toHaveBeenLastCalledWith({ spaceId: "b", id: "p3" });
+    await show({ ...base, pick: { spaceId: "b", id: null } });
+    expect(node("space", "外包协作组").getAttribute("aria-pressed")).toBe("true");
+    expect(wires(".dim").sort()).toEqual([`${D} → s:local`, `${D} → s:a`, "s:local → p:local", "s:a → p:a"].sort());
   });
 
-  test("项目位置紧张时，每个有进行中任务的空间仍有代表", async () => {
-    const busy = Array.from({ length: 5 }, (_, i) => mkTask(`x${i}`, `a${i}`, "attention", "a"));
-    await show({
-      ...base, projects: [...base.projects, ...busy.map((t, i) => mkProject(`a${i}`, `团队项目${i}`, "a"))],
-      tasks: [...base.tasks, ...busy], briefs: { ...base.briefs, ...Object.fromEntries(busy.map((t) => [t.id, waitingBrief(t.id)])) },
-    });
-    expect(names("project")).toContain("个人站");
-    expect(names("project")).toContain("商城");
-    expect(el.querySelector(".route-more")!.textContent).toMatch(/还有 \d 个项目 · 1 运行中 · 4 待确认/);
+  test("点设备只看这台：只留它正在服务的空间与项目，可回到全部设备", async () => {
+    const two = { ...base, devices: { [LOCAL_ID]: "开发机 A", [REMOTE_ID_1]: "书房主机" }, briefs: { ...base.briefs, t0: mkBrief("t0", REMOTE_ID_1) } };
+    const p = await show(two);
+    expect(names("device")).toEqual(["书房主机", "开发机 A"]);
+    expect(el.querySelector(".chain-h > .link")).toBeNull();
+    await click(node("device", "开发机 A"));
+    expect(p.onScope).toHaveBeenCalledWith(LOCAL_ID);
+    const q = await show({ ...two, scope: LOCAL_ID });
+    expect([names("device"), names("space"), names("project")]).toEqual([["开发机 A"], ["我的团队", "外包协作组"], ["devpulse", "商城"]]);
+    expect(sum()).toBe("1 台设备 · 2 个空间 · 2 个项目 · 1 个任务运行中 · 1 个待确认");
+    await click(el.querySelector(".chain-h > .link")!);
+    expect(q.onScope).toHaveBeenCalledWith(null);
   });
 
-  test("跨空间重名项目分开显示并标明空间，无项目任务归到临时节点", async () => {
+  test("跨空间重名项目各归各的空间，无项目任务归到独立任务", async () => {
     await show({ ...base, projects: [mkProject("p0", "同名"), mkProject("p1", "同名", "a")], tasks: [base.tasks[0], base.tasks[1], mkTask("t9", null, "active", "b")], briefs: { ...base.briefs, t9: mkBrief("t9", LOCAL_ID) } });
-    expect(names("project")).toEqual(["同名", "同名", "独立任务"]);
-    expect(captions("project")).toEqual(["个人空间 · 1 运行中", "我的团队 · 1 运行中", "1 运行中"]);
+    expect([bucket("个人空间"), bucket("我的团队"), bucket("外包协作组")]).toEqual([["同名 1"], ["同名 1"], ["独立任务 1"]]);
   });
 
-  test("五个以上空间时收起空闲空间，保留当前空间与有任务的空间", async () => {
+  test("五个以上空间时收起空闲空间，连线接到「还有 N 个」", async () => {
     const extra = ["c", "d", "e"].map((id) => team(id, `团队${id}`));
     await show({ ...base, hubSpaces: [...base.hubSpaces, ...extra], activeSpaceId: "e", tasks: [base.tasks[2], base.tasks[0]] });
     expect(names("space")).toEqual(["个人空间", "外包协作组", "团队e"]);
-    expect(el.querySelector(".route-more")!.textContent).toBe("还有 3 个空间");
+    expect(el.querySelector(".map-more")!.textContent).toBe("还有 3 个空间");
+    expect(wires()).toContain(`${D} → s:+`);
   });
 
   test("同事在自己电脑上发起的任务单独成源；裸 ID 回退为成员名", async () => {
@@ -306,8 +305,9 @@ describe("个人与多个团队同时有任务", () => {
       briefs: { t1: mkBrief("t1", LOCAL_ID), t2: mkBrief("t2", REMOTE_ID_1, "claude", { kind: "desktop", name: "林工" }) },
     });
     expect(names("origin")).toEqual(["我", "林工"]);
-    expect(captions("origin")).toEqual(["桌面端", "在自己电脑上发起"]);
+    expect(captions("origin")).toEqual(["发起方", "在自己电脑上发起"]);
     expect(names("device")).toEqual(["开发机 A", "成员设备"]);
-    expect(el.innerHTML).not.toContain("99ff11");
+    expect(el.textContent).not.toContain("99ff11");
+    expect(wires(".running")).toContain(`o:${JSON.stringify(["desktop", null, "林工"]).replace("null,", "null,")} → ${R}`);
   });
 });

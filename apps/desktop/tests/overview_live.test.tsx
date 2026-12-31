@@ -54,7 +54,7 @@ afterEach(async () => { await act(async () => root.unmount()); el.remove(); });
 
 const mount = () => act(async () => root.render(<OverviewPage />));
 const section = (name: string) => el.querySelector(`section[aria-label="${name}"]`)!;
-const group = (name: string) => el.querySelector(`.ov-group[aria-label="${name}"]`);
+const group = (name: string) => el.querySelector(`:is(.ov-group, .run-board)[aria-label="${name}"]`);
 const titles = (n: Element | null) => [...(n?.querySelectorAll(".lrow b, .run-card b") ?? [])].map((b) => b.textContent);
 const btn = (label: string, within: Element = el) => [...within.querySelectorAll("button")].find((b) => b.textContent?.trim() === label || b.querySelector("b")?.textContent === label)!;
 const click = (n: Element) => act(async () => (n as HTMLElement).click());
@@ -63,10 +63,10 @@ test("待处理与进行中汇总全部空间并标明归属，历史只看当�
   await mount();
   expect(titles(section("待处理"))).toEqual(["外包任务"]);
   expect(section("待处理").querySelector(".dp-tag")!.textContent).toBe("外包协作组");
-  expect(titles(group("进行中"))).toEqual(["团队任务", "个人任务"]);
-  expect([...group("进行中")!.querySelectorAll(".dp-tag")].map((t) => t.textContent)).toEqual(["个人空间"]);
+  expect(titles(group("运行中"))).toEqual(["团队任务", "个人任务"]);
+  expect([...group("运行中")!.querySelectorAll(".rc-w")].map((t) => t.textContent)).toEqual(["我的团队 · 开发机", "个人空间 · 开发机"]);
   expect(titles(group("最近完成"))).toHaveLength(5);
-  expect(group("最近完成")!.querySelector("h3 span")!.textContent).toBe("7");
+  expect(group("最近完成")!.querySelector("h3")!.textContent).toContain("最近完成 · 7");
   await click(btn("显示全部", group("最近完成")!));
   expect(titles(group("最近完成"))).toHaveLength(7);
   expect(el.textContent).not.toContain("外包旧任务");
@@ -77,14 +77,15 @@ test("运行卡：项目与设备、用时、进展；底部细线只反映真�
   const live = { deltas: {}, running: { i: { type: "commandExecution", command: "cargo test -p pay" } }, plan: { plan: [{ status: "completed" }, { status: "inProgress", step: "补单测" }, { status: "pending" }] }, progress: null, diffTick: 0 };
   seed({ live: { 团队任务: live, 个人任务: { ...live, plan: null } } });
   await mount();
-  const [a, b] = [...group("进行中")!.querySelectorAll(".run-card")];
+  const [a, b] = [...group("运行中")!.querySelectorAll(".run-card")];
   expect(a.querySelector(".agent-mark")).not.toBeNull();
-  expect(a.querySelector(".rc-p")!.textContent).toBe("devpulse · 本机");
-  expect(a.querySelector(".rc-s")!.textContent).toBe("补单测");
+  expect(a.querySelector(".rc-h")!.textContent).toBe("devpulse");
+  expect(a.querySelector(".rc-s")!.textContent).toBe("补单测1/3 步");
+  expect(a.querySelectorAll(".rc-bar i")).toHaveLength(3);
   expect(a.querySelector("[role=progressbar]")!.getAttribute("aria-valuenow")).toBe("1");
   expect(b.querySelector(".rc-s")!.textContent).toBe("运行 cargo test -p pay");
   expect(b.querySelector("[role=progressbar]")).toBeNull();
-  expect(b.querySelector(".rc-bar i")).toBeNull();
+  expect(b.querySelector(".rc-bar .done, .rc-bar .now")).toBeNull();
 });
 
 test("其他空间的审批直接答复，不切换空间；打开任务时才切换", async () => {
@@ -92,19 +93,19 @@ test("其他空间的审批直接答复，不切换空间；打开任务时才�
   await click(btn("允许一次", section("待处理")));
   expect(respond).toHaveBeenCalledWith("ap", "accept");
   expect(getState().activeSpaceId).toBe("a");
-  await click(btn("打开任务", section("待处理")));
+  await click(section("待处理").querySelector(".lrow-hit")!);
   expect(getState()).toMatchObject({ activeSpaceId: "b", view: { kind: "task", id: "外包任务" } });
 });
 
 test("筛选只作用于任务列表，待处理始终可见；空项目给出说明", async () => {
   await mount();
   await click(btn("devpulse", section("任务链路")));
-  expect(titles(group("进行中"))).toEqual(["团队任务"]);
+  expect(titles(group("运行中"))).toEqual(["团队任务"]);
   expect(titles(section("待处理"))).toEqual(["外包任务"]);
   await click(btn("空项目", section("任务链路")));
-  expect(section("任务").textContent).toContain("「空项目」还没有任务");
-  await click(btn("显示全部", section("任务")));
-  expect(titles(group("进行中"))).toHaveLength(2);
+  expect(group("运行中")!.textContent).toContain("「空项目」还没有任务");
+  await click(el.querySelector(".run-filter")!);
+  expect(titles(group("运行中"))).toHaveLength(2);
 });
 
 test("点其他空间的项目：切换空间并筛选；再从别处切换空间则清除筛选", async () => {
@@ -113,20 +114,37 @@ test("点其他空间的项目：切换空间并筛选；再从别处切换空�
   expect(getState().activeSpaceId).toBe("b");
   expect(btn("商城", section("任务链路")).getAttribute("aria-pressed")).toBe("true");
   expect(titles(group("最近完成"))).toEqual(["外包旧任务"]);
-  expect(group("进行中")).toBeNull();
+  expect(titles(group("运行中"))).toEqual([]);
   await click(btn("我的团队", section("任务链路")));
   await click(btn("外包协作组", section("任务链路")));
   expect(btn("商城", section("任务链路")).getAttribute("aria-pressed")).toBe("false");
 });
 
+test("点设备只看这台的任务；卡片每页三个，可翻页并切换紧凑列表", async () => {
+  localStorage.removeItem("dp.runList");
+  const many = Array.from({ length: 5 }, (_, i) => task(`跑${i}`, "a", "p1", "active"));
+  seed({ devices: { dev: "开发机", far: "书房主机" }, tasks: many, briefs: Object.fromEntries(many.map((t, i) => [t.id, { ...brief(t.id, "running"), exec_device: i === 4 ? "far" : "dev" }])) });
+  await mount();
+  expect(titles(group("运行中"))).toEqual(["跑0", "跑1", "跑2"]);
+  await click(group("运行中")!.querySelector('[aria-label="下一页"]')!);
+  expect(titles(group("运行中"))).toEqual(["跑3", "跑4"]);
+  await click(btn("紧凑列表", group("运行中")!));
+  expect(titles(group("运行中"))).toHaveLength(5);
+  await click(btn("书房主机", section("任务链路")));
+  expect(titles(group("运行中"))).toEqual(["跑4"]);
+  await click(btn("查看全部设备", section("任务链路")));
+  expect(titles(group("运行中"))).toHaveLength(5);
+  localStorage.removeItem("dp.runList");
+});
+
 test("空状态：加载中不提前说没有任务；没有项目与没有任务分别引导", async () => {
   seed({ tasks: [], tasksLoaded: false });
   await mount();
-  expect(section("任务").textContent).not.toContain("还没有任务");
+  expect(group("运行中")!.textContent).not.toContain("还没有任务");
   await act(async () => seed({ tasks: [] }));
-  expect(section("任务").textContent).toContain("还没有任务。选一个项目，把要做的事交给 Agent。");
+  expect(group("运行中")!.textContent).toContain("还没有任务。选一个项目，把要做的事交给 Agent。");
   await act(async () => seed({ tasks: [], projects: [] }));
-  expect(section("任务").textContent).toContain("添加一个本地仓库后，就能在这里派活。");
+  expect(group("运行中")!.textContent).toContain("添加一个本地仓库后，就能在这里派活。");
   expect(section("待处理")).toBeNull();
 });
 

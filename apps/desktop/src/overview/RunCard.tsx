@@ -1,11 +1,11 @@
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import type { Task, TaskBrief } from "../api";
 import { AgentMark } from "../components/AgentMark";
 import { DiffCount } from "../components/DeliveryCard";
-import { ProjectDot } from "../components/SessionInfo";
+import { Icon } from "../components/Icon";
 import { plainText, useGlance, useProgress } from "../progress";
 import { liveOf, useStore } from "../store";
-import { clock } from "../time";
+import { clockHms } from "../time";
 
 /** 计划步骤完成数；没有计划时返回 null，不推测进度。 */
 export function planProgress(plan: unknown): { done: number; total: number } | null {
@@ -14,8 +14,8 @@ export function planProgress(plan: unknown): { done: number; total: number } | n
   return { done: steps.filter((s) => s.status === "completed").length, total: steps.length };
 }
 
-/** 进行中任务：Agent、用时、位置、改动去向与当前进展。 */
-export function RunCard({ t, b, place, tag, now, onOpen }: { t: Task; b?: TaskBrief; place: string; tag?: ReactNode; now: number; onOpen: () => void }) {
+/** 进行中任务：Agent 与项目、用时、改动去向、当前进展，以及所属空间与执行设备。 */
+export function RunCard({ t, b, project, place, list, now, onOpen }: { t: Task; b?: TaskBrief; project: string; place: string; list?: boolean; now: number; onOpen: () => void }) {
   const live = useStore((s) => liveOf(s, t.id));
   const local = useStore((s) => !!b && b.exec_device === s.deviceId);
   const stamp = `${b?.turns}-${b?.turn_status}`;
@@ -27,16 +27,51 @@ export function RunCard({ t, b, place, tag, now, onOpen }: { t: Task; b?: TaskBr
   const plan = planProgress(live.plan);
   const branch = glance?.branch ?? b?.branch;
   const target = glance?.target_ref && glance.target_ref !== branch ? glance.target_ref : null;
+  const head = <span className="rc-h"><AgentMark engine={b?.engine} /><span>{project}</span></span>;
+  const time = <time>{b?.started_at ? clockHms(Math.max(0, end - b.started_at)) : ""}</time>;
+  if (list) return (
+    <button type="button" className="run-card" title={step} onClick={onOpen}>{head}<b>{t.title}</b><small className="rc-w">{place}</small>{time}</button>
+  );
   return (
     <button type="button" className="run-card" onClick={onOpen}>
-      <span className="rc-h"><AgentMark engine={b?.engine} /><b>{t.title}</b><time>{b?.started_at ? clock(Math.max(0, end - b.started_at)) : ""}</time></span>
-      <span className="rc-p"><ProjectDot id={t.project_id} /><span>{place}</span>{tag}</span>
-      {branch && <span className="rc-p"><code title={branch}>{branch}</code>{target && <><i aria-label="目标分支">→</i><code>{target}</code></>}
-        {glance && glance.files > 0 && <DiffCount add={glance.additions} del={glance.deletions} />}</span>}
-      <span className="rc-s" title={step}>{step}</span>
+      <span className="rc-top">{head}{time}</span>
+      <b>{t.title}</b>
+      <span className="rc-p"><Icon name="branch" size={12} /><code title={target ? `${branch} → ${target}` : branch ?? undefined}>{branch || "未建分支"}</code>
+        {glance && glance.files > 0 && <DiffCount add={glance.additions} del={glance.deletions} />}</span>
+      <span className="rc-s"><span title={step}>{step}</span>{plan && <i>{plan.done}/{plan.total} 步</i>}</span>
       <span className="rc-bar" {...(plan ? { role: "progressbar", "aria-label": "计划步骤", "aria-valuemin": 0, "aria-valuemax": plan.total, "aria-valuenow": plan.done } : { "aria-hidden": true })}>
-        {plan && <i style={{ transform: `scaleX(${plan.done / plan.total})` }} />}
+        {plan ? Array.from({ length: plan.total }, (_, i) => <i key={i} className={i < plan.done ? "done" : i === plan.done ? "now" : ""} />) : <i />}
       </span>
+      <small className="rc-w">{place}</small>
     </button>
+  );
+}
+
+const LIST_KEY = "dp.runList";
+
+/** 链路图下方的运行中任务：卡片每页 3 个，紧凑列表每页 6 个。 */
+export function RunBoard({ tasks, filter, onClear, empty, children }: { tasks: Task[]; filter: string | null; onClear: () => void; empty: ReactNode; children: (t: Task, list: boolean) => ReactNode }) {
+  const [list, setList] = useState(() => { try { return localStorage.getItem(LIST_KEY) === "true"; } catch { return false; } });
+  const [page, setPage] = useState(0);
+  const size = list ? 6 : 3;
+  const pages = Math.max(1, Math.ceil(tasks.length / size));
+  const at = Math.min(page, pages - 1);
+  const swap = () => { try { localStorage.setItem(LIST_KEY, String(!list)); } catch { /* 存储受限时只在本次生效 */ } setList(!list); setPage(0); };
+  return (
+    <div className="run-board" role="group" aria-label="运行中">
+      <div className="run-board-h">
+        {tasks.length > 0 && <span className="run-dots" aria-hidden="true"><i /><i /><i /></span>}
+        <h3>运行中<span>{tasks.length}</span></h3>
+        {filter && <button type="button" className="run-filter" title="清除筛选" aria-label={`清除筛选：${filter}`} onClick={onClear}>{filter}<Icon name="x" size={11} /></button>}
+        <span className="spacer" />
+        {tasks.length > 0 && <button type="button" className="btn small" onClick={swap}>{list ? "卡片" : "紧凑列表"}</button>}
+        {pages > 1 && <>
+          <button type="button" className="btn small icon" aria-label="上一页" disabled={at === 0} onClick={() => setPage(at - 1)}><Icon name="chevron" size={12} className="flip" /></button>
+          <span className="run-page">{at + 1} / {pages}</span>
+          <button type="button" className="btn small icon" aria-label="下一页" disabled={at >= pages - 1} onClick={() => setPage(at + 1)}><Icon name="chevron" size={12} /></button>
+        </>}
+      </div>
+      {tasks.length ? <div className={"run-cards" + (list ? " list" : "")}>{tasks.slice(at * size, at * size + size).map((t) => children(t, list))}</div> : empty}
+    </div>
   );
 }
