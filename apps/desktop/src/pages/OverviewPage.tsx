@@ -17,6 +17,7 @@ import { Tag } from "../components/Tag";
 import { cleanDeviceName } from "../deviceName";
 import { Limits } from "../overview/Limits";
 import { Usage, USAGE_INITIAL_STATE, type UsageViewState } from "../overview/Usage";
+import { UsageShare, type UsageShareState } from "../overview/UsageShare";
 import { Commits, COMMITS_INITIAL_STATE, type CommitsViewState } from "../overview/Commits";
 import { addProjectFlow } from "./NewTaskPage";
 
@@ -25,10 +26,13 @@ const VIEWS = [["live", "实时"], ["usage", "用量"], ["commits", "提交"], [
 export function OverviewPage() {
   const [view, setView] = useState<(typeof VIEWS)[number][0]>("live");
   const [usageState, setUsageState] = useState<UsageViewState>(USAGE_INITIAL_STATE);
+  const [share, setShare] = useState<UsageShareState | null>(null);
   const [commitsState, setCommitsState] = useState<CommitsViewState>(COMMITS_INITIAL_STATE);
   const activeSpace = useStore(activeSpaceOf);
   const projects = useStore(scopedProjectsOf);
   const agents = useStore((s) => s.agents);
+  const devices = useStore((s) => s.devices);
+  const localId = useStore((s) => s.deviceId);
   const today = (() => { const d = new Date(); return `${d.getMonth() + 1}月${d.getDate()}日 周${"日一二三四五六"[d.getDay()]}`; })();
   return (
     <div className="page">
@@ -36,7 +40,7 @@ export function OverviewPage() {
         <span className="ctool-date">{today}</span>
         <div className="spacer" />
         <div className="seg" role="tablist" aria-label="概览视图">
-          {VIEWS.map(([k, label]) => <button key={k} role="tab" aria-selected={view === k} className={view === k ? "on" : ""} onClick={() => setView(k)}>{label}</button>)}
+          {VIEWS.map(([k, label]) => <button key={k} role="tab" aria-selected={view === k} className={view === k ? "on" : ""} onClick={() => { setShare(null); setView(k); }}>{label}</button>)}
         </div>
       </Toolbar>
       <div className="page-body">
@@ -44,7 +48,9 @@ export function OverviewPage() {
           {view === "live" ? (
             <LiveView />
           ) : view === "usage" ? (
-            <Usage agents={agents} state={usageState} onChange={setUsageState} />
+            share
+              ? <UsageShare agents={agents} state={share} onChange={setShare} onBack={() => setShare(null)} />
+              : <Usage projects={projects} agents={agents} devices={devices} localId={localId} state={usageState} onChange={setUsageState} onShare={setShare} />
           ) : view === "commits" ? (
             <Commits projects={projects} spaceId={activeSpace?.id ?? null} state={commitsState} onChange={setCommitsState} />
           ) : (

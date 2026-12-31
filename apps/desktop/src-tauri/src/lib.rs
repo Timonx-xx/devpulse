@@ -2104,6 +2104,11 @@ fn task_briefs(st: State<'_, AppState>) -> CmdResult<Vec<TaskBrief>> {
     store(&st).task_briefs().map_err(err)
 }
 
+#[tauri::command]
+fn turn_activity(st: State<'_, AppState>, since: i64) -> CmdResult<Vec<TurnActivity>> {
+    store(&st).turn_activity(since).map_err(err)
+}
+
 #[derive(Debug, Clone, Serialize)]
 struct LocalProjectCommit {
     project_id: String,
@@ -4367,6 +4372,7 @@ pub fn run() {
             task_git_marks,
             task_diff_totals,
             task_report,
+            turn_activity,
             usage::usage_stats,
             usage::usage_commit_count,
             usage::save_usage_image,

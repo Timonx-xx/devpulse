@@ -909,27 +909,38 @@ impl Store {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
-    /// `since_ms` 之后创建的回合（只含时间、归属与结果）；分叉复制来的历史回合不重复计入。
+    /// `since_ms` 之后的运行（只含时间、归属与结果）；分叉复制来的历史回合不重复计入。
+    /// 现存回合取自回合表（含其他设备同步来的）；辅助调用与已删除任务的回合取自用量台账。
     pub fn turn_activity(&self, since_ms: i64) -> Result<Vec<TurnActivity>> {
         let mut st = self.conn.prepare(
-            &format!("SELECT k.id, k.project_id, s.engine, s.exec_device, k.status, t.status, t.created_at, t.started_at, t.ended_at, {USAGE_COLS}
+            &format!("SELECT 'turn', k.id, k.project_id, COALESCE(NULLIF(p.repo_key,''),k.project_id), s.engine, s.exec_device, k.status, t.status, t.created_at, t.started_at, t.ended_at, {USAGE_COLS}
              FROM turns t JOIN sessions s ON s.id=t.session_id JOIN tasks k ON k.id=s.task_id LEFT JOIN turn_usage u ON u.turn_id=t.id
+             LEFT JOIN projects p ON p.id=k.project_id
              WHERE t.created_at>=?1 AND k.deleted_at IS NULL
                AND NOT (t.created_at<k.created_at AND EXISTS(SELECT 1 FROM meta WHERE key='task_fork:' || k.id))
-             ORDER BY t.created_at"),
+             UNION ALL
+             SELECT r.purpose, COALESCE(r.task_key,''), r.project_id, COALESCE(NULLIF(p.repo_key,''),r.project_id), r.engine, ?2, 'deleted', r.status, r.started_at, r.started_at, r.ended_at,
+               CASE WHEN n.run_id IS NOT NULL THEN '' END, n.model, n.effort,
+               n.input_fresh+COALESCE(n.cache_read,0)+COALESCE(n.cache_write,0), COALESCE(n.cache_read,0), n.output, n.reasoning,
+               n.input_fresh+COALESCE(n.cache_read,0)+COALESCE(n.cache_write,0)+n.output, COALESCE(n.requests,0), 0, 0, NULL, n.cache_write
+             FROM usage_runs r LEFT JOIN usage_tokens n ON n.run_id=r.id LEFT JOIN projects p ON p.id=r.project_id
+             WHERE r.turn_id IS NULL AND r.started_at>=?1
+             ORDER BY 9"),
         )?;
-        let rows = st.query_map([since_ms], |r| {
+        let rows = st.query_map(params![since_ms, self.device_id()], |r| {
             Ok(TurnActivity {
-                task_id: r.get(0)?,
-                project_id: r.get(1)?,
-                engine: r.get(2)?,
-                exec_device: r.get(3)?,
-                task_status: r.get(4)?,
-                status: r.get(5)?,
-                created_at: r.get(6)?,
-                started_at: r.get(7)?,
-                ended_at: r.get(8)?,
-                usage: usage_at(r, 9)?,
+                purpose: r.get(0)?,
+                task_id: r.get(1)?,
+                project_id: r.get(2)?,
+                project_key: r.get(3)?,
+                engine: r.get(4)?,
+                exec_device: r.get(5)?,
+                task_status: r.get(6)?,
+                status: r.get(7)?,
+                created_at: r.get(8)?,
+                started_at: r.get(9)?,
+                ended_at: r.get(10)?,
+                usage: usage_at(r, 11)?,
             })
         })?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)

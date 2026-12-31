@@ -266,11 +266,16 @@ pub struct TurnUsage {
     pub cache_write: Option<i64>,
 }
 
-/// 单个回合的时间与结果，供活动统计按本地日期归集。
+/// 单次运行的时间与结果，供活动统计按本地日期归集。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TurnActivity {
+    /// `turn` 为任务回合；其余为辅助调用，只计 Token，不计任务与回合。
+    pub purpose: String,
+    /// 任务已删除时为去标识的随机键；辅助调用为空串。
     pub task_id: String,
     pub project_id: Option<String>,
+    /// 同仓项目共用的分组键，与 `UsageFilter::project` 一致。
+    pub project_key: Option<String>,
     pub engine: String,
     pub exec_device: String,
     pub task_status: String,

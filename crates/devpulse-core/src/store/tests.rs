@@ -232,7 +232,10 @@ fn briefs_and_activity_use_latest_turn_and_skip_deleted() {
 
     s.finish_turn(&t2.id, TurnStatus::Completed, None).unwrap();
     s.delete_task(&a.task.id).unwrap();
-    assert!(s.turn_activity(0).unwrap().is_empty());
+    // 删除任务后只剩去标识的运行记录，数字不变
+    let left = s.turn_activity(0).unwrap();
+    assert_eq!(left.iter().filter_map(|t| t.usage.as_ref()).map(|u| u.total).sum::<i64>(), 13);
+    assert!(left.iter().all(|t| t.task_id != a.task.id && t.task_id == left[0].task_id));
     assert!(s.task_briefs().unwrap().is_empty());
 }
 

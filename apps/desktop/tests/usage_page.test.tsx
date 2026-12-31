@@ -2,37 +2,34 @@
 import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { api, type UsageQuery, type UsageStats } from "../src/api";
+import { api, type ProjectView, type TurnActivity } from "../src/api";
 import { Usage, USAGE_INITIAL_STATE, type UsageViewState } from "../src/overview/Usage";
-// @ts-expect-error 截图工具的演示数据，纯 JS
-import { usageStats } from "./visual/usage.mjs";
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
-const PROJECTS = ["支付网关", "核心风控", "运营后台", "数据平台", "脚本工具", "前端组件库", "监控告警"];
-const FULL: UsageStats = usageStats(Date.now(), { projects: PROJECTS, tasks: [["t1", "修复回调"]] });
+
+const row = (o: Partial<TurnActivity>, total: number | null = 1000): TurnActivity => ({
+  purpose: "turn", task_id: "t1", project_id: "p1", project_key: "repo-1", engine: "codex", exec_device: "dev1", task_status: "done", status: "completed",
+  created_at: Date.now(), started_at: Date.now() - 60_000, ended_at: Date.now(),
+  usage: total === null ? null : { turn_id: "", model: "gpt-5.4", effort: "high", input: total * 0.8, cached: total * 0.4, output: total * 0.2, reasoning: 0, total, calls: 1 } as TurnActivity["usage"],
+  ...o,
+});
 
 let root: Root;
 let host: HTMLElement;
-let queries: UsageQuery[];
-const commits = vi.fn();
-const save = vi.fn();
-const copy = vi.fn();
+const share = vi.fn();
+const projects = [{ id: "p1", name: "支付网关" }] as ProjectView[];
 
 function Page({ initial = {} }: { initial?: Partial<UsageViewState> }) {
   const [state, setState] = useState<UsageViewState>({ ...USAGE_INITIAL_STATE, ...initial });
-  return <Usage agents={[]} state={state} onChange={setState} />;
+  return <Usage projects={projects} agents={[]} devices={{}} localId="dev1" state={state} onChange={setState} onShare={share} />;
 }
-const mount = async (initial?: Partial<UsageViewState>) => { await act(async () => root.render(<Page initial={initial} />)); };
-const button = (text: string) => [...document.querySelectorAll<HTMLElement>("button")].find((b) => b.textContent!.includes(text))!;
-const click = async (el: HTMLElement) => { await act(async () => el.click()); };
-const rows = () => [...host.querySelectorAll(".mm-row:not(.head)")];
+const mount = async (rows: TurnActivity[], initial?: Partial<UsageViewState>) => {
+  vi.spyOn(api, "turnActivity").mockResolvedValue(rows);
+  await act(async () => root.render(<Page initial={initial} />));
+};
+const button = (text: string) => [...host.querySelectorAll<HTMLElement>("button")].find((b) => b.textContent!.includes(text))!;
 
 beforeEach(() => {
-  queries = [];
-  vi.spyOn(api, "usageStats").mockImplementation(async (q) => { queries.push(q); return { ...FULL, buckets: q.edges.slice(1).map((_, i) => i + 1) }; });
-  vi.spyOn(api, "usageCommitCount").mockImplementation(commits.mockResolvedValue({ count: 12, partial: false, failed: [] }));
-  vi.spyOn(api, "saveUsageImage").mockImplementation(save.mockResolvedValue(true));
-  vi.spyOn(api, "copyUsageImage").mockImplementation(copy.mockResolvedValue(undefined));
   host = document.body.appendChild(document.createElement("div"));
   root = createRoot(host);
 });
@@ -40,85 +37,52 @@ afterEach(async () => {
   await act(async () => root.unmount());
   host.remove();
   vi.restoreAllMocks();
-  commits.mockReset();
+  share.mockReset();
 });
 
 describe("用量页", () => {
-  test("默认 30 天、按模型、项目名脱敏；切到按项目后只见首尾字", async () => {
-    await mount();
-    expect(queries.at(-1)!.edges).toHaveLength(31);
-    expect(rows()).toHaveLength(6);
-    expect(rows()[5].textContent).toContain("其他 2 组");
-    await click(host.querySelector<HTMLElement>('[data-tab="project"]')!);
-    expect(host.querySelector(".mm-card")!.textContent).not.toMatch(/支付网关|核心风控/);
-    expect(host.querySelector(".mm-mask")!.getAttribute("aria-label")).toBe("支***关");
-    await click(host.querySelector<HTMLElement>('[role="switch"]')!);
-    expect(host.querySelector(".mm-card")!.textContent).toContain("支付网关");
+  test("保持原有布局，不出现数据卡与导出按钮", async () => {
+    await mount([row({})]);
+    expect(host.querySelector(".mm")).toBeNull();
+    expect(host.querySelectorAll(".us-stack > *")).toHaveLength(4);
+    expect(host.querySelector('[aria-label="分组"]')).not.toBeNull();
+    expect(host.textContent).not.toMatch(/复制图片|保存图片|显示完整项目名/);
   });
 
-  test("查看全部按每页 6 项翻页，方向键切换标签后回到首页", async () => {
-    await mount();
-    await click(button("查看全部"));
-    expect([rows().length, host.querySelector(".mm-paging span")!.textContent]).toEqual([6, "1 / 2"]);
-    await click(host.querySelector<HTMLElement>('[aria-label="下一页"]')!);
-    expect(rows()).toHaveLength(FULL.models.length - 6);
-    expect(host.querySelector<HTMLButtonElement>('[aria-label="下一页"]')!.disabled).toBe(true);
-    await act(async () => { host.querySelector(".mm-tabs")!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true })); });
-    expect(host.querySelector('[data-tab="project"]')!.getAttribute("aria-selected")).toBe("true");
-    expect(host.querySelector(".mm-paging span")!.textContent).toBe("Top 5 + 其他");
+  test("最近几天没用时，热力图的连续使用不归零", async () => {
+    const at = (d: number) => { const t = new Date(); t.setHours(12, 0, 0, 0); t.setDate(t.getDate() - d); return t.getTime(); };
+    await mount([3, 4, 5].map((d) => row({ task_id: `t${d}`, created_at: at(d) })));
+    expect(host.textContent).toContain("连续使用 3 天");
   });
 
-  test("切换时间档重新查询；自定义日期无效时不能应用", async () => {
-    await mount();
-    await click(button("今天"));
-    expect(queries.at(-1)!.edges).toHaveLength(25);
-    const before = queries.length;
-    await click(button("自定义"));
-    expect(queries).toHaveLength(before);
-    const from = host.querySelector<HTMLInputElement>('input[type="date"]')!;
-    await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(from, "2999-01-01");
-      from.dispatchEvent(new Event("input", { bubbles: true }));
-      from.dispatchEvent(new Event("change", { bubbles: true }));
-    });
-    expect(host.querySelector('[role="alert"]')).not.toBeNull();
-    expect((button("应用") as HTMLButtonElement).disabled).toBe(true);
+  test("辅助调用只计 Token，不算任务和回合", async () => {
+    await mount([row({}), row({ purpose: "side_chat", task_id: "", status: "failed" }, 500)]);
+    const text = host.querySelector(".us-stack")!.textContent!;
+    expect(text).toContain("1个任务运行过");
+    expect(text).toContain("1,500");
+    expect(text).toContain("0 轮");
+    expect(text).not.toContain("轮有记录");
   });
 
-  test("按 Agent 筛选时不扫描提交并显示横线，底栏写明范围", async () => {
-    await mount({ filter: { ...USAGE_INITIAL_STATE.filter, engine: "codex" } });
-    expect(queries.at(-1)!.filter.engine).toBe("codex");
-    expect(commits).not.toHaveBeenCalled();
-    expect([...host.querySelectorAll(".mm-metrics b")].map((b) => b.textContent)[2]).toBe("—");
-    expect(host.querySelector(".mm-stub span")!.textContent).toBe("本机个人用量 · 仅 Codex");
+  test("有回合缺用量时照常提示，辅助调用不混入", async () => {
+    await mount([row({}), row({ task_id: "t2" }, null), row({ purpose: "kb_qa", task_id: "" })]);
+    expect(host.textContent).toContain("2 轮中有 1 轮有记录");
   });
 
-  test("按项目筛选时，脱敏状态下底栏不泄露项目全名", async () => {
-    await mount({ filter: { ...USAGE_INITIAL_STATE.filter, project: "k0" } });
-    expect(host.querySelector(".mm-stub span")!.textContent).toBe("本机个人用量 · 仅 支***关");
-    expect(commits.mock.calls[0][3]).toBe("k0");
+  test("分享带上时间范围、Agent 与项目，项目换成分享页的分组键，默认脱敏", async () => {
+    await mount([row({})], { range: "month", filter: { agent: "codex", deviceId: "", projectId: "p1" } });
+    await act(async () => button("分享").click());
+    expect(share).toHaveBeenCalledWith({ range: "30", custom: null, showNames: false, filter: { engine: "codex", project: "repo-1", space: null, purpose: null } });
   });
 
-  test("没有任何记录时给出入口；查询失败可重试", async () => {
-    vi.mocked(api.usageStats).mockResolvedValueOnce({ ...FULL, first_at: null });
-    await mount();
-    expect(host.textContent).toContain("还没有用量记录");
+  test("没有筛选时分享全部；临时任务对应空分组", async () => {
+    await mount([row({ project_id: null, project_key: null })]);
+    await act(async () => button("分享").click());
+    expect(share.mock.lastCall![0]).toMatchObject({ range: "7", filter: { engine: null, project: null } });
     await act(async () => root.unmount());
     root = createRoot(host);
-    vi.mocked(api.usageStats).mockRejectedValueOnce("数据库被占用");
-    await mount();
-    expect(host.textContent).toContain("数据库被占用");
-    await click(button("重试"));
-    expect(host.querySelector(".mm-card")).not.toBeNull();
-  });
-
-  test("提交数未读完前不能导出，避免图里缺数", async () => {
-    let done!: (v: any) => void;
-    commits.mockReset();
-    vi.mocked(api.usageCommitCount).mockImplementation(() => new Promise((r) => { done = r; }));
-    await mount();
-    expect((button("保存图片") as HTMLButtonElement).disabled).toBe(true);
-    await act(async () => done({ count: 1, partial: false, failed: [] }));
-    expect((button("保存图片") as HTMLButtonElement).disabled).toBe(false);
+    await mount([row({ project_id: null, project_key: null })], { filter: { agent: "", deviceId: "", projectId: "__scratch__" } });
+    await act(async () => button("分享").click());
+    expect(share.mock.lastCall![0].filter.project).toBe("");
   });
 });

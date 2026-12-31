@@ -209,3 +209,33 @@ fn usage_query_speed() {
     let st = s.usage_stats(&UsageQuery { edges, ..Default::default() }).unwrap();
     println!("{} 次运行，{:?}", st.sum.turns, at.elapsed());
 }
+
+#[test]
+fn activity_rows_match_the_ledger_total() {
+    let mut s = Store::open_in_memory().unwrap();
+    let p = s.add_project("alpha", "/tmp/usage-act", None).unwrap().project.id;
+    let (kept, gone) = (task(&mut s, Some(&p), "claude"), task(&mut s, Some(&p), "codex"));
+    turn(&mut s, &kept, "claude-opus-4-6", Some("high"), Some(200), EXACT);
+    turn(&mut s, &gone, "gpt-5.4", Some("low"), None, EXACT);
+    s.delete_task(&gone.task.id).unwrap();
+    s.record_aux_usage(&AuxUsage {
+        purpose: "side_chat".into(),
+        project_id: Some(p.clone()),
+        task_id: Some(kept.task.id.clone()),
+        engine: "claude".into(),
+        status: "completed".into(),
+        started_at: now_ms(),
+        ended_at: now_ms(),
+        usage: TurnUsage { input: 30, cached: 10, output: 5, total: 35, ..Default::default() },
+        evidence: EXACT,
+    })
+    .unwrap();
+
+    let rows = s.turn_activity(0).unwrap();
+    let st = s.usage_stats(&all_time()).unwrap();
+    let sum = |f: fn(&TurnUsage) -> i64| rows.iter().filter_map(|r| r.usage.as_ref()).map(f).sum::<i64>();
+    assert_eq!((sum(|u| u.total), sum(|u| u.input), sum(|u| u.output)), (st.sum.total, st.sum.input, st.sum.output));
+    assert_eq!(rows.iter().filter(|r| r.purpose == "turn").count() as i64, st.sum.turns);
+    assert!(rows.iter().all(|r| r.project_key.as_deref() == Some(st.projects[0].key.as_str())));
+    assert!(rows.iter().any(|r| r.purpose == "side_chat" && r.task_id.is_empty()));
+}

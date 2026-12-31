@@ -23,7 +23,7 @@ import { createServer } from "vite";
 import { buildFixtures } from "./fixtures.mjs";
 import { buildManual } from "./manual.mjs";
 import { buildParity } from "./parity.mjs";
-import { USAGE_COMMITS, usageStats } from "./usage.mjs";
+import { turnActivity, USAGE_COMMITS, usageStats } from "./usage.mjs";
 import { gateScenes, overviewScenes } from "./scenes.mjs";
 import { workbenchScenes } from "./workbench.mjs";
 
@@ -51,7 +51,7 @@ const isParity = arg("set", "") === "parity";
 const FIXED_NOW = isParity ? Date.UTC(2026, 11, 31, 13, 0, 0) : isManual ? Date.UTC(2026, 11, 29, 8, 0, 0) : Date.UTC(2026, 0, 15, 2, 0, 0);
 /** 自带完整数据的场景集；其余沿用 mock.js。 */
 const manual = isManual ? buildManual(FIXED_NOW) : isParity ? buildParity(FIXED_NOW) : null;
-const USAGE = { cmd: { usage_commit_count: USAGE_COMMITS, usage_stats: usageStats(FIXED_NOW, {
+const USAGE = { cmd: { turn_activity: turnActivity(FIXED_NOW, ["p1", "p2"]), usage_commit_count: USAGE_COMMITS, usage_stats: usageStats(FIXED_NOW, {
   projects: ["支付网关", "核心风控", "运营后台", "Orion Design System", "支付中台网关", "数据", "Q"],
   tasks: [["t1", "支付回调超时缺少幂等重试"], ["t2", "订单导出超过 10 万行偶发空列"], ["t3", "结算对账脚本并发分页优化"]],
 }) } };
@@ -61,10 +61,10 @@ const VIEWS = (manual?.views ?? [
   ...overviewScenes(FIXED_NOW),
   ...gateScenes(FIXED_NOW),
   ["overview-usage", { kind: "overview" }, text("用量"), USAGE],
-  ["overview-usage-project", { kind: "overview" }, [text("用量"), text("365 天"), text("按项目")], USAGE],
-  ["overview-usage-detail", { kind: "overview" }, [text("用量"), "document.querySelector('.us-over')?.scrollIntoView({ block: 'start' })"], USAGE],
-  ["overview-usage-long", { kind: "overview" }, [text("用量"), text("预览长图")], USAGE],
-  ["overview-usage-empty", { kind: "overview" }, text("用量"), { cmd: { usage_stats: { ...USAGE.cmd.usage_stats, first_at: null } } }],
+  ["overview-usage-share", { kind: "overview" }, [text("用量"), text("分享"), text("30 天")], USAGE],
+  ["overview-usage-share-project", { kind: "overview" }, [text("用量"), text("分享"), text("365 天"), text("按项目")], USAGE],
+  ["overview-usage-share-long", { kind: "overview" }, [text("用量"), text("分享"), text("预览长图")], USAGE],
+  ["overview-usage-share-empty", { kind: "overview" }, [text("用量"), text("分享")], { cmd: { ...USAGE.cmd, usage_stats: { ...USAGE.cmd.usage_stats, first_at: null } } }],
   ["task-approval", { kind: "task", id: "t1" }],
   ["task-running", { kind: "task", id: "t2" }],
   ["task-done", { kind: "task", id: "t3" }],

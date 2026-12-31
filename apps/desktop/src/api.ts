@@ -393,6 +393,22 @@ export interface AgentQuotaCard {
   resets: number;
   observed_at: number | null;
 }
+export interface TurnActivity {
+  /** `turn` 为任务回合，其余为辅助调用（只计 Token）。 */
+  purpose: string;
+  task_id: string;
+  project_id: string | null;
+  /** 同仓项目共用的分组键，与 `UsageFilter.project` 一致。 */
+  project_key: string | null;
+  engine: string;
+  exec_device: string;
+  task_status: TaskStatus | "deleted";
+  status: Turn["status"];
+  created_at: number;
+  started_at: number | null;
+  ended_at: number | null;
+  usage: TurnUsage | null;
+}
 /** `input = fresh + cache_read + cache_write`，`total = input + output`，推理含在输出内；空值表示上游没有上报。 */
 export interface UsageSum {
   total: number;
@@ -3358,6 +3374,7 @@ export const api = {
   taskGitMarks: () => invoke<Record<string, TaskGitMark>>("task_git_marks"),
   taskDiffTotals: (taskIds?: string[]) =>
     invoke<Record<string, DiffLineTotals>>("task_diff_totals", { taskIds: taskIds ?? null }),
+  turnActivity: (since: number) => invoke<TurnActivity[]>("turn_activity", { since }),
   usageStats: (query: UsageQuery) => invoke<UsageStats>("usage_stats", { query }),
   usageCommitCount: (from: number, to: number, space: string | null, project: string | null) =>
     invoke<UsageCommitCount>("usage_commit_count", { from, to, space, project }),

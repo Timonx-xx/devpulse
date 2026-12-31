@@ -32,3 +32,16 @@ export function usageStats(now, { projects, tasks, scale = 1 }) {
 }
 
 export const USAGE_COMMITS = { count: 128, partial: false, failed: [] };
+
+/** 用量页的逐次运行记录，与原手册配图同一套虚构数据；`projects` 为项目 ID。 */
+export function turnActivity(now, projects) {
+  const DAY = 864e5, MIN = 6e4;
+  let r = 11;
+  const rnd = () => (r = (r * 16807) % 2147483647) / 2147483647;
+  const turns = [];
+  for (let d = 0; d < 300; d++) for (let k = 0; k < (d < 7 ? 4 : Math.floor(rnd() * (d < 120 ? 3.6 : 1.7))); k++) {
+    const claude = rnd() > 0.62, input = Math.round(9000 + rnd() * 26000), at = Math.min(now - 20 * MIN, now - d * DAY - (rnd() * 6 - 1) * 60 * MIN), project = rnd() > 0.35 ? projects[0] : projects[1];
+    turns.push({ purpose: "turn", task_id: `x${d}-${k}`, project_id: project, project_key: project, engine: claude ? "claude" : "codex", exec_device: "dev1", task_status: "done", status: "completed", created_at: at, started_at: at, ended_at: at + 7 * MIN, usage: { turn_id: "u", model: claude ? "claude-sonnet" : "gpt-5.4", effort: "high", input, cached: Math.round(input * 0.58), output: Math.round(input * 0.17), reasoning: 600, total: Math.round(input * 1.17), calls: 5 } });
+  }
+  return turns;
+}
