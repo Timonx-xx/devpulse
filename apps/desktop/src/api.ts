@@ -329,7 +329,12 @@ export interface TaskBrief {
   turn_status: Turn["status"] | null; started_at: number | null; ended_at: number | null; failure_message: string | null;
   additions?: number | null;
   deletions?: number | null;
+  /** 进行中或刚跑完的接力，仅本机任务有。 */
+  relay?: RelayBrief | null;
 }
+export interface RelayBriefLeg { role: RelayRole; engine: string; status: RelayLeg["status"] }
+/** 接力进度摘要，概览与小组件用；`held` 为全自动在当前棒停下。 */
+export interface RelayBrief { status: "running" | "awaiting" | "done"; current: number; held: boolean; failure: string | null; legs: RelayBriefLeg[] }
 /** 任务工作区一瞥；commits 为基线之后的提交数，为 0 时 last_commit 是基线侧提交。 */
 export type TaskGitState = "clean" | "dirty" | "unpushed" | "pushed" | "merged";
 export interface TaskGitMark {

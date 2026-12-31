@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use devpulse_core::ids::now_ms;
-use devpulse_core::model::{ItemKind, TaskStatus};
+use devpulse_core::model::{ItemKind, RelayBrief, TaskStatus};
 use devpulse_core::store::Store;
 use devpulse_runner::engine::EngineEvent;
 use serde::{Deserialize, Serialize};
@@ -125,6 +125,8 @@ pub struct WidgetTaskItem {
     pub exit_code: Option<i32>,
     pub is_bot: bool,
     pub updated_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<RelayBrief>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -331,11 +333,20 @@ pub fn build_fallback_snapshot(store: &Store, prev_theme: Option<&str>) -> Widge
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "codex".to_string());
         let is_bot = engine.starts_with("bot:");
-        let status = if matches!(turn_status, Some("waiting_input"))
+        let relay = brief.and_then(|b| b.relay.clone());
+        let relay_is = |status: &str| relay.as_ref().is_some_and(|r| r.status == status);
+        let status = if relay.as_ref().is_some_and(|r| {
+            r.status == "awaiting" && r.legs.get(r.current as usize - 1).is_some_and(|l| l.status == "interrupted")
+        }) {
+            Some(WidgetTaskStatus::Failed)
+        } else if matches!(turn_status, Some("waiting_input"))
             || brief.map(|b| b.awaiting_confirmation).unwrap_or(false)
             || t.status == TaskStatus::Attention
         {
             Some(WidgetTaskStatus::Attention)
+        } else if relay_is("running") {
+            // 两棒交接的间隙里上一回合已结束，但接力仍在跑
+            Some(WidgetTaskStatus::Running)
         } else if matches!(turn_status, Some("failed")) {
             Some(WidgetTaskStatus::Failed)
         } else if t.status == TaskStatus::Active
@@ -370,6 +381,7 @@ pub fn build_fallback_snapshot(store: &Store, prev_theme: Option<&str>) -> Widge
             exit_code: None,
             is_bot,
             updated_at: t.last_activity_at.max(t.updated_at),
+            relay,
         });
     }
     items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
@@ -1177,6 +1189,35 @@ mod tests {
         assert_eq!(by_id[d_fail.task.id.as_str()].status, WidgetTaskStatus::Failed);
         assert_eq!(by_id[d_fail.task.id.as_str()].step.as_deref(), Some("exit code 1"));
         assert!(!by_id.contains_key(d_arch.task.id.as_str()));
+    }
+
+    #[test]
+    fn fallback_snapshot_follows_relay_between_legs_and_when_interrupted() {
+        use devpulse_core::store::relay::{NewRelayLeg, RelayRole, RelaySpec};
+        let mut store = Store::open_in_memory().unwrap();
+        let d = store
+            .create_task(&NewTask { title: Some("接力".into()), scratch: true, engine: Some("claude".into()), ..Default::default() })
+            .unwrap();
+        let turn = store.start_turn(&d.sessions[0].id, TurnIntent::Start, "plan").unwrap();
+        store.finish_turn(&turn.id, TurnStatus::Completed, None).unwrap();
+        store.set_task_status(&d.task.id, TaskStatus::Active).unwrap();
+        let leg = |role, engine: &str| NewRelayLeg { role, engine: engine.into(), model: None, effort: None, instruction: String::new() };
+        let mut c = store
+            .create_relay(&d.task.id, &RelaySpec::default(), &[leg(RelayRole::Plan, "claude"), leg(RelayRole::Execute, "codex")], true)
+            .unwrap();
+        c.status = "running".into();
+        store.save_relay(&c).unwrap();
+        let first = |s: &Store| build_fallback_snapshot(s, None).tasks.remove(0);
+        assert_eq!(first(&store).status, WidgetTaskStatus::Running, "两棒之间上一回合已结束，仍在接力");
+        assert_eq!(first(&store).relay.unwrap().legs.len(), 2);
+
+        c.status = "awaiting".into();
+        store.save_relay(&c).unwrap();
+        let mut l = c.legs[0].clone();
+        l.status = "interrupted".into();
+        store.save_relay_leg(&c.id, &l).unwrap();
+        store.set_task_status(&d.task.id, TaskStatus::Attention).unwrap();
+        assert_eq!(first(&store).status, WidgetTaskStatus::Failed);
     }
 
     #[test]

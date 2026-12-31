@@ -2,12 +2,15 @@
 //!
 //! 交接包、检查结果会带工作区路径与命令输出，因此不复用会同步到 Hub 的胶囊结构。
 
+use std::collections::HashMap;
+
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use super::{Result, Store, StoreError};
 use crate::ids::{new_id, now_ms};
+use crate::model::{RelayBrief, RelayBriefLeg};
 
 pub const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS relay_chains (
@@ -490,6 +493,41 @@ impl Store {
             .is_some())
     }
 
+    /// 各任务要在概览与小组件上画的接力：进行中的，以及跑完后还没有新回合的。
+    pub(super) fn relay_briefs(&self) -> Result<HashMap<String, RelayBrief>> {
+        let mut st = self.conn.prepare(
+            "SELECT c.task_id,c.status,c.current,l.role,l.engine,l.status,
+                    l.ordinal=c.current AND json_extract(l.state_json,'$.hold') IS NOT NULL,
+                    CASE WHEN l.ordinal=c.current AND l.status='interrupted' THEN json_extract(l.state_json,'$.failure_kind') END
+             FROM relay_chains c JOIN relay_legs l ON l.relay_id=c.id
+             WHERE c.status IN ('running','awaiting') OR (c.status='done'
+               AND c.id=(SELECT id FROM relay_chains n WHERE n.task_id=c.task_id ORDER BY n.created_at DESC, n.id DESC LIMIT 1)
+               AND NOT EXISTS (SELECT 1 FROM turns t JOIN sessions s ON s.id=t.session_id
+                               WHERE s.task_id=c.task_id AND t.created_at>c.updated_at))
+             ORDER BY c.task_id,l.ordinal",
+        )?;
+        let mut rows = st.query([])?;
+        let mut out: HashMap<String, RelayBrief> = HashMap::new();
+        while let Some(r) = rows.next()? {
+            let (status, current) = (r.get(1)?, r.get(2)?);
+            let b = out.entry(r.get(0)?).or_insert_with(|| RelayBrief {
+                status,
+                current,
+                held: false,
+                failure: None,
+                legs: Vec::new(),
+            });
+            b.held |= r.get::<_, bool>(6)?;
+            b.failure = b.failure.take().or(r.get(7)?);
+            b.legs.push(RelayBriefLeg {
+                role: r.get(3)?,
+                engine: r.get(4)?,
+                status: r.get(5)?,
+            });
+        }
+        Ok(out)
+    }
+
     pub fn relay_ids_of_task(&self, task_id: &str) -> Result<Vec<String>> {
         let mut st = self
             .conn
@@ -673,6 +711,17 @@ mod tests {
         assert_eq!(l.status, "interrupted");
         assert_eq!(l.state.before.as_ref().unwrap().tree, "t1", "快照不能丢");
         assert!(l.state.failure.as_deref().unwrap().contains("重启"));
+        let brief = |s: &Store| {
+            let list = s.task_briefs().unwrap();
+            list.into_iter().find(|b| b.task_id == tid).unwrap().relay
+        };
+        let b = brief(&s).unwrap();
+        assert_eq!((b.status.as_str(), b.current, b.held), ("awaiting", 1, false));
+        assert_eq!(b.failure.as_deref(), Some("agent_crashed"));
+        assert_eq!(
+            b.legs.iter().map(|l| (l.engine.as_str(), l.status.as_str())).collect::<Vec<_>>(),
+            [("antigravity", "interrupted"), ("claude", "pending"), ("grok", "pending")]
+        );
 
         s.insert_relay_legs(
             &c.id,
@@ -698,6 +747,15 @@ mod tests {
         assert!(s.insert_relay_legs(&c.id, 1, &many).is_err());
 
         assert_eq!(count(&s, "change_log"), before, "接力不得写同步日志");
+
+        let mut c = s.get_relay(&c.id).unwrap();
+        c.status = "done".into();
+        s.save_relay(&c).unwrap();
+        assert_eq!(brief(&s).unwrap().status, "done");
+        s.conn.execute("UPDATE relay_chains SET updated_at=1", []).unwrap();
+        let sid = s.task_detail(&tid).unwrap().sessions[0].id.clone();
+        s.start_turn(&sid, crate::model::TurnIntent::Start, "继续").unwrap();
+        assert!(brief(&s).is_none(), "跑完后又有新回合，不再当作接力");
         s.delete_task(&tid).unwrap();
         assert_eq!(count(&s, "relay_chains"), 0);
         assert_eq!(count(&s, "relay_legs"), 0);

@@ -840,6 +840,7 @@ impl Store {
 
     /// 每个任务的最新会话 + 最新回合摘要。
     pub fn task_briefs(&self) -> Result<Vec<TaskBrief>> {
+        let mut relays = self.relay_briefs()?;
         let mut st = self.conn.prepare(
             "SELECT s.task_id, s.engine, s.exec_device, s.branch,
                     (SELECT COUNT(*) FROM turns c JOIN sessions cs ON cs.id=c.session_id WHERE cs.task_id=s.task_id),
@@ -865,10 +866,12 @@ impl Store {
             let diff_totals: Option<DiffLineTotals> = r
                 .get::<_, Option<String>>(12)?
                 .and_then(|v| serde_json::from_str(&v).ok());
+            let task_id: String = r.get(0)?;
             Ok(TaskBrief {
+                relay: relays.remove(&task_id),
                 awaiting_confirmation: r.get::<_, Option<bool>>(11)?.unwrap_or(false),
                 source: r.get::<_, Option<String>>(10)?.and_then(|v| serde_json::from_str(&v).ok()),
-                task_id: r.get(0)?,
+                task_id,
                 engine: r.get(1)?,
                 exec_device: r.get(2)?,
                 branch: r.get(3)?,

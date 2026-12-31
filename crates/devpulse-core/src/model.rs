@@ -227,6 +227,32 @@ pub struct TaskBrief {
     pub additions: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deletions: Option<i64>,
+    /// 进行中或刚跑完的接力，只供本机界面画进度；接力数据不同步，其他设备上的任务始终为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<RelayBrief>,
+}
+
+/// 接力进度摘要：不含交接内容、路径与命令输出。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayBrief {
+    /// `running` / `awaiting` / `done`
+    pub status: String,
+    pub current: i64,
+    /// 全自动在当前棒停下，需要处理；半自动的正常等待为 false
+    #[serde(default)]
+    pub held: bool,
+    /// 当前棒中断的原因，如 `quota_exhausted`
+    #[serde(default)]
+    pub failure: Option<String>,
+    pub legs: Vec<RelayBriefLeg>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayBriefLeg {
+    pub role: String,
+    pub engine: String,
+    /// `pending` / `running` / `awaiting` / `interrupted` / `confirmed`
+    pub status: String,
 }
 
 /// 本机任务最新会话的 Git 定位信息（供 runner 批量计算任务栏 Git 交付状态，不跨设备上传）。
