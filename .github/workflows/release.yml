@@ -259,6 +259,10 @@ jobs:
           set -euo pipefail
           TARGET_ENV="${TARGET//-/_}"
           export "CC_${TARGET_ENV}=musl-gcc"
+          # Bundle D-Bus atomics inline on ARM64 musl without a libgcc runtime dependency.
+          if [[ "$TARGET" == aarch64-unknown-linux-musl ]]; then
+            export "CFLAGS_${TARGET_ENV}=-mno-outline-atomics"
+          fi
           export RUSTFLAGS="-C target-feature=+crt-static"
           cargo build --release --locked --target "${TARGET}" -p devpulse-hub -p devpulse-bot
 
