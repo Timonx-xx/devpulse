@@ -47,6 +47,7 @@ jobs:
           -p devpulse-feishu
           -p devpulse-hub
           -p devpulse-runner
+          -p devpulse-bot
           --all-targets
 
       - name: Run cargo test (core / feishu / hub / runner)
@@ -56,6 +57,7 @@ jobs:
           -p devpulse-feishu
           -p devpulse-hub
           -p devpulse-runner
+          -p devpulse-bot
 
   e2e-simulation:
     name: Full-Chain E2E Simulation (Fake Feishu + Sandbox Hub + Fake Agent)

@@ -260,7 +260,7 @@ jobs:
           TARGET_ENV="${TARGET//-/_}"
           export "CC_${TARGET_ENV}=musl-gcc"
           export RUSTFLAGS="-C target-feature=+crt-static"
-          cargo build --release --locked --target "${TARGET}" -p devpulse-hub
+          cargo build --release --locked --target "${TARGET}" -p devpulse-hub -p devpulse-bot
 
       - name: Verify static linkage and live /api/health smoke test
         env:
@@ -310,6 +310,10 @@ jobs:
           STAGE="dist-hub"
           ASSET="devpulse-hub-linux-${ARCH}-musl.tar.gz"
           mkdir -p "$STAGE"
+          BOT="target/${TARGET}/release/devpulse-bot"
+          file "$BOT" | grep -Eqi 'statically linked|static-pie linked'
+          "$BOT" --help
+          cp "$BOT" "$STAGE/devpulse-bot-linux-${ARCH}-musl"
           chmod 0755 "target/${TARGET}/release/devpulse-hub"
           tar --owner=0 --group=0 --numeric-owner \
             -C "target/${TARGET}/release" \
@@ -441,6 +445,13 @@ jobs:
           Write-Host "[release] 已校验 latest.json（version=$($manifest.version)，平台：$($manifest.platforms.PSObject.Properties.Name -join ', ')）"
           Get-ChildItem $outDir | Select-Object Name, Length | Format-Table -AutoSize
 
+      - name: Stage Windows Bot CLI
+        shell: pwsh
+        run: |
+          cargo build --locked --release -p devpulse-bot
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item target/release/devpulse-bot.exe "apps/desktop/dist-release/${{ needs.prepare.outputs.tag }}/devpulse-bot-windows-x86_64.exe"
+
       - name: Upload Windows release artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -554,6 +565,13 @@ jobs:
           UPD_BIN="$RUNNER_TEMP/updater/DevPulse.app/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$RUNNER_TEMP/updater/DevPulse.app/Contents/Info.plist")"
           lipo -archs "$UPD_BIN" | tr ' ' '\n' | grep -qx "arm64"
 
+      - name: Stage macOS Bot CLI
+        run: |
+          cargo build --locked --release --target aarch64-apple-darwin -p devpulse-bot
+          BIN="target/aarch64-apple-darwin/release/devpulse-bot"
+          codesign --force --sign - "$BIN"
+          cp "$BIN" "apps/desktop/dist-release/$TAG/devpulse-bot-macos-aarch64"
+
       - name: Upload macOS release artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -615,6 +633,8 @@ jobs:
             test -f "hub-staged/${asset}.sha256"
             (cd hub-staged && sha256sum -c "${asset}.sha256")
             cp "hub-staged/${asset}" "release-assets/${asset}"
+            cp "hub-staged/devpulse-bot-linux-${arch}-musl" release-assets/
+            (cd release-assets && sha256sum "devpulse-bot-linux-${arch}-musl" > "devpulse-bot-linux-${arch}-musl.sha256")
           done
 
           X86_ASSET="devpulse-hub-linux-x86_64-musl.tar.gz"
