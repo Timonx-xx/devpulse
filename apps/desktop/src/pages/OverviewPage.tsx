@@ -29,8 +29,6 @@ export function OverviewPage() {
   const activeSpace = useStore(activeSpaceOf);
   const projects = useStore(scopedProjectsOf);
   const agents = useStore((s) => s.agents);
-  const devices = useStore((s) => s.devices);
-  const localId = useStore((s) => s.deviceId);
   const today = (() => { const d = new Date(); return `${d.getMonth() + 1}月${d.getDate()}日 周${"日一二三四五六"[d.getDay()]}`; })();
   return (
     <div className="page">
@@ -46,7 +44,7 @@ export function OverviewPage() {
           {view === "live" ? (
             <LiveView />
           ) : view === "usage" ? (
-            <Usage projects={projects} agents={agents} devices={devices} localId={localId} state={usageState} onChange={setUsageState} />
+            <Usage agents={agents} state={usageState} onChange={setUsageState} />
           ) : view === "commits" ? (
             <Commits projects={projects} spaceId={activeSpace?.id ?? null} state={commitsState} onChange={setCommitsState} />
           ) : (
