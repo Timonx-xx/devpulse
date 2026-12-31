@@ -45,6 +45,17 @@ export function setTheme(p: ThemePref) {
   subs.forEach((f) => f());
 }
 
+export function getThemePref(): ThemePref {
+  return pref;
+}
+
+export function subscribeTheme(cb: () => void): () => void {
+  subs.add(cb);
+  return () => {
+    subs.delete(cb);
+  };
+}
+
 export function useTheme(): ThemePref {
   return useSyncExternalStore((cb) => (subs.add(cb), () => subs.delete(cb)), () => pref);
 }

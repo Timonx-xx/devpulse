@@ -226,6 +226,13 @@ export function useStore<T>(sel: (s: State) => T): T {
   );
 }
 
+export function subscribeStore(cb: () => void): () => void {
+  subs.add(cb);
+  return () => {
+    subs.delete(cb);
+  };
+}
+
 export const getState = () => state;
 
 export function localSpaceOf(s: State): Space | undefined {

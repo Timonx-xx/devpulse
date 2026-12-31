@@ -3819,6 +3819,29 @@ export const api = {
     invoke<RollbackNotice | null>("update_rollback_status"),
   updateRollbackAck: () =>
     invoke<void>("update_rollback_ack"),
+  widgetGetState: () =>
+    invoke<import("./widget/widgetModel").WidgetStatePayload>("widget_get_state"),
+  widgetSaveConfig: (patch: import("./widget/widgetModel").WidgetConfigPatch) =>
+    invoke<import("./widget/widgetModel").WidgetStatePayload>("widget_save_config", { patch }),
+  widgetResetPosition: () =>
+    invoke<import("./widget/widgetModel").WidgetStatePayload>("widget_reset_position"),
+  widgetReady: () =>
+    invoke<{
+      state: import("./widget/widgetModel").WidgetStatePayload;
+      snapshot: import("./widget/widgetModel").WidgetSnapshot;
+    }>("widget_ready"),
+  widgetGetSnapshot: () =>
+    invoke<import("./widget/widgetModel").WidgetSnapshot>("widget_get_snapshot"),
+  widgetPublishSnapshot: (snapshot: import("./widget/widgetModel").WidgetSnapshot) =>
+    invoke<void>("widget_publish_snapshot", { snapshot }),
+  widgetSetHitRegions: (regions: import("./widget/widgetModel").HitRegion[], interactiveLock: boolean) =>
+    invoke<void>("widget_set_hit_regions", { regions, interactiveLock }),
+  widgetOpenTask: (taskId: string | null, action: string | null) =>
+    invoke<void>("widget_open_task", { taskId, action }),
+  widgetOnboardingCompleted: () =>
+    invoke<void>("widget_onboarding_completed"),
+  widgetShowContextMenu: () =>
+    invoke<void>("widget_show_context_menu"),
 };
 
 export type RequirementSourceKind = "local_file" | "feishu_doc";
