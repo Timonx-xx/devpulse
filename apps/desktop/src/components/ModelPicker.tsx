@@ -45,7 +45,7 @@ function writeStoredModels(agentId: string, list: ModelInfo[]) {
   }
 }
 
-function cachedOrStoredModels(agentId: string): ModelInfo[] | null {
+export function cachedOrStoredModels(agentId: string): ModelInfo[] | null {
   const mem = cache.get(agentId);
   if (mem) return mem;
   const disk = readStoredModels(agentId);
@@ -232,8 +232,11 @@ export function AgentPicker({
   onAdd,
   disabled,
   block,
+  localOnly,
 }: {
   value: string;
+  /** 不列私人 Bot（不在本机工作区里运行） */
+  localOnly?: boolean;
   projectId?: string | null;
   /** 按住 Shift 点选时调用：加入同题对比，不改变当前选择 */
   onAdd?: (agentId: string) => void;
@@ -246,7 +249,7 @@ export function AgentPicker({
   const agents = useStore((s) => s.agents) ?? [];
   const discovered = useStore((s) => s.discoveredAgents) ?? [];
   const probes = useStore((s) => s.agentProbes) ?? {};
-  const enabled = agents.filter((a) => a.enabled);
+  const enabled = agents.filter((a) => a.enabled && !(localOnly && a.id.startsWith("bot:")));
   const hasBots=enabled.some(a=>a.id.startsWith("bot:"));
   const access=useBotAccess(open && hasBots);
   const list = enabled.toSorted((a,b)=>Number(a.id.startsWith("bot:"))-Number(b.id.startsWith("bot:")));
