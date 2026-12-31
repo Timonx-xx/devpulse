@@ -422,17 +422,26 @@ pub fn resolve_exec_dirs(config_dir: &Path, from_env: bool) -> ExecDirs {
     }
 }
 
-/// 该执行区是否由指定本地库管理；标记缺失或属于别的库时返回 false。
+fn read_exec_owner_file(path: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    Some(v.get("owner")?.as_str()?.to_string())
+}
+
+/// 该执行区是否由指定本地库管理；标记缺失或任一新/旧标记属于别的库时返回 false。
 pub fn exec_dir_owned_by(dir: &Path, device_id: &str) -> bool {
-    exec_dir_owner(dir).as_deref() == Some(device_id)
+    let cur = read_exec_owner_file(&dir.join(EXEC_MARKER));
+    let leg = read_exec_owner_file(&dir.join(LEGACY_EXEC_MARKER));
+    match (cur.as_deref(), leg.as_deref()) {
+        (Some(a), Some(b)) => a == device_id && b == device_id,
+        (Some(a), None) | (None, Some(a)) => a == device_id,
+        (None, None) => false,
+    }
 }
 
 fn exec_dir_owner(dir: &Path) -> Option<String> {
-    let raw = std::fs::read_to_string(dir.join(EXEC_MARKER))
-        .or_else(|_| std::fs::read_to_string(dir.join(LEGACY_EXEC_MARKER)))
-        .ok()?;
-    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    Some(v.get("owner")?.as_str()?.to_string())
+    read_exec_owner_file(&dir.join(EXEC_MARKER))
+        .or_else(|| read_exec_owner_file(&dir.join(LEGACY_EXEC_MARKER)))
 }
 
 fn paths_overlap(a: &Path, b: &Path) -> bool {
