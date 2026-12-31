@@ -4,6 +4,11 @@
 
 ## 近期重点版本速览
 
+### [v0.2.151](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.151)（隐藏本机快照全部入口 · 无需升级 Hub · Schema 仍为 v12）
+- **全面隐藏本机快照入口（个人空间 + 团队空间）**：移除侧栏「更多 → 本机快照」、团队协作胶囊页「本机快照」分栏与新建弹窗「仅存本机」切换、任务页「创建本机快照…」、全局搜索（`⌘K`/`Ctrl+K`）历史快照结果以及个人空间 `⌘5`/`Ctrl+5` 跳转入口；设置页与专家模式中亦不开放该开关。
+- **团队协作胶囊体验保持完整，底层代码保留**：团队空间「协作胶囊」与 `⌘5`/`Ctrl+5` 照常可用，团队未连接或登录失效时改为引导前往「团队管理」重连，不再回落本机快照；底层本机快照存储与组件代码完整保留不删除。
+- **Hub 同步说明**：**无需升级 Hub，Schema 仍为 v12**（纯桌面端前端与文档变更）。
+
 ### [v0.2.150](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.150)（新增 Intel Mac `x86_64` 安装包与应用内热更新 · 无需升级 Hub · Schema 仍为 v12）
 - **新增 Intel Mac（`x86_64-apple-darwin`）预编译安装包与热更新**：发布流水线在 `macos-26-intel` 上以双架构矩阵并行构建 Apple Silicon（`Miaomo_<版本>_aarch64.dmg`）与 Intel（`Miaomo_<版本>_x64.dmg`），同步产出签名更新包（`Miaomo_<版本>_x64.app.tar.gz` + `.sig`）与 Intel 版 `miaomo-bot` / `devpulse-bot` / `miaomo-plugin` CLI。
 - **全平台 `latest.json` 与 `Latest` 门禁升级**：`publish-macos` 合并并校验 `windows-x86_64`、`darwin-aarch64` 与 `darwin-x86_64` 三端条目全部齐全后再原子提升 `Latest`，保持单架构包体积（约 15 MB）不翻倍，并在 `macos-26-intel` 对 Intel 安装包执行原生启动冒烟。

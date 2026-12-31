@@ -1,5 +1,18 @@
 # 变更记录
 
+## devpulse：隐藏本机快照全部入口（单人 + 团队，设置不开放，底层代码保留）（v0.2.151）（Hub 同步：无需升级 Hub，Schema 仍为 v12）
+
+- **Hub 同步说明（无需升级 Hub · Schema 仍为 v12）**：本次为纯桌面端界面入口收口与文档同步，不涉及 Hub 服务端、通信协议或 SQLite 数据库结构变更。
+- **1. 单人与团队空间导航、任务页及全局搜索入口隐藏（`localSnapshots.ts`、`store.ts`、`App.tsx`、`Sidebar.tsx`、`TaskPage.tsx`、`PrivateBots.tsx`、`SearchPanel.tsx`、`shortcuts.ts`）**：
+  - 引入仅代码级开关 `LOCAL_SNAPSHOTS_ENABLED = false`（不在设置页或专家模式暴露任何开关），底层本机快照存储与组件代码完整保留不删。
+  - 个人空间侧栏隐藏「更多 → 本机快照」；`⌘5`/`Ctrl+5`、路由 `actions.go({ kind: "capsules" })` 与切回个人空间均拦截或自动回退概览页（团队空间「协作胶囊」与 `⌘5`/`Ctrl+5` 照常可用）。
+  - 任务页「更多操作」与私人 Bot 交接按钮仅在团队已连接时展示「发起接力胶囊…」，个人空间及未连接团队时隐藏「创建本机快照…」。
+  - 全局搜索（`⌘K`/`Ctrl+K`）不再加载历史本机快照条目，快捷键清单 `Mod+1~5` 文案更新为「5 协作胶囊（团队空间）」。
+- **2. 协作胶囊页与新建弹窗收口及回归测试（`CapsulesPage.tsx`、`local_snapshots_hidden.test.tsx`）**：
+  - 协作胶囊页隐藏「本机快照」分栏与「新建本机快照」按钮，屏蔽 `openLocal` 直达；团队未连接或登录失效时展示重连引导并提示前往「团队管理」，不再回落本机快照。
+  - 新建胶囊弹窗隐藏顶部「发送到团队 / 仅存本机」切换器，无团队项目提示同步更新。
+  - 更新既有侧栏与胶囊类别单测并新增 `local_snapshots_hidden.test.tsx`，前端 105 个测试文件 / 574 项测试与 `tsc -b && vite build` 全部通过；同步更新中英文 README、首装引导、`CHANGELOG.md` 与 `gh-pages` 在线图文手册。
+
 ## devpulse：补齐 Intel Mac（`x86_64-apple-darwin`）构建发包与 `darwin-x86_64` 自动更新条目（v0.2.150）（Hub 同步：无需升级 Hub，Schema 仍为 v12）
 
 - **Hub 同步说明（无需升级 Hub · Schema 仍为 v12）**：本次仅涉及发布流水线、桌面端更新诊断文案与文档，无 Hub 代码或数据库变更。
