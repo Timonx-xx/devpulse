@@ -1,5 +1,20 @@
 # 变更记录
 
+## devpulse：补齐 Intel Mac（`x86_64-apple-darwin`）构建发包与 `darwin-x86_64` 自动更新条目（v0.2.150）（Hub 同步：无需升级 Hub，Schema 仍为 v12）
+
+- **Hub 同步说明（无需升级 Hub · Schema 仍为 v12）**：本次仅涉及发布流水线、桌面端更新诊断文案与文档，无 Hub 代码或数据库变更。
+- **1. 根因定位（为何 Intel Mac 此前未编译/发包）**：
+  - `.github/workflows/release.yml` 的 `release-macos` 虽然已运行在 `macos-26-intel` 上，但历史上因担心 Universal 包翻倍下载体积且暂未验证 Intel 产物，仅安装了 `aarch64-apple-darwin` 目标并写死 `--arch aarch64`（同时 Bot / Plugin CLI 也仅编 `aarch64`），`publish-macos` 仅合并校验 `darwin-aarch64`；`updater.rs` 在 `v0.2.148` 亦将 `macos/x86_64` 提示为暂未提供预编译包。
+- **2. 补齐 `x86_64-apple-darwin` 矩阵并行构建与 `darwin-x86_64` 更新清单**：
+  - 采用双架构独立发包（`aarch64-apple-darwin` 交叉编译 + `x86_64-apple-darwin` 原生编译）而非 Universal 单包，在 `macos-26-intel` 并行执行：总耗时维持单架构水平，且避免 Apple Silicon 下载与热更新体积翻倍。
+  - `release-macos` 产出 `Miaomo_<版本>_x64.dmg`、`Miaomo_<版本>_x64.app.tar.gz` + `.sig` 及 `miaomo-bot-macos-x86_64` / `devpulse-bot-macos-x86_64` / `miaomo-plugin-macos-x86_64`；其中 `x86_64` 在 `macos-26-intel` 上直接执行 `verify-macos-app.sh` 完整启动冒烟（含整包签名、架构、动态库、版本与 SQLite 初始化）。
+  - `publish-macos` 统一拉取 `desktop-macos-aarch64` 与 `desktop-macos-x86_64`，合并并强校验 `windows-x86_64`、`darwin-aarch64` 与 `darwin-x86_64` 三端条目及独立 URL 后再上传资产与 `latest.json` 并按 SemVer 提升 `Latest`。
+- **3. 桌面端 Intel 更新提示与回归测试**：
+  - `apps/desktop/src-tauri/src/updater.rs` 更新 `format_unavailable_reason` 与 `format_updater_error` 中 `macos/x86_64` 的文案，与 Apple Silicon 一致明确提示 `latest.json` 暂缺 `macOS（Intel）` 自动更新包；补齐 Rust `darwin-x86_64` 清单解析/提示单测，以及前端 `release-manifest.test.mjs` 三端合并测试与 `updater.test.tsx` Intel 缺包渲染测试。
+- **4. 本机验证与文档同步**：
+  - 本机实测 `x86_64-apple-darwin` 交叉编译签名打包（`Miaomo_0.2.150_x64.dmg` 15.02 MiB、`Miaomo_0.2.150_x64.app.tar.gz` 15.15 MiB + `.sig` + `latest.json`）、DMG 挂载与 Rosetta 2 启动冒烟、updater 归档验签、`x86_64` Bot/Plugin CLI 编译检查、三平台 `latest.json` 合并、Rust updater 单测及前端 104/104 测试全部通过。
+  - 同步更新 `README.md`、`README.en.md`、`docs/getting-started.md`、`docs/build-and-release.md`、`docs/overview.md`、`docs/ci-and-dev-infra.md`、`docs/private-bots.md`、`docs/plugin-api.md` 与 `gh-pages` 在线图文手册。
+
 ## devpulse：桌面状态小组件（v5 云泡/手作吊牌）与 macOS/Windows 新蜷猫顶栏/任务栏图标（v0.2.149）（Hub 同步：无需升级 Hub，Schema 仍为 v12）
 
 - **Hub 同步说明（无需升级 Hub · Schema 仍为 v12）**：本次为纯桌面端功能与图标资产更新，不改动 Hub 服务端、通信协议或 SQLite 数据库结构，个人版与团队版直接升级桌面客户端即可使用。

@@ -23,7 +23,7 @@ summary: 10 分钟用 miaomo-plugin CLI 与 @miaomo/plugin-sdk 开发、本地�
 
 ## 一、10 分钟快速上手（`init → dev → scan → pack`）
 
-> **获取 `miaomo-plugin` CLI**：可直接从 [GitHub Releases](https://github.com/Timonx-xx/miaomo/releases/latest) 下载对应平台预编译二进制（`miaomo-plugin-macos-aarch64`、`miaomo-plugin-windows-x86_64.exe`、`miaomo-plugin-linux-x86_64-musl`、`miaomo-plugin-linux-aarch64-musl`），重命名为 `miaomo-plugin` 并加入 `PATH`；也可在源码仓库内用 `cargo run -p devpulse-runner --bin miaomo-plugin -- <命令>` 运行。
+> **获取 `miaomo-plugin` CLI**：可直接从 [GitHub Releases](https://github.com/Timonx-xx/miaomo/releases/latest) 下载对应平台预编译二进制（`miaomo-plugin-macos-aarch64`、`miaomo-plugin-macos-x86_64`、`miaomo-plugin-windows-x86_64.exe`、`miaomo-plugin-linux-x86_64-musl`、`miaomo-plugin-linux-aarch64-musl`），重命名为 `miaomo-plugin` 并加入 `PATH`；也可在源码仓库内用 `cargo run -p devpulse-runner --bin miaomo-plugin -- <命令>` 运行。
 
 ### 1. 生成作者签名密钥对（首次一次）
 ```bash

@@ -45,16 +45,16 @@ cd apps/desktop && node scripts/generate-latest-json.mjs --tag v0.2.136 --print-
 - **触发条件**：推送严格 SemVer 2.0.0 标签（如 `git tag v0.2.76 && git push origin v0.2.76`），或在 GitHub Actions 页面手动触发 `workflow_dispatch`（可选 `targets`: `all` / `hub` / `windows` / `macos`）。`prepare` 阶段与 `scripts/generate-latest-json.mjs` 均会前置拦截非法 SemVer 标签。
 - **执行环境与产出资产（同一次 Release 原子发布）**：
   1. **Windows 桌面端（`windows-latest`）**：原生 MSVC 构建 NSIS 安装包（跳过 `cargo-xwin`，不占用 本机 macOS 开发机 磁盘与算力），产出 `.exe`、`.sig`、`miaomo-bot-windows-x86_64.exe`（附 `devpulse-bot` 兼容别名）、`miaomo-plugin-windows-x86_64.exe` 与合并后的 `latest.json`；
-  2. **macOS 桌面端（`macos-26-intel` 交叉编译 Apple Silicon `aarch64-apple-darwin`）**：使用与 `macos-26` 相同的 macOS 26 SDK（保持 Tahoe 窗口圆角与红绿灯尺寸一致），同时避开 GitHub 标准 macOS arm64 池容量拥堵导致的 15 分钟排队取消问题。产出首次安装用的 `Miaomo_<版本>_aarch64.dmg`（`.app/Contents/MacOS/Miaomo`）、应用内更新用的 `.app.tar.gz` 与 `.sig`，以及 `miaomo-bot-macos-aarch64` / `devpulse-bot-macos-aarch64` / `miaomo-plugin-macos-aarch64`。打包后重新挂载 dmg，校验 `Applications` 软链、整包 ad-hoc 签名、`arm64` 架构、版本号、非系统动态库依赖及更新包签名一致性（真实启动冒烟由 `ci.yml` 的原生 `macos-26-intel` 任务覆盖；`ci.yml` 对 `main` 分支按提交独立并发不互相取消）。在 Windows 与 Hub 发布之后单独追加到同一个 Release，并把 `darwin-aarch64` 条目合并进 `latest.json`，不改动 `windows-x86_64` 条目；
+  2. **macOS 桌面端（`macos-26-intel` 矩阵并行构建 Apple Silicon `aarch64-apple-darwin` 与 Intel `x86_64-apple-darwin`）**：统一使用 macOS 26 SDK（保持 Tahoe 窗口圆角与红绿灯尺寸一致），并行产出两套独立架构包，既避开 GitHub 标准 macOS arm64 池容量拥堵，又避免 Universal 包翻倍下载体积与单任务超时。分别产出 `Miaomo_<版本>_aarch64.dmg` / `Miaomo_<版本>_x64.dmg`（`.app/Contents/MacOS/Miaomo`）、应用内更新用的 `Miaomo_<版本>_aarch64.app.tar.gz` / `Miaomo_<版本>_x64.app.tar.gz` 与 `.sig`，以及两套架构的 `miaomo-bot-macos-*` / `devpulse-bot-macos-*` / `miaomo-plugin-macos-*`。打包后各自重新挂载 dmg，校验 `Applications` 软链、整包 ad-hoc 签名、目标架构、版本号、非系统动态库依赖及更新包签名一致性（其中 `x86_64` 在 `macos-26-intel` 原生执行完整启动冒烟，`aarch64` 走 `--no-launch` 静态校验）。在 Windows 与 Hub 发布之后统一追加到同一个 Release，并把 `darwin-aarch64` 与 `darwin-x86_64` 条目一并合并进 `latest.json`，不改动 `windows-x86_64` 条目；
   3. **Hub Linux 静态二进制（`ubuntu-24.04` + `ubuntu-24.04-arm`）**：分别构建 `x86_64-unknown-linux-musl` 与 `aarch64-unknown-linux-musl` 纯静态二进制（注入完整 40 位 `MIAOMO_BUILD_COMMIT` 与发布标签 `MIAOMO_RELEASE_TAG`），在各自原生 Runner 上执行静态链接核验、实跑 `/api/health` 版本号与提交号校验及 `--healthcheck` / `SIGTERM` 冒烟，打包为 `devpulse-hub-linux-x86_64-musl.tar.gz`、`devpulse-hub-linux-aarch64-musl.tar.gz`（包内含 `devpulse-hub` 与 `miaomo-hub` 软链），并同步发布 `miaomo-bot-linux-*-musl`、`devpulse-bot-linux-*-musl`、`miaomo-plugin-linux-*-musl`（均附 `.sha256`）与 `devpulse-hub-manifest.json`、`devpulse-hub-SHA256SUMS.txt`。
-  4. **双平台 `Latest` 门禁与产物上传重试（防 macOS 缺条目）**：全平台正式发版（`targets=all`）时，`publish-release` 先以 `--latest=false` 上传 Windows 与 Hub 产物，待 `publish-macos` 将 `darwin-aarch64` 合并进 `latest.json`、校验双平台条目齐全并上传全部资产后，再由 `generate-latest-json.mjs --check-latest`（`shouldPromoteTarget`）核对 SemVer 并原子提升为 `Latest`——杜绝构建时间窗或 macOS 偶发失败导致线上 `Latest` 缺少 `darwin-aarch64` 条目，同时不倒退覆盖更高正式版；各构建 job 的 `actions/upload-artifact@v4` 与 `gh release upload` 均内置 3 次重试以抗 GitHub Twirp 瞬时超时。
+  4. **全平台 `Latest` 门禁与产物上传重试（防 macOS 缺条目）**：全平台正式发版（`targets=all`）时，`publish-release` 先以 `--latest=false` 上传 Windows 与 Hub 产物，待 `publish-macos` 将 `darwin-aarch64` 与 `darwin-x86_64` 全部合并进 `latest.json`、校验三端桌面条目（`windows-x86_64`、`darwin-aarch64`、`darwin-x86_64`）齐全并上传全部资产后，再由 `generate-latest-json.mjs --check-latest`（`shouldPromoteTarget`）核对 SemVer 并原子提升为 `Latest`——杜绝构建时间窗或任一架构偶发失败导致线上 `Latest` 残缺，同时不倒退覆盖更高正式版；各构建 job 的 `actions/upload-artifact@v4` 与 `gh release upload` 均内置 3 次重试以抗 GitHub Twirp 瞬时超时。
 - **签名私钥配置（Secrets 占位，绝不入库也不经手 Agent）**：
   由仓库管理员在 GitHub 仓库 **Settings → Secrets and variables → Actions** 手动新增：
   | Secret 名称 | 是否必填 | 填写内容 |
   | :--- | :---: | :--- |
   | `TAURI_SIGNING_PRIVATE_KEY` | 必填 | 本机 `~/.tauri/devpulse-updater.key` 的完整原文 |
   | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | 可选 | 私钥口令（无口令私钥留空即可） |
-  > 若未配置 `TAURI_SIGNING_PRIVATE_KEY`，流水线会在打包前立即报错中止，防止误发未签名包。全平台发版时，Windows 与 Hub 产物仍会先上传到对应 Release 供手动下载，但 GitHub `Latest` 标记会等 macOS 产物与 `darwin-aarch64` 合并进 `latest.json` 后再切换，保证自动更新端点始终包含完整双平台条目；若 macOS 偶发失败，修复或重跑 `workflow_dispatch`（`targets=macos`）补发同一标签后会自动合并并提升 `Latest`。
+  > 若未配置 `TAURI_SIGNING_PRIVATE_KEY`，流水线会在打包前立即报错中止，防止误发未签名包。全平台发版时，Windows 与 Hub 产物仍会先上传到对应 Release 供手动下载，但 GitHub `Latest` 标记会等 macOS 双架构产物与 `darwin-aarch64` / `darwin-x86_64` 合并进 `latest.json` 后再切换，保证自动更新端点始终包含完整全平台条目；若 macOS 偶发失败，修复或重跑 `workflow_dispatch`（`targets=macos`）补发同一标签后会自动合并并提升 `Latest`。
 
 ---
 
@@ -107,10 +107,9 @@ RUSTFLAGS="--remap-path-prefix=$HOME=/build" CFLAGS="-ffile-prefix-map=$HOME=/bu
 - 用户放行步骤见[首装引导](getting-started.md#macos-首次打开放行)。购买开发者证书后，配置 `APPLE_CERTIFICATE`、`APPLE_SIGNING_IDENTITY` 与公证凭据即可去掉这一步。
 - 应用内更新包由应用自己下载，不带隔离属性，更新后不需要再次放行。ad-hoc 签名每版都会变化，系统可能重新询问钥匙串授权。
 
-#### 为什么只发 Apple Silicon
-- 三种架构参数脚本都支持。2026-12-30 在 M 系列开发机上交叉编译了 `x86_64` 包：dmg 约 14 MB，签名与架构校验通过，经 Rosetta 2 能启动；没有在 Intel 真机上验证过。`universal` 尚未实际打过包。
-- 默认只发 `aarch64`：Universal 要编译两遍，安装包与每次更新的下载量也接近翻倍，而多出的部分只对 Intel 机型有用。
-- 需要支持 Intel 时，优先单独增加 `x86_64` 产物（更新清单已支持 `darwin-x86_64` 条目），并先找一台 Intel 真机验收。
+#### 双架构独立发包策略（Apple Silicon + Intel）
+- 自 `v0.2.150` 起，`release.yml` 在 `macos-26-intel` 上通过矩阵并行构建 `aarch64-apple-darwin`（交叉编译）与 `x86_64-apple-darwin`（原生编译 + 真实启动冒烟），分别产出 `_aarch64.dmg` / `_x64.dmg` 及对应 `.app.tar.gz` + `.sig`，并在 `latest.json` 中同时登记 `darwin-aarch64` 与 `darwin-x86_64`。
+- 不采用 `universal` 单包：Universal 需在单台 Runner 上串行编译两遍（易触发 60 分钟超时），且会把 Apple Silicon 用户的首次安装包与每次应用内热更新下载体积拉大近一倍；拆分两套独立架构包既能让矩阵并行保持 ~35–40 分钟总耗时，也让两端下载体积均维持在单架构大小。
 
 ### 发布到 GitHub Release
 将 `apps/desktop/dist-release/<tag>/` 下全部文件（含 `latest.json`、更新包、`.sig` 与 `.dmg`）上传至对应 Release：

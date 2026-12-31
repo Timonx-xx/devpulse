@@ -29,9 +29,9 @@ A local-first desktop workbench for dispatching coding agents, picking up ticket
 | What you need | Link | Notes |
 | --- | --- | --- |
 | **Windows Desktop Installer** | [Download latest x64 setup from Releases](https://github.com/Timonx-xx/miaomo/releases/latest) | Grab `Miaomo_<ver>_x64-setup.exe` (no admin rights needed) |
-| **macOS Desktop Installer** | [Download the Apple Silicon dmg from Releases](https://github.com/Timonx-xx/miaomo/releases/latest) | Grab `Miaomo_<ver>_aarch64.dmg` (M-series chip, macOS 13+); needs a [one-time approval](#install-on-macos) on first launch |
+| **macOS Desktop Installer** | [Download Apple Silicon / Intel dmg from Releases](https://github.com/Timonx-xx/miaomo/releases/latest) | Grab `Miaomo_<ver>_aarch64.dmg` (Apple Silicon) or `Miaomo_<ver>_x64.dmg` (Intel), macOS 13+; needs a [one-time approval](#install-on-macos) on first launch |
 | **Beginner's Visual Guide** | [Read online guide (Chinese, with screenshots)](https://timonx-xx.github.io/miaomo/) | Step-by-step walkthrough for setup, agents, Feishu 3-path onboarding (personal / member / admin), capsules, requirement splitting & drift detection; also one-click accessible via **Settings → About** |
-| **Bot & Plugin CLIs** | [Prebuilt binaries on Releases](https://github.com/Timonx-xx/miaomo/releases/latest) | Prebuilt `miaomo-bot-*` (with `devpulse-bot-*` alias) and `miaomo-plugin-*` for Linux musl, macOS Apple Silicon, and Windows x64 |
+| **Bot & Plugin CLIs** | [Prebuilt binaries on Releases](https://github.com/Timonx-xx/miaomo/releases/latest) | Prebuilt `miaomo-bot-*` (with `devpulse-bot-*` alias) and `miaomo-plugin-*` for Linux musl, macOS Apple Silicon & Intel, and Windows x64 |
 | **Team Hub (Optional)** | [Native Linux binaries on Releases](https://github.com/Timonx-xx/miaomo/releases/latest) · [Deploy guide](docs/hub-deploy.md) | Solo use needs no server; teams can run static binaries (`x86_64` / `aarch64`, tarball includes `devpulse-hub` and `miaomo-hub` symlink) or Docker / GHCR images |
 | **Changelog** | [Release highlights](CHANGELOG.md) · [Full changelog](docs/CHANGELOG.md) | Check whether a release requires upgrading the Hub before desktop clients |
 
@@ -202,15 +202,15 @@ It does not provide models or resell quota. Solo use needs no server. Teams can 
 
 ### Install on macOS
 
-For Apple Silicon (M-series) on macOS 13 or later. There is no prebuilt package for Intel Macs; [run from source](#run-from-source) instead.
+For both Apple Silicon (M-series) and Intel (`x86_64`) Macs on macOS 13 or later.
 
 1. Install Git (`xcode-select --install`) and at least one agent CLI, then sign in.
-2. Download `Miaomo_…_aarch64.dmg` from [Releases](https://github.com/Timonx-xx/miaomo/releases/latest), open it and drag Miaomo into Applications.
+2. Download the matching `.dmg` from [Releases](https://github.com/Timonx-xx/miaomo/releases/latest): `Miaomo_…_aarch64.dmg` for Apple Silicon or `Miaomo_…_x64.dmg` for Intel. Open it and drag Miaomo into Applications.
 3. The app is not signed with an Apple Developer ID or notarized, so macOS blocks the first launch. Once you have confirmed the file came from the page above, approve it once:
    - **macOS 15 or later**: try to open the app, dismiss the alert, then go to **System Settings → Privacy & Security**, scroll down and click **Open Anyway**.
    - **macOS 13 / 14**: Control-click Miaomo in Applications, choose **Open**, then click **Open**.
    - **Or remove the quarantine attribute** in Terminal (any version): `xattr -dr com.apple.quarantine /Applications/Miaomo.app`
-4. Later versions update in-app on Apple Silicon (verified with an Ed25519 signature and unpacked without `com.apple.quarantine`, so no repeated Gatekeeper approval is required; because the bundle uses free ad-hoc signing, macOS may ask for Keychain access again—click **Always Allow**). If you ever need to upgrade manually, download the latest `.dmg` from Releases, drag Miaomo into Applications to replace it, and approve once; your local database and settings remain intact. Intel Macs have no prebuilt updater package—[run from source](#run-from-source) instead.
+4. Later versions update in-app on both Apple Silicon and Intel Macs (matching `darwin-aarch64` / `darwin-x86_64` in `latest.json`, verified with an Ed25519 signature and unpacked without `com.apple.quarantine`, so no repeated Gatekeeper approval is required; because the bundle uses free ad-hoc signing, macOS may ask for Keychain access again—click **Always Allow**). If you ever need to upgrade manually, download the latest matching `.dmg` from Releases, drag Miaomo into Applications to replace it, and approve once; your local database and settings remain intact.
 
 ### Run from source
 

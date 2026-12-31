@@ -118,7 +118,7 @@ DEVPULSE_SANDBOX_HOST=my-build-host ./scripts/sandbox-ci.sh --low-mem --clean-ta
 | 流水线 | 文件 | 触发时机 | 职责 |
 | :--- | :--- | :--- | :--- |
 | 每提交持续集成 | `.github/workflows/ci.yml` | `push`（`main` / `feat/**` / `fix/**` / `chore/**` / `docs/**`）、PR、手动触发 | `ubuntu-latest` 并行跑：① 4 个核心 Rust crates 的 `clippy` + `test`；② `apps/desktop` 前端 `tsc` + `vitest` + `vite build`；③ `devpulse-desktop` Tauri Rust 单元测试；`macos-26-intel`（macOS 26 SDK，避开 arm64 池排队拥堵）跑 `devpulse-desktop` 单元测试、`aarch64-apple-darwin` 交叉编译检查、打包 `.app` 并校验签名封装、动态库与真实启动 |
-| 桌面与 Hub 发版流水线 | `.github/workflows/release.yml` | 推送 `v*` SemVer 标签或手动 `workflow_dispatch` | 并行执行：① `windows-latest` 构建签名版 NSIS 安装包（`.exe` + `.sig` + `latest.json`）；② `macos-26-intel` 交叉编译 Apple Silicon（`aarch64-apple-darwin`）`.dmg` 与签名更新包；③ `ubuntu-24.04` / `ubuntu-24.04-arm` 构建 `devpulse-hub` `x86_64`/`aarch64` musl 纯静态二进制并实跑 `/api/health` 冒烟；最终原子汇总 `devpulse-hub-manifest.json`、`devpulse-hub-SHA256SUMS.txt` 并发布 GitHub Release，macOS 产物构建完成后再追加并合并 `latest.json` |
+| 桌面与 Hub 发版流水线 | `.github/workflows/release.yml` | 推送 `v*` SemVer 标签或手动 `workflow_dispatch` | 并行执行：① `windows-latest` 构建签名版 NSIS 安装包（`.exe` + `.sig` + `latest.json`）；② `macos-26-intel` 矩阵并行构建 Apple Silicon（交叉编译 `aarch64-apple-darwin`）与 Intel（原生 `x86_64-apple-darwin` + 启动冒烟）`.dmg`、签名更新包及 Bot/Plugin CLI；③ `ubuntu-24.04` / `ubuntu-24.04-arm` 构建 `devpulse-hub` `x86_64`/`aarch64` musl 纯静态二进制并实跑 `/api/health` 冒烟；最终原子汇总 `devpulse-hub-manifest.json`、`devpulse-hub-SHA256SUMS.txt` 并发布 GitHub Release，macOS 双架构产物完成后再合并 `darwin-aarch64` / `darwin-x86_64` 至 `latest.json` 并按 SemVer 提升 `Latest` |
 
 ### 签名私钥配置（仅由管理员配置 Secrets，绝不经手 Agent）
 `release.yml` 通过 GitHub Repository Secrets 注入签名环境变量，代码与 Agent **绝不读取或接触真实私钥**：

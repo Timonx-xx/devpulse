@@ -4,6 +4,12 @@
 
 ## 近期重点版本速览
 
+### [v0.2.150](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.150)（新增 Intel Mac `x86_64` 安装包与应用内热更新 · 无需升级 Hub · Schema 仍为 v12）
+- **新增 Intel Mac（`x86_64-apple-darwin`）预编译安装包与热更新**：发布流水线在 `macos-26-intel` 上以双架构矩阵并行构建 Apple Silicon（`Miaomo_<版本>_aarch64.dmg`）与 Intel（`Miaomo_<版本>_x64.dmg`），同步产出签名更新包（`Miaomo_<版本>_x64.app.tar.gz` + `.sig`）与 Intel 版 `miaomo-bot` / `devpulse-bot` / `miaomo-plugin` CLI。
+- **全平台 `latest.json` 与 `Latest` 门禁升级**：`publish-macos` 合并并校验 `windows-x86_64`、`darwin-aarch64` 与 `darwin-x86_64` 三端条目全部齐全后再原子提升 `Latest`，保持单架构包体积（约 15 MB）不翻倍，并在 `macos-26-intel` 对 Intel 安装包执行原生启动冒烟。
+- **Intel Mac 更新提示与文档同步**：更新客户端 `updater.rs` 的 Intel Mac 缺包提示文案（不再提示「暂未提供预编译包/从源码运行」），同步更新中英文 README、首装引导、构建发布文档与在线图文手册。
+- **Hub 同步说明**：**无需升级 Hub，Schema 仍为 v12**（纯发布流水线、桌面更新提示与文档变更）。
+
 ### [v0.2.149](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.149)（桌面状态小组件 v5 云泡/手作吊牌、多任务杂耍抛球与双端新蜷猫顶栏/任务栏图标 · 无需升级 Hub · Schema 仍为 v12）
 - **桌面状态小组件（macOS + Windows 双端落地）**：新增无边框异形透明悬浮窗，雕塑蜷猫以尾巴流畅抛接运行中的 Agent 毛线球（1 球独颠 / 2 球交替 / 3 球杂耍 / 5+ 溢出 `+N` 结球），空白区支持系统级点击穿透；鼠标悬停任意毛球瞬间原位定格，顺滑牵出与毛球同色系的**有机云泡（默认）**或**手作毛线吊牌**展示两行缩略信息（耗时、实时一步、爪印进度 `3/5` 或 `+/-` 代码行数），点击毛球或云泡直接打开主界面对应任务。
 - **及时提醒与低耗省电**：待审批任务离轨高悬并亮暖琥珀光环、执行失败任务滚落脚旁并散出红线、刚完成未读亮品牌蓝珠；无运行任务时严格 **0 FPS 硬停帧**，未悬停时不挂载浮窗 DOM，关闭小组件时彻底销毁 WebView 与命中检测任务实现零常驻开销。支持右键原生菜单与「设置 → 外观与常规」切换有机云泡/手作吊牌、三档尺寸（72 / 96 / 124px）、始终置顶与重置位置，系统托盘与 macOS 顶部菜单栏均提供一键显隐入口。

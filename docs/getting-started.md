@@ -18,7 +18,7 @@ covers: ["README.md", "apps/desktop/src/pilot.ts", "apps/desktop/src/components/
 
 从 [GitHub Releases](https://github.com/Timonx-xx/miaomo/releases) 下载 Windows x64 安装包 `Miaomo_<版本>_x64-setup.exe`。双击后按提示安装到当前用户。缺少 WebView2 时安装器会引导联网安装。之后的版本在应用内更新，见[更新 Miaomo](#6-更新-miaomo)。
 
-macOS（Apple Silicon，macOS 13 以上）下载 `Miaomo_<版本>_aarch64.dmg`，打开后把 Miaomo 拖入「应用程序」，再从「应用程序」里启动，不要直接在 dmg 窗口里运行。Intel 机型暂无预编译包，参考[从源码运行](../README.md#从源码运行)。
+macOS（macOS 13 以上，支持 Apple Silicon 与 Intel 双架构）：M 系列芯片下载 `Miaomo_<版本>_aarch64.dmg`，Intel 芯片下载 `Miaomo_<版本>_x64.dmg`，打开后把 Miaomo 拖入「应用程序」，再从「应用程序」里启动，不要直接在 dmg 窗口里运行。
 
 ## 2. 首次打开放行
 
@@ -190,9 +190,8 @@ Miaomo 只调用本机这些命令，不读取、不保存你的模型密钥。
 手动检查：**设置 → 关于 → 检查更新**，或托盘 / 菜单栏图标里的 **检查更新**（macOS 也可用屏幕顶部的 Miaomo 菜单）。已是最新时会弹窗写明当前版本，检查失败或目标版本暂缺当前系统更新包时会明确说明具体原因，并提供 **重试** 与 **手动下载安装包**。不想自动检查，可在同一页关闭。
 
 **macOS 热更新与手动升级说明**：
-- **Apple Silicon（M 系列芯片）**：将 Miaomo 拖入「应用程序」并完成首次放行后，后续版本支持应用内直接静默热更新（校验 Ed25519 签名、不附带 `com.apple.quarantine` 隔离属性，无需再次 Gatekeeper 放行）。因未使用付费 Apple 开发者证书，每版 ad-hoc 签名指纹会变化，热更新重启后若系统再次询问钥匙串访问权限，点 **始终允许** 即可。
-- **手动覆盖升级路径**（适用于历史残缺版本、网络受限或希望把旧 `DevPulse.app` 目录名刷新为 `Miaomo.app` 的情况）：前往 [GitHub Releases](https://github.com/Timonx-xx/miaomo/releases/latest) 下载 `Miaomo_<版本>_aarch64.dmg` → 退出当前应用 → 将 `Miaomo.app` 拖入「应用程序」覆盖安装（旧版 `DevPulse.app` 确认新版正常后可直接移到废纸篓）→ 首次打开按第 2 节放行一次（或运行 `xattr -dr com.apple.quarantine /Applications/Miaomo.app`）。本机数据库、任务历史、团队连接与系统凭据全部保留。
-- **Intel Mac（`x86_64`）**：官方暂未发布 Intel 预编译更新包，无法走应用内自动更新，请参考[从源码运行](../README.md#从源码运行)。
+- **Apple Silicon（M 系列芯片）与 Intel Mac（`x86_64`）**：将对应架构的 Miaomo（`_aarch64.dmg` / `_x64.dmg`）拖入「应用程序」并完成首次放行后，后续版本均支持应用内直接静默热更新（分别对应 `latest.json` 中的 `darwin-aarch64` 与 `darwin-x86_64` 条目，校验 Ed25519 签名、不附带 `com.apple.quarantine` 隔离属性，无需再次 Gatekeeper 放行）。因未使用付费 Apple 开发者证书，每版 ad-hoc 签名指纹会变化，热更新重启后若系统再次询问钥匙串访问权限，点 **始终允许** 即可。
+- **手动覆盖升级路径**（适用于历史残缺版本、网络受限或希望把旧 `DevPulse.app` 目录名刷新为 `Miaomo.app` 的情况）：前往 [GitHub Releases](https://github.com/Timonx-xx/miaomo/releases/latest) 下载对应架构的 `Miaomo_<版本>_aarch64.dmg`（Apple Silicon）或 `Miaomo_<版本>_x64.dmg`（Intel）→ 退出当前应用 → 将 `Miaomo.app` 拖入「应用程序」覆盖安装（旧版 `DevPulse.app` 确认新版正常后可直接移到废纸篓）→ 首次打开按第 2 节放行一次（或运行 `xattr -dr com.apple.quarantine /Applications/Miaomo.app`）。本机数据库、任务历史、团队连接与系统凭据全部保留。
 
 ## 7. 常见问题
 
@@ -210,7 +209,7 @@ Miaomo 只调用本机这些命令，不读取、不保存你的模型密钥。
 
 **Mac 上弹窗提示「更新清单暂未包含 macOS 更新包」或旧版提示「此版本不支持在当前设备上自动更新」。**
 
-这通常表示当时线上最新版本缺少 `darwin-aarch64` 产物（例如历史上 `v0.2.144` / `v0.2.147` 因 macOS 流水线上传超时未合并 macOS 包），或当前设备为 Intel Mac（暂未提供预编译包）。Apple Silicon 机型可稍后重新点击「检查更新」，或直接从 [GitHub Releases](https://github.com/Timonx-xx/miaomo/releases/latest) 下载 `Miaomo_<版本>_aarch64.dmg` 覆盖安装到「应用程序」（原有数据与凭据不受影响）；Intel 机型请按 README 从源码运行。
+这通常表示当时线上目标版本尚未包含对应架构的 macOS 产物（例如历史上 `v0.2.144` / `v0.2.147` 因上传超时缺 `darwin-aarch64`，或 `v0.2.149` 及更早版本尚未发布 `darwin-x86_64`）。可稍后重新点击「检查更新」，或直接从 [GitHub Releases](https://github.com/Timonx-xx/miaomo/releases/latest) 下载对应架构的最新安装包（Apple Silicon 选 `Miaomo_<版本>_aarch64.dmg`，Intel 选 `Miaomo_<版本>_x64.dmg`）覆盖安装到「应用程序」（原有数据与凭据不受影响）。
 
 **打开应用后没有可派活的 Agent。**
 

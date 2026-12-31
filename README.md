@@ -29,9 +29,9 @@
 | 你需要什么 | 直达入口 | 说明 |
 | --- | --- | --- |
 | **Windows 桌面安装包** | [前往 Releases 下载最新 x64 安装包](https://github.com/Timonx-xx/miaomo/releases/latest) | 下载 `Miaomo_<版本>_x64-setup.exe`，无需管理员权限 |
-| **macOS 桌面安装包** | [前往 Releases 下载 Apple Silicon 安装包](https://github.com/Timonx-xx/miaomo/releases/latest) | 下载 `Miaomo_<版本>_aarch64.dmg`，需要 M 系列芯片与 macOS 13 以上；首次打开需[手动放行一次](#在-macos-上安装) |
+| **macOS 桌面安装包** | [前往 Releases 下载 Apple Silicon / Intel 安装包](https://github.com/Timonx-xx/miaomo/releases/latest) | M 系列芯片下载 `Miaomo_<版本>_aarch64.dmg`，Intel 芯片下载 `Miaomo_<版本>_x64.dmg`（需 macOS 13 以上）；首次打开需[手动放行一次](#在-macos-上安装) |
 | **新手图文入门手册** | [在线阅读图文手册（含真实截图）](https://timonx-xx.github.io/miaomo/) | 面向零门槛同事：安装向导、连 Agent、飞书个人/成员/管理员三路径绑定、胶囊协作、需求拆解与偏离检测；桌面端「设置 → 关于」也可一键打开 |
-| **Bot / 插件开发者 CLI** | [Releases 预编译二进制](https://github.com/Timonx-xx/miaomo/releases/latest) | 随版发布 `miaomo-bot-*`（附 `devpulse-bot-*` 兼容别名）与 `miaomo-plugin-*`（Linux musl / macOS arm64 / Windows x64） |
+| **Bot / 插件开发者 CLI** | [Releases 预编译二进制](https://github.com/Timonx-xx/miaomo/releases/latest) | 随版发布 `miaomo-bot-*`（附 `devpulse-bot-*` 兼容别名）与 `miaomo-plugin-*`（Linux musl / macOS arm64 & x86_64 / Windows x64） |
 | **团队中心（Hub，可选）** | [Releases 原生二进制](https://github.com/Timonx-xx/miaomo/releases/latest) · [部署指南](docs/hub-deploy.md) | 个人使用无需部署；团队支持免 Docker 静态二进制（`x86_64` / `aarch64`，包内含 `devpulse-hub` 与 `miaomo-hub` 软链）与 Docker / GHCR 镜像 |
 | **版本更新记录** | [近期版本速览](CHANGELOG.md) · [完整变更明细](docs/CHANGELOG.md) | 团队升级请留意每版是否标注「先升 Hub 再升桌面端」 |
 
@@ -270,19 +270,19 @@ Miaomo（原 DevPulse）调用你电脑上已安装并登录的编码 Agent 命�
 
 ### 在 macOS 上安装
 
-适用于 Apple Silicon（M 系列芯片）与 macOS 13 以上。Intel 机型暂无预编译包，可[从源码运行](#从源码运行)。
+适用于 Apple Silicon（M 系列芯片）与 Intel（`x86_64`）机型，要求 macOS 13 以上。
 
 1. 安装 Git（终端运行 `xcode-select --install`）和至少一个 Agent 命令行工具，并完成登录。
-2. 从 [Releases](https://github.com/Timonx-xx/miaomo/releases/latest) 下载 `Miaomo_…_aarch64.dmg`，打开后把 Miaomo 拖入「应用程序」。
+2. 从 [Releases](https://github.com/Timonx-xx/miaomo/releases/latest) 下载对应架构的安装包：Apple Silicon 选 `Miaomo_…_aarch64.dmg`，Intel 选 `Miaomo_…_x64.dmg`，打开后把 Miaomo 拖入「应用程序」。
 3. 安装包没有 Apple 开发者签名与公证，首次打开会被拦截。确认文件来自上述页面后放行一次：
    - **macOS 15 及以上**：先双击打开一次并关闭提示，再到 **系统设置 → 隐私与安全性**，向下滚动点 **仍要打开**。
    - **macOS 13 / 14**：在「应用程序」里按住 Control 点按（或右键）Miaomo，选 **打开**，再点 **打开**。
    - **或用终端移除隔离属性**（各版本通用）：`xattr -dr com.apple.quarantine /Applications/Miaomo.app`
-4. 之后的版本在应用内直接静默热更新（校验 Ed25519 签名、不带隔离属性，不需要重复 Gatekeeper 放行；因使用免费 ad-hoc 签名，升级后系统可能重新询问钥匙串权限，点 **始终允许** 即可）。若需手动覆盖升级（例如旧版 DevPulse 希望清理旧 `.app` 名称或网络受限时），直接下载最新 `.dmg` 拖入「应用程序」替换并放行一次，本地数据与凭据完整保留。更多说明见[首装引导](docs/getting-started.md#macos-首次打开放行)。
+4. 之后的版本在 Apple Silicon 与 Intel 机型上均支持应用内直接静默热更新（分别拉取 `darwin-aarch64` / `darwin-x86_64` 签名包，校验 Ed25519 签名、不带隔离属性，不需要重复 Gatekeeper 放行；因使用免费 ad-hoc 签名，升级后系统可能重新询问钥匙串权限，点 **始终允许** 即可）。若需手动覆盖升级（例如旧版 DevPulse 希望清理旧 `.app` 名称或网络受限时），直接下载对应架构的最新 `.dmg` 拖入「应用程序」替换并放行一次，本地数据与凭据完整保留。更多说明见[首装引导](docs/getting-started.md#macos-首次打开放行)。
 
 ### 从源码运行
 
-需要 Rust 1.95+、Node.js 22、pnpm 10 和 [Tauri 2 系统依赖](https://v2.tauri.app/start/prerequisites/)。Intel Mac 与 Linux 桌面用这种方式运行。
+需要 Rust 1.95+、Node.js 22、pnpm 10 和 [Tauri 2 系统依赖](https://v2.tauri.app/start/prerequisites/)。Linux 桌面目前用这种方式运行。
 
 ```bash
 git clone https://github.com/Timonx-xx/miaomo.git
@@ -309,7 +309,7 @@ curl http://127.0.0.1:7878/api/health
 
 ## 当前限制
 
-- 预编译桌面安装包目前发布 Windows x64 与 macOS Apple Silicon，Intel Mac 与 Linux 桌面需从源码运行；两端安装包均未做商业代码签名；25 套产品映射与 WorkBuddy Code 真机派活仍在持续完善验收。
+- 预编译桌面安装包目前发布 Windows x64 与 macOS（Apple Silicon `aarch64` / Intel `x64`），Linux 桌面需从源码运行；安装包均未做商业代码签名；25 套产品映射与 WorkBuddy Code 真机派活仍在持续完善验收。
 - Agent 在你的电脑上运行。要接收飞书派活，电脑需开机联网并保持 Miaomo 运行。
 - 运行中的会话不能迁移到另一台设备。
 - 没有按 Token 数强制拦截，大任务仍可能消耗较多额度。
