@@ -67,6 +67,75 @@ fn reporter_tag(plugin_slug: &str, external_id: &str) -> String {
     format!("plugin:{plugin_slug}:{}", external_id.trim())
 }
 
+/// 校验 HTTP 渠道插件是否已在团队共享中心注册、处于上架启用态、未触发安全停用、作用域匹配且具备 `channel-provider` 能力。
+fn ensure_registered_channel_plugin(
+    db: &rusqlite::Connection,
+    plugin_slug: &str,
+    project_id: Option<&str>,
+) -> Result<(), ApiError> {
+    if !is_valid_plugin_slug(plugin_slug) {
+        return Err(bad("渠道插件 slug 不合法"));
+    }
+    let mut stmt = db.prepare(
+        "SELECT i.project_id, i.status, i.security_flag, v.manifest_json
+         FROM store_items i
+         JOIN store_versions v ON v.item_id = i.id AND v.version = i.latest_version
+         WHERE i.kind = 'plugin' AND i.slug = ?1",
+    )?;
+    let rows: Vec<(Option<String>, String, bool, String)> = stmt
+        .query_map([plugin_slug], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<Result<_, _>>()?;
+    if rows.is_empty() {
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            format!("渠道插件「{plugin_slug}」尚未在团队共享中心注册或上架"),
+        ));
+    }
+
+    let scoped: Vec<_> = match project_id {
+        Some(pid) => rows
+            .into_iter()
+            .filter(|(p, _, _, _)| p.is_none() || p.as_deref() == Some(pid))
+            .collect(),
+        None => rows,
+    };
+    if scoped.is_empty() {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            format!("渠道插件「{plugin_slug}」未授权给目标项目"),
+        ));
+    }
+    if scoped.iter().any(|(_, _, sec, _)| *sec) {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            format!("渠道插件「{plugin_slug}」存在安全风险已被强制停用，拒绝处理渠道请求"),
+        ));
+    }
+    let active: Vec<_> = scoped
+        .into_iter()
+        .filter(|(_, status, _, _)| status == "listed")
+        .collect();
+    if active.is_empty() {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            format!("渠道插件「{plugin_slug}」当前已下架或停用"),
+        ));
+    }
+    let has_channel_cap = active.iter().any(|(_, _, _, manifest_json)| {
+        serde_json::from_str::<devpulse_core::store_pkg::Manifest>(manifest_json)
+            .ok()
+            .and_then(|m| m.plugin)
+            .is_some_and(|p| p.capabilities.iter().any(|c| c == "channel-provider"))
+    });
+    if !has_channel_cap {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            format!("插件「{plugin_slug}」未声明 channel-provider 消息渠道能力"),
+        ));
+    }
+    Ok(())
+}
+
 /// 将第三方渠道提单写入团队 `capsules`（默认入待认领池 `pool`，绝不自动启动本机 Agent）。
 pub fn ingest_team_channel_intake(
     hub: &Hub,
@@ -119,6 +188,17 @@ pub fn ingest_team_channel_intake(
 
     let mut conn = hub.db();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let security_blocked: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM store_items WHERE kind='plugin' AND slug=?1 AND security_flag=1 AND (project_id IS NULL OR project_id=?2))",
+        params![plugin_slug, project_id],
+        |r| r.get(0),
+    )?;
+    if security_blocked {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            format!("渠道插件「{plugin_slug}」存在安全风险已被强制停用，拒绝入站提单"),
+        ));
+    }
     let proj_active: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM hub_projects WHERE id=?1 AND archived_at IS NULL)",
         [project_id],
@@ -373,7 +453,7 @@ pub fn build_sanitized_card_payload(
     })
 }
 
-/// HTTP 路由：`POST /api/plugins/channels/{slug}/intake`（需有效成员/Bot Bearer 令牌且具备目标项目成员资格）。
+/// HTTP 路由：`POST /api/plugins/channels/{slug}/intake`（需有效成员/Bot Bearer 令牌、已上架启用的渠道插件且具备目标项目成员资格）。
 pub async fn http_channel_intake(
     State(hub): State<Hub>,
     headers: HeaderMap,
@@ -389,6 +469,7 @@ pub async fn http_channel_intake(
                 "项目不存在或无权投递".into(),
             ));
         }
+        ensure_registered_channel_plugin(&db, &slug, Some(req.project_id.trim()))?;
         u
     };
     let out = ingest_team_channel_intake(&hub, &slug, Some(&user.id), &req)?;
@@ -402,7 +483,20 @@ pub async fn http_channel_card_action(
     AxumPath(slug): AxumPath<String>,
     Json(req): Json<TeamChannelCardActionReq>,
 ) -> ApiResult {
-    let user = hub.auth(&headers)?;
+    let user = {
+        let db = hub.db();
+        let u = hub.auth_db(&db, &headers)?;
+        let cap_project: Option<String> = db
+            .query_row(
+                "SELECT project_id FROM capsules WHERE id=?1",
+                [req.capsule_id.trim()],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        ensure_registered_channel_plugin(&db, &slug, cap_project.as_deref())?;
+        u
+    };
     let out = apply_team_channel_card_action(&hub, &slug, Some(&user), &req)?;
     Ok(Json(out))
 }
@@ -744,5 +838,152 @@ printf '%s\n' "$render_line" >> "$OUT"
         assert_eq!(ctx_val["plugin_refs"][0]["ref_id"], json!("DT-1001"));
 
         bridge.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn http_channel_intake_requires_listed_active_channel_plugin() {
+        let hub = Hub::open(Path::new(":memory:")).unwrap();
+        let token = {
+            let db = hub.db();
+            db.execute(
+                "INSERT INTO users VALUES ('u_admin','admin','管理员','x','admin',0,NULL)",
+                [],
+            )
+            .unwrap();
+            owner::set_owner(&db, "u_admin").unwrap();
+            db.execute_batch(
+                "INSERT INTO hub_projects(id,slug,name,visibility,created_by,created_at,updated_at)
+                 VALUES ('p_order','order','订单中心','team','u_admin',1,1),
+                        ('p_other','other','其他项目','team','u_admin',1,1);
+                 INSERT INTO hub_project_members VALUES ('p_order','u_admin','maintainer',1);
+                 INSERT INTO hub_project_members VALUES ('p_other','u_admin','maintainer',1);",
+            )
+            .unwrap();
+            hub.issue_token(&db, "u_admin", None).unwrap()
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        let mk_req = |project_id: &str| TeamChannelIntakeReq {
+            channel_id: "grp-1".into(),
+            external_id: "ext-user-1".into(),
+            sender_name: "测试同学".into(),
+            project_id: project_id.into(),
+            title: "渠道提单校验测试".into(),
+            body: "正文".into(),
+            assignee_user_id: None,
+            category: None,
+            target_env: None,
+            external_ref: None,
+        };
+
+        // 1. 未注册插件必须返回 404，绝不创建胶囊
+        let err = http_channel_intake(
+            State(hub.clone()),
+            headers.clone(),
+            AxumPath("unregistered".into()),
+            Json(mk_req("p_order")),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::NOT_FOUND);
+
+        // 辅助插入不同状态的插件条目
+        let insert_plugin = |id: &str, slug: &str, scope: &str, pid: Option<&str>, status: &str, sec: i64, caps: &[&str]| {
+            let manifest = json!({
+                "agents": [],
+                "files": [],
+                "format": 1,
+                "kind": "plugin",
+                "plugin": {
+                    "api_version": "1.0",
+                    "author": "QA",
+                    "author_pubkey": "pk",
+                    "capabilities": caps,
+                    "has_process": false,
+                    "jcs_digest": "d",
+                    "permissions": { "fs": [], "net": [], "secrets": [] },
+                    "plugin_version": "0.1.0",
+                    "slug": slug
+                }
+            })
+            .to_string();
+            let db = hub.db();
+            db.execute(
+                "INSERT INTO store_items(id,kind,scope,project_id,slug,name,summary,author_id,author_name,latest_version,status,security_flag,created_at,updated_at)
+                 VALUES (?1,'plugin',?2,?3,?4,?4,'','u_admin','管理员',1,?5,?6,1,1)",
+                params![id, scope, pid, slug, status, sec],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO store_versions(item_id,version,manifest_json,digest,changelog,published_by,published_at)
+                 VALUES (?1,1,?2,'dig','','u_admin',1)",
+                params![id, manifest],
+            )
+            .unwrap();
+        };
+
+        // 2. 非渠道插件（仅 kb-source）返回 403
+        insert_plugin("it-kb", "kb-only", "general", None, "listed", 0, &["kb-source"]);
+        let err = http_channel_intake(
+            State(hub.clone()),
+            headers.clone(),
+            AxumPath("kb-only".into()),
+            Json(mk_req("p_order")),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::FORBIDDEN);
+
+        // 3. 项目专属渠道插件跨项目调用返回 403
+        insert_plugin("it-scoped", "proj-chan", "project", Some("p_other"), "listed", 0, &["channel-provider"]);
+        let err = http_channel_intake(
+            State(hub.clone()),
+            headers.clone(),
+            AxumPath("proj-chan".into()),
+            Json(mk_req("p_order")),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::FORBIDDEN);
+
+        // 4. 下架或标记安全风险的渠道插件返回 403
+        insert_plugin("it-off", "off-chan", "general", None, "withdrawn", 0, &["channel-provider"]);
+        let err = http_channel_intake(
+            State(hub.clone()),
+            headers.clone(),
+            AxumPath("off-chan".into()),
+            Json(mk_req("p_order")),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::FORBIDDEN);
+
+        insert_plugin("it-sec", "sec-chan", "general", None, "listed", 1, &["channel-provider"]);
+        let err = http_channel_intake(
+            State(hub.clone()),
+            headers.clone(),
+            AxumPath("sec-chan".into()),
+            Json(mk_req("p_order")),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::FORBIDDEN);
+
+        // 5. 已上架且启用的 channel-provider 插件允许入站提单
+        insert_plugin("it-ok", "dingtalk-ok", "general", None, "listed", 0, &["channel-provider"]);
+        let ok = http_channel_intake(
+            State(hub.clone()),
+            headers.clone(),
+            AxumPath("dingtalk-ok".into()),
+            Json(mk_req("p_order")),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(ok["ok"], json!(true));
+        assert_eq!(ok["status"], json!("pool"));
     }
 }

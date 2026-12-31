@@ -267,7 +267,7 @@ pub async fn status(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
         "estimated_bundle_bytes": estimate_bundle_bytes(&db)?,
         "max_bundle_bytes": IMPORT_BODY_LIMIT,
         "not_migrated": default_not_migrated_items(),
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": crate::build_version(),
         "schema": upgrade::VERSION,
         "commit": build_commit(),
     })))
@@ -530,7 +530,7 @@ pub async fn export_bundle(
             bundle_id,
             team_id,
             team_name,
-            source_hub_version: env!("CARGO_PKG_VERSION").into(),
+            source_hub_version: crate::build_version().into(),
             source_schema_version: upgrade::VERSION,
             source_commit: build_commit().map(str::to_string),
             exported_at: now,

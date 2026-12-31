@@ -454,9 +454,22 @@ mod tests {
         let request = |f: &Frame, token: &str| {
             http.post(format!("{url}/{}", f.op))
                 .bearer_auth(token)
-                .header("X-DevPulse-Protocol", "1")
+                .header(devpulse_core::protocol::HEADER_MIAOMO, "1")
+                .header(devpulse_core::protocol::HEADER, "1")
                 .json(f)
         };
+        // 验证纯新协议头 X-Miaomo-Protocol 与异常协议版本校验
+        assert_eq!(
+            http.post(format!("{url}/{}", pair.op))
+                .bearer_auth("ticket")
+                .header(devpulse_core::protocol::HEADER_MIAOMO, "99")
+                .json(&pair)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::BAD_REQUEST
+        );
         let reply: Frame = request(&pair, "ticket")
             .send()
             .await

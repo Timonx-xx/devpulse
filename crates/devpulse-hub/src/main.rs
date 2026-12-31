@@ -581,6 +581,14 @@ fn build_commit() -> Option<&'static str> {
         .filter(|s| !s.is_empty())
 }
 
+/// 正在运行的程序版本号：优先取构建期注入的发布标签 SemVer（MIAOMO_HUB_VERSION），回退 Crate 版本。
+pub(crate) fn build_version() -> &'static str {
+    option_env!("MIAOMO_HUB_VERSION")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(env!("CARGO_PKG_VERSION"))
+}
+
 pub(crate) fn configured_setup_token() -> Option<String> {
     env_dual("MIAOMO_HUB_SETUP_TOKEN", "DEVPULSE_HUB_SETUP_TOKEN")
 }
@@ -603,7 +611,7 @@ fn health_payload(hub: &Hub, configured_token: Option<&str>) -> Result<Value, Ap
         "brand": "Miaomo",
         "protocol_min": devpulse_core::protocol::MIN,
         "protocol_max": devpulse_core::protocol::CURRENT,
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": build_version(),
         "schema": upgrade::VERSION,
         "commit": build_commit(),
         "features": FEATURES,
@@ -3490,10 +3498,16 @@ async fn events(State(hub): State<Hub>, headers: HeaderMap, Query(q): Query<Afte
 }
 
 async fn team_guard(State(hub): State<Hub>, req: axum::extract::Request, next: axum::middleware::Next) -> Result<Response, ApiError> {
-    use devpulse_core::protocol::{HEADER, MIN, CURRENT, check};
-    if let Some(raw) = req.headers().get(HEADER) {
-        let n = raw.to_str().ok().and_then(|s| s.parse().ok()).ok_or_else(|| bad("桌面协议格式无效"))?;
-        check(n, MIN, CURRENT).map_err(|e| ApiError(StatusCode::UPGRADE_REQUIRED, e.into()))?;
+    use devpulse_core::protocol::{HEADER, HEADER_MIAOMO, MIN, CURRENT, check};
+    for header_name in [HEADER_MIAOMO, HEADER] {
+        if let Some(raw) = req.headers().get(header_name) {
+            let n = raw
+                .to_str()
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+                .ok_or_else(|| bad("桌面协议格式无效"))?;
+            check(n, MIN, CURRENT).map_err(|e| ApiError(StatusCode::UPGRADE_REQUIRED, e.into()))?;
+        }
     }
     // Authenticated routes already reject revoked tokens with 401, clearing desktop sessions.
     let path = req.uri().path();
@@ -3859,7 +3873,7 @@ async fn main() {
     feishu_bot::spawn_dispatch_watch(hub.clone());
     feishu_bot::spawn_stale_dispatch_watchdog(hub.clone());
     let listener = tokio::net::TcpListener::bind(listen).await.expect("监听端口");
-    println!("miaomo-hub (devpulse-hub) {}（构建 {}）监听 http://{listen}（数据：{}）", env!("CARGO_PKG_VERSION"), build_commit().unwrap_or("未知"), data.display());
+    println!("miaomo-hub (devpulse-hub) {}（构建 {}）监听 http://{listen}（数据：{}）", build_version(), build_commit().unwrap_or("未知"), data.display());
     let hub_shutdown = hub.clone();
     axum::serve(listener, app(hub).into_make_service_with_connect_info::<std::net::SocketAddr>())
         .with_graceful_shutdown(shutdown_signal())
@@ -6710,6 +6724,45 @@ async fn health_reports_running_program_and_is_never_cached() {
     let mut text = String::new();
     s.read_to_string(&mut text).await.unwrap();
     assert!(text.to_lowercase().contains("cache-control: no-store"), "{text}");
+    server.abort();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn team_guard_validates_both_miaomo_and_devpulse_protocol_headers() {
+    let dir = std::env::temp_dir().join(format!("dp-hub-proto-{}", new_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let hub = Hub::open(&dir.join("hub.db")).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app(hub)).await.unwrap() });
+
+    async fn send(addr: std::net::SocketAddr, headers: &[(&str, &str)]) -> String {
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut req = String::from("GET /api/health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n");
+        for (k, v) in headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        req.push_str("\r\n");
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).await.unwrap();
+        resp.lines().next().unwrap_or_default().to_string()
+    }
+
+    assert!(send(addr, &[("X-Miaomo-Protocol", "1")]).await.contains("200"), "合法 X-Miaomo-Protocol 应放行");
+    assert!(send(addr, &[("X-Miaomo-Protocol", "99")]).await.contains("426"), "过高 X-Miaomo-Protocol 应返回 426");
+    assert!(send(addr, &[("X-Miaomo-Protocol", "abc")]).await.contains("400"), "非法格式 X-Miaomo-Protocol 应返回 400");
+    assert!(send(addr, &[("X-DevPulse-Protocol", "99")]).await.contains("426"), "过高 X-DevPulse-Protocol 应返回 426");
+    assert!(
+        send(addr, &[("X-Miaomo-Protocol", "1"), ("X-DevPulse-Protocol", "1")]).await.contains("200"),
+        "双头均为当前版本应放行"
+    );
+    assert!(
+        send(addr, &[("X-Miaomo-Protocol", "99"), ("X-DevPulse-Protocol", "1")]).await.contains("426"),
+        "任一协议头版本不兼容都应返回 426"
+    );
+
     server.abort();
     std::fs::remove_dir_all(&dir).ok();
 }
