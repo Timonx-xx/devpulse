@@ -1,5 +1,21 @@
 # 变更记录
 
+## devpulse：修复 macOS 应用内热更新清单缺失与双平台 Latest 门禁（v0.2.148）（Hub 同步：无需升级 Hub，Schema 仍为 v12）
+
+- **Hub 同步说明（无需升级 Hub · Schema 仍为 v12）**：本次仅涉及发布流水线、桌面端更新诊断文案与文档，无 Hub 代码或数据库变更。
+- **1. 根因定位（`v0.2.143 → v0.2.147` 弹窗提示不支持自动更新）**：
+  - 核查 GitHub Actions Run `52948749268` 确认：`v0.2.147` 的 macOS 桌面包已完成编译、签名与校验，但在最后一步 `actions/upload-artifact@v4` 遭遇 GitHub Twirp 5 次超时失败导致 `publish-macos` 被跳过；而 `publish-release` 在未等待 macOS 的情况下已直接将仅含 `windows-x86_64` 的 `v0.2.147` 标为 `Latest`。
+  - macOS 客户端检查更新时因 `latest.json` 缺少 `darwin-aarch64` 条目命中 `UpdaterError::TargetsNotFound`，后端降级返回 `asset: None`，前端据此展示「此版本不支持在当前设备上自动更新，请手动下载安装包。」。
+  - 同时完成 macOS 本机复核：`tauri.conf.json`、`tauri.macos.conf.json`（含 `mainBinaryName: "Miaomo"` 与 `tauri 2.13.1` LaunchServices / `CFBundleExecutable` 重启链路）、Ed25519 公私钥匹配、ad-hoc 签名与无 `com.apple.quarantine` 解包路径均正常（本机已验证 `0.2.133 → 0.2.134 → 0.2.136 → 0.2.143` 连续热更新成功）。
+- **2. 发布流水线双平台 `Latest` 门禁与上传重试**：
+  - `apps/desktop/scripts/generate-latest-json.mjs` 的 `resolveLatestDecision` 新增 `shouldPromoteTarget`（与当前线上 `Latest` 做 SemVer 比较，既防止旧版倒退抢占，也不误把并行构建中缺 macOS 的更高版本提前标为 `Latest`），并补齐单测。
+  - `.github/workflows/release.yml` 在全平台发版（`build_macos == true`）时由 `publish-release` 先以 `--latest=false` 上传 Windows 与 Hub 资产，待 `publish-macos` 合并 `darwin-aarch64`、校验双平台 `latest.json` 齐全并上传全部资产后再原子提升 `Latest`；为 Hub / Windows / macOS 的 `actions/upload-artifact@v4` 及 `gh release upload` 增加 3 次重试抗网络抖动。
+- **3. 桌面端自动更新缺失原因精准诊断**：
+  - `apps/desktop/src-tauri/src/updater.rs` 的 `ReleaseInfo` 新增可选字段 `unavailable_reason` 与 `format_unavailable_reason`，区分 Apple Silicon 清单暂缺 `darwin-aarch64`、Intel Mac（`macos/x86_64`）暂未提供预编译包、Windows 清单暂缺与无 `latest.json` 四类场景并补齐单测。
+  - `UpdateDialog.tsx` 与 `SettingsPage.tsx` 优先展示后端具体原因并保留一键「手动下载安装包」回退入口，补齐前端单测。
+- **4. 文档与手册同步**：
+  - 同步 `README.md`、`README.en.md`、`docs/getting-started.md`、`docs/build-and-release.md` 与 `gh-pages` 在线图文手册，写明免费 ad-hoc 签名下的 macOS 热更新机制、钥匙串再次授权提示、Intel Mac 限制与 `.dmg` 覆盖手动升级路径。
+
 ## devpulse：全量测试清单 B1–B10 修复与发布链路加固（v0.2.147）（Hub 同步：建议同步升级 Hub，非强制，Schema 仍为 v12）
 
 - **Hub 同步说明（建议同步升级 Hub，非强制 · Schema 仍为 v12）**：本次无数据库 Schema 变更（仍为 v12），旧版 Hub 与新版 Miaomo 桌面端保持向后兼容；**建议团队同步升级 Hub 至 v0.2.147**，以启用 `X-Miaomo-Protocol` 协议头校验（B2）、渠道插件 `intake`/`card-action` 注册与安全停用前置校验（B5）以及 `/api/health` 真实发布版本号（B9）。

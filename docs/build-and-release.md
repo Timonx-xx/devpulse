@@ -47,14 +47,14 @@ cd apps/desktop && node scripts/generate-latest-json.mjs --tag v0.2.136 --print-
   1. **Windows 桌面端（`windows-latest`）**：原生 MSVC 构建 NSIS 安装包（跳过 `cargo-xwin`，不占用 本机 macOS 开发机 磁盘与算力），产出 `.exe`、`.sig`、`miaomo-bot-windows-x86_64.exe`（附 `devpulse-bot` 兼容别名）、`miaomo-plugin-windows-x86_64.exe` 与合并后的 `latest.json`；
   2. **macOS 桌面端（`macos-26-intel` 交叉编译 Apple Silicon `aarch64-apple-darwin`）**：使用与 `macos-26` 相同的 macOS 26 SDK（保持 Tahoe 窗口圆角与红绿灯尺寸一致），同时避开 GitHub 标准 macOS arm64 池容量拥堵导致的 15 分钟排队取消问题。产出首次安装用的 `Miaomo_<版本>_aarch64.dmg`（`.app/Contents/MacOS/Miaomo`）、应用内更新用的 `.app.tar.gz` 与 `.sig`，以及 `miaomo-bot-macos-aarch64` / `devpulse-bot-macos-aarch64` / `miaomo-plugin-macos-aarch64`。打包后重新挂载 dmg，校验 `Applications` 软链、整包 ad-hoc 签名、`arm64` 架构、版本号、非系统动态库依赖及更新包签名一致性（真实启动冒烟由 `ci.yml` 的原生 `macos-26-intel` 任务覆盖；`ci.yml` 对 `main` 分支按提交独立并发不互相取消）。在 Windows 与 Hub 发布之后单独追加到同一个 Release，并把 `darwin-aarch64` 条目合并进 `latest.json`，不改动 `windows-x86_64` 条目；
   3. **Hub Linux 静态二进制（`ubuntu-24.04` + `ubuntu-24.04-arm`）**：分别构建 `x86_64-unknown-linux-musl` 与 `aarch64-unknown-linux-musl` 纯静态二进制（注入完整 40 位 `MIAOMO_BUILD_COMMIT` 与发布标签 `MIAOMO_RELEASE_TAG`），在各自原生 Runner 上执行静态链接核验、实跑 `/api/health` 版本号与提交号校验及 `--healthcheck` / `SIGTERM` 冒烟，打包为 `devpulse-hub-linux-x86_64-musl.tar.gz`、`devpulse-hub-linux-aarch64-musl.tar.gz`（包内含 `devpulse-hub` 与 `miaomo-hub` 软链），并同步发布 `miaomo-bot-linux-*-musl`、`devpulse-bot-linux-*-musl`、`miaomo-plugin-linux-*-musl`（均附 `.sha256`）与 `devpulse-hub-manifest.json`、`devpulse-hub-SHA256SUMS.txt`。
-  4. **SemVer `Latest` 防竞态保护**：`publish-release` 与 `publish-macos` 在创建 Release 前均通过 `generate-latest-json.mjs --check-latest` 比对线上所有正式版 SemVer，仅当当前标签为最高正式版时传 `--latest`，否则传 `--latest=false`；发布完成后再做一次线上最大正式版校准，杜绝并发旧版抢占 `Latest`。
+  4. **双平台 `Latest` 门禁与产物上传重试（防 macOS 缺条目）**：全平台正式发版（`targets=all`）时，`publish-release` 先以 `--latest=false` 上传 Windows 与 Hub 产物，待 `publish-macos` 将 `darwin-aarch64` 合并进 `latest.json`、校验双平台条目齐全并上传全部资产后，再由 `generate-latest-json.mjs --check-latest`（`shouldPromoteTarget`）核对 SemVer 并原子提升为 `Latest`——杜绝构建时间窗或 macOS 偶发失败导致线上 `Latest` 缺少 `darwin-aarch64` 条目，同时不倒退覆盖更高正式版；各构建 job 的 `actions/upload-artifact@v4` 与 `gh release upload` 均内置 3 次重试以抗 GitHub Twirp 瞬时超时。
 - **签名私钥配置（Secrets 占位，绝不入库也不经手 Agent）**：
   由仓库管理员在 GitHub 仓库 **Settings → Secrets and variables → Actions** 手动新增：
   | Secret 名称 | 是否必填 | 填写内容 |
   | :--- | :---: | :--- |
   | `TAURI_SIGNING_PRIVATE_KEY` | 必填 | 本机 `~/.tauri/devpulse-updater.key` 的完整原文 |
   | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | 可选 | 私钥口令（无口令私钥留空即可） |
-  > 若未配置 `TAURI_SIGNING_PRIVATE_KEY`，流水线会在打包前立即报错中止，防止误发未签名包。GitHub 的 macOS 构建机有时要排队较久，排队或构建失败都不影响 Windows 与 Hub 先发布；失败时修复后用 `workflow_dispatch` 选 `targets=macos` 对同一标签补发，流水线会以线上 `latest.json` 为底合并。
+  > 若未配置 `TAURI_SIGNING_PRIVATE_KEY`，流水线会在打包前立即报错中止，防止误发未签名包。全平台发版时，Windows 与 Hub 产物仍会先上传到对应 Release 供手动下载，但 GitHub `Latest` 标记会等 macOS 产物与 `darwin-aarch64` 合并进 `latest.json` 后再切换，保证自动更新端点始终包含完整双平台条目；若 macOS 偶发失败，修复或重跑 `workflow_dispatch`（`targets=macos`）补发同一标签后会自动合并并提升 `Latest`。
 
 ---
 

@@ -4,6 +4,12 @@
 
 ## 近期重点版本速览
 
+### [v0.2.148](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.148)（修复 macOS 应用内热更新清单缺失与发布流水线双平台 Latest 门禁 · 无需升级 Hub · Schema 仍为 v12）
+- **根治 macOS `latest.json` 缺 `darwin-aarch64` 条目**：全平台正式发版时，Windows 与 Hub 产物先以 `--latest=false` 上传，待 macOS 构建完成、把 `darwin-aarch64` 合并进 `latest.json` 并校验双平台条目齐全后再原子提升为 GitHub `Latest`；同步为 `actions/upload-artifact@v4` 与 `gh release upload` 增加 3 次阶梯重试，避免 GitHub Twirp 瞬时超时导致丢弃 macOS 产物（解决 `v0.2.147` 缺 macOS 包导致 macOS 客户端无法热更新的问题）。
+- **明确展示不可自动更新的具体原因**：后端 `ReleaseInfo` 新增 `unavailable_reason`，更新弹窗与「设置 → 关于」按系统架构与错误类型精准区分「当前版本清单暂缺 macOS（Apple Silicon）包」「Intel Mac 暂未提供预编译包」与「尚未附带 `latest.json`」，不再一律笼统提示「此版本不支持在当前设备上自动更新」。
+- **补齐文档与手动升级路径**：同步 README（中/英）、首装引导与在线手册，明确免费 ad-hoc 签名下 macOS Apple Silicon 热更新机制、钥匙串再次授权提示与 `.dmg` 覆盖手动升级路径。
+- **Hub 同步说明**：**无需升级 Hub（纯桌面端与发布流水线修复，Schema 仍为 v12）**。
+
 ### [v0.2.147](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.147)（全量测试清单 B1–B10 修复：Hub 协议头双读、分屏边聊兜底与随版发布 miaomo-plugin · 建议同步升级 Hub，非强制 · Schema 仍为 v12）
 - **发版与 CI 加固（B1 / B6 / B10）**：发布流水线新增 SemVer 2.0.0 最大版本校验与发布后自动校准，彻底杜绝并行旧版抢占 GitHub `Latest` 标签；随版同步发布 Linux（`x86_64`/`aarch64` musl）、Windows 与 macOS（Apple Silicon）的 `miaomo-plugin` CLI 预编译二进制；`main` 分支 CI 按提交独立运行不再互相取消。
 - **Hub 协议头双读与渠道插件入站校验（B2 / B5 / B9）**：Hub `team_guard` 中间件同时校验 `X-Miaomo-Protocol` 与 `X-DevPulse-Protocol`；渠道插件 HTTP 接口（`/api/plugins/channels/{slug}/{intake,card-action}`）前置校验插件已在共享中心上架启用、作用域匹配目标项目、声明 `channel-provider` 且未触发安全停用；`/api/health` 返回真实发布版本号，Hub 静态压缩包内附 `miaomo-hub` 软链。

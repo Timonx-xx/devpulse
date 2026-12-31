@@ -204,7 +204,7 @@ For Apple Silicon (M-series) on macOS 13 or later. There is no prebuilt package 
    - **macOS 15 or later**: try to open the app, dismiss the alert, then go to **System Settings → Privacy & Security**, scroll down and click **Open Anyway**.
    - **macOS 13 / 14**: Control-click Miaomo in Applications, choose **Open**, then click **Open**.
    - **Or remove the quarantine attribute** in Terminal (any version): `xattr -dr com.apple.quarantine /Applications/Miaomo.app`
-4. Later versions update in-app and need no further approval. When a new version is found, a dialog shows its release notes with **Install and restart** or **Later**.
+4. Later versions update in-app on Apple Silicon (verified with an Ed25519 signature and unpacked without `com.apple.quarantine`, so no repeated Gatekeeper approval is required; because the bundle uses free ad-hoc signing, macOS may ask for Keychain access again—click **Always Allow**). If you ever need to upgrade manually, download the latest `.dmg` from Releases, drag Miaomo into Applications to replace it, and approve once; your local database and settings remain intact. Intel Macs have no prebuilt updater package—[run from source](#run-from-source) instead.
 
 ### Run from source
 
