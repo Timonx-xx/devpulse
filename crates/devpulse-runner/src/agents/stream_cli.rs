@@ -479,6 +479,12 @@ pub fn build_cli_args(req: &StreamCliRequest) -> Result<Vec<String>, String> {
                 args.push(dis.join(","));
             } else if req.mode == RuntimeMode::FullAccess {
                 args.push("--always-approve".into());
+            } else if req.mode == RuntimeMode::Auto {
+                // Grok 2.x 无人值守时 `acceptEdits` 仍会拒绝自己的编辑，须显式放行改文件；其余操作照旧不放行
+                for tool in ["Edit", "Write"] {
+                    args.push("--allow".into());
+                    args.push(tool.into());
+                }
             }
             if let Some(ref sys) = req.system_append
                 && !sys.trim().is_empty()
@@ -1446,11 +1452,20 @@ pub async fn run_turn(
             format!("进程以非零状态退出（{:?}）", status.and_then(|s| s.code()))
         };
         Some(msg)
+    } else if final_text.is_none() && let Some(what) = grok_unapproved(&stderr_text) {
+        // 退出码为 0 且没有结果：不能当作完成
+        Some(format!("Grok 在后台运行时无法请求审批，已停下：{what}。可换用其他 Agent 继续，或在「设置」把运行模式改为完全访问"))
     } else {
         None
     };
 
     StreamCliOutcome { session_id, final_text, interrupted, error }
+}
+
+/// Grok 需要审批而停下时只写 stderr，返回被拒的操作。
+fn grok_unapproved(stderr: &str) -> Option<String> {
+    let line = stderr.lines().rev().find_map(|l| l.trim().strip_prefix("permission required:"))?;
+    Some(line.split(" was not run").next().unwrap_or(line).trim().to_string())
 }
 
 /// 自动续跑的 `result`，且本轮用户消息仍在排队：不是当前回合的结果。
@@ -1997,6 +2012,23 @@ mod tests {
         assert!(g_args.windows(2).any(|w| w == ["--rules", "static rules"]));
         assert!(g_args.windows(2).any(|w| w == ["--disallowed-tools", "Edit,Write,mcp__user_db_writer__*"]));
         assert!(!g_args.iter().any(|a| a == "--always-approve"));
+        assert!(!g_args.iter().any(|a| a == "--allow"), "只读阶段不放行编辑");
+
+        // 自动模式只放行改文件，不放行命令
+        let auto = StreamCliRequest { read_only: false, mode: RuntimeMode::Auto, ..grok_req.clone() };
+        let args = build_cli_args(&auto).unwrap();
+        let allowed: Vec<&str> = args.windows(2).filter(|w| w[0] == "--allow").map(|w| w[1].as_str()).collect();
+        assert_eq!(allowed, ["Edit", "Write"]);
+        assert!(!args.iter().any(|a| a == "--always-approve"));
+        let supervised = StreamCliRequest { mode: RuntimeMode::Supervised, ..auto };
+        assert!(!build_cli_args(&supervised).unwrap().iter().any(|a| a == "--allow"));
+    }
+
+    #[test]
+    fn grok_stopped_for_approval_is_not_a_success() {
+        let err = "still waiting\npermission required: Execute `make test` was not run, as a headless run cannot ask for approval";
+        assert_eq!(grok_unapproved(err).as_deref(), Some("Execute `make test`"));
+        assert!(grok_unapproved("grok: still waiting for background service").is_none());
     }
 
     #[test]
