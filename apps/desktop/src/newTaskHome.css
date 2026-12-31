@@ -1,0 +1,776 @@
+/* 新任务首页 · 方案 D（去可继续列表 · 蜷猫几何主视觉 · 单层沉底输入舱）。
+ * 独立收敛在单一文件，减少与并行会话在公共样式上的合并冲突。
+ */
+
+.newtask.nt-home {
+  --nt-canvas: #f8f8f7;
+  --nt-well: rgba(255, 255, 255, 0.86);
+  --nt-ring: rgba(20, 20, 22, 0.052);
+  --nt-ring-outer: rgba(20, 20, 22, 0.03);
+  --nt-medal-bg: linear-gradient(180deg, #ffffff 0%, #f5f5f3 100%);
+  --nt-medal-border: rgba(20, 20, 22, 0.09);
+  --nt-medal-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.95), 0 1px 2px rgba(16, 16, 20, 0.04), 0 12px 32px rgba(16, 16, 20, 0.055);
+  --nt-cat-ink: #161618;
+  --nt-card-bg: #ffffff;
+  --nt-collar-bg: rgba(20, 20, 22, 0.02);
+  --nt-card-border: rgba(20, 20, 22, 0.11);
+  --nt-card-shadow: 0 1px 2px rgba(16, 16, 20, 0.04), 0 10px 30px rgba(16, 16, 20, 0.055);
+  --nt-card-focus-border: rgba(20, 20, 22, 0.24);
+  --nt-card-focus-shadow: 0 0 0 1px rgba(20, 20, 22, 0.18), 0 12px 36px rgba(16, 16, 20, 0.075);
+  --nt-cta-bg: #18181b;
+  --nt-cta-hover: #2c2c31;
+  --nt-cta-active: #09090b;
+  --nt-cta-text: #ffffff;
+  --nt-cta-disabled-bg: #c8c8ce;
+  --nt-cta-disabled-text: #ffffff;
+
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  background: var(--nt-canvas);
+  overflow: hidden;
+}
+
+:root[data-theme="dark"] .newtask.nt-home {
+  --nt-canvas: #18181b;
+  --nt-well: rgba(255, 255, 255, 0.026);
+  --nt-ring: rgba(255, 255, 255, 0.048);
+  --nt-ring-outer: rgba(255, 255, 255, 0.025);
+  --nt-medal-bg: linear-gradient(180deg, #26262b 0%, #1d1d21 100%);
+  --nt-medal-border: rgba(255, 255, 255, 0.095);
+  --nt-medal-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.085), 0 2px 6px rgba(0, 0, 0, 0.42), 0 16px 40px rgba(0, 0, 0, 0.36);
+  --nt-cat-ink: #f0f0f2;
+  --nt-card-bg: #202024;
+  --nt-collar-bg: rgba(255, 255, 255, 0.024);
+  --nt-card-border: rgba(255, 255, 255, 0.10);
+  --nt-card-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.045), 0 2px 6px rgba(0, 0, 0, 0.34), 0 16px 44px rgba(0, 0, 0, 0.38);
+  --nt-card-focus-border: rgba(255, 255, 255, 0.24);
+  --nt-card-focus-shadow: 0 0 0 1px rgba(255, 255, 255, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 18px 48px rgba(0, 0, 0, 0.46);
+  --nt-cta-bg: #ececef;
+  --nt-cta-hover: #ffffff;
+  --nt-cta-active: #d4d4d8;
+  --nt-cta-text: #121214;
+  --nt-cta-disabled-bg: #2e2e34;
+  --nt-cta-disabled-text: #8b8b96;
+}
+
+/* 静谧单色柔和背光，覆盖旧版彩雾渐变 */
+.newtask.nt-home::before,
+:root[data-theme="dark"] .newtask.nt-home::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 180px 0;
+  opacity: 1;
+  pointer-events: none;
+  background: radial-gradient(ellipse 56% 52% at 50% 42%, var(--nt-well) 0%, transparent 74%);
+}
+
+/* 顶栏：干净透明无底线，右侧展示本机与 Agent 就绪状态 */
+html[data-os] .newtask.nt-home .ctool,
+.newtask.nt-home .ctool {
+  flex: none;
+  z-index: 5;
+  background: transparent;
+  border-bottom-color: transparent;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+.nt-home-status {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-caption);
+  color: var(--text-tertiary);
+  white-space: nowrap;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.nt-status-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--light-idle);
+}
+.nt-status-dot.ok { background: var(--light-running); }
+.nt-status-dot.wait { background: var(--light-unread); }
+.nt-status-dot.warn { background: var(--light-attention); }
+
+/* 主画布纵向容器：常规态上居中下沉底，内容过高或矮窗时整体平滑滚动不裁切 */
+html[data-os] .newtask.nt-home .nt-home-body,
+.newtask.nt-home .nt-home-body {
+  position: relative;
+  z-index: 1;
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 0;
+  background: none;
+}
+
+/* 上半区：蜷猫雕塑主视觉（去掉可继续任务列表） */
+.nt-home-upper {
+  flex: 1 0 auto;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 16px 28px 28px;
+}
+
+.nt-home-centerpiece {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  max-width: 100%;
+}
+
+.nt-home-orbit {
+  position: relative;
+  width: 112px;
+  height: 112px;
+  display: grid;
+  place-items: center;
+  margin-bottom: 24px;
+}
+
+.nt-home-orbit::before,
+.nt-home-orbit::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+}
+
+.nt-home-orbit::before {
+  width: 184px;
+  height: 184px;
+  border: 1px solid var(--nt-ring);
+}
+
+.nt-home-orbit::after {
+  width: 312px;
+  height: 312px;
+  border: 1px solid var(--nt-ring-outer);
+}
+
+.nt-home-axis {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 380px;
+  height: 1px;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    var(--nt-ring-outer) 26%,
+    transparent 42%,
+    transparent 58%,
+    var(--nt-ring-outer) 74%,
+    transparent 100%
+  );
+}
+
+.nt-home-medal {
+  position: relative;
+  z-index: 2;
+  width: 92px;
+  height: 92px;
+  border-radius: 26px;
+  background: var(--nt-medal-bg);
+  border: 1px solid var(--nt-medal-border);
+  box-shadow: var(--nt-medal-shadow);
+  display: grid;
+  place-items: center;
+  color: var(--nt-cat-ink);
+  transition: transform var(--t-mid) var(--ease);
+}
+
+.nt-home-medal:hover {
+  transform: translateY(-2px);
+}
+
+.nt-home-medal svg {
+  width: 60px;
+  height: 60px;
+  display: block;
+}
+
+.nt-home-kicker {
+  display: inline-flex;
+  align-items: center;
+  font-family: var(--mono);
+  font-size: var(--fs-micro);
+  font-weight: var(--fw-medium);
+  letter-spacing: 0.24em;
+  text-transform: uppercase;
+  padding-left: 0.24em;
+  color: var(--text-tertiary);
+  margin-bottom: 10px;
+}
+
+.nt-home-title {
+  margin: 0;
+  font-size: 28px;
+  font-weight: var(--fw-strong);
+  letter-spacing: -0.025em;
+  line-height: 36px;
+  color: var(--text-primary);
+}
+
+.nt-home-meta {
+  margin-top: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: var(--fs-body);
+  line-height: 20px;
+  color: var(--text-tertiary);
+  max-width: 100%;
+}
+
+.nt-home-sep {
+  opacity: 0.55;
+}
+
+.nt-home-path {
+  font-family: var(--mono);
+  font-size: var(--fs-caption);
+  color: var(--text-secondary);
+  max-width: 360px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.nt-home-mode-warn {
+  color: var(--warning-text);
+  font-weight: var(--fw-medium);
+}
+
+.nt-home-unbound {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  color: var(--text-secondary);
+}
+
+.nt-home-unbound > .link {
+  font-size: inherit;
+  line-height: inherit;
+}
+
+.nt-home-empty-acts {
+  margin-top: 16px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.nt-home-empty-note {
+  margin: 10px 0 0;
+  font-size: var(--fs-caption);
+  color: var(--text-tertiary);
+}
+
+/* 下半区：永久沉底单层输入舱（无外托嵌套） */
+.nt-home-dock {
+  flex: none;
+  width: 100%;
+  padding: 0 28px 24px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.nt-home-dock-inner {
+  max-width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.nt-home-dock-inner > .nt-samples {
+  margin-bottom: 2px;
+}
+
+.nt-home-dock-inner > .banner,
+.nt-home-dock-inner > .inline-advice,
+.nt-home-dock-inner > .pilot-err {
+  margin: 0;
+}
+
+/* 单层一体式输入舱 */
+html[data-os] .newtask.nt-home .nt-card,
+.newtask.nt-home .nt-card {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  border-radius: 16px;
+  background: var(--nt-card-bg);
+  border: 1px solid var(--nt-card-border);
+  box-shadow: var(--nt-card-shadow);
+  overflow: hidden;
+  transition: border-color var(--t-mid) var(--ease), box-shadow var(--t-mid) var(--ease);
+}
+
+html[data-os] .newtask.nt-home .nt-card.glass:focus-within:not(.over),
+.newtask.nt-home .nt-card.glass:focus-within:not(.over) {
+  border-color: var(--nt-card-focus-border);
+  box-shadow: var(--nt-card-focus-shadow);
+}
+
+html[data-os] .newtask.nt-home .nt-card.glass.over,
+.newtask.nt-home .nt-card.glass.over {
+  background: var(--accent-subtle);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent), var(--shadow-popover);
+}
+
+/* 一体式顶栏槽（左：项目+分支 / 工作区模式；右：Agent / 模型 或 赛马状态） */
+.nt-ctx-deck {
+  min-height: 40px;
+  padding: 6px 12px;
+  background: var(--nt-collar-bg);
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.nt-ctx-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.nt-ctx-sep {
+  width: 1px;
+  height: 14px;
+  background: var(--border-default);
+  margin: 0 4px;
+  flex: none;
+}
+
+html[data-os] .newtask.nt-home .nt-ctx-deck .select,
+.newtask.nt-home .nt-ctx-deck .select {
+  height: 28px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  box-shadow: none;
+  font-size: var(--fs-caption);
+  font-weight: var(--fw-medium);
+  color: var(--text-primary);
+  gap: 6px;
+}
+
+html[data-os] .newtask.nt-home .nt-ctx-deck .select:hover:not(:disabled),
+html[data-os] .newtask.nt-home .nt-ctx-deck .select.open,
+.newtask.nt-home .nt-ctx-deck .select:hover:not(:disabled),
+.newtask.nt-home .nt-ctx-deck .select.open {
+  background: var(--fill-hover);
+  box-shadow: none;
+}
+
+html[data-os] .newtask.nt-home .nt-ctx-deck .select.nt-ctx-muted,
+.newtask.nt-home .nt-ctx-deck .select.nt-ctx-muted {
+  color: var(--text-secondary);
+  font-weight: var(--fw-regular);
+}
+
+html[data-os] .newtask.nt-home .nt-ctx-deck .select.nt-ctx-warn,
+.newtask.nt-home .nt-ctx-deck .select.nt-ctx-warn {
+  background: var(--warning-subtle);
+  color: var(--warning-text);
+  font-weight: var(--fw-medium);
+}
+
+html[data-os] .newtask.nt-home .nt-ctx-deck .select.model,
+.newtask.nt-home .nt-ctx-deck .select.model {
+  color: var(--text-secondary);
+  font-weight: var(--fw-regular);
+}
+
+/* 赛马激活时隐藏未展开的单路 Agent/Model 选择器，保留已展开菜单以支持 Shift 连续加路 */
+.nt-ctx-deck.racing .select:is(.agent, .model):not(.open) {
+  display: none;
+}
+
+.nt-ctx-branch {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 6px;
+  border-radius: 6px;
+  font-family: var(--mono);
+  font-size: var(--fs-caption);
+  color: var(--text-tertiary);
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.nt-ctx-btn {
+  height: 28px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-caption);
+  font-weight: var(--fw-medium);
+  color: var(--text-primary);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
+}
+
+.nt-ctx-btn:hover {
+  background: var(--fill-hover);
+}
+
+.nt-ctx-btn.race-ctl {
+  background: var(--accent-subtle);
+  color: var(--accent-text);
+}
+
+.nt-ctx-btn.race-ctl:hover {
+  background: var(--accent-subtle-hover);
+}
+
+/* 内嵌展开带（同题赛马参赛名单 / 高级执行选项），收在单层卡片内部 */
+.nt-inline-band {
+  padding: 12px 16px;
+  background: var(--nt-collar-bg);
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.nt-inline-hd {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--fs-caption);
+  color: var(--text-secondary);
+}
+
+.nt-inline-hd > b {
+  color: var(--text-primary);
+  font-weight: var(--fw-strong);
+}
+
+.nt-inline-note {
+  flex: 1;
+  min-width: 0;
+  color: var(--text-tertiary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.nt-inline-hd > .link {
+  flex: none;
+  color: var(--text-secondary);
+  font-size: var(--fs-caption);
+}
+
+/* 参赛名单在单层输入舱内横向排列，不嵌套多余边框 */
+html[data-os] .newtask.nt-home .nt-inline-band .race-roster,
+.newtask.nt-home .nt-inline-band .race-roster {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+html[data-os] .newtask.nt-home .nt-inline-band .race-lanes,
+.newtask.nt-home .nt-inline-band .race-lanes {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+html[data-os] .newtask.nt-home .nt-inline-band .race-lane,
+.newtask.nt-home .nt-inline-band .race-lane {
+  height: 32px;
+  padding: 0 6px 0 8px;
+  border-radius: 8px;
+  background: var(--nt-card-bg);
+  border: 1px solid var(--border-default);
+  gap: 4px;
+}
+
+html[data-os] .newtask.nt-home .nt-inline-band .race-lane > i,
+.newtask.nt-home .nt-inline-band .race-lane > i {
+  padding: 0 4px;
+  background: none;
+  font-family: var(--mono);
+  color: var(--text-tertiary);
+}
+
+html[data-os] .newtask.nt-home .nt-inline-band .race-lane .select,
+.newtask.nt-home .nt-inline-band .race-lane .select {
+  height: 24px;
+  padding: 0 6px;
+  border-radius: 6px;
+  background: transparent;
+  box-shadow: none;
+  font-size: var(--fs-caption);
+}
+
+html[data-os] .newtask.nt-home .nt-inline-band .race-lane .select:hover:not(:disabled),
+.newtask.nt-home .nt-inline-band .race-lane .select:hover:not(:disabled) {
+  background: var(--fill-hover);
+}
+
+html[data-os] .newtask.nt-home .nt-inline-band .race-lane > .nt-flag-x,
+.newtask.nt-home .nt-inline-band .race-lane > .nt-flag-x {
+  width: 20px;
+  height: 20px;
+  margin-left: 0;
+}
+
+/* 高级执行选项两列栅格 */
+.nt-adv-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 20px;
+}
+
+.nt-home-dock-inner.narrow-stage .nt-adv-grid {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+html[data-os] .newtask.nt-home .nt-inline-band .nt-row,
+.newtask.nt-home .nt-inline-band .nt-row {
+  min-height: 28px;
+  font-size: var(--fs-caption);
+  color: var(--text-secondary);
+}
+
+html[data-os] .newtask.nt-home .nt-inline-band .nt-row > .select,
+.newtask.nt-home .nt-inline-band .nt-row > .select {
+  min-width: 180px;
+  height: 28px;
+}
+
+.nt-home-kb-sep {
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+/* 附件与激活状态标签 */
+html[data-os] .newtask.nt-home .nt-active-flags,
+.newtask.nt-home .nt-active-flags {
+  padding: 10px 16px 0;
+}
+
+/* 主输入区 */
+html[data-os] .newtask.nt-home .nt-prompt,
+.newtask.nt-home .nt-prompt {
+  min-height: 86px;
+  max-height: 220px;
+  padding: 14px 18px 8px;
+  font-size: var(--fs-reading);
+  line-height: 22px;
+  color: var(--text-primary);
+}
+
+html[data-os] .newtask.nt-home .nt-active-flags ~ .nt-prompt,
+.newtask.nt-home .nt-active-flags ~ .nt-prompt {
+  padding-top: 8px;
+}
+
+/* 底部动作栏 */
+html[data-os] .newtask.nt-home .nt-bar,
+.newtask.nt-home .nt-bar {
+  padding: 6px 12px 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.nt-bar-sep {
+  width: 1px;
+  height: 14px;
+  background: var(--border-subtle);
+  margin: 0 2px;
+  flex: none;
+}
+
+html[data-os] .newtask.nt-home .nt-bar .attach,
+.newtask.nt-home .nt-bar .attach {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+}
+
+html[data-os] .newtask.nt-home .nt-bar .race-add,
+.newtask.nt-home .nt-bar .race-add {
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 7px;
+  font-size: var(--fs-caption);
+  color: var(--text-secondary);
+}
+
+html[data-os] .newtask.nt-home .nt-bar.racing .race-add,
+.newtask.nt-home .nt-bar.racing .race-add {
+  background: var(--accent-subtle);
+  border: 1px solid var(--accent-border);
+  color: var(--accent-text);
+}
+
+.nt-ctx-summary {
+  height: 28px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  font-size: var(--fs-caption);
+  color: var(--text-tertiary);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
+}
+
+.nt-ctx-summary:hover {
+  background: var(--fill-hover);
+  color: var(--text-primary);
+}
+
+/* 方案 D 沉稳单色墨水发送圆钮 / 赛马胶囊按钮 */
+html[data-os] .newtask.nt-home .btn.primary.send,
+.newtask.nt-home .btn.primary.send {
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: var(--nt-cta-bg);
+  color: var(--nt-cta-text);
+  box-shadow: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  flex: none;
+  transition: background var(--t-fast) var(--ease), transform var(--t-press) var(--ease);
+}
+
+html[data-os] .newtask.nt-home .btn.primary.send:hover:not(:disabled),
+.newtask.nt-home .btn.primary.send:hover:not(:disabled) {
+  background: var(--nt-cta-hover);
+}
+
+html[data-os] .newtask.nt-home .btn.primary.send:active:not(:disabled),
+.newtask.nt-home .btn.primary.send:active:not(:disabled) {
+  background: var(--nt-cta-active);
+  transform: scale(0.96);
+}
+
+html[data-os] .newtask.nt-home .btn.primary.send:disabled,
+.newtask.nt-home .btn.primary.send:disabled {
+  background: var(--nt-cta-disabled-bg);
+  color: var(--nt-cta-disabled-text);
+  opacity: 1;
+}
+
+html[data-os] .newtask.nt-home .btn.primary.send.nt-send-pill,
+.newtask.nt-home .btn.primary.send.nt-send-pill {
+  width: auto;
+  padding: 0 13px;
+  border-radius: 999px;
+  font-size: var(--fs-caption);
+  font-weight: var(--fw-medium);
+  white-space: nowrap;
+}
+
+/* 矮视口 / 分屏窄窗保护：压缩主视觉留白，保持输入舱完整可见 */
+@media (max-height: 680px) {
+  .nt-home-upper {
+    padding: 12px 24px 16px;
+  }
+  .nt-home-orbit {
+    width: 88px;
+    height: 88px;
+    margin-bottom: 14px;
+  }
+  .nt-home-orbit::before {
+    width: 144px;
+    height: 144px;
+  }
+  .nt-home-orbit::after {
+    width: 240px;
+    height: 240px;
+  }
+  .nt-home-medal {
+    width: 74px;
+    height: 74px;
+    border-radius: 20px;
+  }
+  .nt-home-medal svg {
+    width: 48px;
+    height: 48px;
+  }
+  .nt-home-dock {
+    padding: 0 20px 16px;
+  }
+}
+
+@media (max-width: 860px) {
+  .nt-home-dock {
+    padding: 0 16px 16px;
+  }
+  .nt-adv-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .nt-home-medal,
+  .newtask.nt-home .nt-card,
+  .newtask.nt-home .btn.primary.send {
+    transition: none;
+  }
+  .nt-home-medal:hover {
+    transform: none;
+  }
+}
