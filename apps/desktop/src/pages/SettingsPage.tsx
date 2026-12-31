@@ -1962,7 +1962,7 @@ export function About({ onOpenStorage }: { onOpenStorage: () => void }) {
             <small className="muted">
               {latest.asset
                 ? `更新包：${displayVersion(latest.asset.name)}${latest.asset.size ? `（${formatBytes(latest.asset.size)}）` : ""}`
-                : "此版本不支持在当前设备上自动更新，请手动下载安装包。"}
+                : displayVersion(latest.unavailable_reason || "此版本暂未提供当前设备的自动更新包，请手动下载安装包。")}
             </small>
             {installErr && (
               <div className="banner warn small">

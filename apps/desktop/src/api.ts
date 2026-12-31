@@ -2356,6 +2356,7 @@ export interface ReleaseInfo {
   published_at: string | null;
   prerelease: boolean;
   asset: UpdateAsset | null;
+  unavailable_reason?: string | null;
 }
 export interface UpdateCheckResult {
   current_version: string;

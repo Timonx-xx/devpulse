@@ -208,6 +208,8 @@ pub struct ReleaseInfo {
     pub published_at: Option<String>,
     pub prerelease: bool,
     pub asset: Option<UpdateAsset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1305,17 +1307,51 @@ async fn resolve_manifest_sources(
     })
 }
 
+/// 当已发现更高版本但无法走应用内自动更新时，向用户说明具体原因（避免统一笼统提示「当前设备不支持」）。
+pub fn format_unavailable_reason(
+    err: Option<&UpdaterError>,
+    tag_name: &str,
+    os: &str,
+    arch: &str,
+) -> String {
+    match err {
+        Some(UpdaterError::TargetNotFound(_) | UpdaterError::TargetsNotFound(_)) => match (os, arch) {
+            ("macos", "aarch64") => format!(
+                "版本 {tag_name} 的更新清单（latest.json）暂未包含 macOS（Apple Silicon）自动更新包（可能仍在构建中或本次发布缺少 macOS 产物），请稍后重试检查，或点击「手动下载安装包」前往 GitHub Releases 获取。"
+            ),
+            ("macos", "x86_64") => {
+                "当前设备为 Intel Mac（macos/x86_64），暂未提供预编译自动更新包，请参考文档从源码运行或查看 GitHub Releases。".into()
+            }
+            ("windows", "x86_64") => format!(
+                "版本 {tag_name} 的更新清单（latest.json）暂未包含 Windows（x64）自动更新包（可能仍在构建中），请稍后重试检查，或点击「手动下载安装包」前往 GitHub Releases 获取。"
+            ),
+            _ => format!(
+                "版本 {tag_name} 暂未提供当前系统（{os}/{arch}）的自动更新包，请点击「手动下载安装包」前往 GitHub Releases 查看。"
+            ),
+        },
+        _ => format!(
+            "版本 {tag_name} 尚未附带自动更新清单（latest.json），请点击「手动下载安装包」前往 GitHub Releases 获取。"
+        ),
+    }
+}
+
 /// 将 `tauri-plugin-updater` 错误转换为面向用户的清晰中文提示（均提示可回退手动下载）。
 pub fn format_updater_error(err: &UpdaterError, os: &str, arch: &str) -> String {
     match err {
         UpdaterError::ReleaseNotFound => {
             "未找到可用的自动更新清单（latest.json），该版本可能尚未发布应用内更新包；请点击下方「手动下载」前往 GitHub Release 安装。".into()
         }
-        UpdaterError::TargetNotFound(_) | UpdaterError::TargetsNotFound(_) => {
-            format!(
+        UpdaterError::TargetNotFound(_) | UpdaterError::TargetsNotFound(_) => match (os, arch) {
+            ("macos", "aarch64") => {
+                "最新版本的更新清单（latest.json）中暂未包含 macOS（Apple Silicon）自动更新包（可能仍在构建中或本次发布缺少 macOS 产物），请稍后重试，或点击下方「手动下载」前往 GitHub Release 查看。".into()
+            }
+            ("macos", "x86_64") => {
+                "当前设备为 Intel Mac（macos/x86_64），官方暂未提供预编译自动更新包，请参考文档从源码运行或点击下方「手动下载」查看 GitHub Release。".into()
+            }
+            _ => format!(
                 "最新版本的更新清单中暂未包含当前系统（{os}/{arch}）的自动更新包，请点击下方「手动下载」前往 GitHub Release 获取对应安装包。"
-            )
-        }
+            ),
+        },
         UpdaterError::Minisign(_)
         | UpdaterError::Base64(_)
         | UpdaterError::SignatureUtf8(_)
@@ -1442,6 +1478,7 @@ fn build_release_info(update: &Update, repo: &str, hint: Option<&ReleaseHint>) -
             target: update.target.clone(),
             signed: true,
         }),
+        unavailable_reason: None,
     };
     (info, tag_name, name, html_url, prerelease)
 }
@@ -1528,6 +1565,12 @@ async fn check_with_plugin(
                     .dismissed_tag
                     .as_deref()
                     .is_some_and(|d| d.eq_ignore_ascii_case(&fb.tag_name));
+                let unavailable_reason = format_unavailable_reason(
+                    None,
+                    &fb.tag_name,
+                    std::env::consts::OS,
+                    std::env::consts::ARCH,
+                );
                 let res = UpdateCheckResult {
                     current_version: current_ver.to_string(),
                     current_tag: current_tag.map(str::to_string),
@@ -1547,6 +1590,7 @@ async fn check_with_plugin(
                         published_at: fb.published_at,
                         prerelease: fb.prerelease,
                         asset: None,
+                        unavailable_reason: Some(unavailable_reason),
                     }),
                 };
                 return Ok((res, None));
@@ -1583,6 +1627,12 @@ async fn check_with_plugin(
                         .dismissed_tag
                         .as_deref()
                         .is_some_and(|d| d.eq_ignore_ascii_case(&fb.tag_name));
+                    let unavailable_reason = format_unavailable_reason(
+                        Some(&err),
+                        &fb.tag_name,
+                        std::env::consts::OS,
+                        std::env::consts::ARCH,
+                    );
                     let res = UpdateCheckResult {
                         current_version: current_ver.to_string(),
                         current_tag: current_tag.map(str::to_string),
@@ -1602,6 +1652,7 @@ async fn check_with_plugin(
                             published_at: fb.published_at,
                             prerelease: fb.prerelease,
                             asset: None,
+                            unavailable_reason: Some(unavailable_reason),
                         }),
                     };
                     return Ok((res, None));
@@ -2943,5 +2994,33 @@ mod tests {
 
         let invalid = vec![("HTTPS_PROXY".into(), "not-a-url".into())];
         assert_eq!(select_proxy_url_from_overrides(&invalid), None);
+    }
+
+    #[test]
+    fn unavailable_reason_distinguishes_missing_darwin_entry_intel_mac_and_missing_manifest() {
+        let missing_target = UpdaterError::TargetsNotFound(vec![
+            "darwin-aarch64-app".into(),
+            "darwin-aarch64".into(),
+        ]);
+        let arm_mac = format_unavailable_reason(Some(&missing_target), "v0.2.147", "macos", "aarch64");
+        assert!(arm_mac.contains("v0.2.147"));
+        assert!(arm_mac.contains("Apple Silicon"));
+        assert!(arm_mac.contains("latest.json"));
+
+        let intel_mac = format_unavailable_reason(Some(&missing_target), "v0.2.147", "macos", "x86_64");
+        assert!(intel_mac.contains("Intel Mac"));
+        assert!(intel_mac.contains("从源码运行"));
+
+        let win = format_unavailable_reason(Some(&missing_target), "v0.2.147", "windows", "x86_64");
+        assert!(win.contains("Windows"));
+
+        let linux = format_unavailable_reason(Some(&missing_target), "v0.2.147", "linux", "x86_64");
+        assert!(linux.contains("linux/x86_64"));
+
+        let no_manifest = format_unavailable_reason(Some(&UpdaterError::ReleaseNotFound), "v0.2.147", "macos", "aarch64");
+        assert!(no_manifest.contains("尚未附带自动更新清单"));
+
+        let fallback_no_err = format_unavailable_reason(None, "v0.2.147", "macos", "aarch64");
+        assert!(fallback_no_err.contains("尚未附带自动更新清单"));
     }
 }

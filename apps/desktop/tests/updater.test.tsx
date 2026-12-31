@@ -248,6 +248,54 @@ test("Release 暂未包含当前平台签名包时直接展示手动下载入口
     manualBtn!.click();
   });
   expect(openUrl).toHaveBeenCalledWith(releaseUrl);
+  expect(page()).toContain("此版本暂未提供当前设备的自动更新包");
+});
+
+test("latest.json 缺少 darwin-aarch64 条目时弹窗与关于页展示明确原因而非笼统提示不支持", async () => {
+  const releaseUrl = "https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.147";
+  const reason =
+    "版本 v0.2.147 的更新清单（latest.json）暂未包含 macOS（Apple Silicon）自动更新包（可能仍在构建中或本次发布缺少 macOS 产物），请稍后重试检查，或点击「手动下载安装包」前往 GitHub Releases 获取。";
+  vi.mocked(api.updateConfig).mockResolvedValueOnce({
+    repo: "Timonx-xx/miaomo",
+    default_repo: "Timonx-xx/miaomo",
+    include_prerelease: false,
+    auto_check: true,
+    check_interval_hours: 6,
+    dismissed_tag: null,
+    manual_download_url: "https://github.com/Timonx-xx/miaomo/releases/latest",
+  });
+  vi.mocked(api.updateCheck).mockResolvedValueOnce({
+    current_version: "0.2.143",
+    current_tag: "v0.2.143",
+    current_commit: "c8f7635",
+    repo: "Timonx-xx/miaomo",
+    include_prerelease: false,
+    has_update: true,
+    dismissed: false,
+    checked_at: Date.now(),
+    manual_download_url: releaseUrl,
+    latest: {
+      tag_name: "v0.2.147",
+      version: "0.2.147",
+      name: "Miaomo v0.2.147",
+      body: "- 发版测试",
+      html_url: releaseUrl,
+      published_at: "2026-12-31T10:49:51Z",
+      prerelease: false,
+      asset: null,
+      unavailable_reason: reason,
+    },
+  });
+
+  await act(async () => {
+    await actions.checkUpdate(false);
+    root.render(<><UpdateUi /><About onOpenStorage={vi.fn()} /></>);
+  });
+
+  expect(dialog()?.textContent).toContain("Apple Silicon");
+  expect(dialog()?.textContent).toContain("latest.json");
+  expect(dialog()?.textContent).not.toContain("此版本不支持在当前设备上自动更新");
+  expect(container.textContent).toContain("Apple Silicon");
 });
 
 test("关于页固定只读展示更新源 Timonx-xx/miaomo（无仓库输入框与保存按钮），默认关闭预发布并仅在手动开启后切换", async () => {

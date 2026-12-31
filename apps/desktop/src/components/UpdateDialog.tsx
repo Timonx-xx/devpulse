@@ -211,7 +211,9 @@ function AvailableDialog({ manual }: { manual: boolean }) {
         {notes ? <Markdown text={notes} /> : <p className="muted">此版本没有附带更新说明。</p>}
       </div>
       <p className="muted small update-tail">
-        {latest.asset ? "安装前会校验签名，完成后自动重启，数据和设置保持不变。" : "此版本不支持在当前设备上自动更新，请手动下载安装包。"}
+        {latest.asset
+          ? "安装前会校验签名，完成后自动重启，数据和设置保持不变。"
+          : displayVersion(latest.unavailable_reason || "此版本暂未提供当前设备的自动更新包，请手动下载安装包。")}
         <button type="button" className="link small" onClick={openRelease}>完整说明</button>
       </p>
     </Dialog>
