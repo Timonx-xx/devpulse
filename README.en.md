@@ -34,6 +34,16 @@ A local-first desktop workbench for dispatching coding agents, picking up ticket
 <table>
   <tr>
     <td width="50%">
+      <img src="docs/assets/new-task-home-light.png" alt="New task home (light): Miaomo centerpiece and bottom-anchored monolith composer" />
+      <br /><sub><strong>New Task Home (Light)</strong>: serene curled-cat centerpiece with repository path and workspace mode, paired with a bottom-anchored single-layer composer.</sub>
+    </td>
+    <td width="50%">
+      <img src="docs/assets/new-task-home-dark.png" alt="New task home (dark): Miaomo centerpiece and bottom-anchored monolith composer" />
+      <br /><sub><strong>New Task Home (Dark)</strong>: neutral matte graphite with project/branch, workspace mode, agent/model, race mode, advanced options, and attachments in one card.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
       <img src="docs/assets/overview-notifications.png" alt="Overview, notification center, and sidebar status lights" />
       <br /><sub><strong>Overview &amp; Notification Center</strong>: time-grouped notifications with agent avatars and <code>+/-</code> diff counts alongside Git delivery indicators.</sub>
     </td>
@@ -99,6 +109,7 @@ It does not provide models or resell quota. Solo use needs no server. Teams can 
 ### Split view, race mode and side chat
 
 - **Split view**: show up to 4 sessions side by side. Press `⌘\` / `Ctrl+\`, `Alt`-click a task in the sidebar, or drag it to an edge of the main area. Closing a pane only hides the view; the task keeps running.
+- **New task home**: pairs a quiet curled-cat centerpiece with a bottom-anchored single-layer composer—pick project, live branch, workspace mode, agent, and model in the fused top collar, and expand race lanes or advanced options (read-only plan first, scratch session, requirement link, and project knowledge bill) inline inside the card.
 - **Race mode** (「同题赛马」 on the new task page): give the same task to 2–4 agents or models. Every lane starts from the same commit in its own worktree. Three lanes sit side by side; four become a 2×2 grid. Compare changes file by file, pick one to merge, and clean up the rest; a merge can be undone and re-picked. DevPulse does not score or recommend. Each lane uses its own quota.
 - **Side chat** (「边聊」): press `⌘⇧;` / `Ctrl+Shift+;` to ask about the code while a task runs. It is read-only and never interrupts the task. Bring an answer back to the main chat or turn it into a separate task.
 - **Open folder and terminal**: from the task page, open the project folder or worktree in Finder / File Explorer, or start a terminal in the project root.
