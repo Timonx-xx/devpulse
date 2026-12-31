@@ -19,7 +19,7 @@ test("飞书来源只展示结构化姓名，缺失时不从正文补人名", ()
   expect(render(detail)).not.toContain("未验证");
   const source = capsuleSource({ source_kind: "feishu_record", source_meta: { reporter_name: "林工", chat_name: "研发组" } } as CapsuleItem);
   const html = render({ ...detail, source });
-  for (const label of ["研发组","林工","1:01","Mini","high","m1","fix","Codex"]) expect(html).toContain(label);
+  for (const label of ["研发组","林工","1:01","Mini","高","m1","fix","Codex"]) expect(html).toContain(label);
   expect(capsuleSource({source_meta:{req_batch_id:"r"},source_kind:"feishu_record"} as CapsuleItem).kind).toBe("requirement");
   expect(capsuleSource({from_name:"小陈"} as CapsuleItem).kind).toBe("capsule");
 });

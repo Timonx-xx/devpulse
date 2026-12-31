@@ -30,24 +30,54 @@ const detail = (status: string, device = "d") => {
 const glance: TaskGlance = { branch: "fix/pay", files: 3, additions: 128, deletions: 34, commits: 0, last_commit: null, dirty_files: 3, target_ref: "main", git_state: "dirty" };
 const show = (d: TaskDetail, g?: TaskGlance | null) => act(async () => root.render(<SessionInfo detail={d} glance={g} project="支付网关" close={() => {}} />));
 
-test("顶部是任务名与位置，下面依次为当前进展、改动卡、平铺参数", async () => {
+const card = (label: string) => el.querySelector<HTMLElement>(`.info-card[aria-label="${label}"]`);
+const render = (d: TaskDetail, g: TaskGlance | null | undefined, act_: object) => act(async () => root.render(<SessionInfo detail={d} glance={g} project="支付网关" close={() => {}} act={act_} />));
+
+test("依次为进展、改动与分支、环境、上下文与运行四组卡片", async () => {
   await show(detail("running"), glance);
-  expect(el.querySelector(".si-h h3")!.textContent).toBe("补齐幂等键");
-  expect(el.querySelector(".si-h p")!.textContent).toBe("支付网关 · 本机 · 15 分钟前");
-  expect([...el.querySelectorAll(".thc-box")].map((b) => b.className)).toEqual(["thc-box run", "thc-box thc-git dirty"]);
-  expect(el.querySelector(".run .thc-progress")!.textContent).toBe("正在验证构建");
-  expect(el.querySelector(".thc-git")!.textContent).toBe("3 个文件未提交+128−34fix/pay→main改动只在这台电脑的工作区");
-  expect(el.querySelector("section")).toBeNull();
+  expect([...el.querySelectorAll(".info-card")].map((b) => b.getAttribute("aria-label"))).toEqual(["当前进展", "改动与分支", "环境", "上下文与运行"]);
+  expect(card("当前进展")!.querySelector(".ic-progress")!.textContent).toBe("正在验证构建");
+  expect(card("改动与分支")!.className).toBe("info-card dirty");
+  expect(card("改动与分支")!.textContent).toBe("3 个文件未提交+128 −34fix/pay合入目标 → main");
+  expect(card("改动与分支")!.querySelector(".ic-label")!.getAttribute("title")).toBe("改动只在这台电脑的工作区");
+  expect(card("环境")!.textContent).toBe("环境桌面端发起15 分钟前Codex执行开发机支付网关工作区隔离工作区");
+  expect(card("上下文与运行")!.textContent).toContain("推理强度未上报");
+});
+
+test("改动卡按 Git 状态只给一个下一步；没有接入的动作不显示按钮", async () => {
+  const go = { changes: vi.fn(), git: vi.fn(), openProject: vi.fn(), sync: vi.fn() };
+  const next = () => card("改动与分支")!.querySelector<HTMLButtonElement>(":scope > .btn");
+  await render(detail("completed"), glance, go);
+  expect(next()!.textContent).toBe("看改动");
+  await act(async () => next()!.click());
+  expect(go.changes).toHaveBeenCalledTimes(1);
+  for (const [git_state, label] of [["unpushed", "推送分支…"], ["pushed", "合并到 main…"], ["merged", "查看提交图"], ["clean", "打开代码与分支"]] as const) {
+    await render(detail("completed"), { ...glance, git_state, commits: 1, files: 0, dirty_files: 0, last_commit: { hash: "abcdef12", short: "abcdef1", subject: "feat: x", time: 0 } as never }, go);
+    expect(next()!.textContent, git_state).toBe(label);
+  }
+  for (const label of ["打开项目目录", "多设备同步设置"]) await act(async () => el.querySelector<HTMLButtonElement>(`[aria-label="${label}"]`)!.click());
+  expect(go.openProject).toHaveBeenCalledTimes(1);
+  expect(go.sync).toHaveBeenCalledTimes(1);
+  await show(detail("completed"), glance);
+  expect(next()).toBeNull();
+  expect(el.querySelector('[aria-label="打开项目目录"]')).toBeNull();
+});
+
+test("自动降级的说明排在改动卡之上，不替代它", async () => {
+  await show({ ...detail("completed"), workspace_fallback: { reason: "仓库存在未清理的 index.lock", branch: "main", protected_branch: true, branch_protection_notice: "请核对改动" } } as unknown as TaskDetail, glance);
+  expect([...el.querySelectorAll(".info-card")].slice(0, 2).map((b) => b.getAttribute("aria-label"))).toEqual(["工作区降级", "改动与分支"]);
+  expect(card("工作区降级")!.textContent).toBe("工作区自动降级main仓库存在未清理的 index.lock重新检测工作区");
 });
 
 test("结束后不再显示当前进展；没有改动、工作区释放、其他设备都说明原因", async () => {
-  const note = () => el.querySelector(".thc-git .thc-note")!.textContent;
+  const text = () => card("改动与分支")!.textContent;
   await show(detail("completed"), { ...glance, files: 0, additions: 0, deletions: 0, dirty_files: 0, git_state: "clean" });
-  expect(el.querySelector(".thc-box.run")).toBeNull();
-  expect(note()).toBe("工作区没有改动");
+  expect(card("当前进展")).toBeNull();
+  expect(text()).toContain("工作区没有改动");
   await show(detail("completed"), null);
-  expect(note()).toBe("当前工作区不可用");
+  expect(text()).toContain("当前工作区不可用");
   await show(detail("completed", "r"), null);
-  expect(note()).toBe("改动详情仅在执行设备上可见");
-  expect(el.querySelector(".si-h p")!.textContent).toContain("书房主机");
+  expect(text()).toContain("远程设备执行");
+  expect(text()).toContain("改动详情仅在执行设备（书房主机）上可见");
+  expect(card("环境")!.textContent).toContain("书房主机同步");
 });

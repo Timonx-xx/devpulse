@@ -8,6 +8,7 @@
  * --engine webkit 在真实 WKWebView 中渲染（仅 macOS，需 Xcode 命令行工具），默认 --os mac。
  * --motion on 打开动效（默认按系统「减弱动态效果」截图）；motion-* 场景会核对两种设置下的实际过渡。
  * --set manual 改拍新手手册与 README 配图（虚构的完整演示数据，仅浅色）。
+ * --set parity 用设计稿同款数据渲染双主题，供同尺寸并排对照。
  *
  * 任一界面崩溃、字号非整数或同屏字号超过上限时以非零状态退出。需要本机 Google Chrome（或设 CHROME_BIN）。
  */
@@ -21,6 +22,7 @@ import react from "@vitejs/plugin-react";
 import { createServer } from "vite";
 import { buildFixtures } from "./fixtures.mjs";
 import { buildManual } from "./manual.mjs";
+import { buildParity } from "./parity.mjs";
 import { gateScenes, overviewScenes } from "./scenes.mjs";
 import { workbenchScenes } from "./workbench.mjs";
 
@@ -44,8 +46,10 @@ const text = (label) => `[...document.querySelectorAll("button")].filter(b => b.
 const key = (k) => `window.dispatchEvent(new KeyboardEvent("keydown", { key: ${JSON.stringify(k)}, ${osName === "mac" ? "metaKey" : "ctrlKey"}: true, bubbles: true }))`;
 const pane = (p) => ({ kind: "settings", pane: p });
 const isManual = arg("set", "") === "manual";
-const FIXED_NOW = isManual ? Date.UTC(2026, 11, 29, 8, 0, 0) : Date.UTC(2026, 0, 15, 2, 0, 0);
-const manual = isManual ? buildManual(FIXED_NOW) : null;
+const isParity = arg("set", "") === "parity";
+const FIXED_NOW = isParity ? Date.UTC(2026, 11, 31, 13, 0, 0) : isManual ? Date.UTC(2026, 11, 29, 8, 0, 0) : Date.UTC(2026, 0, 15, 2, 0, 0);
+/** 自带完整数据的场景集；其余沿用 mock.js。 */
+const manual = isManual ? buildManual(FIXED_NOW) : isParity ? buildParity(FIXED_NOW) : null;
 const VIEWS = (manual?.views ?? [
   ["new", { kind: "new" }],
   ["overview", { kind: "overview" }],
@@ -214,7 +218,7 @@ const server = await createServer({
     transformIndexHtml: (html) => html.replace("<head>", '<head><script src="/__visual/mock.js"></script>'),
     transform(code, id) {
       if (id.endsWith("/src/race.tsx")) return `${code}\n;window.__openRace = openRace;`;
-      if (id.endsWith("/src/store.ts")) return `${code}\n;window.__go = (view) => actions.go(view); window.__toast = toast; window.__actions = actions;`;
+      if (id.endsWith("/src/store.ts")) return `${code}\n;window.__go = (view) => actions.go(view); window.__toast = toast; window.__actions = actions; window.__live = (m) => Object.entries(m).forEach(([id, l]) => patchLive(id, (x) => ({ ...x, ...l })));`;
     },
   }],
 });
@@ -288,7 +292,7 @@ async function capture(theme, [name, view, action, scene = {}]) {
       if (theme === "light" && luma < 180) failures.push(`${name}/${theme}: 浅色截图背景过暗（${m.bgRgb}），疑似串入深色主题`);
       if (theme === "dark" && luma > 80) failures.push(`${name}/${theme}: 深色截图背景过亮（${m.bgRgb}），疑似串入浅色主题`);
     }
-    if (!manual) {
+    if (!isManual) {
       if (theme === "light") report[name] = m;
       else report[`${name}:dark`] = m;
       const sizes = Object.keys(m.fonts);
@@ -313,7 +317,7 @@ async function capture(theme, [name, view, action, scene = {}]) {
 try {
   await fetch(base);
   // 深浅主题分批执行，避免同源并发标签页互相覆盖 localStorage("dp.theme")
-  const themes = manual ? ["light"] : ["light", "dark"];
+  const themes = isManual ? ["light"] : ["light", "dark"];
   let warmed = false;
   for (const theme of themes) {
     const jobs = VIEWS.map((v) => [theme, v]);
@@ -321,7 +325,7 @@ try {
       await capture(...jobs.shift()); // 首个界面先跑，预热依赖预构建
       warmed = true;
     }
-    await Promise.all((manual ? [0] : [0, 1, 2, 3]).map(async () => { while (jobs.length) await capture(...jobs.shift()); }));
+    await Promise.all((isManual ? [0] : [0, 1, 2, 3]).map(async () => { while (jobs.length) await capture(...jobs.shift()); }));
   }
 } finally {
   const proc = chrome ?? WebKitTab.proc;

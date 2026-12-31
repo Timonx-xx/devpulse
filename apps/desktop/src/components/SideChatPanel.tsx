@@ -201,6 +201,7 @@ export function SideChatPanel({ taskId, engine, branch, seed, canBringBack, onBr
           <b>{chat?.title ?? "边聊"}</b>{chats.length > 0 && <Icon name="chevronDown" size={14} />}
         </button>
         <div className="spacer" />
+        <span className="tag" title="边聊只能查看代码，不会改文件">只读</span>
         {chatId && <button className="btn icon ghost" title="新建边聊" aria-label="新建边聊" onClick={() => { void open(null); input.current?.focus(); }}><Icon name="plus" /></button>}
         <button className="btn icon ghost" title="关闭" aria-label="关闭边聊" onClick={onClose}><Icon name="x" /></button>
       </div>

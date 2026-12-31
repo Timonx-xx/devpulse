@@ -6,6 +6,7 @@ import { initMacos } from "./macos";
 import { installSegMotion } from "./segMotion";
 import "./styles.css";
 import "./compact.css";
+import "./workbench.css";
 import "./macos.css";
 
 installGlobalErrorFallback();

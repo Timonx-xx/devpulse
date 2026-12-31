@@ -361,15 +361,11 @@ test("TaskPage 明示自动降级模式徽章、持久分支保护横幅与步�
     root.render(<TaskPage taskId="t1" />);
   });
 
-  const pill = el.querySelector('[data-testid="task-workspace-mode-pill"]');
-  expect(pill).not.toBeNull();
-  expect(pill!.textContent).toBe("直接改原目录 · 已降级");
-
   const topBanner = el.querySelector('[data-testid="task-workspace-fallback-banner"]');
   expect(topBanner).not.toBeNull();
-  expect(topBanner!.textContent).toContain("当前模式：直接改原项目目录（已自动降级）");
-  expect(topBanner!.textContent).toContain("受保护分支");
-  expect(topBanner!.textContent).toContain("main");
+  // 一行提醒始终写明降级、分支与受保护，完整原因点「说明」展开
+  expect(topBanner!.textContent).toContain("工作区已降级：直接改原目录 · main · 受保护");
+  await act(async () => topBanner!.querySelector("button")!.click());
   expect(topBanner!.textContent).toContain("分支保护提醒");
 
   const notice = el.querySelector('[data-testid="turn-workspace-fallback-notice"]');

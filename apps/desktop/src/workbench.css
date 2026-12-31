@@ -1,0 +1,118 @@
+/* 工作台布局层：任务页右侧信息卡、对话区、赛马分屏与概览链路图。跟在 compact.css 之后，三端一致。 */
+
+/* ---------- 右侧面板 ---------- */
+.rp-h { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; height: 40px; padding: 0 12px 0 16px; border-bottom: 1px solid var(--border-subtle); }
+.rp-h h3 { margin: 0; font-size: var(--fs-body); font-weight: var(--fw-strong); color: var(--text-primary); }
+.rp-scroll { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding: 12px 14px 16px; }
+html[data-os] .taskpage .sp-h { height: 40px; padding: 0 12px 0 14px; border-bottom: 1px solid var(--border-subtle); }
+html[data-os] .taskpage .sp-h > b { font-size: var(--fs-body); font-weight: var(--fw-strong); }
+html[data-os] .taskpage .sp-actions { padding: 10px 12px; border-bottom: 1px solid var(--border-subtle); }
+html[data-os] .taskpage .sp-files { padding: 8px 10px; }
+
+/* 分组卡：中性底细描边；改动卡随 Git 状态着色 */
+.info-card { display: flex; flex-direction: column; gap: 9px; padding: 12px 13px; border: 1px solid var(--border-default); border-radius: var(--r-lg); background: var(--bg-card-info); font-size: var(--fs-body); font-variant-numeric: tabular-nums; }
+.info-card.dirty { background: var(--git-dirty-bg); border-color: var(--git-dirty-border); --tone: var(--git-dirty); }
+.info-card.unpushed { background: var(--git-unpushed-bg); border-color: var(--git-unpushed-border); --tone: var(--git-unpushed); }
+.info-card.pushed { background: var(--git-pushed-bg); border-color: var(--git-pushed-border); --tone: var(--git-pushed); }
+.info-card.merged { background: var(--git-merged-bg); border-color: var(--git-merged-border); --tone: var(--git-merged); }
+.info-card.running { background: var(--accent-subtle); border-color: var(--accent-border); --tone: var(--accent-text); }
+.info-card.warn { background: var(--warning-subtle); border-color: var(--warning-border); --tone: var(--warning-text); }
+.info-card h4 { margin: 0; font-size: var(--fs-caption); font-weight: var(--fw-strong); line-height: 18px; color: var(--text-tertiary); }
+.info-card hr { width: 100%; height: 1px; margin: 1px 0; border: 0; background: var(--border-subtle); }
+.info-card > .btn { justify-content: center; }
+.ic-head { display: flex; align-items: center; gap: 8px; min-width: 0; min-height: 20px; font-size: var(--fs-caption); font-weight: var(--fw-strong); color: var(--tone, var(--text-secondary)); }
+.ic-head > :last-child:not(:only-child, .ic-label) { flex: none; margin-left: auto; }
+.ic-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ic-diff { font-family: var(--mono); font-size: var(--fs-caption); white-space: nowrap; }
+.ic-time { font-family: var(--mono); font-weight: var(--fw-strong); }
+.ic-text, .ic-progress { font-size: var(--fs-caption); line-height: 18px; color: var(--text-secondary); overflow-wrap: anywhere; }
+.ic-progress { color: var(--text-primary); display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; overflow: hidden; }
+.ic-note { font-size: var(--fs-caption); line-height: 18px; color: var(--text-secondary); }
+.branch-box { display: flex; flex-direction: column; gap: 6px; padding: 8px 9px; border: 1px solid var(--border-subtle); border-radius: var(--r-md); background: var(--bg-canvas); font-size: var(--fs-caption); }
+.branch-box > div { display: flex; align-items: center; gap: 6px; min-width: 0; min-height: 20px; }
+.branch-box code { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.branch-box > div:first-child > code { margin-right: auto; }
+.branch-box > div.muted { justify-content: space-between; gap: 8px; } .branch-box > div.muted > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ic-row { display: flex; align-items: center; gap: 9px; min-width: 0; min-height: 22px; font-size: var(--fs-body); line-height: 20px; }
+.ic-row > .btn { margin: -1px 0; }
+.ic-lead { flex: none; width: 18px; height: 18px; display: inline-flex; align-items: center; justify-content: center; color: var(--text-tertiary); }
+.ic-lead :is(.agent-mark, .source-mark) { flex: none; margin: 0; }
+.ic-main { flex: 1; min-width: 0; display: flex; align-items: center; gap: 5px; overflow: hidden; }
+.ic-main > :is(b, code) { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: var(--fw-regular); color: var(--text-primary); }
+.ic-main > b.strong { font-weight: var(--fw-strong); }
+.ic-main > b.ok { color: var(--success-text); } .ic-main > b.bad { color: var(--danger-text); } .ic-main > b.warn { color: var(--warning-text); } .ic-main > b.run { color: var(--accent-text); }
+.ic-suf { flex: none; font-size: var(--fs-caption); color: var(--text-tertiary); white-space: nowrap; }
+.ic-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--light-running); }
+.ic-link { width: 100%; padding: 0; border: 0; background: none; text-align: left; border-radius: var(--r-sm); }
+.ic-link:hover:where(:not(:disabled)) { background: var(--fill-hover); }
+
+/* ---------- 顶栏 ---------- */
+html[data-os] .taskpage .ctool { gap: 3px; padding-left: 14px; }
+html[data-os] .taskpage .ctool > .agent-mark { margin-right: 5px; }
+html[data-os] .taskpage .ctool .crumb { font-size: var(--fs-caption); }
+html[data-os] .btn.badged > .badge { top: 1px; right: 1px; min-width: 14px; height: 14px; padding: 0 3px; line-height: 14px; }
+
+/* ---------- 对话区 ---------- */
+.guard-bar { flex: none; width: min(var(--conv-w), calc(100% - 48px)); margin: 18px auto 0; padding: 7px 8px 7px 11px; border: 1px solid var(--border-default); border-radius: var(--r-md); background: var(--bg-surface); font-size: var(--fs-caption); color: var(--text-secondary); }
+.guard-bar.warn { background: var(--warning-subtle); border-color: var(--warning-border); }
+.guard-h { display: flex; align-items: center; gap: 8px; } .guard-t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.guard-t strong { font-weight: var(--fw-strong); color: var(--text-primary); }
+.guard-b { padding: 4px 0 2px; line-height: 19px; } .guard-b p { margin: 0; overflow-wrap: anywhere; } .guard-b p + p { margin-top: 4px; }
+html[data-os] .cscroll { padding-left: 24px; padding-right: 24px; }
+html[data-os] .thread .msg.user { margin: 0 0 14px; }
+html[data-os] .thread .bubble { max-width: 78%; padding: 10px 14px; border-radius: 13px; font-size: var(--fs-reading); line-height: 22px; }
+html[data-os] .thread .msg.agent { line-height: 1.7; }
+html[data-os] .thread .tgroup-h { font-size: var(--fs-caption); }
+html[data-os] .thread .turn-foot { margin-top: 14px; gap: 8px; }
+
+html[data-os] .thread .approval { padding: 12px 14px; border-radius: 11px; }
+html[data-os] .thread .approval.active { background: var(--warning-subtle); border-color: var(--warning-border); box-shadow: none; }
+html[data-os] .approval.active .approval-h { justify-content: space-between; color: var(--warning-text); font-size: var(--fs-body); }
+html[data-os] .approval .out { margin: 0; border: 1px solid var(--border-default); background: var(--bg-surface); }
+html[data-os] .approval .approval-a { margin-top: 10px; align-items: center; }
+html[data-os] .err-card { border-radius: 11px; }
+
+html[data-os] .turn-bar { margin: 14px 0 8px; padding: 0; border: 1px solid var(--border-default); border-radius: 10px; background: var(--bg-surface); line-height: 20px; }
+html[data-os] .tb-main { min-height: 44px; padding: 8px 12px; }
+html[data-os] .tb-n > b { font-size: var(--fs-body); font-weight: var(--fw-strong); }
+html[data-os] .tb-n > .icon { color: var(--text-primary); }
+html[data-os] .tb-n .dstat { gap: 3px; } html[data-os] .tb-n .dstat i { border-radius: 50%; }
+html[data-os] .tb-acts { gap: 6px; }
+
+html[data-os] .tcheck-dock { border-color: var(--border-default); border-radius: 9px; background: var(--bg-bubble); }
+html[data-os] .tcheck-dock :is(.tcheck-title, .tcheck-preview) { font-size: var(--fs-caption); font-weight: var(--fw-regular); color: var(--text-secondary); }
+html[data-os] .tcheck-dock .tcheck-ring.is-completed { color: var(--text-secondary); }
+html[data-os] .tcheck-dock .tcheck-count { font-weight: var(--fw-strong); }
+html[data-os] .tcheck-dock .tcheck-chev { transform: none; } html[data-os] .tcheck-dock.is-open .tcheck-chev { transform: rotate(180deg); }
+
+html[data-os] .cmp-dock { padding: 0 20px 14px; }
+html[data-os] .taskpage .cmp { border-radius: 13px; }
+html[data-os] .taskpage .cmp textarea { padding: 12px 14px 2px; font-size: var(--fs-body); line-height: 20px; }
+html[data-os] .taskpage .cmp-bar { padding: 4px 12px 8px 8px; }
+html[data-os] .btn.send { width: 28px; height: 28px; }
+html[data-os] .btn.primary.send:disabled { background: var(--accent); color: var(--text-on-solid); opacity: 1; }
+html[data-os] .btn.send.stop { background: var(--danger); color: var(--text-on-solid); box-shadow: none; }
+html[data-os] .btn.send.stop:disabled { opacity: 0.45; }
+
+/* ---------- 标记 ---------- */
+html[data-os] .tag { border-radius: var(--r-sm); font-weight: var(--fw-medium); }
+html[data-os] .tag.warn { margin: 0; border: 1px solid var(--warning-border); background: var(--warning-subtle); color: var(--warning-text); }
+html[data-os] .approval .btn.ghost.danger { background: transparent; box-shadow: none; }
+html[data-os] .approval .btn.ghost.danger:hover:not(:disabled) { background: var(--danger-subtle); }
+html[data-os] .taskpage :is(.turn-bar, .approval, .sp-foot) .btn.small:not(.icon) { padding: 0 10px; }
+/* Grok 与 Codex 图标带浅底框，与彩色图标视觉重量一致 */
+html[data-os] .agent-mark[data-engine="grok"] { box-sizing: border-box; padding: 2px; border: 1px solid var(--border-default); border-radius: 5px; background: var(--bg-tile); }
+html[data-os] .agent-mark[data-engine="codex"] { box-sizing: border-box; border: 1px solid var(--border-default); border-radius: 5px; overflow: hidden; }
+
+/* ---------- 改动面板 ---------- */
+.sp-foot { flex: none; display: flex; align-items: center; gap: 6px; margin-top: auto; padding: 10px 12px; border-top: 1px solid var(--border-subtle); background: var(--bg-canvas); }
+html[data-os] .taskpage .sp-files { border-bottom: 1px solid var(--border-subtle); }
+html[data-os] .taskpage .sp-diff { border-top: 0; }
+html[data-os] .taskpage .sp-path { font-family: var(--mono); font-size: var(--fs-caption); }
+html[data-os] .taskpage .sp-file :is(.add, .del) { font-family: var(--mono); font-size: var(--fs-caption); font-weight: var(--fw-strong); }
+
+/* ---------- 失败卡 ---------- */
+html[data-os] .pilot-inline-err .pilot-err { padding: 12px 14px; border: 1px solid var(--danger-border); border-radius: 11px; background: var(--danger-subtle); }
+html[data-os] .pilot-inline-err :is(.pilot-err-h strong, .pilot-err-ic) { color: var(--danger-text); }
+html[data-os] .thread .turn:last-of-type { margin-bottom: 14px; }
+html[data-os] .cmp .attach .icon { width: 15px; height: 15px; }

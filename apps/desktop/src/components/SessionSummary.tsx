@@ -87,8 +87,8 @@ export function SessionSummary({ detail, glance, fresh = false, onShowChanges, o
       {!git ? <span className="muted">会话汇总</span>
         : glance === undefined ? <span className="muted">读取改动…</span>
         : glance === null ? <span className="muted">当前工作区不可用</span>
-        : changed ? <span className="tb-n" title="相对任务起点的累计改动"><Icon name="gitDirty" size={14} />累计 {glance.files} 个文件 <DiffCount add={glance.additions} del={glance.deletions} /></span>
-        : <span className="muted">没有代码改动</span>}
+        : changed ? <span className="tb-n" title="相对任务起点的累计改动"><Icon name="diff" size={15} /><b>累计 {glance.files} 个文件{step === "commit" ? "未提交" : "改动"}</b> <DiffCount add={glance.additions} del={glance.deletions} /></span>
+        : <span className="muted">当前工作区干净，没有代码改动</span>}
       {tests.includes("失败") && <span className="bad tb-test">测试{tests}</span>}
       <span className="tb-acts">
         {changed && onShowChanges && <button type="button" className="btn small" onClick={onShowChanges}>看改动</button>}

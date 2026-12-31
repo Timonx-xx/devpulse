@@ -1,16 +1,21 @@
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { AgentMark } from "./AgentMark";
-import { timeAgo, type TaskDetail, type TaskGlance, type TaskSource } from "../api";
+import { openUrl } from "@tauri-apps/plugin-opener";
+import { api, timeAgo, type TaskDetail, type TaskGlance, type TaskSource } from "../api";
 import { plainText, useProgress } from "../progress";
-import { BranchLine, DeliveryCard, deliveryOf } from "./DeliveryCard";
+import { CopyButton, deliveryOf } from "./DeliveryCard";
 import { agentDisplayName } from "../agent";
-import { useStore } from "../store";
+import { toast, toastError, useStore } from "../store";
+import { deliveryUrl } from "../remoteUrl";
+import { useExpertFlags } from "../expertMode";
 import { resolveTaskExecutionView } from "../taskState";
 import { sourceCaption, sourceLabels, taskSource } from "../taskSource";
-import { clock, useNow } from "../time";
-import { Avatar } from "./Status";
+import { clock, fmtTok, useNow } from "../time";
 import { FeishuLogo } from "./SourceBadge";
-import { Icon } from "./Icon";
+import { Icon, type IconName } from "./Icon";
+import { PushConfirmDialog } from "./CommitDialog";
+import { useMergeGate } from "./MergeGate";
+import { effortLabel } from "./ModelPicker";
 import { workspaceModeLabel } from "../workspaceMode";
 
 export function ProjectDot({ id }: { id: string | null }) {
@@ -50,40 +55,111 @@ export function SourceMark({ source }: { source?: TaskSource | null }) {
   );
 }
 
-const MODE: Record<string, string> = { worktree: "隔离工作区", empty_dir: "空工作区（免仓库）", in_place: "直接改项目目录", scratch_dir: "临时目录" };
+const MODES = ["worktree", "empty_dir", "in_place", "scratch_dir"];
 
-function Row({ label, icon, title, children }: { label: string; icon?: ReactNode; title?: string; children: ReactNode }) {
-  return <div className="si-r" title={title}><small>{label}</small> <span>{icon}<span>{children}</span></span></div>;
+/** 信息区里能直接去的地方；没传的动作不显示按钮。 */
+export interface InfoActions {
+  changes?: () => void;
+  git?: () => void;
+  sync?: () => void;
+  openProject?: () => void;
+  bill?: () => void;
+  /** 推送、合并或重新检测后刷新工作区状态。 */
+  refreshed?: () => void;
 }
+
+function Row({ icon, lead, title, action, children }: { icon?: IconName; lead?: ReactNode; title?: string; action?: ReactNode; children: ReactNode }) {
+  return <div className="ic-row" title={title}><span className="ic-lead">{lead ?? <Icon name={icon!} size={14} />}</span><div className="ic-main">{children}</div>{action}</div>;
+}
+const RowBtn = ({ icon, label, onClick }: { icon: IconName; label: string; onClick: () => void }) =>
+  <button type="button" className="btn icon ghost mini" title={label} aria-label={label} onClick={onClick}><Icon name={icon} size={13} /></button>;
 
 /** 运行中的当前进展，单独成块；计时与进展同源于实时事件。 */
-function RunBox({ taskId, elapsed }: { taskId: string; elapsed: number }) {
+function RunCard({ taskId, elapsed }: { taskId: string; elapsed: number }) {
   const progress = useProgress(taskId, true, "");
-  return <div className="thc-box run">
-    <div className="thc-st"><span className="run-dots" aria-hidden="true"><i /><i /><i /></span>当前进展<span className="thc-n-t">{clock(elapsed)}</span></div>
-    <div className="thc-progress">{progress ? plainText(progress) : "执行中"}</div>
-  </div>;
+  return <section className="info-card running" aria-label="当前进展">
+    <div className="ic-head"><span className="run-dots" aria-hidden="true"><i /><i /><i /></span><span>正在执行</span><b className="ic-time">{clock(elapsed)}</b></div>
+    <div className="ic-progress">{progress ? plainText(progress) : "执行中"}</div>
+  </section>;
 }
 
-/** 改动与分支去向。工作区干净、读取中、已释放或在其他设备上时，也说明分支和原因。 */
-function Changes({ glance, branch, remoteUrl, local }: { glance?: TaskGlance | null; branch: string | null; remoteUrl?: string | null; local: boolean }) {
-  if (local && glance && deliveryOf(glance)) return <DeliveryCard glance={glance} branch={glance.branch ?? branch} remoteUrl={remoteUrl} />;
-  if (!branch) return null;
-  const target = glance?.target_ref && glance.target_ref !== branch ? glance.target_ref : null;
-  const note = !local ? "改动详情仅在执行设备上可见" : glance ? "工作区没有改动" : glance === null ? "当前工作区不可用" : "读取改动…";
-  return <div className="thc-box thc-git"><BranchLine branch={branch} target={target} copy /><div className="thc-note">{note}</div></div>;
+/** 隔离工作区建不起来时的降级说明，排在改动卡之上，不替代它。 */
+function FallbackCard({ detail, projectName, onDone }: { detail: TaskDetail; projectName: string; onDone?: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const f = detail.workspace_fallback!;
+  const id = detail.task.project_id;
+  const branch = f.branch || detail.sessions.at(-1)?.branch;
+  const recheck = async () => {
+    setBusy(true);
+    try {
+      const pf = (await api.recheckProjectWorktree(id!)).worktree_preflight;
+      if (pf && !pf.supported) toast("独立工作区仍不可用", `${projectName}：${pf.reason ?? "继续默认直接改原目录"}`, "warn");
+      else toast("独立工作区可用", `${projectName} 之后的新任务默认使用隔离工作区`, "success");
+      onDone?.();
+    } catch (e) {
+      toastError(e, "重新检测独立工作区失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+  return <section className="info-card warn" aria-label="工作区降级">
+    <div className="ic-head"><span>工作区自动降级</span>{branch && <code className="tag warn">{branch}</code>}</div>
+    <div className="ic-text" title={f.branch_protection_notice}>{f.reason}</div>
+    {id && <button type="button" className="btn small" disabled={busy} onClick={recheck}>{busy ? "检测中…" : "重新检测工作区"}</button>}
+  </section>;
 }
 
-/** 右侧栏：任务与位置 → 当前进展 → 改动 → 执行参数，全部平铺，不再分三张卡。 */
-export function SessionInfo({ detail, project, glance, remoteUrl, close }: {
-  detail: TaskDetail; project: string; glance?: TaskGlance | null; remoteUrl?: string | null; close: () => void;
+/** 改动与分支去向：标题写状态，盒子里写分支与目标，底部只给一个最顺手的下一步。 */
+function DeliverySection({ detail, glance, remoteUrl, local, machine, act }: {
+  detail: TaskDetail; glance?: TaskGlance | null; remoteUrl?: string | null; local: boolean; machine: string; act: InfoActions;
 }) {
-  const { task, turns, usage, sessions } = detail;
+  const [pushing, setPushing] = useState(false);
+  const merge = useMergeGate(detail, act.refreshed);
+  const s = detail.sessions.at(-1)!;
+  const branch = (local && glance?.branch) || s.branch;
+  const d = local && glance ? deliveryOf(glance) : null;
+  if (!d && !branch) return null;
+  const target = glance?.target_ref && glance.target_ref !== branch ? glance.target_ref : null;
+  const changed = !!glance && (glance.files > 0 || glance.additions + glance.deletions > 0);
+  const commit = glance?.last_commit;
+  const url = d && branch ? deliveryUrl(remoteUrl ?? null, branch, target, d.tone === "pushed") : null;
+  const open = url?.includes("/compare/") ? "在浏览器中对比分支" : "在浏览器中打开仓库";
+  const label = d?.label ?? (!local ? "远程设备执行" : glance ? "工作区没有改动" : glance === null ? "当前工作区不可用" : "读取改动…");
+  const mergeable = s.workspace_mode === "worktree" && !!detail.task.project_id && !!branch;
+  const next: [string, () => void] | null = !local || !glance ? null
+    : d?.tone === "dirty" ? (act.changes ? ["看改动", act.changes] : null)
+    : d?.tone === "unpushed" ? ["推送分支…", () => setPushing(true)]
+    : d?.tone === "pushed" && mergeable && target ? [`合并到 ${target}…`, merge.open]
+    : act.git ? [d?.tone === "merged" ? "查看提交图" : "打开代码与分支", act.git] : null;
+  return <section className={"info-card" + (d ? " " + d.tone : "")} aria-label="改动与分支">
+    <div className="ic-head"><Icon name={!local ? "device" : d?.icon === "gitDirty" || !d ? "diff" : d.icon} size={14} /><span className="ic-label" title={d?.note || undefined}>{label}</span>
+      {local && changed && <span className="ic-diff"><b className="add">+{glance.additions.toLocaleString()}</b> <b className="del">−{glance.deletions.toLocaleString()}</b></span>}</div>
+    {branch && <div className="branch-box">
+      <div><Icon name="branch" size={13} /><code title={branch}>{branch}</code>
+        <CopyButton text={branch} label="复制分支名" />
+        {url && <button type="button" className="thc-act" title={open} aria-label={open} onClick={() => { openUrl(url).catch(toastError); }}><Icon name="external" size={13} /></button>}</div>
+      <div className="muted"><span>{target ? `合入目标 → ${target}` : "当前分支"}</span>{commit && <code title={commit.subject}>{commit.short}</code>}</div>
+    </div>}
+    {!local && <div className="ic-note">改动详情仅在执行设备（{machine}）上可见</div>}
+    {next && <button type="button" className="btn small" onClick={next[1]}>{next[0]}</button>}
+    {pushing && <PushConfirmDialog target={`task:${detail.task.id}`} onClose={() => setPushing(false)} onPushed={() => act.refreshed?.()} />}
+    {merge.dialog}
+  </section>;
+}
+
+const STATE_TONE: Record<string, string> = { 已完成: "ok", 执行失败: "bad", 等待审批: "warn", 等待确认: "warn", 待处理: "warn", 终止中: "warn" };
+
+/** 右侧栏：降级与进展 → 改动与分支 → 环境 → 上下文与运行，按卡片分组。 */
+export function SessionInfo({ detail, project, glance, remoteUrl, close, act = {} }: {
+  detail: TaskDetail; project: string; glance?: TaskGlance | null; remoteUrl?: string | null; close: () => void; act?: InfoActions;
+}) {
+  const { task, turns, usage, sessions, items } = detail;
   const s = sessions.at(-1)!;
   const devices = useStore(x => x.devices);
   const local = useStore(x => x.deviceId) === s.exec_device;
   const agents = useStore(x => x.agents);
   const live = useStore(x => x.live?.[task.id]);
+  const flags = useExpertFlags();
   const last = turns.findLast(t => t.session_id === s.id);
   const bill = usage.find(u => u.turn_id === last?.id);
   const execView = resolveTaskExecutionView(task, s, last, live);
@@ -97,27 +173,40 @@ export function SessionInfo({ detail, project, glance, remoteUrl, close }: {
   const src = taskSource(detail);
   const name = src?.name?.trim();
   const status = execView.statusLabel;
-  const machine = local ? "本机" : devices[s.exec_device] || "其他设备";
+  const machine = devices[s.exec_device] || (local ? "本机" : "其他设备");
   const fallback = detail.workspace_fallback;
+  const tokens = usage.reduce((n, u) => n + (u.total ?? 0), 0);
+  const injected = (flags.tokenBill || flags.injectionDetails) ? items?.findLast(i => i.kind === "notice" && i.payload?.type === "knowledge")?.payload : null;
+  const docs = injected ? injected.manifest?.injected_count ?? injected.entries?.length ?? 0 : 0;
   return <aside aria-label="会话信息" className="sidepanel session-info">
-    <header className="si-h">
-      <div><h3>{task.title}</h3>
-        <p><ProjectDot id={task.project_id} /><span title={devices[s.exec_device]}>{[project, machine, task.last_activity_at && timeAgo(task.last_activity_at)].filter(Boolean).join(" · ")}</span></p></div>
+    <header className="rp-h"><h3>会话信息</h3>
       <button className="btn icon ghost mini" title="关闭" aria-label="关闭会话信息" onClick={close}><Icon name="x" size={14} /></button>
     </header>
-    {active && last?.status === "running" && !execView.isStopping && <RunBox taskId={task.id} elapsed={last.started_at ? Math.max(0, clockNow - last.started_at) : 0} />}
-    <Changes glance={glance} branch={s.branch} remoteUrl={remoteUrl} local={local} />
-    <div className="si-rows">
-      <Row label="状态"><span data-state={status}>{status}</span></Row>
-      <Row label="累计用时">{turns.some(t => t.started_at != null) ? clock(elapsed) : "—"}</Row>
-      <Row label="Agent" icon={<AgentMark engine={s.engine} />}>{agentDisplayName(s.engine, agents)}</Row>
-      <Row label="模型">{bill?.model || "未上报"}</Row>
-      <Row label="推理强度">{bill?.effort || "未上报"}</Row>
-      {MODE[s.workspace_mode] && <Row label="工作区" title={fallback?.reason ?? undefined}>{workspaceModeLabel(s.workspace_mode, !!fallback)}</Row>}
-      <Row label="设备">{devices[s.exec_device] || machine}</Row>
-      <Row label="来源" icon={src && <SourceMark source={src} />}>{src ? sourceCaption(src) : "未记录"}</Row>
-      {name && <Row label="发起人" icon={<Avatar name={name} />}>{name}</Row>}
+    <div className="rp-scroll">
+      {fallback && <FallbackCard detail={detail} projectName={project} onDone={act.refreshed} />}
+      {active && last?.status === "running" && !execView.isStopping && <RunCard taskId={task.id} elapsed={last.started_at ? Math.max(0, clockNow - last.started_at) : 0} />}
+      <DeliverySection detail={detail} glance={glance} remoteUrl={remoteUrl} local={local} machine={machine} act={act} />
+      <section className="info-card" aria-label="环境">
+        <h4>环境</h4>
+        <Row icon="device" lead={src && <SourceMark source={src} />} title={src ? `来源：${sourceCaption(src)}` : "来源未记录"} action={task.last_activity_at ? <span className="ic-suf">{timeAgo(task.last_activity_at)}</span> : null}>
+          <b>{src && src.kind !== "desktop" ? sourceCaption(src) : "桌面端"}</b>{(!src || src.kind === "desktop" || src.kind === "feishu") && <span className="ic-suf">发起</span>}</Row>
+        {name && <Row icon="user"><b>{name}</b><span className="ic-suf">发起人</span></Row>}
+        <Row lead={<AgentMark engine={s.engine} />}><b>{agentDisplayName(s.engine, agents)}</b><span className="ic-suf">执行</span></Row>
+        <Row icon="device" title={local ? "本机" : "在其他设备上执行，这里只同步状态"} action={act.sync && <RowBtn icon="gear" label="多设备同步设置" onClick={act.sync} />}>
+          <b>{machine}</b>{local ? <i className="ic-dot" title="本机" /> : <span className="ic-suf">同步</span>}</Row>
+        <Row icon="folder" action={act.openProject && <RowBtn icon="external" label="打开项目目录" onClick={act.openProject} />}><b>{project}</b></Row>
+        {MODES.includes(s.workspace_mode) && <Row icon="shield" title={fallback?.reason ?? undefined}><span className="ic-suf">工作区</span><b>{workspaceModeLabel(s.workspace_mode, !!fallback)}</b></Row>}
+      </section>
+      <section className="info-card" aria-label="上下文与运行">
+        <h4>上下文与运行</h4>
+        <Row icon="cpu" title="模型">{bill?.model ? <code>{bill.model}</code> : <><span className="ic-suf">模型</span><b>未上报</b></>}</Row>
+        <Row icon="gauge"><span className="ic-suf">推理强度</span><b className="strong">{effortLabel(bill?.effort) || "未上报"}</b></Row>
+        <hr />
+        <Row icon="clock" title="状态 · 累计用时 · Token 用量"><b className={"strong " + (STATE_TONE[status] ?? (active ? "run" : ""))} data-state={status}>{status}</b>
+          <span className="ic-suf" data-testid="info-elapsed">{turns.some(t => t.started_at != null) ? ` · ${clock(elapsed)}` : ""}{tokens > 0 ? ` · ${fmtTok(tokens)} Token` : ""}</span></Row>
+        {docs > 0 && <button type="button" className="ic-row ic-link" onClick={act.bill} disabled={!act.bill} title="查看本回合的上下文账单"><span className="ic-lead"><Icon name="file" size={14} /></span>
+          <span className="ic-main"><b>已注入 {docs} 篇资料</b><span className="ic-suf">· 账单</span></span><Icon name="chevron" size={12} /></button>}
+      </section>
     </div>
-    {fallback && <p className="si-note" title={fallback.branch_protection_notice}>{fallback.reason}</p>}
   </aside>;
 }

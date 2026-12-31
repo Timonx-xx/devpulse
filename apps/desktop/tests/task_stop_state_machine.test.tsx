@@ -38,7 +38,7 @@ vi.mock("../src/components/DriftWidgets", () => ({
   TaskRequirementBar: () => null,
   VERDICT_META: {},
 }));
-vi.mock("../src/components/ModelPicker", () => ({
+vi.mock("../src/components/ModelPicker", () => ({ effortLabel: (e?: string | null) => e ?? "",
   AgentPicker: () => null,
   ModelPicker: () => null,
   useAgentModel: () => ({ choice: { model: null, effort: null }, setChoice: vi.fn(), prepare: vi.fn().mockResolvedValue({}) }),
@@ -229,7 +229,7 @@ test("点击终止后立即冻结计时并进入终止中，且迟到流式事�
   expect(txt).not.toContain("当前步骤长时间无响应");
   expect(container.querySelector('[data-testid="live-elapsed-time"]')?.textContent).toBe("已用时 0:05");
   expect(container.querySelector('[data-state="终止中"]')?.textContent).toBe("终止中");
-  expect(container.textContent).toContain("累计用时 0:05");
+  expect(container.querySelector('[data-testid="info-elapsed"]')?.textContent).toBe(" · 0:05");
 
   // 2) 子进程回收完成（终态事件到达）：live 清空，顶部/右侧/列表状态同源收敛为「已停止」
   const stoppedTask = { ...task, status: "stopped" as const };

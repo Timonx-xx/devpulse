@@ -49,9 +49,9 @@ import { branchProtectionNotice } from "../workspaceMode";
 const TOOLISH = new Set(["command", "tool_call", "file_change", "reasoning"]);
 
 const CONV = { min: 560, max: 1280, def: 728 };
-const INFO = { min: 240, max: 560, def: 292 };
-const CHANGES = { min: 340, max: 1100, def: 580 };
-const SIDECHAT = { min: 320, max: 720, def: 420 };
+const INFO = { min: 260, max: 560, def: 300 };
+const CHANGES = { min: 340, max: 1100, def: 420 };
+const SIDECHAT = { min: 320, max: 720, def: 348 };
 /** 与 styles.css 中会话列边距、--info / --chg 的百分比上限一致，保证会话始终可见。 */
 const convLimit = (el: HTMLElement) => el.clientWidth - 96;
 const infoLimit = (el: HTMLElement) => el.clientWidth * 0.45;
@@ -491,23 +491,8 @@ export function TaskPage({ taskId }: { taskId: string }) {
           {foreign && <Icon name="device" size={14} />}
           <span>{foreign && `${devices[session.exec_device] ?? "其他设备"} · `}{task.scratch ? "临时会话" : project?.name ?? "独立任务"}</span>
         </div>
-        {/* 隔离工作区是默认方式，只在会话信息里写；直接改原目录才在顶栏提醒 */}
-        {!foreign && !task.scratch && session.workspace_mode === "in_place" && (
-          <span
-            className={"pill ws-mode-pill" + (detail.workspace_fallback ? " warn" : "")}
-            data-testid="task-workspace-mode-pill"
-            title={
-              detail.workspace_fallback
-                ? `${detail.workspace_fallback.reason} — ${detail.workspace_fallback.branch_protection_notice}`
-                : `直接改原项目目录${session.branch ? `（${session.branch}）` : ""}`
-            }
-          >
-            {detail.workspace_fallback ? "直接改原目录 · 已降级" : "直接改原目录"}
-          </span>
-        )}
         <RaceChip taskId={task.id} />
         <div className="spacer" data-tauri-drag-region />
-        <span className="drift-slot" ref={setDriftSlot} />
         {!foreign && session.workspace_mode === "empty_dir" && session.cwd && (
           <button className="btn icon ghost" title="打开本机空工作区目录（查看附件与草稿）" aria-label="空工作区" onClick={() => openPath(session.cwd!).catch(toastError)}>
             <Icon name="folder" />
@@ -542,6 +527,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
           </button>
         )}
         <SplitButton />
+        <span className="drift-slot" ref={setDriftSlot} />
         <MoreMenu
           detail={detail}
           foreign={foreign}
@@ -556,7 +542,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
         {!foreign && session.workspace_mode !== "empty_dir" && (
           <button className={"btn icon ghost badged" + (panel === "changes" ? " on" : "")} aria-pressed={panel === "changes"} onClick={() => setPanel(panel === "changes" ? null : "changes")}
             title={changed ? `改动面板，${changed} 个文件` : "改动面板"} aria-label={changed ? `改动，${changed} 个文件` : "改动"}>
-            <Icon name="panel" />{changed > 0 && <em className="badge">{changed > 99 ? "99+" : changed}</em>}
+            <Icon name="diff" />{changed > 0 && <em className="badge">{changed > 99 ? "99+" : changed}</em>}
           </button>
         )}
       </Toolbar>
@@ -569,39 +555,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
             disabled={foreign}
           />
         )}
-        {!foreign && session.workspace_mode === "in_place" && detail.workspace_fallback && (
-          <div className="banner warn ws-fallback-banner" data-testid="task-workspace-fallback-banner" role="status">
-            <Icon name="shield" size={15} />
-            <div className="ws-fallback-body">
-              <div className="ws-fallback-head">
-                <strong>当前模式：直接改原项目目录（已自动降级）</strong>
-                {(detail.workspace_fallback.branch || session.branch) && (
-                  <code className="ws-branch-tag">{detail.workspace_fallback.branch || session.branch}</code>
-                )}
-                {detail.workspace_fallback.protected_branch && <span className="pill warn">受保护分支</span>}
-              </div>
-              <div className="ws-fallback-reason">{detail.workspace_fallback.reason}</div>
-              <div className="ws-fallback-guard">{detail.workspace_fallback.branch_protection_notice}</div>
-              {detail.workspace_fallback.raw_error && <RawReason lines={[detail.workspace_fallback.raw_error]} />}
-            </div>
-          </div>
-        )}
-        {!foreign && session.workspace_mode === "in_place" && !detail.workspace_fallback && (() => {
-          const guard = branchProtectionNotice(session.branch);
-          return (
-            <div className="banner info small ws-fallback-banner" data-testid="task-inplace-guard-banner" role="status">
-              <Icon name="shield" size={14} />
-              <div className="ws-fallback-body">
-                <div className="ws-fallback-head">
-                  <strong>当前模式：直接改原项目目录</strong>
-                  {session.branch && <code className="ws-branch-tag">{session.branch}</code>}
-                  {guard.protectedBranch && <span className="pill warn">受保护分支</span>}
-                </div>
-                <div className="ws-fallback-guard">{guard.notice}</div>
-              </div>
-            </div>
-          );
-        })()}
+        {!foreign && !task.scratch && session.workspace_mode === "in_place" && <WorkspaceGuard branch={session.branch} fallback={detail.workspace_fallback} />}
         {capsuleSync && (
           <div
             className={"banner " + (capsuleSync.status === "synced" ? "info" : "warn")}
@@ -847,7 +801,15 @@ export function TaskPage({ taskId }: { taskId: string }) {
           onClose={() => setPanel(null)}
         />
       )}
-      {panel === "info" && <SessionInfo detail={detail} glance={glance} remoteUrl={project?.remote_url} project={task.scratch ? "临时会话" : project?.name ?? "独立任务"} close={() => setPanel(null)} />}
+      {panel === "info" && <SessionInfo detail={detail} glance={glance} remoteUrl={project?.remote_url} project={task.scratch ? "临时会话" : project?.name ?? "独立任务"} close={() => setPanel(null)}
+        act={{
+          changes: foreign ? undefined : () => setPanel("changes"),
+          git: foreign || !task.project_id ? undefined : () => actions.go({ kind: "git", projectId: task.project_id! }),
+          sync: () => actions.go({ kind: "settings", pane: "sync" }),
+          openProject: places.project ? () => { api.taskOpenFolder(task.id, "project").catch((e) => toastError(e, "打开目录失败")); } : undefined,
+          bill: foreign ? undefined : () => threadRef.current?.querySelector(".turn:last-of-type .turn-kb-wrap")?.scrollIntoView({ block: "center", behavior: "smooth" }),
+          refreshed: workspaceChanged,
+        }} />}
       {panel === "jobs" && <JobsPanel taskId={task.id} jobs={jobs} foreign={foreign} onClose={() => setPanel(null)} />}
       {panel === "highlights" && !foreign && (
         <HighlightsPanel
@@ -888,6 +850,26 @@ export function TaskPage({ taskId }: { taskId: string }) {
           onPushed={workspaceChanged}
         />
       )}
+    </div>
+  );
+}
+
+/** 直接改原目录时的一行提醒：分支与是否受保护始终可见，完整说明点开看。 */
+function WorkspaceGuard({ branch, fallback }: { branch: string | null; fallback?: TaskDetail["workspace_fallback"] }) {
+  const [open, setOpen] = useState(false);
+  const guard = branchProtectionNotice(branch);
+  const at = fallback?.branch || branch;
+  return (
+    <div className={"guard-bar" + (fallback ? " warn" : "")} data-testid={fallback ? "task-workspace-fallback-banner" : "task-inplace-guard-banner"} role="status">
+      <div className="guard-h">
+        <span className="guard-t"><strong>{fallback ? "工作区已降级：直接改原目录" : "直接改原目录"}</strong>{at && <> · <code>{at}</code></>}{(fallback ? fallback.protected_branch : guard.protectedBranch) && " · 受保护"}</span>
+        <button type="button" className="btn small ghost" aria-expanded={open} onClick={() => setOpen(!open)}>{open ? "收起" : "说明"}</button>
+      </div>
+      {open && <div className="guard-b">
+        {fallback && <p>{fallback.reason}</p>}
+        <p>{fallback ? fallback.branch_protection_notice : guard.notice}</p>
+        {fallback?.raw_error && <RawReason lines={[fallback.raw_error]} />}
+      </div>}
     </div>
   );
 }
@@ -1487,24 +1469,6 @@ function TurnView({
           }}
         />
       )}
-      <div className={"turn-foot " + turn.status}>
-        {turn.status === "completed" && <><Icon name="check" size={12} />完成{dur !== null && ` · ${fmtDur(dur)}`}</>}
-        {turn.status === "failed" && <><Icon name="x" size={12} />本回合失败</>}
-        {turn.status === "interrupted" && <><Icon name="stop" size={12} />已停止{turn.failure_message ? `：${turn.failure_message}` : ""}</>}
-        {usage && turn.ended_at && (
-          <span
-            title={[
-              `累计输入 ${usage.input.toLocaleString()}（缓存 ${usage.cached.toLocaleString()}），输出 ${usage.output.toLocaleString()}（推理 ${usage.reasoning.toLocaleString()}）`,
-              usage.calls ? `调用 ${usage.calls} 次` : "",
-              usage.peak_context ? `峰值上下文 ${usage.peak_context.toLocaleString()}${usage.context_window ? ` / ${usage.context_window.toLocaleString()}` : ""}` : "",
-              usage.model ? `${usage.model}${usage.effort ? ` · ${usage.effort}` : ""}` : "",
-            ].filter(Boolean).join(" · ")}
-          >
-            {["completed", "failed", "interrupted"].includes(turn.status) && "· "}{fmtTok(usage.total)} Token
-            {usage.calls && usage.calls > 1 ? `（${usage.calls} 次${usage.peak_context ? ` · 峰值 ${fmtTok(usage.peak_context)}` : ""}）` : ""}
-          </span>
-        )}
-      </div>
       {turn.status === "failed" && turn.failure_message && (
         <div className="pilot-inline-err">
           <HumanErrorCard
@@ -1539,14 +1503,28 @@ function TurnView({
           />
         </div>
       )}
+      <div className={"turn-foot " + turn.status}>
+        {turn.status === "completed" && <><Icon name="check" size={13} />已完成{dur !== null && ` · ${clock(dur * 1000)}`}</>}
+        {turn.status === "failed" && <><Icon name="x" size={12} />本回合失败</>}
+        {turn.status === "interrupted" && <><Icon name="stop" size={12} />已停止{turn.failure_message ? `：${turn.failure_message}` : ""}</>}
+        {usage && turn.ended_at && (
+          <span
+            title={[
+              `累计输入 ${usage.input.toLocaleString()}（缓存 ${usage.cached.toLocaleString()}），输出 ${usage.output.toLocaleString()}（推理 ${usage.reasoning.toLocaleString()}）`,
+              usage.calls ? `调用 ${usage.calls} 次` : "",
+              usage.peak_context ? `峰值上下文 ${usage.peak_context.toLocaleString()}${usage.context_window ? ` / ${usage.context_window.toLocaleString()}` : ""}` : "",
+              usage.model ? `${usage.model}${usage.effort ? ` · ${usage.effort}` : ""}` : "",
+            ].filter(Boolean).join(" · ")}
+          >
+            {["completed", "failed", "interrupted"].includes(turn.status) && "· "}{fmtTok(usage.total)} Token
+          </span>
+        )}
+      </div>
       <span className="hidden">{taskId}</span>
     </div>
   );
 }
 
-function fmtDur(s: number) {
-  return s < 60 ? `${s} 秒` : `${Math.floor(s / 60)} 分 ${s % 60} 秒`;
-}
 
 function ToolGroup({ items }: { items: TurnItem[] }) {
   const [open, setOpen] = useState(false);
@@ -1953,7 +1931,7 @@ function ApprovalCard({ payload, active, decision }: { payload: any; active: boo
   };
   return (
     <div className={"approval" + (active ? " active" : "")}>
-      <div className="approval-h"><Icon name="shield" />{isAcp ? "ACP 权限请求" : isCmd ? "请求执行命令" : payload.method?.includes("fileChange") ? "请求修改文件" : "请求额外权限"}</div>
+      <div className="approval-h">{!active && <Icon name="shield" />}<span>{isAcp ? (active ? "等待审批：ACP 权限请求" : "ACP 权限请求") : isCmd ? (active ? "等待审批命令" : "请求执行命令") : payload.method?.includes("fileChange") ? (active ? "等待审批：修改文件" : "请求修改文件") : active ? "等待审批：额外权限" : "请求额外权限"}</span>{active && <span className="tag warn">需人工确认</span>}</div>
       {isCmd && <pre className="out">{params.command}</pre>}
       {isPermissions && <pre className="out">{JSON.stringify(params.permissions ?? {}, null, 2)}</pre>}
       {params.reason && <div className="muted small">原因：{params.reason}</div>}
@@ -1961,8 +1939,8 @@ function ApprovalCard({ payload, active, decision }: { payload: any; active: boo
       {active ? (
         <div className="approval-a">
           <button className="btn primary small" disabled={busy} onClick={() => respond("accept")}>{isPermissions ? "本回合允许" : "允许一次"}</button>
-          <button className="btn small" disabled={busy} onClick={() => respond("acceptForSession")}>本会话都允许</button>
-          <button className="btn small danger" disabled={busy} onClick={() => respond("decline")}>拒绝</button>
+          <button className="btn small" disabled={busy} onClick={() => respond("acceptForSession")}>本会话允许</button>
+          <button className="btn small ghost danger" disabled={busy} onClick={() => respond("decline")}>拒绝</button>
         </div>
       ) : (
         <div className="muted small">{isPermissions && decision === "accept" ? "本回合已允许" : decision ? DECISION_LABEL[decision] ?? decision : "已失效"}</div>
@@ -2146,7 +2124,7 @@ function Composer({
           ref={inputRef}
           onPaste={att.onPaste}
           value={text}
-          placeholder={running ? "继续说，会直接插入当前回合；/btw 开头则在边聊提问" : switched ? `将切换为 ${agentDisplayName(agentId, agents)} 在同一工作区继续，Enter 发送` : "继续追问或补充需求"}
+          placeholder={running ? "继续说，会直接插入当前回合；/btw 开头则在边聊提问" : switched ? `将切换为 ${agentDisplayName(agentId, agents)} 在同一工作区继续，Enter 发送` : "继续追问或补充需求（Enter 发送）"}
           onChange={(e) => setText(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
@@ -2248,6 +2226,8 @@ function ChangesPanel({
   const [diff, setDiff] = useState<string>("");
   const [commitOpen, setCommitOpen] = useState(false);
   const [pushOpen, setPushOpen] = useState(false);
+  const [more, setMore] = useState(false);
+  const moreBtn = useRef<HTMLButtonElement>(null);
   const [preCommitOpen, setPreCommitOpen] = useState(false);
   const task = detail.task;
   const session = detail.sessions[detail.sessions.length - 1];
@@ -2258,6 +2238,7 @@ function ChangesPanel({
       .diffStat(task.id)
       .then((f) => {
         setFiles(f);
+        setSel((cur) => (cur && f.some((x) => x.path === cur) ? cur : f[0]?.path ?? null));
         setError(null);
       })
       .catch((e) => setError(errText(e)));
@@ -2279,20 +2260,12 @@ function ChangesPanel({
   return (
     <div className="sidepanel">
       <div className="sp-h">
-        <b>改动</b>
+        <b>代码改动</b>
         {files && <span className="muted small">{files.length} 个文件 <span className="add">+{total[0]}</span> <span className="del">-{total[1]}</span></span>}
         <div className="spacer" />
         <button className="btn icon ghost" title="刷新" aria-label="刷新" onClick={load}><Icon name="refresh" /></button>
         <button className="btn icon ghost" title="关闭" aria-label="关闭改动面板" onClick={onClose}><Icon name="x" /></button>
       </div>
-      {canGitCommit && (
-        <div className="sp-actions">
-          <button className="btn small primary" onClick={() => setCommitOpen(true)}><Icon name="check" size={14} />一键提交…</button>
-          <button className="btn small" disabled={!files?.length} onClick={openCommitGate} title="提交前执行需求偏离确定性检查与 AI 只读 Diff 审计"><Icon name="shield" size={14} />偏离检后提交…</button>
-          <button className="btn small" onClick={() => setPushOpen(true)} title="独立推送到远端（推送前确认远端与分支，禁止 force push）"><Icon name="arrowUp" size={14} />推送…</button>
-          {session.workspace_mode === "worktree" && <button className="btn small" onClick={merge.open}><Icon name="merge" size={14} />合并到主检出…</button>}
-        </div>
-      )}
       {error && <div className="muted pad">{error}</div>}
       <div className="sp-files">
         {files?.map((f) => (
@@ -2306,13 +2279,24 @@ function ChangesPanel({
         {files && files.length === 0 && <div className="muted pad">暂无改动</div>}
       </div>
       {sel && (
-        <div className="sp-diff">
-          <div className="sp-diff-h">
-            <code>{sel}</code>
-            {onSideChat && <button className="btn small ghost" title="带上这个文件的改动，在边聊提问" onClick={() => onSideChat(sel, diff)}><Icon name="chat" size={14} />边聊问此文件</button>}
-          </div>
-          <DiffView diff={diff} />
+        <div className="sp-diff" aria-label={sel}><DiffView diff={diff} /></div>
+      )}
+      {(canGitCommit || (sel && onSideChat)) && (
+        <div className="sp-foot">
+          {sel && onSideChat && <button className="btn small" title="带上这个文件的改动，在边聊提问" onClick={() => onSideChat(sel, diff)}><Icon name="chat" size={13} />就此文件边聊</button>}
+          <span className="spacer" />
+          {canGitCommit && <>
+            <button className="btn small" onClick={() => setCommitOpen(true)}>提交…</button>
+            <button className="btn small" onClick={() => setPushOpen(true)} title="独立推送到远端（推送前确认远端与分支，禁止 force push）">推送…</button>
+            <button ref={moreBtn} className="btn icon small" title="更多交付操作" aria-label="更多交付操作" aria-haspopup="menu" aria-expanded={more} onClick={() => setMore(true)}><Icon name="chevronDown" size={13} /></button>
+          </>}
         </div>
+      )}
+      {more && (
+        <Menu anchor={{ el: moreBtn.current!, align: "right" }} onClose={() => setMore(false)}>
+          <MenuItem icon="shield" disabled={!files?.length} onClick={() => { setMore(false); openCommitGate(); }}>偏离检后提交…</MenuItem>
+          {session.workspace_mode === "worktree" && <MenuItem icon="merge" onClick={() => { setMore(false); void merge.open(); }}>合并到主检出…</MenuItem>}
+        </Menu>
       )}
       {commitOpen && (
         <CommitDialog
