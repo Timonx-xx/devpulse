@@ -1,0 +1,559 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Miaomo · 用量纪念卡</title>
+<style>
+*{box-sizing:border-box}
+:root{--check:#263a3610;--bg:#e3e6e2;--paper:#fffef8;--ink:#202c2c;--muted:#586664;--wash:#eef1ea;--pad:#91a49b;--mist:#eee8d9;--sky:#dce6dd;--highlight:#2c635c;--bar:#437c72;--rail:#e8ede7;--soft:#9db5a9;--accent:#416f68;--rust:#b55d32;color-scheme:light}
+.dark{--check:#a5b7ac0c;--bg:#101617;--paper:#20292a;--ink:#f4f2e8;--muted:#b2c0bc;--wash:#2a3636;--pad:#738984;--mist:#494237;--sky:#364e4c;--highlight:#a2c9bd;--bar:#90bcaf;--rail:#354443;--soft:#567770;--accent:#99bcb3;--rust:#e7a578;color-scheme:dark}
+body{margin:0;color:var(--ink);background-color:var(--bg);background-image:linear-gradient(90deg,var(--check) 1px,transparent 1px),linear-gradient(var(--check) 1px,transparent 1px);background-size:24px 24px;font:14px -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+main{width:min(880px,94vw);margin:24px auto}
+nav,header,footer,.row,.metrics,.brand,.tools,form,.summary{display:flex;align-items:center}
+nav,header,footer,.metrics,.summary{justify-content:space-between}
+nav{margin-bottom:17px;gap:10px}
+.tools,button{border-radius:9px;background:var(--paper);padding:4px}
+button,input{color:inherit;font:inherit;cursor:pointer;border:none}
+button{padding:8px 10px;font-size:13px;font-weight:550;white-space:nowrap}
+button:hover{background:var(--rail)}
+button[aria-pressed=true]{background:var(--ink);color:var(--paper);border-radius:6px}
+#mode{display:flex;align-items:center;gap:8px;height:42px}
+form{justify-content:flex-end;gap:10px;margin-bottom:15px;flex-wrap:wrap}
+[hidden]{display:none!important}
+input{padding:7px;border-radius:6px;background:var(--paper);min-width:0}
+article{background:var(--paper);overflow:hidden;position:relative;
+ mask:radial-gradient(circle at top,transparent 4px,#000 4.6px) top / 18px 100% round no-repeat,
+ radial-gradient(circle at bottom,transparent 4px,#000 4.6px) bottom / 18px 100% round no-repeat,
+ radial-gradient(circle at left,transparent 4px,#000 4.6px) left / 100% 18px no-repeat round,
+ radial-gradient(circle at right,transparent 4px,#000 4.6px) right / 100% 18px no-repeat round;
+ mask-composite:intersect}
+article:after{content:"";position:absolute;inset:11px;border:1px solid var(--rail);pointer-events:none}
+.hero{position:relative;padding:34px 40px 36px;background:var(--paper);overflow:hidden}
+.post{position:absolute;width:32%;height:77%;top:10%;right:7%;transform:rotate(3deg);filter:drop-shadow(1px 5px 6px #43267428)}
+.stamp{position:absolute;inset:0;background:var(--wash)}
+.frame{position:absolute;inset:10px;background:linear-gradient(155deg,var(--soft) -25%,var(--sky) 53%,var(--mist));overflow:hidden;border-radius:4px}
+#cat{position:absolute;inset:0;height:100%;width:100%;transform:rotate(-3deg)}
+.tape{position:absolute;left:26%;top:-9px;width:46%;height:23px;transform:rotate(-6deg);background:#b8ad8b92}
+.seal{position:absolute;bottom:-9px;right:-13px;display:flex;align-items:center;gap:6px;background:var(--paper);color:var(--rust);padding:6px 13px;transform:rotate(-8deg);border-radius:3px;border:1.5px solid currentColor;font-weight:600;font-size:13px}
+.seal svg{width:17px}
+.seal b{font:700 20px Arial}
+.walk{position:absolute;width:18%;height:85%;right:34%;top:10%;color:var(--pad);opacity:.68}
+.brand{gap:9px}
+.brand svg:first-child{width:38px}
+.word{width:139px}
+time{display:block;margin-top:18px;color:var(--muted)}
+.actions{display:flex;gap:6px;align-items:center}
+.actions button{display:flex;align-items:center;justify-content:center;gap:6px;height:42px;padding:0 11px}
+#save{background:var(--ink);color:var(--paper)}
+#save:hover{opacity:.83}
+#notice{position:fixed;bottom:28px;left:50%;transform:translateX(-50%);padding:12px 20px;background:var(--ink);color:var(--paper);border-radius:12px;z-index:2}
+#notice:empty{display:none}
+@media(max-width:920px){nav{flex-wrap:wrap}.tools{flex:1;justify-content:space-between}.tools button{padding:8px}.actions{margin-left:auto}}
+.brand span{font:550 12px sans-serif;letter-spacing:1px;padding:5px 11px;margin-left:5px;background:var(--wash);color:var(--highlight);border-radius:6px}
+time,small,.mono{font:12px ui-monospace,Menlo,monospace;letter-spacing:.5px}
+time{font-weight:600}
+h1{margin:25px 0 3px;font-size:15px;font-weight:550;letter-spacing:1px}
+#total{font:700 min(7.1vw,68px)/1.08 "Helvetica Neue",Arial;letter-spacing:-.025em;font-variant-numeric:tabular-nums}
+.split{display:flex;gap:36px;margin-top:25px}
+label,.label,.head,.summary span,footer{color:var(--muted);font-size:13px}
+.split b{display:block;margin-top:5px;font:650 21px "Helvetica Neue",Arial}
+.split div:last-child b,.streak,.streak .label{color:var(--highlight)}
+.activity{display:grid;grid-template-columns:54% 1fr;margin:0 24px;padding:19px 24px;gap:26px;background:var(--wash);border-radius:10px}
+.metrics{display:grid;grid-template-columns:1fr 1fr;gap:12px 15px}
+.metric{display:grid;grid-template-columns:42px auto;column-gap:10px;align-items:center;text-align:left}
+.metric svg{grid-row:span 2;width:42px;height:42px;padding:10px;background:var(--paper);border-radius:9px}
+.metric>span{color:var(--muted);font-size:12px}
+#graph{display:flex;align-items:end;height:54px;gap:1.1%;margin:9px 0 6px}
+#graph i{flex:1;max-width:32px;border-radius:10px;background:linear-gradient(var(--accent),var(--soft));height:var(--h)}
+#graph i.peak{background:linear-gradient(var(--rust),#d9a07b)}
+#graph i:hover{filter:brightness(.84)}
+.axis,.caption{display:flex;justify-content:space-between;align-items:center}
+.axis,.caption span{font:11px ui-monospace,monospace;color:var(--muted)}
+.caption>span:before{display:inline-block;content:"";width:8px;height:8px;border-radius:50%;background:var(--rust);margin-right:5px}
+.caption strong{font-size:15px}
+
+
+.metric svg{color:var(--accent)}
+.label{display:flex;align-items:center;justify-content:center;gap:6px}
+.metric b{display:block;font:650 20px "Helvetica Neue",Arial}
+.metric em{font:500 14px sans-serif;margin-left:4px}
+section{padding:24px 40px 0}
+h2{font-size:17px;margin:0}
+.summary{margin-bottom:12px}
+.row{display:grid;grid-template-columns:19% 25% 27% 18% 11%;min-height:42px;font-size:14px}
+.row>*:nth-child(n+4){text-align:right}
+.head{min-height:27px;font-size:12px}
+.vendor{display:flex;align-items:center;gap:9px;font-weight:600}
+.dot{width:10px;height:10px;border-radius:50%;background:var(--c)}
+.group+.group{margin-top:4px}
+.model{font-weight:500}
+.effort{display:flex;align-items:center;gap:9px;font:12px ui-monospace,Menlo,monospace}
+.effort span{background:var(--rail);padding:4px 9px;border-radius:6px}
+.track{height:7px;background:var(--rail);border-radius:5px;flex:1;overflow:hidden}
+.track i{display:block;height:100%;width:var(--w);background:linear-gradient(90deg,color-mix(in srgb,var(--c) 68%,var(--paper)),var(--c));border-radius:5px}
+.row strong{font-family:Arial}
+footer{display:grid;grid-template-columns:1fr auto 1fr;align-items:center;
+ margin:21px 12px 12px;padding:16px 28px;border-top:1px dashed var(--pad);
+ background:color-mix(in srgb,var(--wash) 60%,var(--paper));font-size:12px}
+#serial{color:var(--ink);white-space:nowrap;font-weight:600;letter-spacing:.7px}
+.barcode{justify-self:end;width:128px;height:27px;color:var(--ink);opacity:.9}
+.split .label{justify-content:flex-start}
+h2{display:flex;gap:8px;align-items:center}
+h2 svg{width:20px;color:var(--accent);transform:rotate(-14deg)}
+details{margin:17px 3px;color:var(--muted);font-size:12px;line-height:1.8}
+summary{cursor:pointer}
+@media(max-width:790px){
+button{padding:8px 10px}.hero,section,footer{padding-left:22px;padding-right:22px}#total{font-size:6.8vw}.split{gap:12px}.split b{font-size:16px}.row{font-size:12px}.activity{padding:16px;margin:0 12px;gap:16px;grid-template-columns:51% 1fr}.metric{grid-template-columns:32px auto;gap:4px}.metric svg{width:32px;height:32px;padding:7px;border-radius:12px}.post{height:74%;top:13%}.seal{font-size:11px;padding:5px 9px}
+}
+@media(max-width:640px){
+main{margin:15px auto}nav{align-items:stretch;gap:6px}.tools{flex:1;display:grid;grid-template-columns:repeat(4,1fr)}button{padding:7px 3px;font-size:12px}#mode{height:auto;padding:8px;flex-direction:column;justify-content:center}
+.hero{padding:20px 16px 242px}header{align-items:start;gap:12px;flex-wrap:wrap}.brand{gap:5px}.word{width:110px}.brand svg:first-child{width:30px}.brand span{font-size:11px}.actions{width:100%;justify-content:space-between}.actions button,#mode{padding:0 9px;height:35px;flex-direction:row}.tools{flex-basis:100%}.tools button{padding:7px 1px}time{font-size:11px}.post{top:auto;bottom:24px;width:218px;height:188px;right:calc(50% - 119px)}.walk{top:auto;bottom:25px;left:0;height:186px;width:24%}.tape{width:85px;height:25px;left:-10px}h1{margin-top:24px}#total{font-size:10vw}.split{margin-top:15px;justify-content:space-between;gap:4px}
+.metric b{font-size:20px}.metric em{font-size:11px}.label{font-size:11px;flex-direction:column}.activity{display:flex;flex-direction:column;margin:0 7px;padding:15px;gap:18px}.metrics{display:flex;justify-content:space-between;gap:3px}.metric{display:flex;flex-direction:column;gap:3px}.metric svg{padding:6px}.metric b{font-size:16px}
+section{padding:20px 14px 0}.summary{margin-bottom:10px}.summary span{font-size:11px}.row{grid-template-columns:36% 19% 28% 17%;min-height:36px}.empty{display:none}.vendor{grid-column:1/-1;margin:10px 0 4px}.head>*:first-child,.track{display:none}.effort span{padding:2px 4px}.head{font-size:11px}small{font-size:10px}
+}
+.paging{display:flex;align-items:center;gap:7px}
+.paging button{background:var(--wash);border-radius:6px;padding:7px 12px}
+#volume[aria-pressed=true]{color:var(--paper);background:var(--accent)}
+.paging button{color:var(--highlight)}
+.paging button:disabled{opacity:.4;cursor:default}
+#prev,#next{padding:1px 10px;font-size:21px}
+#page:empty{display:none}
+#volume:before{content:"";display:block;border:1px solid currentColor;width:8px;height:8px;border-radius:50%}
+#volume[aria-pressed=true]:before{background:currentColor}
+[data-exact]{cursor:help}
+.row{min-height:37px}.head{min-height:25px}
+.row>span,.model{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.project{grid-template-columns:10% 34% 27% 18% 11%}
+.other{color:var(--muted);--c:var(--pad)}
+.other .rest{grid-column:1/3;font-weight:550}
+.other strong,.other span:last-child{text-align:right}
+.effort span{min-width:62px;text-align:center}
+#rows{min-height:0}
+#counts{font:12px ui-monospace,monospace}
+@media(max-width:790px){.metric b{font-size:16px}.actions button{padding:0 9px}}
+@media(max-width:640px){
+ .actions{gap:3px}.actions button,#mode{padding:0 6px;gap:3px;font-size:11px}
+ .actions button svg{width:14px}
+ .summary{flex-wrap:wrap;gap:7px}
+ .paging button{padding:6px;font-size:11px}
+ .paging{gap:4px}
+ #prev,#next{padding:0 6px}
+ #counts{font-size:10px}
+ .row{grid-template-columns:37% 21% 25% 17%;font-size:11px}
+ .row.project{grid-template-columns:11% 47% 0 25% 17%}
+ .project.head>*:first-child{display:block}
+ .project .track,.other .track{display:block;height:0}
+ .other .rest{grid-column:1/3}
+ .other:not(.project) .track{display:none}
+ .vendor{margin-top:6px}
+ .effort span{min-width:0}
+ .activity{margin:0 14px;padding:10px}.metric b{font-size:14px}
+ section{padding-inline:19px}.hero{padding-inline:20px}
+ footer{margin-top:14px;padding:13px 8px;gap:6px;font-size:10px;grid-template-columns:auto 1fr auto;text-align:center}
+ #serial{letter-spacing:0}.barcode{width:clamp(48px,16vw,92px);height:22px}
+ footer span{line-height:1.5}
+ .tape{left:30%}
+}
+@media(max-width:370px){.actions svg{display:none}.metric b{font-size:12px}.split b{font-size:14px}.brand span{letter-spacing:0;padding:4px}.summary{flex-direction:column;align-items:start}}
+.exportBar{display:flex;align-items:center;gap:8px;margin:-5px 0 13px;flex-wrap:wrap}
+.exportBar span{font-size:12px;color:var(--muted);margin-right:auto}
+.exportBar button{font-size:12px;padding:7px 11px}
+#receipt{display:block;width:100%;height:auto}
+.capture #total{font-size:68px}
+.capture .row{grid-template-columns:16% 24% 26% 24% 10%;min-height:36px;padding:0 10px;font-size:13px}
+.capture .row.project{grid-template-columns:9% 32% 25% 24% 10%}
+.capture .head{font-size:12px;min-height:30px}
+.capture .row strong{font:600 13px ui-monospace,Menlo,monospace}
+.capture .row .model,.capture .row .vendor{white-space:normal;overflow-wrap:anywhere;padding:5px 6px 5px 0}
+.capture .data .row:nth-child(odd){background:var(--wash);border-radius:5px}
+.capture .track i{min-width:2px}
+.capture .summary{margin:4px 0 10px}
+.capture .summary h2{font-size:18px}
+.capture .summary small{color:var(--rust)}
+.subtotal{display:flex;align-items:center;justify-content:space-between;border-top:1px dashed var(--pad);margin:9px 10px 0;padding:13px 0 0;font-weight:600}
+.subtotal b{font:600 14px ui-monospace,Menlo,monospace}
+.capture section+section{margin-top:10px}
+/* 明细切换只出现在交互视图，长图始终包含两张完整表。 */
+.breakdown{display:flex;align-items:center;gap:16px}
+.tabs{display:flex;gap:4px;padding:4px;border:1px solid var(--pad);border-radius:12px;background:var(--wash)}
+.tabs button{display:flex;align-items:center;justify-content:center;gap:8px;min-width:139px;min-height:42px;padding:7px 12px;font-size:15px;font-weight:600;color:var(--ink);background:transparent;border-radius:8px}
+.tabs button:hover{background:var(--paper);box-shadow:0 0 0 1px var(--pad)}
+.tabs button:focus-visible{outline:2px solid var(--rust);outline-offset:2px}
+.tabs button[aria-pressed=true]{background:var(--highlight);color:var(--paper);box-shadow:0 1px 3px #10252224}
+.tabs b{font:600 12px ui-monospace,monospace;border-radius:5px;padding:3px 6px;background:color-mix(in srgb,currentColor 12%,transparent)}
+.tabs svg{width:19px;height:19px}
+@media(max-width:790px){.breakdown{gap:9px}.tabs button{min-width:120px;font-size:14px;padding:6px;gap:6px}}
+@media(max-width:640px){.breakdown,.tabs{width:100%}.breakdown h2{display:none}.tabs button{flex:1;min-width:0;min-height:44px}.paging{width:100%;justify-content:flex-end}.paging #counts{margin-right:auto;font-size:12px}.paging button{font-size:13px}}
+#showNames{display:flex;align-items:center;gap:9px;padding:6px 11px}
+#showNames i{width:33px;height:19px;border-radius:20px;background:var(--muted);padding:3px}
+#showNames i:after{content:"";display:block;width:13px;height:13px;border-radius:50%;background:var(--paper)}
+#showNames[aria-checked=true] i{background:var(--highlight)}
+#showNames[aria-checked=true] i:after{transform:translateX(14px)}
+#showNames:focus-visible{outline:2px solid var(--rust)}
+.pawMask{display:flex;align-items:center;gap:4px;color:var(--ink);font-weight:600}
+.pawMask small{margin-left:4px;color:var(--muted);font-size:11px}
+.pawMask svg{color:var(--accent);width:14px;height:14px;transform:rotate(-13deg)}
+.pawMask svg:nth-child(even){transform:rotate(13deg)}
+@media(max-width:640px){.exportBar #scope{width:100%}.exportBar{gap:4px}.exportBar button,#showNames{padding:6px;font-size:11px}.pawMask{gap:2px}.pawMask svg{width:12px}.pawMask small{margin-left:2px;font-size:10px}}
+</style>
+<main>
+<nav aria-label="时间和外观"><div class="tools" id="ranges"></div><div class="actions"><button id="volume" aria-pressed="true">大量数据</button><button id="mode"></button><button id="copy">复制图片</button><button id="save">保存图片</button></div></nav><div id="notice" role="status"></div>
+<form hidden><label>从 <input type="date" required id="from"></label><label>至 <input type="date" required id="to"></label><button>应用</button></form>
+<div class="exportBar"><span id="scope"></span><button id="showNames" role="switch" aria-checked="false">显示完整项目名<i aria-hidden="true"></i></button><button id="years">近 3 年示例</button><button id="preview" aria-pressed="false">预览长图</button></div>
+<img id="receipt" hidden alt="全部模型组合和项目的完整导出长图">
+<article>
+<div class="hero">
+<!-- Miaomo neon 蜷云精修版 · 原始标志与延伸形象 -->
+<svg class="walk" viewBox="0 0 180 270" aria-hidden="true"></svg>
+<div class="post"><div class="stamp"></div><div class="frame"><svg id="cat" viewBox="0 0 1120 900" aria-label="蜷着尾巴小憩的喵蘑" role="img">
+<g transform="translate(28 -16)">
+<ellipse cx="514" cy="837" rx="345" ry="29" fill="var(--soft)" opacity=".42"/>
+<g transform="rotate(9 905 180)" fill="none" stroke="var(--accent)" stroke-width="15" stroke-linecap="round" stroke-linejoin="round">
+<path d="M829 180h56l-56 65h56M920 87h77l-77 86h77"/>
+</g>
+<g transform="rotate(-5 512 520)"><path fill="currentColor" d="M512 185 C576 185 624 167 676 131 C698 115 726 119 742 145 C792 230 822 390 822 520 A 310.00 310.00 0 0 1 821.96 525.06 C 821.55 549.80 808.75 559.54 788.23 573.37 C 784.35 575.84 772.52 583.85 764.98 588.16 C 757.43 592.47 750.30 595.75 742.93 599.22 C 735.57 602.68 727.95 605.99 720.81 608.95 C 713.68 611.91 706.80 614.54 700.12 616.99 C 693.45 619.45 687.02 621.63 680.78 623.69 C 674.54 625.75 668.53 627.60 662.69 629.36 C 656.84 631.12 651.21 632.72 645.71 634.27 C 640.22 635.82 634.91 637.26 629.72 638.66 C 624.53 640.06 619.50 641.38 614.59 642.68 C 609.67 643.98 604.89 645.23 600.21 646.45 C 595.53 647.67 590.97 648.86 586.51 649.99 C 582.06 651.12 577.69 652.24 573.49 653.24 C 569.29 654.25 565.15 655.25 561.31 656.02 C 557.47 656.79 554.07 657.39 550.47 657.86 C 546.87 658.34 543.28 658.66 539.70 658.86 C 536.12 659.05 532.54 659.11 528.99 659.03 C 525.45 658.96 521.91 658.74 518.42 658.40 C 514.93 658.05 511.47 657.58 508.05 656.97 C 504.63 656.37 501.25 655.64 497.93 654.79 C 494.60 653.94 491.32 652.96 488.11 651.87 C 484.90 650.78 481.74 649.57 478.65 648.25 C 475.57 646.94 472.54 645.50 469.60 643.97 C 466.66 642.44 463.79 640.80 461.00 639.07 C 458.22 637.34 455.51 635.50 452.90 633.59 C 450.28 631.67 447.75 629.66 445.32 627.57 C 442.89 625.49 440.55 623.31 438.31 621.08 C 436.07 618.84 433.93 616.52 431.90 614.14 C 429.86 611.77 427.92 609.32 426.10 606.83 C 424.27 604.33 422.55 601.78 420.94 599.18 C 419.33 596.59 417.83 593.94 416.44 591.26 C 415.05 588.59 413.77 585.86 412.60 583.12 C 411.43 580.38 410.38 577.60 409.44 574.81 C 408.50 572.03 407.67 569.21 406.95 566.40 C 406.24 563.58 405.63 560.75 405.14 557.92 C 404.65 555.09 404.27 552.26 404.00 549.44 C 403.73 546.62 403.58 543.80 403.52 541.01 C 403.47 538.21 403.53 535.43 403.69 532.67 C 403.85 529.92 404.12 527.18 404.48 524.49 C 404.85 521.79 405.32 519.12 405.89 516.49 C 406.45 513.86 407.12 511.27 407.87 508.73 C 408.62 506.19 409.48 503.69 410.41 501.25 C 411.34 498.81 412.37 496.42 413.47 494.09 C 414.58 491.76 415.77 489.49 417.03 487.29 C 418.29 485.08 419.63 482.93 421.04 480.86 C 422.45 478.79 423.93 476.79 425.47 474.86 C 427.01 472.93 428.62 471.07 430.27 469.29 C 431.93 467.51 433.65 465.81 435.42 464.19 C 437.18 462.57 439.00 461.02 440.86 459.57 C 442.71 458.11 444.62 456.73 446.55 455.44 C 448.48 454.15 450.46 452.94 452.45 451.82 C 454.45 450.70 456.47 449.67 458.52 448.72 C 460.56 447.77 462.63 446.91 464.71 446.14 C 466.78 445.36 468.88 444.68 470.97 444.07 C 473.07 443.47 475.18 442.96 477.28 442.53 C 479.38 442.10 481.48 441.75 483.58 441.49 C 485.67 441.22 487.76 441.05 489.83 440.95 C 491.90 440.85 493.96 440.84 496.00 440.90 C 498.03 440.96 500.06 441.10 502.05 441.31 C 504.04 441.53 506.01 441.82 507.94 442.18 C 509.87 442.55 511.78 442.98 513.64 443.48 C 515.50 443.99 517.34 444.56 519.12 445.19 C 520.91 445.82 522.66 446.53 524.36 447.28 C 526.06 448.04 527.71 448.85 529.32 449.72 C 530.92 450.59 532.48 451.52 533.98 452.49 C 535.48 453.46 536.93 454.48 538.33 455.55 C 539.72 456.61 541.06 457.72 542.34 458.87 C 543.62 460.01 544.85 461.20 546.01 462.41 C 547.17 463.63 548.27 464.88 549.32 466.16 C 550.36 467.43 551.34 468.74 552.26 470.07 C 553.18 471.39 554.03 472.74 554.83 474.10 C 555.62 475.46 556.36 476.84 557.03 478.23 C 557.70 479.62 558.30 481.02 558.85 482.42 C 559.40 483.83 559.88 485.24 560.31 486.65 C 560.73 488.05 561.10 489.46 561.40 490.87 C 561.71 492.27 561.95 493.67 562.14 495.06 C 562.33 496.44 562.46 497.82 562.54 499.18 C 562.62 500.55 562.64 501.90 562.61 503.23 C 562.58 504.55 562.50 505.87 562.37 507.16 C 562.24 508.44 562.06 509.71 561.83 510.95 C 561.61 512.19 561.34 512.60 561.02 514.58 C 560.71 516.57 559.94 520.11 559.95 522.87 C 559.96 525.63 560.34 528.48 561.06 531.15 C 561.78 533.81 562.89 536.47 564.28 538.86 C 565.66 541.25 567.42 543.53 569.38 545.47 C 571.33 547.42 573.62 549.17 576.02 550.54 C 578.41 551.92 581.07 553.01 583.74 553.72 C 586.41 554.43 589.27 554.80 592.03 554.79 C 594.79 554.79 597.64 554.40 600.31 553.68 C 602.97 552.96 605.63 551.85 608.02 550.47 C 610.41 549.08 612.69 547.32 614.63 545.37 C 616.58 543.41 618.33 541.12 619.70 538.73 C 621.08 536.33 622.05 533.60 622.88 531.00 C 623.71 528.40 624.16 525.80 624.66 523.15 C 625.16 520.50 625.57 517.82 625.88 515.11 C 626.19 512.41 626.41 509.67 626.52 506.92 C 626.64 504.18 626.66 501.40 626.57 498.63 C 626.49 495.85 626.30 493.06 626.02 490.27 C 625.73 487.48 625.34 484.67 624.85 481.88 C 624.36 479.09 623.76 476.30 623.06 473.52 C 622.36 470.75 621.56 467.98 620.66 465.23 C 619.75 462.49 618.74 459.76 617.63 457.06 C 616.52 454.36 615.31 451.68 613.99 449.05 C 612.68 446.41 611.26 443.80 609.75 441.24 C 608.24 438.68 606.62 436.15 604.91 433.68 C 603.20 431.22 601.39 428.79 599.49 426.43 C 597.60 424.07 595.60 421.75 593.52 419.51 C 591.43 417.27 589.26 415.09 587.00 412.98 C 584.74 410.88 582.39 408.83 579.97 406.88 C 577.54 404.92 575.03 403.03 572.45 401.24 C 569.87 399.44 567.20 397.72 564.47 396.10 C 561.75 394.48 558.94 392.94 556.08 391.51 C 553.22 390.07 550.29 388.73 547.30 387.49 C 544.32 386.25 541.27 385.10 538.18 384.07 C 535.09 383.03 531.94 382.10 528.75 381.28 C 525.57 380.46 522.33 379.75 519.06 379.16 C 515.80 378.56 512.49 378.08 509.17 377.71 C 505.84 377.35 502.48 377.10 499.10 376.97 C 495.73 376.84 492.33 376.82 488.93 376.94 C 485.52 377.05 482.10 377.28 478.68 377.63 C 475.27 377.99 471.84 378.47 468.43 379.07 C 465.02 379.67 461.61 380.39 458.22 381.24 C 454.83 382.09 451.45 383.06 448.10 384.16 C 444.76 385.25 441.43 386.47 438.14 387.81 C 434.85 389.15 431.59 390.62 428.37 392.20 C 425.16 393.78 421.98 395.49 418.87 397.31 C 415.75 399.13 412.67 401.07 409.67 403.12 C 406.66 405.17 403.71 407.34 400.83 409.62 C 397.96 411.90 395.14 414.29 392.41 416.79 C 389.68 419.28 387.02 421.89 384.45 424.59 C 381.89 427.30 379.40 430.11 377.01 433.01 C 374.62 435.91 372.31 438.91 370.12 442.00 C 367.92 445.08 365.82 448.27 363.83 451.52 C 361.84 454.78 359.95 458.13 358.19 461.55 C 356.42 464.97 354.76 468.47 353.22 472.03 C 351.69 475.59 350.27 479.22 348.98 482.91 C 347.69 486.60 346.52 490.36 345.48 494.15 C 344.45 497.95 343.54 501.81 342.76 505.70 C 341.99 509.59 341.35 513.54 340.85 517.50 C 340.35 521.47 339.99 525.48 339.77 529.50 C 339.55 533.52 339.46 537.57 339.52 541.63 C 339.59 545.69 339.79 549.77 340.14 553.84 C 340.49 557.91 340.98 562.00 341.62 566.07 C 342.26 570.14 343.05 574.21 343.98 578.25 C 344.91 582.29 345.99 586.33 347.21 590.33 C 348.43 594.32 349.79 598.30 351.30 602.23 C 352.81 606.16 354.47 610.06 356.26 613.91 C 358.06 617.75 359.99 621.55 362.07 625.28 C 364.14 629.02 366.36 632.70 368.71 636.31 C 371.05 639.91 373.54 643.46 376.15 646.91 C 378.76 650.37 381.51 653.75 384.38 657.04 C 387.25 660.33 390.25 663.54 393.36 666.64 C 396.48 669.74 399.72 672.75 403.06 675.64 C 406.41 678.54 409.88 681.34 413.44 684.01 C 417.01 686.68 420.69 689.25 424.46 691.68 C 428.23 694.11 432.11 696.43 436.07 698.61 C 440.03 700.79 444.08 702.84 448.21 704.75 C 452.34 706.66 456.56 708.44 460.84 710.07 C 465.13 711.69 469.49 713.18 473.91 714.52 C 478.32 715.85 482.81 717.04 487.34 718.07 C 491.87 719.09 496.46 719.97 501.08 720.69 C 505.70 721.40 510.38 721.96 515.07 722.35 C 519.76 722.75 524.49 722.98 529.23 723.05 C 533.97 723.11 538.74 723.01 543.50 722.75 C 548.27 722.48 553.05 722.05 557.82 721.44 C 562.58 720.84 567.51 720.00 572.10 719.13 C 576.68 718.26 581.01 717.22 585.33 716.22 C 589.65 715.21 593.78 714.16 598.01 713.10 C 602.25 712.04 606.43 710.95 610.72 709.84 C 615.01 708.73 619.31 707.61 623.77 706.44 C 628.22 705.27 632.74 704.09 637.44 702.84 C 642.15 701.59 646.96 700.31 651.99 698.93 C 657.02 697.56 665.02 695.31 667.62 694.59 C 717.49 680.73 756.91 716.97 718.27 751.41 A 310.00 310.00 0 0 1 202.00 520.00 C202 390 232 230 282 145 C298 119 326 115 348 131 C400 167 448 185 512 185 Z"/>
+<g fill="none" stroke-linecap="round">
+<path stroke="var(--paper)" stroke-width="16" d="M338 272q34 43 69 0M617 272q34 43 69 0M475 308q20 25 37-2 17 27 37 2"/>
+<path stroke="currentColor" stroke-width="10" d="M251 361q-46-19-86-15M251 387q-47 0-92 24M774 361q46-19 86-15M774 387q47 0 92 24"/>
+<path stroke="var(--soft)" stroke-width="13" d="M314 325h40m316 0h40"/></g>
+</g>
+<g fill="currentColor" stroke="var(--sky)" stroke-width="11">
+<rect x="252" y="735" width="128" height="98" rx="49"/><rect x="616" y="735" width="128" height="98" rx="49"/>
+</g>
+<path d="M295 826v-20m34 22v-22m330 20v-20m34 22v-22" stroke="var(--sky)" stroke-width="9" stroke-linecap="round"/>
+</g></svg></div><div class="tape"></div><div class="seal">连续使用 <b id="days"></b> 天</div></div>
+<header><div class="brand"><svg viewBox="190 194 644 650" fill="currentColor" aria-hidden="true"><path d="M 512.00 272.00 C 576.00 272.00 624.00 254.00 676.00 218.00 C 698.00 202.00 726.00 206.00 742.00 232.00 C 786.00 306.00 822.00 408.00 822.00 520.00 A 310.00 310.00 0 0 1 821.96 525.06 C 821.55 549.80 808.75 559.54 788.23 573.37 C 784.35 575.84 772.52 583.85 764.98 588.16 C 757.43 592.47 750.30 595.75 742.93 599.22 C 735.57 602.68 727.95 605.99 720.81 608.95 C 713.68 611.91 706.80 614.54 700.12 616.99 C 693.45 619.45 687.02 621.63 680.78 623.69 C 674.54 625.75 668.53 627.60 662.69 629.36 C 656.84 631.12 651.21 632.72 645.71 634.27 C 640.22 635.82 634.91 637.26 629.72 638.66 C 624.53 640.06 619.50 641.38 614.59 642.68 C 609.67 643.98 604.89 645.23 600.21 646.45 C 595.53 647.67 590.97 648.86 586.51 649.99 C 582.06 651.12 577.69 652.24 573.49 653.24 C 569.29 654.25 565.15 655.25 561.31 656.02 C 557.47 656.79 554.07 657.39 550.47 657.86 C 546.87 658.34 543.28 658.66 539.70 658.86 C 536.12 659.05 532.54 659.11 528.99 659.03 C 525.45 658.96 521.91 658.74 518.42 658.40 C 514.93 658.05 511.47 657.58 508.05 656.97 C 504.63 656.37 501.25 655.64 497.93 654.79 C 494.60 653.94 491.32 652.96 488.11 651.87 C 484.90 650.78 481.74 649.57 478.65 648.25 C 475.57 646.94 472.54 645.50 469.60 643.97 C 466.66 642.44 463.79 640.80 461.00 639.07 C 458.22 637.34 455.51 635.50 452.90 633.59 C 450.28 631.67 447.75 629.66 445.32 627.57 C 442.89 625.49 440.55 623.31 438.31 621.08 C 436.07 618.84 433.93 616.52 431.90 614.14 C 429.86 611.77 427.92 609.32 426.10 606.83 C 424.27 604.33 422.55 601.78 420.94 599.18 C 419.33 596.59 417.83 593.94 416.44 591.26 C 415.05 588.59 413.77 585.86 412.60 583.12 C 411.43 580.38 410.38 577.60 409.44 574.81 C 408.50 572.03 407.67 569.21 406.95 566.40 C 406.24 563.58 405.63 560.75 405.14 557.92 C 404.65 555.09 404.27 552.26 404.00 549.44 C 403.73 546.62 403.58 543.80 403.52 541.01 C 403.47 538.21 403.53 535.43 403.69 532.67 C 403.85 529.92 404.12 527.18 404.48 524.49 C 404.85 521.79 405.32 519.12 405.89 516.49 C 406.45 513.86 407.12 511.27 407.87 508.73 C 408.62 506.19 409.48 503.69 410.41 501.25 C 411.34 498.81 412.37 496.42 413.47 494.09 C 414.58 491.76 415.77 489.49 417.03 487.29 C 418.29 485.08 419.63 482.93 421.04 480.86 C 422.45 478.79 423.93 476.79 425.47 474.86 C 427.01 472.93 428.62 471.07 430.27 469.29 C 431.93 467.51 433.65 465.81 435.42 464.19 C 437.18 462.57 439.00 461.02 440.86 459.57 C 442.71 458.11 444.62 456.73 446.55 455.44 C 448.48 454.15 450.46 452.94 452.45 451.82 C 454.45 450.70 456.47 449.67 458.52 448.72 C 460.56 447.77 462.63 446.91 464.71 446.14 C 466.78 445.36 468.88 444.68 470.97 444.07 C 473.07 443.47 475.18 442.96 477.28 442.53 C 479.38 442.10 481.48 441.75 483.58 441.49 C 485.67 441.22 487.76 441.05 489.83 440.95 C 491.90 440.85 493.96 440.84 496.00 440.90 C 498.03 440.96 500.06 441.10 502.05 441.31 C 504.04 441.53 506.01 441.82 507.94 442.18 C 509.87 442.55 511.78 442.98 513.64 443.48 C 515.50 443.99 517.34 444.56 519.12 445.19 C 520.91 445.82 522.66 446.53 524.36 447.28 C 526.06 448.04 527.71 448.85 529.32 449.72 C 530.92 450.59 532.48 451.52 533.98 452.49 C 535.48 453.46 536.93 454.48 538.33 455.55 C 539.72 456.61 541.06 457.72 542.34 458.87 C 543.62 460.01 544.85 461.20 546.01 462.41 C 547.17 463.63 548.27 464.88 549.32 466.16 C 550.36 467.43 551.34 468.74 552.26 470.07 C 553.18 471.39 554.03 472.74 554.83 474.10 C 555.62 475.46 556.36 476.84 557.03 478.23 C 557.70 479.62 558.30 481.02 558.85 482.42 C 559.40 483.83 559.88 485.24 560.31 486.65 C 560.73 488.05 561.10 489.46 561.40 490.87 C 561.71 492.27 561.95 493.67 562.14 495.06 C 562.33 496.44 562.46 497.82 562.54 499.18 C 562.62 500.55 562.64 501.90 562.61 503.23 C 562.58 504.55 562.50 505.87 562.37 507.16 C 562.24 508.44 562.06 509.71 561.83 510.95 C 561.61 512.19 561.34 512.60 561.02 514.58 C 560.71 516.57 559.94 520.11 559.95 522.87 C 559.96 525.63 560.34 528.48 561.06 531.15 C 561.78 533.81 562.89 536.47 564.28 538.86 C 565.66 541.25 567.42 543.53 569.38 545.47 C 571.33 547.42 573.62 549.17 576.02 550.54 C 578.41 551.92 581.07 553.01 583.74 553.72 C 586.41 554.43 589.27 554.80 592.03 554.79 C 594.79 554.79 597.64 554.40 600.31 553.68 C 602.97 552.96 605.63 551.85 608.02 550.47 C 610.41 549.08 612.69 547.32 614.63 545.37 C 616.58 543.41 618.33 541.12 619.70 538.73 C 621.08 536.33 622.05 533.60 622.88 531.00 C 623.71 528.40 624.16 525.80 624.66 523.15 C 625.16 520.50 625.57 517.82 625.88 515.11 C 626.19 512.41 626.41 509.67 626.52 506.92 C 626.64 504.18 626.66 501.40 626.57 498.63 C 626.49 495.85 626.30 493.06 626.02 490.27 C 625.73 487.48 625.34 484.67 624.85 481.88 C 624.36 479.09 623.76 476.30 623.06 473.52 C 622.36 470.75 621.56 467.98 620.66 465.23 C 619.75 462.49 618.74 459.76 617.63 457.06 C 616.52 454.36 615.31 451.68 613.99 449.05 C 612.68 446.41 611.26 443.80 609.75 441.24 C 608.24 438.68 606.62 436.15 604.91 433.68 C 603.20 431.22 601.39 428.79 599.49 426.43 C 597.60 424.07 595.60 421.75 593.52 419.51 C 591.43 417.27 589.26 415.09 587.00 412.98 C 584.74 410.88 582.39 408.83 579.97 406.88 C 577.54 404.92 575.03 403.03 572.45 401.24 C 569.87 399.44 567.20 397.72 564.47 396.10 C 561.75 394.48 558.94 392.94 556.08 391.51 C 553.22 390.07 550.29 388.73 547.30 387.49 C 544.32 386.25 541.27 385.10 538.18 384.07 C 535.09 383.03 531.94 382.10 528.75 381.28 C 525.57 380.46 522.33 379.75 519.06 379.16 C 515.80 378.56 512.49 378.08 509.17 377.71 C 505.84 377.35 502.48 377.10 499.10 376.97 C 495.73 376.84 492.33 376.82 488.93 376.94 C 485.52 377.05 482.10 377.28 478.68 377.63 C 475.27 377.99 471.84 378.47 468.43 379.07 C 465.02 379.67 461.61 380.39 458.22 381.24 C 454.83 382.09 451.45 383.06 448.10 384.16 C 444.76 385.25 441.43 386.47 438.14 387.81 C 434.85 389.15 431.59 390.62 428.37 392.20 C 425.16 393.78 421.98 395.49 418.87 397.31 C 415.75 399.13 412.67 401.07 409.67 403.12 C 406.66 405.17 403.71 407.34 400.83 409.62 C 397.96 411.90 395.14 414.29 392.41 416.79 C 389.68 419.28 387.02 421.89 384.45 424.59 C 381.89 427.30 379.40 430.11 377.01 433.01 C 374.62 435.91 372.31 438.91 370.12 442.00 C 367.92 445.08 365.82 448.27 363.83 451.52 C 361.84 454.78 359.95 458.13 358.19 461.55 C 356.42 464.97 354.76 468.47 353.22 472.03 C 351.69 475.59 350.27 479.22 348.98 482.91 C 347.69 486.60 346.52 490.36 345.48 494.15 C 344.45 497.95 343.54 501.81 342.76 505.70 C 341.99 509.59 341.35 513.54 340.85 517.50 C 340.35 521.47 339.99 525.48 339.77 529.50 C 339.55 533.52 339.46 537.57 339.52 541.63 C 339.59 545.69 339.79 549.77 340.14 553.84 C 340.49 557.91 340.98 562.00 341.62 566.07 C 342.26 570.14 343.05 574.21 343.98 578.25 C 344.91 582.29 345.99 586.33 347.21 590.33 C 348.43 594.32 349.79 598.30 351.30 602.23 C 352.81 606.16 354.47 610.06 356.26 613.91 C 358.06 617.75 359.99 621.55 362.07 625.28 C 364.14 629.02 366.36 632.70 368.71 636.31 C 371.05 639.91 373.54 643.46 376.15 646.91 C 378.76 650.37 381.51 653.75 384.38 657.04 C 387.25 660.33 390.25 663.54 393.36 666.64 C 396.48 669.74 399.72 672.75 403.06 675.64 C 406.41 678.54 409.88 681.34 413.44 684.01 C 417.01 686.68 420.69 689.25 424.46 691.68 C 428.23 694.11 432.11 696.43 436.07 698.61 C 440.03 700.79 444.08 702.84 448.21 704.75 C 452.34 706.66 456.56 708.44 460.84 710.07 C 465.13 711.69 469.49 713.18 473.91 714.52 C 478.32 715.85 482.81 717.04 487.34 718.07 C 491.87 719.09 496.46 719.97 501.08 720.69 C 505.70 721.40 510.38 721.96 515.07 722.35 C 519.76 722.75 524.49 722.98 529.23 723.05 C 533.97 723.11 538.74 723.01 543.50 722.75 C 548.27 722.48 553.05 722.05 557.82 721.44 C 562.58 720.84 567.51 720.00 572.10 719.13 C 576.68 718.26 581.01 717.22 585.33 716.22 C 589.65 715.21 593.78 714.16 598.01 713.10 C 602.25 712.04 606.43 710.95 610.72 709.84 C 615.01 708.73 619.31 707.61 623.77 706.44 C 628.22 705.27 632.74 704.09 637.44 702.84 C 642.15 701.59 646.96 700.31 651.99 698.93 C 657.02 697.56 665.02 695.31 667.62 694.59 C 717.49 680.73 756.91 716.97 718.27 751.41 A 310.00 310.00 0 0 1 202.00 520.00 C 202.00 408.00 238.00 306.00 282.00 232.00 C 298.00 206.00 326.00 202.00 348.00 218.00 C 400.00 254.00 448.00 272.00 512.00 272.00 Z"/></svg>
+<svg class="word" viewBox="0 0 213 44" role="img" aria-label="Miaomo" fill="none" stroke="currentColor" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round">
+<path d="M5 38V8q0-5 4-1l14 19L37 7q4-4 4 1v30M54 17v21M87 16v22M134 16v22m0-11c0-16 19-16 19-2v13-11c0-16 19-16 19-2v13"/>
+<circle cx="54" cy="6" r="4.5" stroke="none" fill="var(--accent)"/>
+<circle cx="76" cy="27" r="11.3"/><circle cx="110" cy="27" r="11.5"/><circle cx="195" cy="27" r="11.5"/>
+</svg><span>用量纪念卡</span></div></header><time></time>
+<h1>Token 总量</h1>
+<div id="total" aria-live="polite"></div>
+<div class="split"><div><div class="label">输入 Token</div><b id="input"></b></div><div><div class="label">输出 Token</div><b id="output"></b></div><div><div class="label">缓存命中率</div><b id="cache"></b></div></div>
+</div>
+<div class="activity">
+<div><div class="caption"><strong id="chartTitle">每日 Token</strong><span id="peak"></span></div>
+<div id="graph"></div><div class="axis"></div></div>
+<div class="metrics"></div></div>
+<section>
+<div class="summary">
+<div class="breakdown">
+ <h2>用量明细</h2>
+ <div class="tabs" role="group" aria-label="切换用量明细">
+  <button id="byModel" aria-controls="rows"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M12 2 22 7 12 12 2 7Z M2 12l10 5 10-5M2 17l10 5 10-5"/></svg>按模型<b></b></button>
+  <button id="byProject" aria-controls="rows"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M2 6q0-2 2-2h5l3 3h8q2 0 2 2v9q0 2-2 2H4q-2 0-2-2Z"/></svg>按项目<b></b></button>
+ </div>
+</div>
+<div class="paging"><span id="counts"></span><button id="prev" aria-label="上一页">‹</button><span id="page"></span><button id="next" aria-label="下一页">›</button><button id="expand"></button></div>
+</div>
+<div class="row head"><span>模型厂家</span><span>模型</span><span>思考强度</span><span>Token</span><span>占比</span></div>
+<div id="rows"></div>
+</section>
+<footer>
+ <small id="serial"></small>
+ <span>本机个人用量 · 示例数据</span>
+ <svg class="barcode" viewBox="0 0 128 27" preserveAspectRatio="none" aria-hidden="true">
+  <path fill="currentColor" d="M0 0h2v27H0z M4 0h1v27H4z M7 0h4v27H7z M12 0h2v27H12z M17 0h1v27H17z M20 0h3v27H20z M24 0h1v27H24z M27 0h2v27H27z M32 0h4v27H32z M38 0h1v27H38z M41 0h1v27H41z M43 0h3v27H43z M48 0h2v27H48z M53 0h1v27H53z M55 0h4v27H55z M61 0h2v27H61z M65 0h1v27H65z M68 0h3v27H68z M72 0h2v27H72z M76 0h4v27H76z M83 0h1v27H83z M85 0h2v27H85z M89 0h1v27H89z M91 0h4v27H91z M97 0h1v27H97z M101 0h2v27H101z M104 0h3v27H104z M110 0h1v27H110z M113 0h3v27H113z M118 0h2v27H118z M122 0h1v27H122z M125 0h3v27H125z"/>
+ </svg>
+</footer>
+</article>
+<details><summary>统计口径与大数据展示</summary>“大量数据”切换两套模拟样本。按 Token 降序展示前 5 项，其他为剩余条目合计。模型按厂家、模型、思考强度组合统计。项目名为演示代号，默认保留首尾字，中间用三枚猫爪遮盖。两字名称只留首字，单字名称改用编号。首尾相同的项目加固定编号区分。打开「显示完整项目名」后，列表、预览、复制和保存的长图都会显示完整项目名。界面展开后每页 6 项。预览、复制和保存均生成一张完整长图，按顺序列出所有模型组合及项目，不受当前页、折叠状态或所选标签影响。两张表按不同维度统计同一总量，不重复相加。<br>K、M、B、T 分别表示千、百万、十亿、万亿，数字独立四舍五入，点击缩写可查看原值。<br>按本机自然日统计，包含首尾两天。输入包含缓存读写，输出包含推理。缓存命中率为已上报记录的缓存读取总量除以对应输入总量。占比以所选时段全部 Token 为基数。<br>项目按仓库去重，任务按运行过的任务 ID 去重，提交按本人本地 Git 哈希去重且排除合并提交。请求为模型调用次数。连续使用从结束日向前数有请求的连续自然日，可跨过起始日。</details>
+</main>
+<script>
+const $=s=>document.querySelector(s)
+// 爪印与连续使用徽章共用同一图形。
+const paw=`<g fill="currentColor">
+ <ellipse cx="4" cy="10" rx="2.6" ry="3.7" transform="rotate(-25 4 10)"/>
+ <ellipse cx="9.2" cy="5.4" rx="2.7" ry="3.9" transform="rotate(-9 9.2 5.4)"/>
+ <ellipse cx="15.7" cy="5.4" rx="2.7" ry="3.9" transform="rotate(9 15.7 5.4)"/>
+ <ellipse cx="21" cy="10" rx="2.6" ry="3.7" transform="rotate(25 21 10)"/>
+ <path d="M5 19C5 16 9 11 12.5 11S20 16 20 19C20 25 15 22 12.5 22S5 25 5 19Z"/>
+</g>`
+$('.seal').insertAdjacentHTML('afterbegin',`<svg viewBox="0 0 25 25" aria-hidden="true">${paw}</svg>`)
+// 沿曲线等距取点，根据切线设置脚掌朝向，交替偏移左右脚。
+function walk(target,d,step,size,offset){
+ const svg=$(target)
+ svg.innerHTML=`<path d="${d}" fill="none"/>`
+ const path=svg.firstChild,length=path.getTotalLength()
+ let prints=''
+ for(let i=0,t=10;t<length-6;t+=step,i++){
+  const a=path.getPointAtLength(t),b=path.getPointAtLength(t+1)
+  const angle=Math.atan2(b.y-a.y,b.x-a.x)*180/Math.PI+90
+  const side=i%2?1:-1
+  prints+=`<g transform="translate(${a.x} ${a.y}) rotate(${angle}) translate(${offset*side} 0) rotate(${side*12}) scale(${size}) translate(-12.5 -12.5)" opacity="${.52+.45*t/length}">${paw}</g>`
+ }
+ svg.insertAdjacentHTML('beforeend',prints)
+}
+walk('.walk','M14 255 C136 224 118 162 65 125 S58 25 165 60',38,.65,7)
+const icon=d=>'<svg width="17" height="17" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"><path d="'+d+'"/></svg>'
+function mode(){ $('#mode').innerHTML=document.documentElement.classList.contains('dark')?icon('M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0')+'浅色':icon('M20 15A9 9 0 0 1 9 3a9 9 0 1 0 11 12Z')+'深色'}
+$('#mode').onclick=()=>{document.documentElement.classList.toggle('dark');mode();refreshPreview()};mode()
+const day=86400000,iso=n=>new Date(n*day).toISOString().slice(0,10),now=new Date(),end=Date.UTC(now.getFullYear(),now.getMonth(),now.getDate())/day
+const fmt=n=>n.toLocaleString('en-US'),rnd=n=>Math.abs(Math.sin(n*134.27)*23917)%1
+const active=n=>end-n<16||end-n>16&&rnd(n)>.18
+const models=[['OpenAI','GPT-5.4','high'],['OpenAI','GPT-5.4','medium'],['OpenAI','GPT-5.3 Codex','xhigh'],['Anthropic','Claude Opus 4.6','high'],['Google','Gemini 3 Pro','未上报']]
+let showNames=false,dense=true,tab='project',page=0,range,lists,total
+const PAGE=6,TOP=5
+const names=['Miaomo Desktop','Atlas API','Orion · Design System','工作台与多设备同步','Notebook CLI','Mosaic','Quartz','Echo','Harbor']
+const catalog=[
+ ['OpenAI','GPT-5.4'],['Anthropic','Claude Opus 4.6'],['OpenAI','GPT-5.3 Codex'],['Google','Gemini 3 Pro'],
+ ['Anthropic','Claude Sonnet 4.6'],['OpenAI','GPT-5 mini'],['Google','Gemini 3 Flash'],['OpenAI','GPT-5.2']]
+const colors={OpenAI:'var(--bar)',Anthropic:'var(--rust)',Google:'#7185a0'}
+function display(n,threshold=1e6){
+ if(n<threshold)return fmt(n)
+ const unit=Math.min(4,Math.floor(Math.log10(n)/3))
+ const scaled=n/1000**unit
+ return scaled.toFixed(scaled>=100?1:2).replace(/\.?0+$/,'')+' KMBT'[unit]
+}
+function number(n,threshold){
+ const text=display(n,threshold)
+ return text===fmt(n)?text:`<span data-exact="${fmt(n)}" title="${fmt(n)}" tabindex="0">${text}</span>`
+}
+function exact(e){
+ const node=e.target.closest('[data-exact]')
+ if(node)notify(node.dataset.exact)
+}
+$('article').addEventListener('click',exact)
+$('article').addEventListener('keydown',e=>{if(e.key==='Enter')exact(e)})
+// 将示例总量按递减权重分配，最后一项吸收取整误差。
+function distribute(count,seed){
+ const weights=Array.from({length:count},(_,i)=>(1+.16*rnd(seed+i))/(i+1)**1.13)
+ const sum=weights.reduce((a,b)=>a+b,0)
+ let left=total
+ return weights.map((w,i)=>{
+  const value=i===count-1?left:Math.floor(total*w/sum)
+  left-=value
+  return value
+ })
+}
+function headings(project){
+ return (project?['排名','项目','用量分布']:['模型厂家','模型','思考强度']).concat('Token','占比').map(x=>'<span>'+x+'</span>').join('')
+}
+function drawList(){
+ const list=lists[tab],count=list.length,project=tab==='project',pages=Math.ceil(count/PAGE)
+ const compact=page===0,more=count>TOP
+ $('#byModel b').textContent=lists.model.length
+ $('#byProject b').textContent=lists.project.length
+ $('#byModel').setAttribute('aria-pressed',!project)
+ $('#byProject').setAttribute('aria-pressed',project)
+ $('#counts').textContent=compact?(more?'Top 5 + 其他':'全部'):''
+ $('#expand').hidden=!more
+ $('#expand').textContent=compact?'查看全部':'收起'
+ $('#prev').hidden=$('#next').hidden=compact||pages<=1
+ $('#prev').disabled=page<=1
+ $('#next').disabled=page>=pages
+ $('#page').textContent=compact?'':page+' / '+pages
+ const head=$('.head')
+ head.className='row head'+(project?' project':'')
+ head.innerHTML=headings(project)
+ const start=compact?0:(page-1)*PAGE
+ const rows=list.slice(start,start+(compact?TOP:PAGE))
+ if(compact&&more)rows.push({rest:count-TOP,value:list.slice(TOP).reduce((v,r)=>v+r.value,0)})
+ $('#rows').innerHTML=renderRows(rows,project,start)
+}
+// 用完整示例目录确定重名编号，排序、翻页和时间范围变化都不会改变编号。
+const prints=`<svg viewBox="0 0 25 25" aria-hidden="true">${paw}</svg>`.repeat(3)
+const segmenter=new Intl.Segmenter('zh',{granularity:'grapheme'})
+function projectAliases(directory){
+ const keys=directory.map(name=>{
+  const parts=Array.from(segmenter.segment(name.trim()),x=>x.segment)
+  return [parts.length>1?parts[0]:'项目',parts.length>2?parts.at(-1):'']
+ })
+ return keys.map(([first,last],k)=>{
+  const duplicate=keys.some(([a,b],i)=>i!==k&&first===a&&last===b)
+  const id=duplicate||first==='项目'?`<small>#${String(k+1).padStart(2,'0')}</small>`:''
+  const escape=text=>text.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;')
+  return `<span class="pawMask">${escape(first)}${prints}${escape(last)}${id}</span>`
+ })
+}
+const directory=Array.from({length:72},(_,k)=>names[k]||'Workspace / '+String(k+1).padStart(2,'0'))
+const aliases=projectAliases(directory)
+function renderRows(rows,project,start=0,full=false){
+ return rows.map(({vendor,name,effort,value,rest,alias},i)=>{
+  const pct=100*value/total
+  const c=rest?'var(--pad)':project?'var(--bar)':colors[vendor]
+  const label=rest?`<span class="rest">其他 ${rest} ${project?'个项目':'组'}</span>`:
+   (project?`<span class="mono">${String(start+i+1).padStart(2,'0')}</span>`:`<span class="vendor"><i class="dot"></i>${vendor}</span>`)+
+   (project&&!showNames?alias:`<span class="model" title="${name}">${name}</span>`)
+  const track=`<div class="track"><i style="--w:${pct}%"></i></div>`
+  return `<div class="row ${project?'project':''} ${rest?'other':''}" style="--c:${c}">${label}${project||rest?track:'<div class="effort"><span>'+effort+'</span>'+track+'</div>'}<strong data-value="${value}">${full?fmt(value):number(value)}</strong><span>${pct.toFixed(1)}%</span></div>`
+ }).join('')||'<p>所选日期没有模型请求</p>'
+}
+$('#byProject').onclick=()=>{tab='project';page=0;drawList()}
+$('#byModel').onclick=()=>{tab='model';page=0;drawList()}
+$('.tabs').onkeydown=e=>{
+ if(!['ArrowLeft','ArrowRight','Home','End'].includes(e.key))return
+ e.preventDefault()
+ const next=e.key==='Home'?'#byModel':e.key==='End'?'#byProject':tab==='model'?'#byProject':'#byModel'
+ $(next).focus()
+ $(next).click()
+}
+$('#expand').onclick=()=>{page=page?0:1;drawList()}
+$('#next').onclick=()=>{page++;drawList()}
+$('#prev').onclick=()=>{page--;drawList()}
+$('#volume').onclick=()=>{dense=!dense;$('#volume').setAttribute('aria-pressed',dense);render(...range)}
+function render(a,b,key){
+ range=[a,b,key];page=0
+ document.querySelectorAll('.tools button').forEach(el=>el.setAttribute('aria-pressed',el.value==key))
+ $('time').textContent=iso(a).replaceAll('-','.')+(a==b?'':' — '+iso(b).replaceAll('-','.'))
+ $('#serial').textContent='MM / '+iso(b).slice(2).replaceAll('-','')+' · '+(b-a+1)+'D'
+ const daily=[]
+ let sums=models.map(()=>0),input=0,hit=0,requests=0,commits=0,streak=0,projects=new Set(),tasks=new Set()
+ for(let n=a;n<=b;n++){
+ if(!active(n)){daily.push(0);continue}
+ let calls=23+Math.floor(rnd(n+33)*102),t=(dense?128000:1)*calls*(3100+Math.floor(rnd(n+3)*6900)),i=Math.floor(t*(.78+.16*rnd(n+1)))
+ daily.push(t);input+=i;hit+=Math.floor(i*(.65+.26*rnd(n+2)));requests+=calls;commits+=Math.floor(rnd(n+4)*10)
+ for(let k=0;k<Math.ceil(calls/20);k++){projects.add(Math.floor(rnd(n*43+k)**3*9));tasks.add(Math.floor((n*5+k)/1.4))}
+ let weights=[42,13,20,18,7].map((v,k)=>v*(.4+rnd(n+11*k))),left=t
+ weights.forEach((w,k)=>{let v=k===4?left:Math.floor(t*w/weights.reduce((x,y)=>x+y));sums[k]+=v;left-=v})
+ }
+ while(active(b-streak))streak++
+ total=sums.reduce((x,y)=>x+y)
+ const projectCount=total?(dense?(b-a>=365?72:48):projects.size):0
+ const modelData=dense?distribute(24,a).map((value,k)=>{
+  const [vendor,name]=catalog[k%8]
+  return {vendor,name,effort:['high','medium','low'][Math.floor(k/8)],value}
+ }):models.map(([vendor,name,effort],k)=>({vendor,name,effort,value:sums[k]}))
+ lists={
+  model:total?modelData.sort((a,b)=>b.value-a.value):[],
+  project:distribute(projectCount,b+2).map((value,k)=>({name:directory[k],alias:aliases[k],value})).sort((a,b)=>b.value-a.value)
+ }
+ $('#total').innerHTML=number(total,1e8)
+ $('#input').innerHTML=number(input,1e7)
+ $('#output').innerHTML=number(total-input,1e7)
+ $('#cache').textContent=input?(hit*100/input).toFixed(1)+'%':'—'
+ $('.metrics').innerHTML=[['项目',projectCount,'M2 6q0-2 2-2h5l3 3h8q2 0 2 2v9q0 2-2 2H4q-2 0-2-2Z'],['任务',tasks.size*(dense?738:1),'M4 4h16v16H4Z M8 12l3 3 6-6'],['提交',commits*(dense?123:1),'M2 12h5m10 0h5M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0'],['请求',requests*(dense?128000:1),'M3 8h17l-4-4M21 16H4l4 4']].map(([name,val,d])=>`<div class="metric">${icon(d)}<span>${name}</span><b>${number(val,10000)}</b></div>`).join('')
+ $('#days').textContent=streak
+ const bins=[],span=Math.ceil(daily.length/31)
+ for(let i=0;i<daily.length;i+=span)bins.push(daily.slice(i,i+span).reduce((x,y)=>x+y,0))
+ const peak=Math.max(...bins)
+ $('#chartTitle').textContent=(span===1?'每日':'每 '+span+' 天')+' Token'
+ $('#peak').innerHTML='峰值 '+number(peak)
+ $('#graph').innerHTML=bins.map((v,i)=>{
+  const date=iso(a+i*span)+(span>1?' 至 '+iso(Math.min(b,a+(i+1)*span-1)):'')
+  return `<i title="${date} · ${fmt(v)} Token" class="${v===peak&&v?'peak':''}" style="--h:${Math.max(4,100*v/(peak||1))}%"></i>`
+ }).join('')
+ $('#graph').style.justifyContent=bins.length>1?'space-between':'center'
+ $('.axis').style.justifyContent=a===b?'center':'space-between'
+ $('.axis').innerHTML=[...new Set([a,Math.floor((a+b)/2),b])].map(n=>'<span>'+(b-a>=364?iso(n).slice(0,7):iso(n).slice(5)).replace('-','/')+'</span>').join('')
+ drawList()
+ $('#scope').textContent=`长图包含全部 ${lists.model.length} 组模型和 ${lists.project.length} 个项目`
+ $('#years').setAttribute('aria-pressed',key===-3)
+ refreshPreview()
+}
+let previewing=false,revision=0
+async function refreshPreview(){
+ const request=++revision
+ const img=$('#receipt')
+ $('#preview').textContent=previewing?'返回分页视图':'预览长图'
+ $('#preview').setAttribute('aria-pressed',previewing)
+ img.hidden=true
+ img.removeAttribute("src")
+ $('article').hidden=false
+ if(!previewing)return
+ try{
+  const blob=await cardPNG()
+  if(request!==revision)return
+  const url=URL.createObjectURL(blob)
+  try{
+   img.src=url
+   await img.decode()
+   if(request!==revision)return
+   img.hidden=false
+   $('article').hidden=true
+  }finally{URL.revokeObjectURL(url)}
+ }catch{
+  if(request===revision){previewing=false;refreshPreview();notify('长图生成失败，请重试')}
+ }
+}
+$('#showNames').onclick=()=>{
+ showNames=!showNames
+ $('#showNames').setAttribute('aria-checked',showNames)
+ drawList()
+ refreshPreview()
+}
+$('#preview').onclick=()=>{previewing=!previewing;refreshPreview()}
+$('#years').onclick=()=>{
+ form.hidden=true
+ const date=new Date(end*day)
+ date.setUTCFullYear(date.getUTCFullYear()-3)
+ render(date.getTime()/day+1,end,-3)
+}
+const form=$('form'),from=$('#from'),to=$('#to')
+from.max=to.max=iso(end);from.value=iso(end-29);to.value=iso(end)
+for(const n of [1,7,30,90,180,365,0]){
+ let button=document.createElement('button');button.value=n;button.textContent=n===1?'今天':n?n+' 天':'自定义'
+ button.onclick=()=>{form.hidden=n?true:!form.hidden;if(n)render(end-n+1,end,n)}
+ $('#ranges').append(button)
+}
+from.onchange=()=>to.min=from.value
+form.onsubmit=e=>{e.preventDefault();render(from.valueAsNumber/day,to.valueAsNumber/day,0);form.hidden=true}
+render(end-364,end,365)
+$('#copy').insertAdjacentHTML('afterbegin',icon('M9 9h12v12H9Z M5 15H3V3h12v2'))
+$('#save').insertAdjacentHTML('afterbegin',icon('M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5'))
+let timer
+function notify(message){
+ clearTimeout(timer)
+ $('#notice').textContent=message
+ timer=setTimeout(()=>$('#notice').textContent='',3000)
+}
+function receiptSection(type,index){
+ const project=type==='project',rows=lists[type],label=project?'项目':'模型组合'
+ const section=document.createElement('section')
+ section.innerHTML=`<div class="summary"><h2><small>0${index}</small>${label}明细</h2><span>${project&&!showNames?'项目名部分脱敏 · ':''}共 ${rows.length} ${project?'个项目':'组'} · 按 Token 降序</span></div>
+ <div class="row head${project?' project':''}">${headings(project)}</div>
+ <div class="data">${renderRows(rows,project,0,true)}</div>
+ <div class="subtotal">${label}合计<b>${fmt(rows.reduce((v,r)=>v+r.value,0))} Token</b></div>`
+ return section
+}
+// 单独排版完整长图。屏幕列表只保留当前页，不用于计算导出高度。
+function layoutReceipt(){
+ const w=880
+ const wrapper=document.createElement('div')
+ wrapper.className='capture '+document.documentElement.className
+ const style=document.createElement('style')
+ style.textContent=$('style').textContent.replace(/@media\(max-width:\d+px\)/g,'@media not all').replace(':root{','.capture{').replace('body{','.capture{')+'.capture{background:none}'
+ const snapshot=$('article').cloneNode(true)
+ snapshot.hidden=false
+ snapshot.querySelector('section').replaceWith(receiptSection('model',1),receiptSection('project',2))
+ wrapper.append(style,snapshot)
+ const host=document.createElement('div')
+ host.style.cssText=`position:fixed;left:-10000px;top:0;width:${w}px;visibility:hidden;pointer-events:none`
+ host.attachShadow({mode:'open'}).append(wrapper)
+ document.body.append(host)
+ try{
+  const h=Math.ceil(snapshot.getBoundingClientRect().height)
+  return {wrapper,w,h}
+ }finally{host.remove()}
+}
+async function cardPNG(){
+ const {wrapper,w,h}=layoutReceipt()
+ const xml=new XMLSerializer().serializeToString(wrapper)
+ const img=new Image()
+ img.src='data:image/svg+xml;charset=utf-8,'+encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}"><foreignObject width="100%" height="100%">${xml}</foreignObject></svg>`)
+ await img.decode()
+ const canvas=document.createElement('canvas')
+ const scale=Math.min(2,16000/h,Math.sqrt(24000000/(w*h)))
+ canvas.width=Math.round(w*scale)
+ canvas.height=Math.round(h*scale)
+ canvas.getContext('2d').drawImage(img,0,0,canvas.width,canvas.height)
+ return new Promise((resolve,reject)=>canvas.toBlob(blob=>blob?resolve(blob):reject(new Error('PNG')),'image/png'))
+}
+$('#copy').onclick=async()=>{
+ try{
+  await navigator.clipboard.write([new ClipboardItem({'image/png':cardPNG()})])
+  notify('完整长图已复制')
+ }catch{notify('无法访问剪贴板，请允许访问或保存图片')}
+}
+$('#save').onclick=async()=>{
+ try{
+  const a=document.createElement('a')
+  a.download='Miaomo-完整用量-'+(showNames?'含项目名-':'部分脱敏-')+$('time').textContent.replaceAll(' — ','_')+'.png'
+  a.href=URL.createObjectURL(await cardPNG())
+  a.click()
+  setTimeout(()=>URL.revokeObjectURL(a.href),30000)
+ }catch{notify('图片生成失败，请用 Chrome 打开后重试')}
+}
+</script>
+</html>
