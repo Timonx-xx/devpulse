@@ -216,4 +216,21 @@ test("SemVer 比较与 Latest 竞态防护（B1 回归：旧版晚发布不得�
   ]);
   expect(hijacked.highestStableTag).toBe("v0.2.145");
   expect(hijacked.currentLatestTag).toBe("v0.2.144");
+
+  // 并行更高版本 v0.2.149 已先建 Release（--latest=false，等待 macOS 构建）时，
+  // 先完成双平台合并的 v0.2.148 仍可安全提升为 Latest，且不会误把缺 macOS 的 v0.2.149 提前标为 Latest
+  const parallelComplete = resolveLatestDecision("v0.2.148", [
+    { tagName: "v0.2.149", isDraft: false, isPrerelease: false, isLatest: false },
+    { tagName: "v0.2.147", isDraft: false, isPrerelease: false, isLatest: true },
+  ]);
+  expect(parallelComplete.shouldMarkLatest).toBe(false);
+  expect(parallelComplete.shouldPromoteTarget).toBe(true);
+  expect(parallelComplete.currentLatestTag).toBe("v0.2.147");
+
+  // 旧版 v0.2.146 补发 macOS 时，线上 Latest 已是 v0.2.148，禁止倒退抢占 Latest
+  const olderBackfill = resolveLatestDecision("v0.2.146", [
+    { tagName: "v0.2.148", isDraft: false, isPrerelease: false, isLatest: true },
+    { tagName: "v0.2.146", isDraft: false, isPrerelease: false, isLatest: false },
+  ]);
+  expect(olderBackfill.shouldPromoteTarget).toBe(false);
 });

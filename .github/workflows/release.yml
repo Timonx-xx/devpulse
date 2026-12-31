@@ -341,12 +341,34 @@ jobs:
             ls -lh "$ASSET" "${ASSET}.sha256"
           )
 
-      - name: Upload Hub binary artifact
+      - name: Upload Hub binary artifact (attempt 1)
+        id: upload_hub_1
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: hub-${{ matrix.arch }}
           path: dist-hub/*
           retention-days: 1
+
+      - name: Retry Hub artifact upload (attempt 2)
+        if: steps.upload_hub_1.outcome == 'failure'
+        id: upload_hub_2
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: hub-${{ matrix.arch }}
+          path: dist-hub/*
+          retention-days: 1
+          overwrite: true
+
+      - name: Retry Hub artifact upload (attempt 3)
+        if: steps.upload_hub_1.outcome == 'failure' && steps.upload_hub_2.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: hub-${{ matrix.arch }}
+          path: dist-hub/*
+          retention-days: 1
+          overwrite: true
 
   release-windows:
     name: Build Windows NSIS Desktop
@@ -474,12 +496,34 @@ jobs:
           Copy-Item target/release/devpulse-bot.exe "apps/desktop/dist-release/${{ needs.prepare.outputs.tag }}/devpulse-bot-windows-x86_64.exe"
           Copy-Item target/release/miaomo-plugin.exe "apps/desktop/dist-release/${{ needs.prepare.outputs.tag }}/miaomo-plugin-windows-x86_64.exe"
 
-      - name: Upload Windows release artifacts
+      - name: Upload Windows release artifacts (attempt 1)
+        id: upload_win_1
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: desktop-windows
           path: apps/desktop/dist-release/${{ needs.prepare.outputs.tag }}/*
           retention-days: 1
+
+      - name: Retry Windows artifact upload (attempt 2)
+        if: steps.upload_win_1.outcome == 'failure'
+        id: upload_win_2
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-windows
+          path: apps/desktop/dist-release/${{ needs.prepare.outputs.tag }}/*
+          retention-days: 1
+          overwrite: true
+
+      - name: Retry Windows artifact upload (attempt 3)
+        if: steps.upload_win_1.outcome == 'failure' && steps.upload_win_2.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-windows
+          path: apps/desktop/dist-release/${{ needs.prepare.outputs.tag }}/*
+          retention-days: 1
+          overwrite: true
 
   release-macos:
     name: Build macOS Desktop (Apple Silicon)
@@ -598,12 +642,42 @@ jobs:
             cp "$BIN" "apps/desktop/dist-release/$TAG/${bin_name}-macos-aarch64"
           done
 
-      - name: Upload macOS release artifacts
+      - name: Upload macOS release artifacts (attempt 1)
+        id: upload_mac_1
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: desktop-macos
           path: apps/desktop/dist-release/${{ needs.prepare.outputs.tag }}/*
           retention-days: 1
+
+      - name: Wait before macOS artifact upload retry 2
+        if: steps.upload_mac_1.outcome == 'failure'
+        run: sleep 20
+
+      - name: Retry macOS artifact upload (attempt 2)
+        if: steps.upload_mac_1.outcome == 'failure'
+        id: upload_mac_2
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-macos
+          path: apps/desktop/dist-release/${{ needs.prepare.outputs.tag }}/*
+          retention-days: 1
+          overwrite: true
+
+      - name: Wait before macOS artifact upload retry 3
+        if: steps.upload_mac_1.outcome == 'failure' && steps.upload_mac_2.outcome == 'failure'
+        run: sleep 40
+
+      - name: Retry macOS artifact upload (attempt 3)
+        if: steps.upload_mac_1.outcome == 'failure' && steps.upload_mac_2.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-macos
+          path: apps/desktop/dist-release/${{ needs.prepare.outputs.tag }}/*
+          retention-days: 1
+          overwrite: true
 
   publish-release:
     name: Assemble Checksums & Publish GitHub Release
@@ -718,6 +792,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.prepare.outputs.tag }}
           IS_PRE: ${{ needs.prepare.outputs.prerelease }}
+          BUILD_MACOS: ${{ needs.prepare.outputs.build_macos }}
           NOTES: ${{ inputs.notes }}
         run: |
           set -euo pipefail
@@ -729,9 +804,21 @@ jobs:
           fi
           ls -lh "${FILES[@]}"
 
+          upload_with_retry() {
+            local attempt
+            for attempt in 1 2 3; do
+              if gh release upload "$TAG" "$@" --repo "${{ github.repository }}" --clobber; then
+                return 0
+              fi
+              echo "::warning::gh release upload 第 ${attempt} 次失败，等待后重试..."
+              sleep $((attempt * 10))
+            done
+            return 1
+          }
+
           if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
             echo "[release] Release ${TAG} 已存在，覆盖上传本次构建产物..."
-            gh release upload "$TAG" "${FILES[@]}" --repo "${{ github.repository }}" --clobber
+            upload_with_retry "${FILES[@]}"
           else
             gh release list --repo "${{ github.repository }}" --limit 100 --json tagName,isDraft,isPrerelease,isLatest > releases-before.json
             CHECK_ARGS=(apps/desktop/scripts/generate-latest-json.mjs --check-latest --tag "$TAG" --releases-file releases-before.json)
@@ -739,7 +826,13 @@ jobs:
             DECISION_JSON="$(node "${CHECK_ARGS[@]}")"
             SHOULD_LATEST="$(printf '%s' "$DECISION_JSON" | jq -r '.shouldMarkLatest')"
             HIGHEST_EXISTING="$(printf '%s' "$DECISION_JSON" | jq -r '.highestExistingStableTag // ""')"
-            echo "[release] 创建新 Release ${TAG}（prerelease=${IS_PRE}, shouldMarkLatest=${SHOULD_LATEST}, highestExisting=${HIGHEST_EXISTING:-none}）..."
+            # 本次包含 macOS 桌面构建时，先以 --latest=false 上传 Windows/Hub 产物，
+            # 延后至 publish-macos 合并 darwin-aarch64 并校验双平台 latest.json 齐全后再提升为 Latest，
+            # 彻底避免 macOS 客户端在构建窗口或 macOS 偶发失败时读到缺 darwin-aarch64 的残缺 Latest。
+            if [ "$BUILD_MACOS" = "true" ]; then
+              SHOULD_LATEST="false"
+            fi
+            echo "[release] 创建新 Release ${TAG}（prerelease=${IS_PRE}, build_macos=${BUILD_MACOS}, shouldMarkLatest=${SHOULD_LATEST}, highestExisting=${HIGHEST_EXISTING:-none}）..."
             ARGS=(release create "$TAG" "${FILES[@]}" --repo "${{ github.repository }}" --title "Miaomo ${TAG}")
             # 未手填时取 CHANGELOG.md 中该版本的内容，与应用内更新弹窗一致
             if [ -z "$(printf '%s' "$NOTES" | tr -d '[:space:]')" ]; then
@@ -755,22 +848,28 @@ jobs:
             elif [ "$SHOULD_LATEST" = "true" ]; then
               ARGS+=(--latest)
             else
-              echo "::warning::线上已有更高正式版 ${HIGHEST_EXISTING}，跳过 --latest 标记以防旧版 ${TAG} 抢占 Latest。"
+              if [ "$BUILD_MACOS" = "true" ]; then
+                echo "[release] 等待 macOS 产物合并进 latest.json 后再提升 ${TAG} 为 Latest。"
+              else
+                echo "::warning::线上已有更高正式版 ${HIGHEST_EXISTING}，跳过 --latest 标记以防旧版 ${TAG} 抢占 Latest。"
+              fi
               ARGS+=(--latest=false)
             fi
             gh "${ARGS[@]}"
           fi
 
-          # 二次防并发竞态校准：核对线上正式版中 SemVer 最大值是否为当前 Latest，若被并发旧版覆盖立即修正
-          gh release list --repo "${{ github.repository }}" --limit 100 --json tagName,isDraft,isPrerelease,isLatest > releases-after.json
-          AFTER_ARGS=(apps/desktop/scripts/generate-latest-json.mjs --check-latest --tag "$TAG" --releases-file releases-after.json)
-          if [ "$IS_PRE" = "true" ]; then AFTER_ARGS+=(--prerelease); fi
-          AFTER_JSON="$(node "${AFTER_ARGS[@]}")"
-          HIGHEST_STABLE="$(printf '%s' "$AFTER_JSON" | jq -r '.highestStableTag // ""')"
-          CUR_LATEST="$(printf '%s' "$AFTER_JSON" | jq -r '.currentLatestTag // ""')"
-          if [ -n "$HIGHEST_STABLE" ] && [ "$CUR_LATEST" != "$HIGHEST_STABLE" ]; then
-            echo "[release] 检测到并发竞态（当前 Latest=${CUR_LATEST:-none}，最高正式版=${HIGHEST_STABLE}），自动校准 Latest 指向 ${HIGHEST_STABLE}..."
-            gh release edit "$HIGHEST_STABLE" --repo "${{ github.repository }}" --latest
+          # 仅在本次不包含 macOS 构建（如 targets=windows/hub）时立即做 Latest 校准；
+          # 全平台发版统一由 publish-macos 在双平台 latest.json 就绪后提升 Latest。
+          if [ "$BUILD_MACOS" != "true" ] && [ "$IS_PRE" != "true" ]; then
+            gh release list --repo "${{ github.repository }}" --limit 100 --json tagName,isDraft,isPrerelease,isLatest > releases-after.json
+            AFTER_ARGS=(apps/desktop/scripts/generate-latest-json.mjs --check-latest --tag "$TAG" --releases-file releases-after.json)
+            AFTER_JSON="$(node "${AFTER_ARGS[@]}")"
+            SHOULD_PROMOTE="$(printf '%s' "$AFTER_JSON" | jq -r '.shouldPromoteTarget')"
+            CUR_LATEST="$(printf '%s' "$AFTER_JSON" | jq -r '.currentLatestTag // ""')"
+            if [ "$SHOULD_PROMOTE" = "true" ] && [ "$CUR_LATEST" != "$TAG" ]; then
+              echo "[release] 提升 ${TAG} 为 Latest（原 Latest=${CUR_LATEST:-none}）..."
+              gh release edit "$TAG" --repo "${{ github.repository }}" --latest
+            fi
           fi
 
   # 与 Windows / Hub 分开发布：macOS 排队或失败都不拖住主发布；失败后用 targets=macos 对同一标签补发
@@ -804,16 +903,25 @@ jobs:
       - name: Merge latest.json and upload macOS assets
         env:
           IS_PRE: ${{ needs.prepare.outputs.prerelease }}
+          BUILD_WINDOWS: ${{ needs.prepare.outputs.build_windows }}
           NOTES: ${{ inputs.notes }}
         run: |
           set -euo pipefail
           mkdir -p published
+
+          upload_with_retry() {
+            local attempt
+            for attempt in 1 2 3; do
+              if gh release upload "$TAG" "$@" --clobber; then
+                return 0
+              fi
+              echo "::warning::gh release upload 第 ${attempt} 次失败，等待后重试..."
+              sleep $((attempt * 10))
+            done
+            return 1
+          }
+
           if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release list --limit 100 --json tagName,isDraft,isPrerelease,isLatest > releases-before.json
-            CHECK_ARGS=(apps/desktop/scripts/generate-latest-json.mjs --check-latest --tag "$TAG" --releases-file releases-before.json)
-            if [ "$IS_PRE" = "true" ]; then CHECK_ARGS+=(--prerelease); fi
-            DECISION_JSON="$(node "${CHECK_ARGS[@]}")"
-            SHOULD_LATEST="$(printf '%s' "$DECISION_JSON" | jq -r '.shouldMarkLatest')"
             ARGS=(release create "$TAG" --title "Miaomo ${TAG}")
             if [ -z "$(printf '%s' "$NOTES" | tr -d '[:space:]')" ]; then
               NOTES="$(node apps/desktop/scripts/generate-latest-json.mjs --tag "$TAG" --repo "${{ github.repository }}" --print-notes)"
@@ -821,9 +929,8 @@ jobs:
             if [ -n "$(printf '%s' "$NOTES" | tr -d '[:space:]')" ]; then ARGS+=(--notes "$NOTES"); else ARGS+=(--generate-notes); fi
             if [ "$IS_PRE" = "true" ]; then
               ARGS+=(--prerelease)
-            elif [ "$SHOULD_LATEST" = "true" ]; then
-              ARGS+=(--latest)
             else
+              # 先建 Release，等资产与合并后的 latest.json 全部上传成功后再提升 Latest
               ARGS+=(--latest=false)
             fi
             gh "${ARGS[@]}"
@@ -834,23 +941,31 @@ jobs:
           fi
           mv macos-staged/latest.json macos-latest.json
           node apps/desktop/scripts/merge-latest-json.mjs latest.json published/latest.json macos-latest.json
-          if [ -f published/latest.json ]; then
+          jq -e '.platforms["darwin-aarch64"] | .signature and .url' latest.json
+          if [ -f published/latest.json ] && jq -e '.platforms["windows-x86_64"]' published/latest.json >/dev/null; then
             jq -e --slurpfile old published/latest.json \
               '.platforms["windows-x86_64"] == $old[0].platforms["windows-x86_64"]' latest.json
           fi
+          if [ "$BUILD_WINDOWS" = "true" ]; then
+            jq -e '.platforms["windows-x86_64"] | .signature and .url' latest.json
+          fi
           # 先传安装包再换清单，避免客户端读到尚不存在的下载地址
-          gh release upload "$TAG" macos-staged/* --clobber
-          gh release upload "$TAG" latest.json --clobber
+          upload_with_retry macos-staged/*
+          upload_with_retry latest.json
+          echo "[release] latest.json 已包含平台："
           jq -r '.platforms | keys[]' latest.json
 
-          # 兜底核对 Latest 指向线上最高正式版
-          gh release list --limit 100 --json tagName,isDraft,isPrerelease,isLatest > releases-after.json
-          AFTER_ARGS=(apps/desktop/scripts/generate-latest-json.mjs --check-latest --tag "$TAG" --releases-file releases-after.json)
-          if [ "$IS_PRE" = "true" ]; then AFTER_ARGS+=(--prerelease); fi
-          AFTER_JSON="$(node "${AFTER_ARGS[@]}")"
-          HIGHEST_STABLE="$(printf '%s' "$AFTER_JSON" | jq -r '.highestStableTag // ""')"
-          CUR_LATEST="$(printf '%s' "$AFTER_JSON" | jq -r '.currentLatestTag // ""')"
-          if [ -n "$HIGHEST_STABLE" ] && [ "$CUR_LATEST" != "$HIGHEST_STABLE" ]; then
-            echo "[release] 自动校准 Latest 指向最高正式版 ${HIGHEST_STABLE}（原 Latest=${CUR_LATEST:-none}）"
-            gh release edit "$HIGHEST_STABLE" --latest
+          # 双平台产物与 latest.json 均已就绪后，再按 SemVer 决定是否提升为 Latest（绝不提前暴露残缺清单，也不倒退覆盖更高正式版）
+          if [ "$IS_PRE" != "true" ]; then
+            gh release list --limit 100 --json tagName,isDraft,isPrerelease,isLatest > releases-after.json
+            AFTER_ARGS=(apps/desktop/scripts/generate-latest-json.mjs --check-latest --tag "$TAG" --releases-file releases-after.json)
+            AFTER_JSON="$(node "${AFTER_ARGS[@]}")"
+            SHOULD_PROMOTE="$(printf '%s' "$AFTER_JSON" | jq -r '.shouldPromoteTarget')"
+            CUR_LATEST="$(printf '%s' "$AFTER_JSON" | jq -r '.currentLatestTag // ""')"
+            if [ "$SHOULD_PROMOTE" = "true" ] && [ "$CUR_LATEST" != "$TAG" ]; then
+              echo "[release] 双平台 latest.json 校验通过，提升 ${TAG} 为 Latest（原 Latest=${CUR_LATEST:-none}）"
+              gh release edit "$TAG" --latest
+            else
+              echo "[release] 保留当前 Latest=${CUR_LATEST:-none}（target=${TAG}, shouldPromoteTarget=${SHOULD_PROMOTE}）"
+            fi
           fi

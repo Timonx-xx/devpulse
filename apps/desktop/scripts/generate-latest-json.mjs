@@ -163,8 +163,22 @@ export function resolveLatestDecision(targetTag, releases = [], { isPrerelease =
     highestStableTag = targetTag;
   }
 
+  // 与 currentLatestTag 比较：用于在全平台产物齐全后再提升 Latest，避免把尚未完成 macOS 构建的更高版本提前标为 Latest。
+  let currentLatestSemver = null;
+  if (currentLatestTag) {
+    try {
+      normalizeVersion(currentLatestTag);
+      currentLatestSemver = currentLatestTag;
+    } catch {
+      currentLatestSemver = null;
+    }
+  }
+  const shouldPromoteTarget =
+    !isPrerelease && (!currentLatestSemver || compareSemver(targetTag, currentLatestSemver) >= 0);
+
   return {
     shouldMarkLatest,
+    shouldPromoteTarget,
     highestStableTag,
     highestExistingStableTag: highestExisting,
     currentLatestTag,
