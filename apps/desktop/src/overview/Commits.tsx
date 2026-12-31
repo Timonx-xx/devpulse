@@ -474,25 +474,23 @@ export function Commits({ projects, spaceId, state, onChange }: CommitsProps) {
     <section className="us" aria-label="提交">
       <div className="us-filters">
         <PopButton label="时间范围" onClick={(el) => setOpenMenu({ kind: "range", el })}>
-          {rangeObj.label}
+          {/^\d/.test(rangeObj.label) ? `近 ${rangeObj.label}` : rangeObj.label}
         </PopButton>
-        <i aria-hidden="true" />
         <PopButton
           label="项目"
           on={!!filter.projectId}
           onClick={(el) => setOpenMenu({ kind: "project", el })}
         >
-          {filter.projectId ? projectNameOf(filter.projectId) : "项目"}
+          {filter.projectId ? projectNameOf(filter.projectId) : "全部项目"}
         </PopButton>
         <PopButton
           label="分支"
           on={!!filter.branch}
           onClick={(el) => setOpenMenu({ kind: "branch", el })}
         >
-          {filter.branch ? `${projectNameOf(filter.branch.projectId)} / ${filter.branch.name}` : "分支"}
+          {filter.branch ? `${projectNameOf(filter.branch.projectId)} / ${filter.branch.name}` : "全部分支"}
         </PopButton>
         <span className="us-group">
-          <span aria-hidden="true">分组</span>
           <span className="seg" role="radiogroup" aria-label="分组">
             {GROUPS.map((g) => (
               <button
@@ -660,8 +658,7 @@ export function Commits({ projects, spaceId, state, onChange }: CommitsProps) {
         <section className="ov-card cm-card" aria-label="提交记录">
           <header className="cm-head">
             <div className="cm-head-l">
-              <h2>我的提交记录</h2>
-              <span className="cm-count">{shownCommits.length} 条</span>
+              <h2>我的提交记录 · {shownCommits.length} 条（仅本机统计，不上传团队）</h2>
               {computed.truncatedRepos.length > 0 && (
                 <span className="cm-hint">部分仓库提交过多，仅展示较近的部分</span>
               )}
@@ -671,6 +668,7 @@ export function Commits({ projects, spaceId, state, onChange }: CommitsProps) {
                 清除筛选
               </button>
             )}
+            {!hasActiveFilter && <span className="cm-count">涉及 {computed.activeProjects} 项目 · {computed.activeBranches} 分支</span>}
           </header>
 
           {shownCommits.length === 0 ? (

@@ -3,10 +3,10 @@ import { needsConfirmation } from "./taskGroups";
 
 /**
  * 新任务页内容列：字号与控件始终是固定尺寸（高分屏放大交给系统缩放），只有列宽随容器收窄。
- * 上限与任务页输入舱同宽，大窗口多出来的空间留白。
+ * 上限 660px，大窗口多出来的空间留白。
  */
 export const NEW_TASK_CANVAS = {
-  stageWidth: 760,
+  stageWidth: 660,
   edgePadX: 16,
   minStageWidth: 320,
   narrowStageThreshold: 580,

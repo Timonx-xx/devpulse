@@ -157,17 +157,15 @@ export function Limits() {
     <section className="us" aria-label="额度">
       <div className="lim-bar">
         <span className="lim-bar-hint">
-          {error ? `最近一次刷新失败：${error}` : `已启用的 Agent`}
+          {error ? `最近一次刷新失败：${error}` : "额度直接读取本机已登录官方 CLI 返回的窗口快照，DevPulse 不转存账号凭据。"}
         </span>
-        <button className="btn icon ghost" title="刷新额度" aria-label="刷新额度" disabled={busy} onClick={load}>
-          <Icon name="refresh" />
-        </button>
+        <button type="button" className="btn small" disabled={busy} onClick={load}><Icon name="refresh" size={13} />刷新额度</button>
       </div>
 
       {cards.length === 0 ? (
         <div className="ov-card ov-empty">请在设置中扫描并启用 Agent</div>
       ) : (
-        <div className="us-stack">
+        <div className="lim-grid">
           {cards.map((c) => (
             <QuotaCard key={c.agent} c={c} now={now} busy={busy} onRetry={load} />
           ))}
@@ -175,7 +173,7 @@ export function Limits() {
       )}
 
       <div className="us-foot">
-        额度由本机 Agent 提供，仅在本机显示，不保存或同步。
+        仅在本机显示，不保存或同步。
       </div>
     </section>
   );
@@ -215,18 +213,16 @@ function QuotaCard({
     <div className="ov-card lim" role="group" aria-label={c.name}>
       <div className="lim-id">
         <AgentMark engine={c.agent} />
-        <div className="lim-tx">
-          <b>{c.name}</b>
-          {showReported && <small>本机上报 · {timeAgo(c.observed_at!)}</small>}
-          <div className="lim-badges">
-            {plan && <span className="lim-badge">{plan}</span>}
+        <b>{c.name}</b>
+        <div className="lim-badges">
+            {plan && <span className="lim-badge plan">{plan}</span>}
             {hitReason && <span className="lim-badge warn">{hitReason}</span>}
             {(c.credits_unlimited || c.credits) && (
               <span className="lim-badge">额外点数 {c.credits_unlimited ? "不限" : c.credits}</span>
             )}
             {c.resets > 0 && <span className="lim-badge">重置券 {c.resets}</span>}
-          </div>
         </div>
+        {showReported && <small title="本机上报时间">{timeAgo(c.observed_at!)}更新</small>}
       </div>
 
       {hasGroups ? (
@@ -266,29 +262,12 @@ function QuotaCard({
 
 function WindowMeter({ w, now }: { w: AgentQuotaWindow; now: number }) {
   const left = Math.min(100, Math.max(0, Math.round(w.left_percent)));
-  const tLeft = timeLeftPercent(w, now);
-  const warn = left <= 20;
   const title = windowTitle(w.minutes);
-
   return (
-    <div className={`lim-w${warn ? " warn" : ""}`} role="group" aria-label={title}>
-      <div className="lim-name">{title}</div>
-      <div className="lim-left">
-        <b>{left}</b>
-        <i>%</i>
-        <small>剩余</small>
-      </div>
-      <div className="lim-bars" aria-hidden="true">
-        <small>额度</small>
-        <div className="lim-ticks" style={{ ["--n" as string]: left }}>
-          <u />
-        </div>
-        <small>时间</small>
-        <div className="lim-time">
-          <u style={{ width: `${tLeft}%` }} />
-        </div>
-      </div>
-      <div className="lim-reset">{resetLine(w, now)}</div>
+    <div className={`lim-w${left <= 20 ? " warn" : w.minutes > 1440 ? " long" : ""}`} role="group" aria-label={title} title={`剩余 ${left}% · 距重置还有 ${timeLeftPercent(w, now)}% 的时间`}>
+      <div className="lim-top"><span>{title}</span><b>已用 {100 - left}%</b></div>
+      <div className="lim-meter" role="meter" aria-label={`${title}已用`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={100 - left}><u style={{ width: `${100 - left}%` }} /></div>
+      <small>{resetLine(w, now)}</small>
     </div>
   );
 }

@@ -210,7 +210,7 @@ function Look({
 
   return (
     <>
-      <Group title="主题" note="选择「跟随系统」后，主题会随系统切换。">
+      <Group title="主题">
         <div className="looks" role="radiogroup" aria-label="主题">
           {([["system", "跟随系统"], ["light", "浅色"], ["dark", "深色"]] as [ThemePref, string][]).map(([v, label]) => (
             <button key={v} role="radio" aria-checked={theme === v} className={"look" + (theme === v ? " on" : "")} onClick={() => setTheme(v)}>
@@ -220,11 +220,8 @@ function Look({
           ))}
         </div>
       </Group>
-      <Group
-        title="关闭主窗口"
-        note={isMacUi() ? "窗口关闭后，点按菜单栏或程序坞的 DevPulse 图标可重新打开。" : "最小化后，点击托盘图标可重新打开窗口。"}
-      >
-        <Row label="关闭时" desc={savingClose ? "正在保存…" : "选择默认操作"}>
+      <DesktopExperienceSection>
+        <Row label="关闭主窗口时" desc={savingClose ? "正在保存…" : isMacUi() ? "窗口关闭后，点按菜单栏或程序坞的 DevPulse 图标可重新打开" : "最小化后，点击托盘图标可重新打开窗口"}>
           <Select
             label="关闭主窗口行为"
             value={closeBehavior}
@@ -232,10 +229,10 @@ function Look({
             options={closeBehaviorOptions()}
           />
         </Row>
-      </Group>
+      </DesktopExperienceSection>
+      {s && <AutoArchiveSection s={s} save={save} />}
       <Group
         title="界面显示与专家模式"
-        note="默认全部关闭，仅展示简洁人话界面；可按需单独开启某项，或用总开关一键全开全关。"
       >
         <div className="fr expert-master-row">
           <div className="fr-t">
@@ -245,12 +242,12 @@ function Look({
                 ? `已全部开启（${expertOnCount}/${EXPERT_FLAG_META.length} 项）`
                 : anyExpertOn
                   ? `已开启 ${expertOnCount}/${EXPERT_FLAG_META.length} 项（下方可单独微调）`
-                  : `默认全关（0/${EXPERT_FLAG_META.length} 项）`}
+                  : "默认全关，仅展示简洁界面；可展开单独启用某项"}
             </small>
           </div>
           <div className="expert-master-acts">
             <button type="button" className="btn small ghost" aria-expanded={showExpert} onClick={() => setShowExpert(!showExpert)}>
-              {showExpert ? "收起" : `查看 ${EXPERT_FLAG_META.length} 项`}
+              {showExpert ? "收起" : `查看 ${EXPERT_FLAG_META.length} 项（${expertOnCount}/${EXPERT_FLAG_META.length}）`}
             </button>
             {anyExpertOn && !allExpertOn && (
               <button
@@ -298,30 +295,26 @@ function Look({
             </label>
           ))}
         </div>}
-      </Group>
-      <Group title="首次向导与环境自检" note="随时重新全屏走一遍 3 步快速上手向导，结束后回到这里；或进入环境自检中心核对配置。">
-        <Row label="首次使用向导" desc="选 Agent → 选项目 → 安全只读示例任务">
+        <Row label="首次使用向导与环境自检" desc="重新走一遍 3 步上手向导（选 Agent → 选项目 → 只读示例），或核对本机环境">
           <button
             type="button"
             className="btn small"
             onClick={reopenOnboardingWizard}
           >
-            <Icon name="spark" size={13} />重新打开首次向导
+            重新打开首次向导
           </button>
           {onOpenEnvCheck && (
             <button type="button" className="btn small" onClick={onOpenEnvCheck}>
-              <Icon name="shield" size={13} />打开环境自检
+              打开环境自检
             </button>
           )}
         </Row>
       </Group>
-      <DesktopExperienceSection />
-      {s && <AutoArchiveSection s={s} save={save} />}
     </>
   );
 }
 
-function DesktopExperienceSection() {
+function DesktopExperienceSection({ children }: { children: ReactNode }) {
   const [caps, setCaps] = useState<DesktopCapabilities | null>(null);
   const [autostart, setAutostart] = useState<AutostartState | null>(null);
   const [notifyEnabled, setNotifyEnabled] = useState<boolean>(true);
@@ -394,9 +387,9 @@ function DesktopExperienceSection() {
 
   return (
     <Group
-      title="桌面集成与快捷键"
-      note={`支持${trayName()}后台驻留、系统横幅通知、开机自启与高 DPI 清晰缩放。`}
+      title="窗口与桌面集成"
     >
+      {children}
       <label className="fr">
         <div className="fr-t">
           开机自动启动

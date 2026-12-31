@@ -84,7 +84,7 @@ describe("newTaskLayout 固定字号的内容列", () => {
   });
 
   it("最小窗口与半屏只收窄列宽，不横向溢出", () => {
-    for (const w of [1024, 960]) {
+    for (const w of [900, 860]) {
       const pane = w - SIDE_W;
       const layout = computeNewTaskCanvasLayout(pane);
       expect(layout.stageWidth).toBe(pane - NEW_TASK_CANVAS.edgePadX * 2);

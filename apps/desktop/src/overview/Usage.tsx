@@ -474,7 +474,7 @@ export function Usage({ projects, agents, devices, localId, state, onChange }: U
       ? deviceLabel(filter.deviceId)
       : hasMultiDevice
         ? "环境 / 项目"
-        : "项目";
+        : "全部项目";
 
   const setFilter = (patch: Partial<UsageFilter>) => {
     setSolo(null);
@@ -493,15 +493,14 @@ export function Usage({ projects, agents, devices, localId, state, onChange }: U
           label="时间范围"
           onClick={(el) => setOpenMenu({ kind: "range", el })}
         >
-          {rangeObj.label}
+          {/^\d/.test(rangeObj.label) ? `近 ${rangeObj.label}` : rangeObj.label}
         </PopButton>
-        <i aria-hidden="true" />
         <PopButton
           label="Agent"
           on={!!filter.agent}
           onClick={(el) => setOpenMenu({ kind: "agent", el })}
         >
-          {filter.agent ? agentDisplayName(filter.agent, agents) : "Agent"}
+          {filter.agent ? agentDisplayName(filter.agent, agents) : "全部 Agent"}
         </PopButton>
         <PopButton
           label={hasMultiDevice ? "环境 / 项目" : "项目"}
@@ -511,7 +510,6 @@ export function Usage({ projects, agents, devices, localId, state, onChange }: U
           {placeChipLabel}
         </PopButton>
         <span className="us-group">
-          <span aria-hidden="true">分组</span>
           <span className="seg" role="radiogroup" aria-label="分组">
             {GROUPS.map((g) => (
               <button

@@ -191,7 +191,7 @@ test("设置页外观与常规展示 Windows 托盘/通知/开机自启/高DPI�
   });
 
   const text = container.textContent ?? "";
-  expect(text).toContain("桌面集成与快捷键");
+  expect(text).toContain("窗口与桌面集成");
   expect(text).toContain("Windows HKCU Run");
   expect(text).toContain("托盘已就绪");
   expect(text).toContain("高 DPI：PerMonitorV2 · 150%");

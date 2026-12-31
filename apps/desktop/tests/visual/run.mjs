@@ -270,6 +270,8 @@ async function capture(theme, [name, view, action, scene = {}]) {
     }
     for (let i = 0; i < 100 && !(await tab.eval("!!window.__go && !!document.querySelector('.side, main.ob-gate')").catch(() => false)); i++) await sleep(100);
     await sleep(400);
+    // 并发场景会清空同源存储，进入页面前再写一次
+    if (scene.ls) await tab.eval(`for (const [k, v] of Object.entries(${JSON.stringify(scene.ls)})) localStorage.setItem(k, v)`);
     await tab.eval(`window.__go(${JSON.stringify(view)})`);
     await sleep(900);
     for (const step of [action ?? []].flat()) { await tab.eval(step); await sleep(600); }

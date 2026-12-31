@@ -138,18 +138,12 @@ html[data-os] .thread .md tbody tr:last-child td { border-bottom: 1px solid var(
 /* 大面积渐变在 Retina 上会出现一圈圈色带，也让说明文字底色不匀 */
 html[data-os] .newtask::before { display: none; }
 html[data-os] .newtask .ctool { border-bottom-color: transparent; }
-html[data-os] .nt-more { right: -10px; background: var(--bg-canvas); color: var(--text-tertiary); box-shadow: 0 0 0 var(--hair) var(--border-default); }
-html[data-os] .hero .select { box-shadow: none; border-radius: var(--r-md); }
 html[data-os] .hero .select .opt-badge { display: none; }
 html[data-os] .nt-mach { font-size: var(--fs-caption); color: var(--text-tertiary); }
 html[data-os] .nt-mach .icon { color: var(--text-tertiary); } html[data-os] .nt-mach .nt-direct .icon { color: var(--warning-text); }
 html[data-os] .nt-shelf { margin-top: 10px; }
 html[data-os] .nt-recent-h { padding: 0 12px; }
 html[data-os] .nt-recent-h > span + span { display: none; }
-html[data-os] .nt-recent-list { gap: 0; }
-html[data-os] .nt-recent-item { position: relative; flex-direction: row; align-items: center; gap: 12px; min-height: 36px; padding: 0 12px; border: 0; border-radius: var(--r-md); background: none; }
-html[data-os] .nt-recent-item:hover { background: var(--fill-hover); box-shadow: none; }
-html[data-os] .nt-recent-item + .nt-recent-item::before { content: ""; position: absolute; top: 0; left: 12px; right: 12px; border-top: var(--hair) solid var(--border-default); }
 html[data-os] .nt-recent-top { flex: 1 1 auto; width: auto; }
 html[data-os] .nt-recent-badge { padding: 0; background: none; font-size: var(--fs-caption); }
 html[data-os] .nt-recent-badge.uncommitted { color: var(--text-secondary); }

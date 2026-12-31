@@ -166,6 +166,7 @@ export function buildParity(now) {
   const teamCmd = { list_spaces: base.cmd.list_spaces, hub_spaces: base.cmd.hub_spaces, hub_state: base.cmd.hub_state, list_projects: base.cmd.list_projects, list_tasks: base.cmd.list_tasks, task_briefs: base.cmd.task_briefs };
   const keyK = `window.dispatchEvent(new KeyboardEvent("keydown", { key: "k", metaKey: true, bubbles: true }))`;
   const expert = { "dp.expertFlags": JSON.stringify({ multiDeviceSync: true }) };
+  const codexLs = { "dp.lastAgent": "codex" };
   const views = [
     v("task-info", t("t1")), v("task-approval", t("t2")), v("task-running", t("t3"), [`window.__live({ t3: { plan: ${JSON.stringify({ plan: plans.t3.map(([step, s]) => ({ step, status: ["pending", "inProgress", "completed"][s] })) })} } })`]), v("task-fallback", t("t4")), v("task-failed", t("t7")), v("task-merged", t("t5")),
     v("task-changes", t("t1"), css('.ctool [title^="改动面板"]')),
@@ -175,10 +176,10 @@ export function buildParity(now) {
     v("split-2", t("t1"), split("t2", "right")), v("split-4", t("t1"), [split("t2", "right"), split("t3", "down"), split("t4", "left")]), v("split-picker", t("t1"), `window.__actions.splitOpen({ kind: "picker" }, "right")`),
     v("overview-multi", ov, setLive, { cmd: overview }), v("overview-single", ov, [setLive, css(".map-node.device[data-local]")], { cmd: overview }),
     v("overview-usage", ov, click("用量", "[role=tab]")), v("overview-commits", ov, click("提交", "[role=tab]")), v("overview-limits", ov, click("额度", "[role=tab]")),
-    v("new", { kind: "new", projectId: "p3" }), v("new-race", { kind: "new", projectId: "p3" }, [css(".race-add"), `[...document.querySelectorAll(".menu [role=menuitem]")].at(1)?.click()`]), v("new-adv", { kind: "new", projectId: "p3" }, click("高级")),
+    v("new", { kind: "new", projectId: "p3" }, [], { ls: codexLs }), v("new-race", { kind: "new", projectId: "p3" }, [css(".race-add"), `[...document.querySelectorAll(".menu [role=menuitem]")].at(1)?.click()`], { ls: codexLs }), v("new-adv", { kind: "new", projectId: "p3" }, click("高级"), { ls: codexLs }),
     ...["general", "engine", "prompt", "storage", "sync", "about", "feishu", "projects", "connectors"].map((p) => v(`settings-${p}`, pane(p), [], { ls: expert })), v("settings-env", pane("env_check")),
     v("team", { kind: "team" }, [], { space: TEAM, cmd: teamCmd }), v("team-join", { kind: "team", connect: true }), v("capsules", { kind: "capsules" }, [], { space: TEAM, cmd: teamCmd }),
-    v("kb", { kind: "docs", projectId: "p1" }, css(".kb-row")), v("git", { kind: "git", projectId: "p1" }), v("space-menu", ov, css(".space-sw")), v("search", ov, keyK), v("notif", ov, css('.side [aria-label^="通知"]')),
+    v("capsule-detail", { kind: "capsules" }, css(".capsule-card"), { space: TEAM, cmd: teamCmd }), v("kb", { kind: "docs", projectId: "p1" }, css(".kb-row")), v("kb-qa", { kind: "docs", projectId: "p1" }, [css(".kb-row"), click("问知识库", ".ctool button")]), v("git", { kind: "git", projectId: "p1" }), v("space-menu", ov, css(".space-sw")), v("search", ov, keyK), v("notif", ov, css('.side [aria-label^="通知"]')),
   ];
   return { cmd, hub: base.hub, views };
 }

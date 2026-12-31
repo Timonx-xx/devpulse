@@ -19,7 +19,6 @@ import { KbContextBill } from "../components/KbContextBill";
 import { confirmDialog } from "../components/Modals";
 import { Select } from "../components/Select";
 import { AttachStrip, useAttachments } from "../components/Attach";
-import { AgentMark } from "../components/AgentMark";
 import { AgentPicker, fetchModelsCached, ModelPicker, useAgentModel } from "../components/ModelPicker";
 import { RaceAddButton, RaceRosterStrip } from "../components/RaceRosterStrip";
 import { agentDisplayName } from "../agent";
@@ -903,7 +902,6 @@ export function NewTaskPage({
         style={{ width: `${canvasLayout.stageWidth}px` }}
       >
       <div className="nt-hero" data-tauri-drag-region>
-        <AgentCluster current={agentId} />
         <h1 className="hero">
           {scratch ? "想聊什么？" : projects.length === 0 ? (inTeam ? "暂无可用的团队项目" : "先添加一个项目") : <>
             要在<Select
@@ -1096,17 +1094,6 @@ export function NewTaskPage({
         )}
         <div className={"nt-card glass" + (att.over ? " over" : "")}>
           <AttachStrip list={att.list} onRemove={att.remove} />
-          <textarea
-            className="nt-prompt"
-            autoFocus
-            placeholder={`描述要开发、调试或规划的任务，${isMacUi() ? "⌘↩" : "⌘/Ctrl + Enter"} 开始`}
-            value={prompt}
-            onPaste={att.onPaste}
-            onChange={(e) => setPrompt(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.shiftKey) start();
-            }}
-          />
           {((!scratch && hasLocalRepo && inPlace) || readOnly || scratch || (!scratch && reqDraft)) && (
             <div className="nt-active-flags" data-testid="nt-active-flags">
               {!scratch && hasLocalRepo && inPlace && (
@@ -1167,13 +1154,29 @@ export function NewTaskPage({
               lanes={lanes}
               blocked={raceBlocked}
               isolated={!scratch && hasLocalRepo}
+              onEngine={(i, id) => {
+                if (i === 0) return onSelectAgent(id);
+                const choice = loadChoice(choiceKey(id)) ?? { model: null, effort: null };
+                setExtraLanes((l) => l.map((x, k) => (k === i - 1 ? { ...x, engine: id, choice } : x)));
+              }}
               onModel={(i, c) => (i === 0 ? onChangeModel(c) : setExtraLanes((l) => l.map((x, k) => (k === i - 1 ? { ...x, choice: c } : x))))}
               onRemove={removeLane}
               onClear={() => setExtraLanes([])}
             />
           )}
+          <textarea
+            className="nt-prompt"
+            autoFocus
+            placeholder={`描述要开发、调试或规划的任务，${isMacUi() ? "⌘↩" : "⌘/Ctrl + Enter"} 开始`}
+            value={prompt}
+            onPaste={att.onPaste}
+            onChange={(e) => setPrompt(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.shiftKey) start();
+            }}
+          />
           {noImage && <p className="att-warn"><Icon name="alert" size={13} />{chosen!.name} 不支持图片，请切换模型或移除图片</p>}
-          <div className="nt-bar">
+          <div className={"nt-bar" + (racing ? " racing" : "")}>
             <div className="bar-start">
               <button className="btn icon ghost attach" title="添加图片或文件" aria-label="添加图片或文件" onClick={att.choose}><Icon name="plus" size={18} /></button>
               <AgentPicker value={agentId} onChange={onSelectAgent} onAdd={(id) => addLane(newLane(id, id === agentId ? modelChoice : loadChoice(choiceKey(id)) ?? { model: null, effort: null }))} />
@@ -1202,36 +1205,32 @@ export function NewTaskPage({
               <button className="btn primary send" title="开始" aria-label={busy ? "启动中" : "开始"} disabled={busy || !prompt.trim() || noImage || !!raceBlocked} onClick={() => start()}>{busy ? <span className="spin" /> : <Icon name="arrowUp" />}</button>
             </div>
           </div>
-        </div>
         {advancedOpen && (
           <div className="nt-adv-panel" data-testid="nt-advanced-panel">
-            <div className="nt-ws">
-              {!scratch && hasLocalRepo && !racing && (
+            {!scratch && hasLocalRepo && !racing && (
+              <div className="nt-row"><span>工作方式</span>
                 <Select
-                  label="工作方式" icon="branch" value={inPlace ? "in_place" : "worktree"} onChange={(v) => setInPlace(v === "in_place")}
+                  label="工作方式" value={inPlace ? "in_place" : "worktree"} onChange={(v) => setInPlace(v === "in_place")}
                   options={[
-                    { value: "worktree", label: "隔离工作区（推荐）", hint: "自动建分支，在单独目录修改，不影响当前目录" },
+                    { value: "worktree", label: "隔离工作区（自动建分支，推荐）", hint: "在单独目录修改，不影响当前目录" },
                     { value: "in_place", label: "直接改当前目录", hint: "改动直接写入当前文件夹" },
                   ]}
                 />
-              )}
-              <label className="chip" title="AI 先排查原因并给出计划，你确认后再修改文件">
-                <input type="checkbox" className="switch" checked={readOnly} onChange={(e) => setReadOnly(e.target.checked)} /> 先看方案，再动手改
-              </label>
-              <label className="chip" title="不绑定代码仓库，适合提问、试跑或草稿">
-                <input type="checkbox" className="switch" checked={scratch} onChange={(e) => setScratch(e.target.checked)} /> 随便聊聊（不改项目）
-              </label>
-              {!scratch && (
-                <button
-                  type="button"
-                  className={"btn small" + (reqDraft ? " on" : "")}
-                  title="关联需求和验收标准，提交或合并前检查改动"
-                  onClick={() => setReqModalOpen(true)}
-                >
-                  <Icon name="shield" size={13} />{reqDraft ? `需求 ${reqDraft.requirement_id || "已关联"}` : "关联需求"}
+              </div>
+            )}
+            <label className="nt-row" title="AI 先排查原因并给出计划，你确认后再修改文件"><span>先看方案，再动手改</span>
+              <input type="checkbox" className="switch" checked={readOnly} onChange={(e) => setReadOnly(e.target.checked)} />
+            </label>
+            <label className="nt-row" title="不绑定代码仓库，适合提问、试跑或草稿"><span>随便聊聊（不改项目）</span>
+              <input type="checkbox" className="switch" checked={scratch} onChange={(e) => setScratch(e.target.checked)} />
+            </label>
+            {!scratch && (
+              <div className="nt-row"><span>关联需求与验收标准</span>
+                <button type="button" className="btn small" title="关联需求和验收标准，提交或合并前检查改动" onClick={() => setReqModalOpen(true)}>
+                  {reqDraft ? `需求 ${reqDraft.requirement_id || "已关联"}` : "关联需求…"}
                 </button>
-              )}
-            </div>
+              </div>
+            )}
             {kbPlan && !scratch && (
               <div className="nt-kb-wrap">
                 <KbContextBill
@@ -1261,6 +1260,7 @@ export function NewTaskPage({
             )}
           </div>
         )}
+        </div>
       </div>
       {(showSampleTasks || continuableTasks.length > 0) && (
         <div className={"nt-shelf" + (continuableTasks.length === 0 ? " empty-recent" : "")} data-testid="nt-shelf">
@@ -1352,19 +1352,3 @@ export function NewTaskPage({
 
 /** 字数较多时才显示计数，避免干扰短任务。 */
 const COUNT_FROM = 200;
-
-/** 已启用 Agent 的图标叠放，当前选中的在最前；点按进入 Agent 管理。 */
-function AgentCluster({ current }: { current: string }) {
-  const agents = useStore((s) => s.agents);
-  const ids = [...new Set([current, ...agents.filter((a) => a.enabled).map((a) => a.id)])].filter(Boolean);
-  if (!ids.length) return null;
-  return (
-    <>
-      <button type="button" className="nt-agents" title="管理 Agent" aria-label={`管理 Agent，已启用 ${ids.length} 个`} onClick={() => actions.go({ kind: "settings", pane: "engine" })}>
-        {ids.slice(0, 3).map((id, i) => <span key={id} className={"a" + i}><AgentMark engine={id} /></span>)}
-        {ids.length > 3 && <span className="nt-more">+{ids.length - 3}</span>}
-      </button>
-      <span className="nt-cap">Agent</span>
-    </>
-  );
-}

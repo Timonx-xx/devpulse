@@ -521,7 +521,7 @@ export function AgentsSection({
         >
           <AgentMark engine={item.id} />
           <span className="agent-row-main">
-            <span className="agent-row-name">{item.name}</span>
+            <span className="agent-row-t"><span className="agent-row-name">{item.name}</span>{item.found && localVerText && !isUpgrading && <span className="agent-row-ver">{localVerText}</span>}</span>
             {item.found && ver?.has_update && <span className="agent-row-tag warn">有更新</span>}
             {item.enabled && item.found && conflictCount > 0 && (
               <span
@@ -535,13 +535,11 @@ export function AgentsSection({
                 冲突 {conflictCount}
               </span>
             )}
+            <small className="agent-row-sub">{item.driver_label || "自定义驱动"} · 点击进入详情配置</small>
           </span>
           <span className={`agent-row-status st-${statusTone}`}>
             {isCheckingBg || isUpgrading ? <span className="spin" /> : <span className={`dot ${dotCls}`} aria-hidden="true" />}
             <span>{statusText}</span>
-            {item.found && localVerText && !isUpgrading && (
-              <span className="agent-row-ver">{localVerText}</span>
-            )}
           </span>
           <Icon name="chevron" size={13} className="agent-row-chev" />
         </button>

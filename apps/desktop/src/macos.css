@@ -52,8 +52,6 @@ html[data-os="mac"] input[type="search"] { appearance: none; -webkit-appearance:
 html[data-os="mac"] input[type="search"]::-webkit-search-decoration { appearance: none; -webkit-appearance: none; }
 html[data-os="mac"] input[type="number"]:not(:hover, :focus)::-webkit-inner-spin-button { opacity: 0; }
 
-html[data-os="mac"][data-theme="dark"] .nt-agents > span:not(.nt-more) { background: var(--bg-tile); box-shadow: 0 0 0 1px var(--border-default), 0 2px 8px rgba(0, 0, 0, 0.3); }
-html[data-os="mac"][data-theme="dark"] .nt-agents .agent-mark { color: var(--text-primary); }
 html[data-os="mac"] .look-s { height: 76px; box-shadow: 0 0 0 1px var(--border-default); }
 html[data-os="mac"] .look.on .look-s { box-shadow: 0 0 0 2px var(--accent-border-strong), 0 0 0 4px var(--accent-subtle); }
 html[data-os="mac"] .look.on { font-weight: var(--fw-strong); }
