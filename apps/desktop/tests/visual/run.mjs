@@ -25,7 +25,7 @@ import { buildManual } from "./manual.mjs";
 import { buildParity } from "./parity.mjs";
 import { turnActivity, USAGE_COMMITS, usageStats } from "./usage.mjs";
 import { gateScenes, overviewScenes } from "./scenes.mjs";
-import { relayScenes } from "./relay.mjs";
+import { relayMotionScenes, relayScenes } from "./relay.mjs";
 import { workbenchScenes } from "./workbench.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -71,6 +71,7 @@ const VIEWS = (manual?.views ?? [
   ["task-done", { kind: "task", id: "t3" }],
   ...workbenchScenes(),
   ...relayScenes(),
+  ...relayMotionScenes(FIXED_NOW),
   ["git", { kind: "git" }],
   ["docs", { kind: "docs" }],
   ["capsules", { kind: "capsules" }],
@@ -202,12 +203,12 @@ class WebKitTab {
     });
   }
   static count = 0;
-  static async open(url, theme, script) {
+  static async open(url, theme, script, size = [width, height]) {
     const tab = new WebKitTab();
     tab.id = ++WebKitTab.count;
     // 屏幕外的窗口会暂停动画，过渡与入场动画会停在首帧，因此直接关闭
     const still = `{ const s = document.createElement("style"); s.textContent = "*,*::before,*::after{transition:none!important;animation:none!important}"; document.documentElement.append(s); }`;
-    await WebKitTab.call("open", tab.id, { url, width, height, dark: theme === "dark", script: script + still });
+    await WebKitTab.call("open", tab.id, { url, width: size[0], height: size[1], dark: theme === "dark", script: script + still });
     return tab;
   }
   eval(src) { return WebKitTab.call("eval", this.id, { src }); }
@@ -263,12 +264,13 @@ async function capture(theme, [name, view, action, scene = {}]) {
       localStorage.setItem("dp.activeSpaceId", ${JSON.stringify(scene.space ?? "sp-team")});
       for (const [k, v] of Object.entries(${JSON.stringify(scene.ls ?? {})})) localStorage.setItem(k, v);
       window.__OV = ${JSON.stringify(manual ? { cmd: { ...manual.cmd, ...scene.cmd }, hub: { ...manual.hub, ...scene.hub } } : { cmd: scene.cmd ?? {}, hub: scene.hub ?? {} })};
+      ${scene.widget ? 'Object.defineProperty(document, "visibilityState", { get: () => "visible" });' : ""}   // 并发标签页在后台，小组件会按隐藏处理而停帧
       { const Real = Date, now = ${FIXED_NOW}; window.Date = class extends Real { constructor(...a) { a.length ? super(...a) : super(now); } static now() { return now; } }; }`;
-  const tab = engine === "webkit" ? await WebKitTab.open(base, theme, boot) : await Tab.open(port);
+  const tab = engine === "webkit" ? await WebKitTab.open(scene.widget ? `${base}?window=widget` : base, theme, boot, scene.widget) : await Tab.open(port);
   try {
     if (engine !== "webkit") {
       await tab.send("Page.enable");
-      await tab.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: dpr, mobile: false });
+      await tab.send("Emulation.setDeviceMetricsOverride", { width: scene.widget?.[0] ?? width, height: scene.widget?.[1] ?? height, deviceScaleFactor: scene.widget ? 2 : dpr, mobile: false });
       await tab.send("Emulation.setEmulatedMedia", {
         features: [
           { name: "prefers-reduced-motion", value: arg("motion", "off") === "on" ? "no-preference" : "reduce" },
@@ -277,7 +279,21 @@ async function capture(theme, [name, view, action, scene = {}]) {
       });
       await tab.send("Emulation.setUserAgentOverride", { userAgent: osName === "mac" ? "Mozilla/5.0 (Macintosh) Chrome/140" : "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/140", platform: osName === "mac" ? "MacIntel" : "Win32" });
       await tab.send("Page.addScriptToEvaluateOnNewDocument", { source: boot });
-      await tab.send("Page.navigate", { url: base });
+      await tab.send("Page.navigate", { url: scene.widget ? `${base}?window=widget` : base });
+    }
+    // 小组件是独立的透明窗口，没有主界面的字号与控件清单，只核对能画出来
+    if (scene.widget) {
+      for (let i = 0; i < 100 && !(await tab.eval("!!document.querySelector('[data-testid=widget-cat-stage]:not([data-mode=idle])')").catch(() => false)); i++) await sleep(100);
+      await tab.eval(`document.body.style.cssText += ";background:${theme === "dark" ? "#1b1d24" : "#eaf0fa"} !important"`);
+      await sleep(300);
+      for (const step of [action ?? []].flat()) { await tab.eval(step); await sleep(400); }
+      if (!(await tab.eval("!!document.querySelector('[data-testid=widget-relay]')"))) failures.push(`${name}/${theme}: 小组件没有画出接力`);
+      const file = path.join(outDir, `${name}-${theme}.png`);
+      if (engine === "webkit") { await tab.shot(file); return; }
+      await tab.send("Page.bringToFront");
+      const shot = await tab.send("Page.captureScreenshot", { format: "png", fromSurface: true });
+      fs.writeFileSync(file, Buffer.from(shot.data, "base64"));
+      return;
     }
     for (let i = 0; i < 100 && !(await tab.eval("!!window.__go && !!document.querySelector('.side, main.ob-gate')").catch(() => false)); i++) await sleep(100);
     await sleep(400);

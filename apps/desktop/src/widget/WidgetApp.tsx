@@ -16,6 +16,7 @@ import {
   type WidgetStatePayload,
   type WidgetTaskItem,
 } from "./widgetModel";
+import { legKey } from "./RelayStage";
 import "./widget.css";
 
 interface AnchorPoint {
@@ -87,7 +88,7 @@ export function WidgetApp({
   const [docHidden, setDocHidden] = useState(() =>
     typeof document !== "undefined" ? document.visibilityState === "hidden" : false,
   );
-  const [hoveredKey, setHoveredKey] = useState<string | null>(previewHoverKey ?? null);
+  const [rawHoverKey, setHoveredKey] = useState<string | null>(previewHoverKey ?? null);
   const [catHovered, setCatHovered] = useState<boolean>(() => previewHoverKey === "__idle__");
   const [anchor, setAnchor] = useState<AnchorPoint | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
@@ -156,6 +157,9 @@ export function WidgetApp({
   }, [isPreview]);
 
   const scene = useMemo(() => buildWidgetScene(snapshot.tasks), [snapshot.tasks]);
+  // 指向整条接力时落到当前棒
+  const relayTask = scene.relay;
+  const hoveredKey = relayTask && rawHoverKey === relayTask.id ? legKey(relayTask.id, relayTask.relay!.current) : rawHoverKey;
   const isDark = resolveDark(snapshot.theme, systemDark);
   const size = widgetState.config.size;
   const side: PopoverSide = widgetState.popover_side;
@@ -170,6 +174,10 @@ export function WidgetApp({
     }
     if (hoveredKey === "__overflow__") {
       return scene.overflowTasks.length > 0 ? { kind: "overflow", tasks: scene.overflowTasks } : null;
+    }
+    if (scene.relay && hoveredKey.startsWith(`${scene.relay.id}#`)) {
+      const leg = Number(hoveredKey.slice(scene.relay.id.length + 1));
+      return scene.relay.relay!.legs[leg - 1] ? { kind: "task", task: scene.relay, leg } : null;
     }
     const allVisible: WidgetTaskItem[] = [
       ...scene.juggleBalls,
@@ -232,11 +240,12 @@ export function WidgetApp({
       size,
       side,
       hasActiveBalls: scene.totalCount > 0,
+      hasHeadBall: !!scene.relay && !!scene.attentionBall,
       hasPopover: hoveredTarget !== null,
       popoverRect: hoveredTarget ? { x: popLeft, y: popTop, w: popW, h: popH } : null,
     });
     api.widgetSetHitRegions(regions, false).catch(() => {});
-  }, [isPreview, size, side, scene.totalCount, hoveredTarget, popLeft, popTop, popW, popH]);
+  }, [isPreview, size, side, scene, hoveredTarget, popLeft, popTop, popW, popH]);
 
   const clearLeaveTimer = useCallback(() => {
     if (leaveTimerRef.current) {
@@ -328,6 +337,7 @@ export function WidgetApp({
                 size,
                 side,
                 hasActiveBalls: scene.totalCount > 0,
+      hasHeadBall: !!scene.relay && !!scene.attentionBall,
                 hasPopover: false,
               });
               api.widgetSetHitRegions?.(regions, false).catch(() => {});
@@ -342,7 +352,7 @@ export function WidgetApp({
       window.addEventListener("mousemove", onMove);
       window.addEventListener("mouseup", onUp);
     },
-    [isPreview, scene.totalCount, side, size],
+    [isPreview, scene, side, size],
   );
 
   const handleCatClick = useCallback(() => {
@@ -354,7 +364,7 @@ export function WidgetApp({
       return;
     }
     // 点击猫身优先直达最紧急的待审批或失败任务，否则唤起主窗口
-    const urgent = scene.attentionBall ?? scene.failedBall ?? scene.unreadBall ?? scene.juggleBalls[0] ?? null;
+    const urgent = (scene.relay && scene.relay.status !== "running" ? scene.relay : null) ?? scene.attentionBall ?? scene.failedBall ?? scene.unreadBall ?? scene.relay ?? scene.juggleBalls[0] ?? null;
     handleOpenTask(urgent ? urgent.id : null, null);
   }, [handleOpenTask, scene]);
 
@@ -404,7 +414,7 @@ export function WidgetApp({
     const path = `M ${bx.toFixed(1)} ${by.toFixed(1)} C ${c1x.toFixed(1)} ${c1y.toFixed(1)}, ${c2x.toFixed(1)} ${c2y.toFixed(1)}, ${eyeletX.toFixed(1)} ${eyeletY.toFixed(1)}`;
     const toneClass =
       hoveredTarget.kind === "task"
-        ? yarnToneClassFor(hoveredTarget.task.engine, hoveredTarget.task.status)
+        ? yarnToneClassFor(hoveredTarget.leg ? hoveredTarget.task.relay!.legs[hoveredTarget.leg - 1].engine : hoveredTarget.task.engine, hoveredTarget.task.status)
         : hoveredTarget.kind === "idle"
           ? "wgt-tone-idle"
           : "wgt-tone-unread";

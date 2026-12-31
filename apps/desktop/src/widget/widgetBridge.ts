@@ -7,6 +7,7 @@
 
 import { api, type DiffLineTotals, type Task, type TaskBrief, type TaskDetail } from "../api";
 import { runningStep } from "../liveStep";
+import { phaseLabel, relayPhase, stoppedHint } from "../relayTrack";
 import { getState, type Live } from "../store";
 import { checklistHeadline, normalizePlanPayload, summarizeChecklist } from "../taskChecklist";
 import { resolveTaskExecutionView } from "../taskState";
@@ -48,18 +49,22 @@ export function buildWidgetSnapshotFromStore(
     const engine = brief?.engine || session?.engine || "codex";
     const isBot = engine.startsWith("bot:");
     const isUnread = Boolean(slice.unread[task.id]);
+    const relay = brief?.relay ?? null;
+    const relayBroken = !!relay && relayPhase(relay) === "broken";
     const hasPendingApproval =
+      !relayBroken && (
       slice.pendingApprovals.has(task.id) ||
       brief?.awaiting_confirmation === true ||
       lastTurn?.status === "waiting_input" ||
       session?.status === "waiting_input" ||
       brief?.turn_status === "waiting_input" ||
-      task.status === "attention";
+      task.status === "attention");
     const isFailed =
       !exec.isStopping &&
       !hasPendingApproval &&
-      (lastTurn?.status === "failed" || brief?.turn_status === "failed");
-    const isRunning = !hasPendingApproval && !isFailed && exec.isActiveOrStopping;
+      relay?.status !== "running" &&
+      (relayBroken || lastTurn?.status === "failed" || brief?.turn_status === "failed");
+    const isRunning = !hasPendingApproval && !isFailed && (exec.isActiveOrStopping || relay?.status === "running");
     const isUnreadDone =
       !hasPendingApproval &&
       !isFailed &&
@@ -89,7 +94,11 @@ export function buildWidgetSnapshotFromStore(
 
     // 审批指令摘要或实时一步描述
     let step: string | null = null;
-    if (status === "attention") {
+    if (relay && status === "attention" && relay.status === "awaiting") {
+      step = stoppedHint(relay);
+    } else if (relayBroken && status === "failed") {
+      step = `${phaseLabel(relay!)}，${stoppedHint(relay!)}`;
+    } else if (status === "attention") {
       const pendingItem = detail?.items
         ?.slice()
         .reverse()
@@ -127,6 +136,7 @@ export function buildWidgetSnapshotFromStore(
       exit_code: exitCode,
       is_bot: isBot,
       updated_at: Math.max(task.last_activity_at || 0, task.updated_at || 0),
+      relay,
     });
   }
 

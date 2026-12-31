@@ -1,4 +1,5 @@
 import { useId, type MouseEvent as ReactMouseEvent } from "react";
+import { RelayStage } from "./RelayStage";
 import {
   WIDGET_STAGE_METRICS,
   yarnToneClassFor,
@@ -131,7 +132,8 @@ function AgentGlyphInBall({
   );
 }
 
-function YarnBallGlyph({
+export function YarnBallGlyph({
+  dashed = false,
   task,
   radius,
   hovered,
@@ -139,6 +141,8 @@ function YarnBallGlyph({
   sphereGradId,
   codexGradId,
 }: {
+  /** 尚未开始的棒：虚线外圈、无织纹 */
+  dashed?: boolean;
   task: WidgetTaskItem;
   radius: number;
   hovered: boolean;
@@ -161,6 +165,13 @@ function YarnBallGlyph({
   const isFailed = task.status === "failed";
   const isAttention = task.status === "attention";
   const isUnread = task.status === "unread";
+
+  if (dashed) return (
+    <g className={`jball-spin ${toneClass}${hovered ? " is-hov-pop" : ""}`}>
+      <circle cx="0" cy="0" r={radius} fill={`url(#${sphereGradId})`} className={isAttention ? "yarn-att-dash" : "relay-idle-ring"} strokeWidth="13" strokeDasharray="34 22" />
+      <g opacity={isAttention ? 1 : 0.6}><AgentGlyphInBall engine={task.engine} radius={radius} isDark={isDark} codexGradId={codexGradId} /></g>
+    </g>
+  );
 
   return (
     <g className={`jball-spin ${toneClass}${hovered ? " is-hov-pop" : ""}`}>
@@ -346,7 +357,9 @@ export function CatStage({
   const isIdleHover = scene.mode === "idle" && catHovered && !hidden;
 
   const tailAnimClass = shouldAnimate
-    ? juggleCount >= 3
+    ? scene.relay
+      ? "anim-tail-relay"
+      : juggleCount >= 3
       ? "anim-tail-n3"
       : juggleCount === 2
         ? "anim-tail-n2"
@@ -355,7 +368,7 @@ export function CatStage({
 
   const usesExactTail = (scene.mode === "idle" && !isIdleHover) || scene.mode === "unread_only";
   const staticTailRotate =
-    scene.mode === "attention_only" || scene.mode === "quiet_mixed"
+    scene.relay ? 0 : scene.mode === "attention_only" || scene.mode === "quiet_mixed"
       ? -8
       : scene.mode === "failed_only"
         ? 6
@@ -366,6 +379,9 @@ export function CatStage({
 
   // 在保持 Miaomo 蜷云官方原路径拓扑不变的前提下，按底部中点圆润低卧化（宽 1.06 × 高 0.90），告别瘦高感
   const catProportionTransform = `translate(${bodyShiftX} 0) translate(512 830) scale(1.06 0.90) translate(-512 -830)`;
+
+  // 接力要横排三个棒位，猫按左下角收小一圈让出位置
+  const relayPose = scene.relay ? "translate(183 830) scale(0.84) translate(-183 -830)" : undefined;
 
   const renderTail = () => {
     if (isIdleHover) {
@@ -444,6 +460,7 @@ export function CatStage({
           cy="854"
           rx={scene.mode === "idle" ? 290 : 296}
           ry="22"
+          transform={relayPose}
           className="cat-floor-shadow"
         />
 
@@ -458,6 +475,7 @@ export function CatStage({
         {/* 雕塑蜷猫（柔和微护边 + 品牌原色立体主体；空闲 Hover 时轻抬头 + 尾尖轻摆） */}
         <g
           className="wgt-cat-body-hit"
+          transform={relayPose}
           data-testid="widget-cat-body"
           onMouseEnter={(e) => onHoverCat(e.currentTarget)}
           onMouseLeave={onLeaveCat}
@@ -506,6 +524,11 @@ export function CatStage({
               <MiaomoPawGlyph />
             </g>
           </>
+        )}
+
+        {scene.relay && (
+          <RelayStage task={scene.relay} animate={shouldAnimate} isDark={isDark} sphereGradId={sphereGradId} codexGradId={codexGradId} hoveredKey={hoveredKey}
+            onHover={onHoverBall} onLeave={onLeaveBall} onClick={onClickBall} />
         )}
 
         {/* 1 / 2 / 3 颗运行中毛线球：嵌套 CSS translateX ⊕ translateY 60fps 物理抛接 */}
@@ -619,7 +642,7 @@ export function CatStage({
             className="jball-hit"
             data-testid={`widget-ball-${scene.attentionBall.id}`}
             data-status="attention"
-            transform={attentionTransform}
+            transform={scene.relay ? "translate(596 72)" : attentionTransform}
             onMouseEnter={(e) => onHoverBall(scene.attentionBall!.id, e.currentTarget)}
             onMouseLeave={onLeaveBall}
             onClick={(e) => {
@@ -629,7 +652,7 @@ export function CatStage({
           >
             <YarnBallGlyph
               task={scene.attentionBall}
-              radius={juggleCount > 0 ? 108 : 122}
+              radius={juggleCount > 0 || scene.relay ? 108 : 122}
               hovered={hoveredKey === scene.attentionBall.id}
               isDark={isDark}
               sphereGradId={sphereGradId}
@@ -646,7 +669,7 @@ export function CatStage({
             data-testid={`widget-ball-${scene.failedBall.id}`}
             data-status="failed"
             transform={
-              juggleCount > 0 || scene.attentionBall
+              juggleCount > 0 || scene.relay || scene.attentionBall
                 ? "translate(1152 746) rotate(-18)"
                 : "translate(1042 706) rotate(-20)"
             }
@@ -659,7 +682,7 @@ export function CatStage({
           >
             <YarnBallGlyph
               task={scene.failedBall}
-              radius={juggleCount > 0 || scene.attentionBall ? 96 : 114}
+              radius={juggleCount > 0 || scene.relay || scene.attentionBall ? 96 : 114}
               hovered={hoveredKey === scene.failedBall.id}
               isDark={isDark}
               sphereGradId={sphereGradId}
@@ -675,7 +698,7 @@ export function CatStage({
             className="jball-hit"
             data-testid={`widget-ball-${scene.unreadBall.id}`}
             data-status="unread"
-            transform={juggleCount > 0 ? "translate(1152 732)" : "translate(972 696)"}
+            transform={juggleCount > 0 || scene.relay ? "translate(1152 746)" : "translate(972 696)"}
             onMouseEnter={(e) => onHoverBall(scene.unreadBall!.id, e.currentTarget)}
             onMouseLeave={onLeaveBall}
             onClick={(e) => {
@@ -685,7 +708,7 @@ export function CatStage({
           >
             <YarnBallGlyph
               task={scene.unreadBall}
-              radius={juggleCount > 0 ? 94 : 112}
+              radius={juggleCount > 0 || scene.relay ? 94 : 112}
               hovered={hoveredKey === scene.unreadBall.id}
               isDark={isDark}
               sphereGradId={sphereGradId}

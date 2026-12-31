@@ -6,6 +6,9 @@
  * - 逻辑坐标命中区（HitRegion）计算，供 Rust 层执行空白区系统级点击穿透
  */
 
+import type { RelayBrief } from "../api";
+import { relayPhase } from "../relayTrack";
+
 export type WidgetSize = "sm" | "md" | "lg";
 export type WidgetPopoverStyle = "cloud" | "hangtag";
 export type PopoverSide = "left" | "right";
@@ -57,6 +60,8 @@ export interface WidgetTaskItem {
   exit_code: number | null;
   is_bot: boolean;
   updated_at: number;
+  /** 接力进度；不是接力时为空 */
+  relay?: RelayBrief | null;
 }
 
 export interface WidgetSnapshot {
@@ -66,6 +71,7 @@ export interface WidgetSnapshot {
 }
 
 export type WidgetSceneMode =
+  | "relay"
   | "juggle"
   | "attention_only"
   | "failed_only"
@@ -77,6 +83,8 @@ export interface WidgetScene {
   mode: WidgetSceneMode;
   /** 是否允许运行 CSS 抛接动画（仅当有运行中任务时为 true，其余一律 0 FPS 硬停帧） */
   animate: boolean;
+  /** 占用抛接区的一条接力；其余运行中任务收进 +N 结球 */
+  relay: WidgetTaskItem | null;
   /** 空中抛接的运行中毛线球（最多 3 颗，1 / 2 / 3 对应不同物理周期） */
   juggleBalls: WidgetTaskItem[];
   /** 离轨高悬的待审批毛球（运行态/混合态离轨高悬，单态时尾尖稳托） */
@@ -160,6 +168,7 @@ export function buildWidgetScene(tasks: readonly WidgetTaskItem[]): WidgetScene 
   const totalCount = running.length + attention.length + failed.length + unread.length;
   if (totalCount === 0) {
     return {
+      relay: null,
       mode: "idle",
       animate: false,
       juggleBalls: [],
@@ -168,6 +177,22 @@ export function buildWidgetScene(tasks: readonly WidgetTaskItem[]): WidgetScene 
       unreadBall: null,
       overflowTasks: [],
       totalCount: 0,
+    };
+  }
+
+  // 接力独占抛接区：运行中的优先（按创建先后取，避免两条接力来回切换），其次是排在提醒最前面的那条
+  const relay = running.filter((t) => t.relay).sort((a, b) => (a.id < b.id ? -1 : 1))[0]
+    ?? (running.length ? null : [attention[0] ?? failed[0] ?? unread[0]].find((t) => t?.relay) ?? null);
+  if (relay) {
+    const rest = (list: WidgetTaskItem[]) => list.filter((t) => t !== relay);
+    const [att, fail, done] = [rest(attention), rest(failed), rest(unread)];
+    const failedBall = fail[0] ?? null;
+    const unreadBall = failedBall ? null : (done[0] ?? null);
+    return {
+      mode: "relay", relay, animate: relay.status === "running" && relayPhase(relay.relay!) === "running",
+      juggleBalls: [], attentionBall: att[0] ?? null, failedBall, unreadBall,
+      overflowTasks: [...att.slice(1), ...fail.slice(1), ...rest(running), ...done.slice(unreadBall ? 1 : 0)],
+      totalCount,
     };
   }
 
@@ -186,6 +211,7 @@ export function buildWidgetScene(tasks: readonly WidgetTaskItem[]): WidgetScene 
     ];
     return {
       mode: "juggle",
+      relay: null,
       animate: true,
       juggleBalls,
       attentionBall,
@@ -219,6 +245,7 @@ export function buildWidgetScene(tasks: readonly WidgetTaskItem[]): WidgetScene 
 
   return {
     mode,
+    relay: null,
     animate: false,
     juggleBalls: [],
     attentionBall,
@@ -296,6 +323,8 @@ export function computeHitRegions(opts: {
   size: WidgetSize;
   side: PopoverSide;
   hasActiveBalls: boolean;
+  /** 接力时待审批球悬在猫头上方，另补一块命中区 */
+  hasHeadBall?: boolean;
   hasPopover: boolean;
   popoverRect?: { x: number; y: number; w: number; h: number } | null;
 }): HitRegion[] {
@@ -327,6 +356,8 @@ export function computeHitRegions(opts: {
       r: m.svgH * 0.24,
     });
   }
+
+  if (opts.hasHeadBall) regions.push({ kind: "circle", cx: stageLeft + m.svgW * 0.41, cy: stageTop + m.svgH * 0.115, r: m.svgH * 0.13 });
 
   if (opts.hasPopover && opts.popoverRect) {
     const p = opts.popoverRect;
@@ -372,6 +403,7 @@ export function widgetSnapshotDigest(snap: WidgetSnapshot): string {
       t.files_changed,
       t.exit_code,
       t.is_bot,
+      t.relay ?? null,
     ]),
   });
 }

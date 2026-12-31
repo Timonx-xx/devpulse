@@ -250,3 +250,12 @@ describe("设计系统静态门禁（docs/design-system.md §7.1）", () => {
     }
   });
 });
+
+test("接力动画只动 transform、opacity 与 stroke-dashoffset，且不用滤镜", () => {
+  const css = ["workbench.css", "widget/widget.css"].map((f) => readFileSync(join(srcDir, f), "utf8")).join("\n");
+  const frames = [...css.matchAll(/@keyframes ((?:relay|wgt-relay|wgt-tail-relay)[\w-]*) \{((?:[^{}]*\{[^{}]*\})*)/g)];
+  expect(frames.length).toBeGreaterThanOrEqual(12);
+  for (const [, name, body] of frames) for (const [, prop] of body.matchAll(/([a-z-]+)\s*:/g))
+    expect(["transform", "opacity", "stroke-dashoffset", "animation-timing-function"], name).toContain(prop);
+  expect(css).not.toMatch(/backdrop-filter:\s*(?!none)/);
+});

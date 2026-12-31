@@ -15,7 +15,7 @@ const models = {
   "agent_models:grok": [model("grok-4.7", "Grok 4.7", { is_default: true, efforts: [], default_effort: null })],
 };
 const scan = agents.map((a) => ({ ...a, driver_label: "原生驱动", explorer_tier: "native", found: true, binary_path: null, version: "1.0.0", install_hint: "", login_hint: "" }));
-const base = { agents_list: agents, agents_scan: scan, ...models, relay_verify_defaults: ["cargo test -p pay"] };
+const base = { agents_list: agents, agents_scan: scan, ...models, relay_verify_defaults: ["cargo test -p pay"], race_memberships: {} };
 
 const criteria = [["AC-1", "重复回调返回 200，且只入账一次"], ["AC-2", "连接超时 5 秒、总超时 15 秒"]].map(([id, text]) => ({ id, text }));
 const packet = (o) => ({ summary: "", steps: [], must_read: [], optional_read: [], inferences: [], ruled_out: [], risks: [], questions: [], acceptance: [], proposed_criteria: [], proposed_verify: [], verdict: null, blocked: null, ...o });
@@ -58,6 +58,63 @@ const quota = { status: "interrupted", packet: null, failure_kind: "quota_exhaus
 
 const disabled = (list) => list.map((a) => (a.id === "claude" ? { ...a, enabled: false } : a));
 const off = { agents_list: disabled(agents), agents_scan: disabled(scan) };
+
+// ---- 概览链路图、运行卡与桌面小组件里的接力
+const chain = (current, status, engines, o = {}) => ({
+  status, current, held: false, failure: null,
+  legs: engines.map((e, i) => ({ engine: e, role: i === 0 ? "plan" : i % 2 ? "execute" : "review", status: i + 1 < current || status === "done" ? "confirmed" : i + 1 > current ? "pending" : status === "running" ? "running" : o.failure ? "interrupted" : "awaiting" })), ...o,
+});
+const three = ["claude", "codex", "antigravity"];
+const RELAYS = {
+  run: chain(2, "running", three),
+  first: chain(1, "running", three),
+  wait: chain(1, "awaiting", ["claude", "deepseek"]),
+  quota: chain(2, "awaiting", three, { failure: "quota_exhausted" }),
+  long: chain(5, "running", ["claude", "codex", "grok", "codex", "claude", "grok", "codex", "claude", "grok"]),
+  done: chain(3, "done", three),
+};
+function relayOverview(now, picks) {
+  const M = 6e4, titles = { run: "重做概览链路图与小组件接力动效", first: "补齐支付回调幂等键", wait: "修复多人拆单卡片回调幂等校验", quota: "结算对账脚本并发分页", long: "风控规则引擎灰度阈值热更新" };
+  const list = picks.map((k, i) => ({ k, id: `r${i}`, project: `p${(i % 3) + 1}`, relay: RELAYS[k], live: RELAYS[k]?.status === "running" }));
+  list.push({ k: "", id: "r9", project: "p3", relay: null, live: true });
+  return {
+    pending_approvals: [], task_git_marks: {},
+    list_tasks: list.map((t, i) => ({ id: t.id, space_id: "sp-team", project_id: t.project, title: titles[t.k] ?? "补充备份快照完整性回归测试", title_source: "user", status: t.live ? "active" : "attention", scratch: false, pinned: false, archived_at: null, last_activity_at: now - i * M, created_at: now - i * M - 9e6, updated_at: now - i * M, rev: 1, origin_device: "dev1" })),
+    task_briefs: list.map((t) => ({ task_id: t.id, engine: t.relay?.legs[t.relay.current - 1].engine ?? "codex", model: null, exec_device: "dev1", branch: "feat/relay", turns: 2, turn_status: t.live ? "running" : "completed", started_at: now - 138e3, ended_at: t.live ? null : now - 2e4, failure_message: null, source: null, awaiting_confirmation: !t.live, relay: t.relay })),
+  };
+}
+const widgetTask = (id, status, relay, o = {}) => ({ id, space_id: "s", title: "重做链路图动效", engine: relay?.legs[relay.current - 1].engine ?? "codex", status, step: "编写 SVG 动画", started_at: 1, ended_at: null, progress_done: 3, progress_total: 5, additions: null, deletions: null, files_changed: null, exit_code: null, is_bot: false, updated_at: 1, relay, ...o });
+function widgetScene(name, tasks, hover, size = "md") {
+  const dims = { sm: [452, 162], md: [496, 186], lg: [552, 220] }[size];
+  const state = { config: { enabled: true, size, popover_style: "cloud", always_on_top: true, x: null, y: null }, popover_side: "left", window_width: dims[0], window_height: dims[1] };
+  return [name, null, hover ? `document.querySelector('[data-testid="widget-ball-${hover}"]').dispatchEvent(new MouseEvent("mouseover", { bubbles: true }))` : null, { widget: dims, cmd: { widget_ready: { state, snapshot: { theme: "system", tasks, updated_at: 1 } } } }];
+}
+/** 推进动画对象核对抛物线：起点在上一棒、中途到弧顶、落点在当前棒。后台标签页的时间轴会冻结，不能靠等待。 */
+const TOSS = `(() => {
+  for (const s of document.querySelectorAll("style")) if (s.textContent.includes("animation:none!important}") && !s.dataset.vite) s.remove();
+  const x = document.querySelector(".relay-x.g0"), y = x?.firstElementChild;
+  if (matchMedia("(prefers-reduced-motion: reduce)").matches) { if (x) throw new Error("减弱动态效果时仍在抛球"); return; }
+  const at = (el, ms) => { const a = el.getAnimations()[0]; a.pause(); a.currentTime = ms; const m = new DOMMatrix(getComputedStyle(el).transform); return [Math.round(m.e), Math.round(m.f)]; };
+  const got = JSON.stringify([at(x, 100), at(y, 100), at(x, 640), at(y, 640), at(x, 1120), at(y, 1120)]);
+  if (got !== "[[0,0],[0,0],[93,-100],[0,-195],[185,-200],[0,0]]") throw new Error("抛球轨迹不对 " + got);
+  at(x, 640); at(y, 640);
+})()`;
+export function relayMotionScenes(now) {
+  const w = widgetTask, toss = widgetScene("widget-relay-run", [w("a", "running", RELAYS.run)]);
+  toss[2] = TOSS;
+  return [
+    ["relay-overview", { kind: "overview" }, null, { cmd: relayOverview(now, ["run", "wait"]) }],
+    ["relay-overview-more", { kind: "overview" }, null, { cmd: relayOverview(now, ["long", "quota", "first"]) }],
+    toss,
+    widgetScene("widget-relay-hover", [w("a", "running", RELAYS.run, { started_at: now - 138e3 })], "a#2"),
+    widgetScene("widget-relay-first", [w("a", "running", RELAYS.first)]),
+    widgetScene("widget-relay-wait", [w("a", "attention", { ...RELAYS.wait, legs: chain(2, "awaiting", three).legs, current: 2 })]),
+    widgetScene("widget-relay-quota", [w("a", "failed", RELAYS.quota, { step: "额度耗尽，改动已保留，可换 Agent 续做" })], "a#2"),
+    widgetScene("widget-relay-long", [w("a", "running", RELAYS.long), w("b", "running", null), w("c", "failed", null)]),
+    widgetScene("widget-relay-done", [w("a", "unread", RELAYS.done)]),
+    widgetScene("widget-relay-sm", [w("a", "running", RELAYS.run)], null, "sm"),
+  ];
+}
 
 export const WRITTEN = "@Gemini规划→@Claude执行→@Grok检查 支付回调超时后会重复入账，补齐幂等键";
 export function relayScenes() {

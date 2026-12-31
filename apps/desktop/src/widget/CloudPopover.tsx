@@ -1,4 +1,7 @@
 import { useEffect, useId, useState } from "react";
+import { agentDisplayName } from "../agent";
+import { ROLE_LABEL } from "../relay";
+import { phaseLabel, relayStep } from "../relayTrack";
 import { MiaomoPawGlyph, ORGANIC_CLOUD_PATH, ORGANIC_HANGTAG_PATH } from "./CatStage";
 import {
   computePawPips,
@@ -30,7 +33,7 @@ function ArrowUpRight() {
 }
 
 export type PopoverTarget =
-  | { kind: "task"; task: WidgetTaskItem }
+  | { kind: "task"; task: WidgetTaskItem; /** 指向接力的第几棒 */ leg?: number }
   | { kind: "overflow"; tasks: WidgetTaskItem[] }
   | { kind: "idle" };
 
@@ -44,6 +47,27 @@ interface CloudPopoverProps {
   onMouseEnter: () => void;
   onMouseLeave: () => void;
   onOpenTask: (taskId: string | null, action?: string | null) => void;
+}
+
+function PawPips({ pips, label }: { pips: boolean[]; label: string }) {
+  return (
+    <span className="paw-progress" aria-label={`进度 ${label}`}>
+      {pips.map((done, i) => (
+        <svg
+          key={i}
+          className={`paw-pip ${done ? "is-done" : "is-todo"}`}
+          width="12"
+          height="12"
+          viewBox="0 0 25 25"
+          style={{ transform: `rotate(${PAW_ROTATIONS[i % PAW_ROTATIONS.length]}deg)` }}
+          aria-hidden="true"
+        >
+          <MiaomoPawGlyph />
+        </svg>
+      ))}
+      <em className="paw-num">{label}</em>
+    </span>
+  );
 }
 
 function toneClassOf(target: PopoverTarget): string {
@@ -148,22 +172,7 @@ export function CloudPopover({
       row2Left = t.step || "正在执行任务…";
       const paws = computePawPips(t.progress_done, t.progress_total);
       row2Right = paws ? (
-        <span className="paw-progress" aria-label={`进度 ${paws.label}`}>
-          {paws.pips.map((done, i) => (
-            <svg
-              key={i}
-              className={`paw-pip ${done ? "is-done" : "is-todo"}`}
-              width="12"
-              height="12"
-              viewBox="0 0 25 25"
-              style={{ transform: `rotate(${PAW_ROTATIONS[i % PAW_ROTATIONS.length]}deg)` }}
-              aria-hidden="true"
-            >
-              <MiaomoPawGlyph />
-            </svg>
-          ))}
-          <em className="paw-num">{paws.label}</em>
-        </span>
+        <PawPips pips={paws.pips} label={paws.label} />
       ) : (
         <span className="txt-run">
           查看 <ArrowUpRight />
@@ -215,6 +224,24 @@ export function CloudPopover({
         </span>
       );
     }
+  }
+
+  const relay = target.kind === "task" ? target.task.relay : null;
+  if (target.kind === "task" && relay) {
+    const t = target.task, blocked = t.status === "attention", at = target.leg ?? relay.current;
+    const leg = relay.legs[at - 1], name = leg ? agentDisplayName(leg.engine) : "";
+    const role = leg ? ROLE_LABEL[leg.role] : "";
+    const tone = blocked ? "txt-warn" : t.status === "failed" ? "txt-danger" : "txt-run";
+    title = `接力 ${relayStep(relay)} · ${t.title}`;
+    if (t.status !== "running" && t.status !== "unread") row1Right = <span className={tone}><i className={`dot ${blocked ? "dot-att" : "dot-fail"}`} />{phaseLabel(relay, blocked)}</span>;
+    row2Left = relay.status === "done" ? `${relay.legs.length} 棒全部完成`
+      : at < relay.current ? `第 ${at} 棒 ${name} · ${role}已完成`
+        : at > relay.current ? `第 ${at} 棒 ${name} · 待${role}`
+          : t.status === "running" ? `${name} ${role}中${t.step ? ` · ${t.step}` : ""}` : t.step || phaseLabel(relay, blocked);
+    // 爪印数的是棒次，不是当前棒内的步骤
+    const paws = computePawPips(relay.status === "done" ? relay.legs.length : relay.current, relay.legs.length);
+    if (t.status === "failed") row2Right = <span className={tone}>去处理 <ArrowUpRight /></span>;
+    if (paws && t.status !== "attention" && t.status !== "failed") row2Right = <PawPips pips={paws.pips} label={paws.label} />;
   }
 
   const content = (
