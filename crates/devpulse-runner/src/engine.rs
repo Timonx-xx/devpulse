@@ -53,6 +53,8 @@ pub enum EngineEvent {
     UsageUpdated { task_id: String, usage: TurnUsage },
     /// 赛马进度或结果有变化；详情按需查询。
     RaceUpdated { race_id: String, status: String },
+    /// 接力状态有变化；详情按需查询。
+    RelayUpdated { task_id: String },
     /// 额度有变化；不带内容，界面需要时再查询。
     QuotaChanged,
     ItemAppended { task_id: String, item: TurnItem },
@@ -876,6 +878,7 @@ pub struct Engine {
     pub(crate) side_runs: crate::sidechat::SideRuns,
     /// 同一时刻只准备一场赛马，避免多场同时改动同一仓库的工作区登记。
     pub(crate) race_gate: tokio::sync::Mutex<()>,
+    pub(crate) relay_runs: crate::relay::RelayRuns,
 }
 
 /// 回合因 ACP 故障结束后，把 Agent 错误输出的最后一段记入本机日志。
@@ -914,6 +917,7 @@ impl Engine {
             jobs: jobs::JobTracker::new(store.clone(), sink.clone()),
             side_runs: Default::default(),
             race_gate: Default::default(),
+            relay_runs: Default::default(),
             workspace_gate: Default::default(),
             store,
             data_dir: RwLock::new(data_dir),
@@ -2440,6 +2444,15 @@ impl Engine {
             }
         }
         self.race_lane_settled(task_id);
+        self.relay_turn_settled(task_id, None, TurnStatus::Interrupted, None);
+    }
+
+    /// 只读阶段说明；接力棒有自己的收尾约定，不提示「开始执行」。
+    fn read_only_phase_prompt(&self, task_id: &str) -> String {
+        if self.relay_open(task_id) {
+            return format!("{}{}\n</devpulse-phase>", guardrail::PHASE_PROMPT_TAG, crate::relay::READ_ONLY_PHASE);
+        }
+        guardrail::format_read_only_phase_prompt()
     }
 
     fn emit_progress(
@@ -2902,7 +2915,7 @@ impl Engine {
         } else {
             agent_cfg.effective_explorer_tier()
         };
-        let is_capsule = is_capsule_relay_task(task);
+        let is_capsule = is_capsule_relay_task(task) || self.relay_needs_diff(&task.id);
         if !should_mount_kb_mcp(tier, local_root.is_some(), has_overlays, is_capsule) {
             return None;
         }
@@ -3331,13 +3344,17 @@ impl Engine {
     }
 
     /// 派发消息：首轮 / 追问 / 纠偏 / 新上下文；支持任意已配置 Agent（Codex / Claude / Grok / ACP）与自由切换。
-    pub async fn dispatch(self: &Arc<Self>, task_id: &str, input: DispatchInput) -> Result<Turn> {
+    pub async fn dispatch(self: &Arc<Self>, task_id: &str, mut input: DispatchInput) -> Result<Turn> {
+        let relay = self.relay_admit(task_id, &mut input).await?;
         let res = self.dispatch_turn(task_id, input).await;
+        if let (Some(prev), Err(_)) = (&relay, &res) {
+            self.relay_admit_failed(prev);
+        }
         self.race_lane_dispatched(task_id);
         res
     }
 
-    async fn dispatch_turn(self: &Arc<Self>, task_id: &str, input: DispatchInput) -> Result<Turn> {
+    pub(crate) async fn dispatch_turn(self: &Arc<Self>, task_id: &str, input: DispatchInput) -> Result<Turn> {
         let _guard = self.workspace_gate.read().await;
         let text = input.text.trim().to_string();
         if text.is_empty() {
@@ -3637,7 +3654,7 @@ impl Engine {
         }
         let project_id = if task.scratch { None } else { task.project_id.as_deref() };
         let phase_prompt_tok = if read_only {
-            knowledge::estimate_tokens(&guardrail::format_read_only_phase_prompt())
+            knowledge::estimate_tokens(&self.read_only_phase_prompt(&task.id))
         } else if was_prev_read_only || thread_was_read_only {
             knowledge::estimate_tokens(&guardrail::format_execution_resume_prompt())
         } else {
@@ -3704,7 +3721,7 @@ impl Engine {
             .and_then(|p| agents::dedup::format_slot_arbitration_anchor(&p.manifest.resolutions));
         // TS-02：阶段说明随每回合用户消息发送，避免污染系统提示词
         let phase_prompt = if read_only {
-            Some(guardrail::format_read_only_phase_prompt())
+            Some(self.read_only_phase_prompt(&task.id))
         } else if was_prev_read_only || thread_was_read_only {
             Some(guardrail::format_execution_resume_prompt())
         } else {
@@ -4019,7 +4036,7 @@ impl Engine {
 
         let project_id = if task.scratch { None } else { task.project_id.as_deref() };
         let phase_prompt_tok = if read_only {
-            knowledge::estimate_tokens(&guardrail::format_read_only_phase_prompt())
+            knowledge::estimate_tokens(&self.read_only_phase_prompt(&task.id))
         } else if was_prev_read_only {
             knowledge::estimate_tokens(&guardrail::format_execution_resume_prompt())
         } else {
@@ -4115,7 +4132,7 @@ impl Engine {
             .as_ref()
             .and_then(|p| agents::dedup::format_slot_arbitration_anchor(&p.manifest.resolutions));
         let phase_prompt = if read_only {
-            Some(guardrail::format_read_only_phase_prompt())
+            Some(self.read_only_phase_prompt(&task.id))
         } else if was_prev_read_only {
             Some(guardrail::format_execution_resume_prompt())
         } else {
@@ -5046,7 +5063,7 @@ impl Engine {
             stream_mcp_mounted.push(mc.server_name.clone());
         }
         let phase_prompt_tok = if read_only {
-            knowledge::estimate_tokens(&guardrail::format_read_only_phase_prompt())
+            knowledge::estimate_tokens(&self.read_only_phase_prompt(&task.id))
         } else if was_prev_read_only {
             knowledge::estimate_tokens(&guardrail::format_execution_resume_prompt())
         } else {
@@ -5181,7 +5198,7 @@ impl Engine {
             .as_ref()
             .and_then(|p| agents::dedup::format_slot_arbitration_anchor(&p.manifest.resolutions));
         let phase_prompt = if read_only {
-            Some(guardrail::format_read_only_phase_prompt())
+            Some(self.read_only_phase_prompt(&task.id))
         } else if was_prev_read_only {
             Some(guardrail::format_execution_resume_prompt())
         } else {
@@ -6313,6 +6330,9 @@ impl Engine {
 
     /// L3 结构化摘要压缩：将历史回合压为五段结构化摘要（≤1500 tokens），并在同一工作区开启新上下文同时重注 L0+L1。
     pub async fn compact_task(self: &Arc<Self>, task_id: &str) -> Result<Turn> {
+        if self.relay_open(task_id) {
+            return Err(EngineError::Invalid("接力进行中不能压缩上下文，每一棒本来就是全新上下文".into()));
+        }
         let detail = lock(&self.store).task_detail(task_id)?;
         let summary = knowledge::build_l3_compaction_summary(&detail.task.title, &detail.turns, &detail.items, 2);
         if let Some(sess) = detail.sessions.last() {
@@ -6855,11 +6875,13 @@ impl Engine {
                     None => task.title.clone(),
                 };
                 let stopped = task.status == TaskStatus::Stopped;
+                let relay = self.relay_turn_settled(task_id, None, TurnStatus::Interrupted, failure);
                 self.emit(EngineEvent::TaskUpdated { task });
                 if self.race_lane_settled(task_id) || !stopped {
                     return;
                 }
-                self.emit(EngineEvent::notify(task_id.to_string(), "任务已停止", body, "info"));
+                let (title, level) = relay.unwrap_or_else(|| ("任务已停止".into(), "info"));
+                self.emit(EngineEvent::notify(task_id.to_string(), title, body, level));
             }
             Err(_) => {
                 self.task_exit_notify.notify_waiters();
@@ -6982,6 +7004,7 @@ impl Engine {
         let _guard = self.workspace_gate.write().await;
         lock(&self.store).ensure_local_exec(task_id)?;
         self.stop_side_chats_of_task(task_id).await;
+        self.relay_stop_verify(task_id);
         let _ = self.interrupt(task_id).await;
         let (task, sessions) = {
             let st = lock(&self.store);
@@ -7053,7 +7076,11 @@ impl Engine {
             }
         }
         let race = lock(&self.store).race_entry_of_task(task_id).ok().flatten();
+        let relay = self.relay_task_removing(&task);
         lock(&self.store).delete_task(task_id)?;
+        if let Some((repo, ids)) = relay {
+            ids.iter().for_each(|id| crate::snapshot::drop_refs(&repo, id));
+        }
         if let Some(e) = race {
             self.race_lane_removed(&e.race_id);
         }
@@ -7540,6 +7567,7 @@ impl Engine {
                         if let Some(engine_turn) = active_et {
                             let eng = self.clone();
                             let tid_owned = tid.to_string();
+                            let wrap_up = if self.relay_open(task_id) { crate::relay::WRAP_UP_STEER } else { guardrail::READONLY_WRAP_UP_STEER_TEXT };
                             tokio::spawn(async move {
                                 if let Ok(server) = eng.server().await {
                                     let _ = server
@@ -7548,7 +7576,7 @@ impl Engine {
                                             json!({
                                                 "threadId": tid_owned,
                                                 "expectedTurnId": engine_turn,
-                                                "input": [text_input(guardrail::READONLY_WRAP_UP_STEER_TEXT)],
+                                                "input": [text_input(wrap_up)],
                                             }),
                                         )
                                         .await;
@@ -8111,7 +8139,7 @@ impl Engine {
             TurnStatus::Failed => TaskStatus::Attention,
             TurnStatus::Interrupted if guardrail_pause.is_some() => TaskStatus::Attention,
             TurnStatus::Interrupted => TaskStatus::Stopped,
-            TurnStatus::Completed if was_readonly => TaskStatus::Attention,
+            TurnStatus::Completed if was_readonly || self.relay_open(task_id) => TaskStatus::Attention,
             _ => TaskStatus::Done,
         };
         if matches!(effective_status, TurnStatus::Completed | TurnStatus::Interrupted) {
@@ -8171,6 +8199,8 @@ impl Engine {
             let _ = lock(&self.store).save_task_diff_totals(task_id, totals);
         }
         let session_engine = session.engine.clone();
+        // 先拍棒后快照再放行后续操作，快照里不会混进别的改动
+        let relay = self.relay_turn_settled(task_id, Some(turn_id), effective_status, effective_failure);
         self.task_exit_notify.notify_waiters();
         self.emit(EngineEvent::TurnUpdated { task_id: task_id.into(), turn: turn.clone() });
         self.emit(EngineEvent::SessionUpdated { task_id: task_id.into(), session });
@@ -8187,10 +8217,11 @@ impl Engine {
             None => task.title.clone(),
         };
         self.emit(EngineEvent::TaskUpdated { task });
+        let (title, level) = relay.unwrap_or_else(|| (title.into(), level));
         if !self.race_lane_settled(task_id) && guardrail_pause.is_none() {
             self.emit(EngineEvent::Notify {
                 task_id: task_id.into(),
-                title: title.into(),
+                title,
                 body,
                 level: level.into(),
                 engine: Some(session_engine),
@@ -8650,6 +8681,7 @@ fn compact_item(item: &Value) -> Value {
                     || t.starts_with(guardrail::PHASE_PROMPT_TAG)
                     || t.starts_with(coauthor::COAUTHOR_PROMPT_TAG)
                     || t.starts_with(crate::fork::FORK_TAG)
+                    || t.starts_with(crate::relay::RELAY_TAG)
             })
         });
     }

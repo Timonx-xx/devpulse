@@ -35,6 +35,7 @@ pub mod plugins;
 pub mod project;
 pub mod quota;
 pub mod race;
+pub mod relay;
 pub mod repo_scan;
 pub mod requirements;
 pub mod sidechat;

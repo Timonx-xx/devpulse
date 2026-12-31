@@ -164,9 +164,11 @@ impl Engine {
         Ok(store.task_detail(id)?)
     }
 
-    /// 把待送达的分叉上下文接到动态上下文之前；没有则原样返回。
+    /// 把待送达的接力交接内容或分叉上下文接到动态上下文之前；没有则原样返回。
     pub(crate) fn with_fork_context(&self, task_id: &str, fresh: bool, switched_agent: bool, dynamic: Option<&str>) -> Option<String> {
-        let ctx = if fresh { None } else { self.fork_context(task_id, switched_agent) };
+        let fork = if fresh { None } else { self.fork_context(task_id, switched_agent) };
+        // 接力棒的上下文已含任务背景，不再叠加分叉历史
+        let ctx = self.relay_context(task_id).or(fork);
         match (ctx, dynamic) {
             (Some(c), Some(d)) => Some(format!("{c}\n\n{d}")),
             (c, d) => c.or_else(|| d.map(str::to_string)),

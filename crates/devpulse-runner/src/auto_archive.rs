@@ -163,6 +163,7 @@ pub struct ArchiveTaskResult {
 }
 
 const OPEN_RACE_REASON: &str = "所在赛马尚未选出胜者，暂不自动清理";
+const OPEN_RELAY_REASON: &str = "接力还没有结束，暂不自动清理";
 
 struct TaskSnapshot {
     task: Task,
@@ -173,6 +174,8 @@ struct TaskSnapshot {
     rt_busy: bool,
     /// 所在赛马尚未选出胜者
     in_open_race: bool,
+    /// 接力还没有结束
+    in_open_relay: bool,
 }
 
 enum WorkspaceCheck {
@@ -370,7 +373,8 @@ fn evaluate_snapshot(snap: TaskSnapshot, threshold_ms: i64, now: i64) -> AutoArc
         };
     }
 
-    if snap.in_open_race {
+    if snap.in_open_race || snap.in_open_relay {
+        let (code, reason) = if snap.in_open_race { ("active_race", OPEN_RACE_REASON) } else { ("active_relay", OPEN_RELAY_REASON) };
         return AutoArchiveCandidate {
             task_id: snap.task.id,
             space_id: snap.task.space_id,
@@ -386,8 +390,8 @@ fn evaluate_snapshot(snap: TaskSnapshot, threshold_ms: i64, now: i64) -> AutoArc
             idle_ms,
             remaining_ms,
             status: AutoArchiveStatus::Protected,
-            reason_code: Some("active_race".into()),
-            reason: OPEN_RACE_REASON.into(),
+            reason_code: Some(code.into()),
+            reason: reason.into(),
             dirty_count: 0,
         };
     }
@@ -516,6 +520,7 @@ impl Engine {
                 };
                 let db_busy = store.is_task_busy(&task.id).unwrap_or(true);
                 let in_open_race = store.is_open_race_task(&task.id).unwrap_or(true);
+                let in_open_relay = store.has_open_relay(&task.id).unwrap_or(true);
                 let rt_busy = self.is_task_runtime_busy(&task.id) || self.side_runs.has_task(&task.id);
                 list.push(TaskSnapshot {
                     task,
@@ -525,6 +530,7 @@ impl Engine {
                     db_busy,
                     rt_busy,
                     in_open_race,
+                    in_open_relay,
                 });
             }
             list
@@ -624,6 +630,7 @@ impl Engine {
                 || self.is_task_runtime_busy(task_id)
                 || self.side_runs.has_task(task_id)
                 || store.is_open_race_task(task_id)?
+                || store.has_open_relay(task_id)?
             {
                 return Ok(None);
             }
@@ -950,6 +957,7 @@ impl Engine {
                 };
                 let db_busy = store.is_task_busy(&task.id).unwrap_or(true);
                 let in_open_race = store.is_open_race_task(&task.id).unwrap_or(true);
+                let in_open_relay = store.has_open_relay(&task.id).unwrap_or(true);
                 let rt_busy = self.is_task_runtime_busy(&task.id) || self.side_runs.has_task(&task.id);
                 list.push(TaskSnapshot {
                     task,
@@ -959,6 +967,7 @@ impl Engine {
                     db_busy,
                     rt_busy,
                     in_open_race,
+                    in_open_relay,
                 });
             }
             list
@@ -987,6 +996,8 @@ impl Engine {
                     (false, Some("运行中或等待审批，永不自动清理".into()), snap.session.branch.clone())
                 } else if snap.in_open_race {
                     (false, Some(OPEN_RACE_REASON.into()), snap.session.branch.clone())
+                } else if snap.in_open_relay {
+                    (false, Some(OPEN_RELAY_REASON.into()), snap.session.branch.clone())
                 } else {
                     match check_workspace_safety(&snap.session, snap.project_root.as_deref()) {
                         WorkspaceCheck::Clean { actual_branch, .. } => {
@@ -1228,6 +1239,7 @@ impl Engine {
                 || self.is_task_runtime_busy(task_id)
                 || self.side_runs.has_task(task_id)
                 || store.is_open_race_task(task_id)?
+                || store.has_open_relay(task_id)?
             {
                 return Ok(false);
             }

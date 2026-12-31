@@ -288,6 +288,15 @@ pub struct Rollback {
     pub files: Vec<String>,
     pub at: i64,
     pub undone: bool,
+    /// 只还原了越界文件，各棒状态不受影响
+    #[serde(default)]
+    pub partial: bool,
+    /// 回退前停在第几棒
+    #[serde(default)]
+    pub current: i64,
+    /// 回退前各棒的状态，撤销回退时放回
+    #[serde(default)]
+    pub legs: Vec<RelayLeg>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
