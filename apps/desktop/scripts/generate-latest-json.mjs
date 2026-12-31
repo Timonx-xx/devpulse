@@ -80,6 +80,98 @@ export function normalizeVersion(tagOrVersion) {
 }
 
 /**
+ * 解析严格 SemVer 2.0.0 为可比较结构（忽略 build metadata）。
+ */
+function parseSemverParts(tagOrVersion) {
+  const norm = normalizeVersion(tagOrVersion);
+  const beforeBuild = norm.split("+")[0];
+  const dashIdx = beforeBuild.indexOf("-");
+  const coreStr = dashIdx === -1 ? beforeBuild : beforeBuild.slice(0, dashIdx);
+  const preStr = dashIdx === -1 ? null : beforeBuild.slice(dashIdx + 1);
+  const [major, minor, patch] = coreStr.split(".").map((n) => Number.parseInt(n, 10));
+  const pre = preStr ? preStr.split(".") : [];
+  return { major, minor, patch, pre };
+}
+
+/**
+ * 按 SemVer 2.0.0 §11 比较两个版本/标签，返回 -1 / 0 / 1。
+ */
+export function compareSemver(a, b) {
+  const pa = parseSemverParts(a);
+  const pb = parseSemverParts(b);
+  if (pa.major !== pb.major) return pa.major < pb.major ? -1 : 1;
+  if (pa.minor !== pb.minor) return pa.minor < pb.minor ? -1 : 1;
+  if (pa.patch !== pb.patch) return pa.patch < pb.patch ? -1 : 1;
+  if (pa.pre.length === 0 && pb.pre.length === 0) return 0;
+  if (pa.pre.length === 0) return 1;
+  if (pb.pre.length === 0) return -1;
+  const len = Math.max(pa.pre.length, pb.pre.length);
+  for (let i = 0; i < len; i++) {
+    const sa = pa.pre[i];
+    const sb = pb.pre[i];
+    if (sa === undefined) return -1;
+    if (sb === undefined) return 1;
+    if (sa === sb) continue;
+    const na = /^\d+$/.test(sa);
+    const nb = /^\d+$/.test(sb);
+    if (na && nb) {
+      const da = BigInt(sa);
+      const db = BigInt(sb);
+      if (da !== db) return da < db ? -1 : 1;
+    } else if (na !== nb) {
+      return na ? -1 : 1;
+    } else {
+      return sa < sb ? -1 : 1;
+    }
+  }
+  return 0;
+}
+
+/**
+ * 判断待发布的正式版 tag 是否应标记为 GitHub Release Latest，并给出线上最大正式版标签（用于防并发竞态覆盖）。
+ */
+export function resolveLatestDecision(targetTag, releases = [], { isPrerelease = false } = {}) {
+  normalizeVersion(targetTag);
+  const stableTags = [];
+  let currentLatestTag = null;
+  for (const rel of releases) {
+    const tag = String(rel?.tagName ?? rel?.tag_name ?? "").trim();
+    if (!tag) continue;
+    const draft = Boolean(rel?.isDraft ?? rel?.draft);
+    const pre = Boolean(rel?.isPrerelease ?? rel?.prerelease);
+    const latest = Boolean(rel?.isLatest ?? rel?.latest);
+    if (latest && !draft) currentLatestTag = tag;
+    if (draft || pre) continue;
+    try {
+      normalizeVersion(tag);
+      stableTags.push(tag);
+    } catch {
+      /* 忽略非 SemVer 历史标签 */
+    }
+  }
+
+  let highestExisting = null;
+  for (const t of stableTags) {
+    if (!highestExisting || compareSemver(t, highestExisting) > 0) {
+      highestExisting = t;
+    }
+  }
+
+  const shouldMarkLatest = !isPrerelease && (!highestExisting || compareSemver(targetTag, highestExisting) >= 0);
+  let highestStableTag = highestExisting;
+  if (!isPrerelease && (!highestStableTag || compareSemver(targetTag, highestStableTag) > 0)) {
+    highestStableTag = targetTag;
+  }
+
+  return {
+    shouldMarkLatest,
+    highestStableTag,
+    highestExistingStableTag: highestExisting,
+    currentLatestTag,
+  };
+}
+
+/**
  * 生成 GitHub Release 资产直链（对标签与文件名逐段做 URL 编码）。
  */
 export function buildReleaseAssetUrl(repo, tag, fileName) {
@@ -340,6 +432,9 @@ function parseCliArgs(argv) {
     onlyTarget: null,
     explicitArtifacts: [],
     noMerge: false,
+    checkLatest: false,
+    releasesFile: "",
+    isPrerelease: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -351,6 +446,9 @@ function parseCliArgs(argv) {
     else if (arg === "--only") opts.onlyTarget = argv[++i] ?? null;
     else if (arg === "--print-notes") opts.printNotes = true;
     else if (arg === "--no-merge") opts.noMerge = true;
+    else if (arg === "--check-latest") opts.checkLatest = true;
+    else if (arg === "--releases-file") opts.releasesFile = path.resolve(argv[++i] ?? "");
+    else if (arg === "--prerelease") opts.isPrerelease = true;
     else if (arg === "--artifact") {
       // 格式：--artifact windows-x86_64=/path/to/DevPulse_0.2.29_x64-setup.exe
       const raw = argv[++i] ?? "";
@@ -381,6 +479,17 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       throw new Error("请通过 --tag 或环境变量 DEVPULSE_RELEASE_TAG 指定发布标签（例如 v0.2.29-v2-rust.abc1234）");
     }
     const version = normalizeVersion(opts.tag);
+    if (opts.checkLatest) {
+      const releases =
+        opts.releasesFile && fs.existsSync(opts.releasesFile)
+          ? JSON.parse(fs.readFileSync(opts.releasesFile, "utf8"))
+          : [];
+      const decision = resolveLatestDecision(opts.tag, Array.isArray(releases) ? releases : [], {
+        isPrerelease: opts.isPrerelease,
+      });
+      console.log(JSON.stringify(decision));
+      process.exit(0);
+    }
     if (opts.printNotes) {
       console.log(changelogNotes(opts.tag, { repo: opts.repo }));
       process.exit(0);

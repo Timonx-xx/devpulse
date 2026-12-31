@@ -22,9 +22,11 @@ ARG CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
 ENV CARGO_REGISTRIES_CRATES_IO_PROTOCOL=sparse \
     CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS} \
     CARGO_PROFILE_RELEASE_CODEGEN_UNITS=${CARGO_PROFILE_RELEASE_CODEGEN_UNITS}
-# 写入 /api/health 的 commit，用来核对正在运行的程序；放在构建前一行，提交变化时必定重新编译
+# 写入 /api/health 的 commit 与发布版本，用来核对正在运行的程序；放在构建前一行，提交变化时必定重新编译
 ARG MIAOMO_BUILD_COMMIT=
 ARG DEVPULSE_BUILD_COMMIT=
+ARG MIAOMO_RELEASE_TAG=
+ARG DEVPULSE_RELEASE_TAG=
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     cargo build --release --locked -p devpulse-hub

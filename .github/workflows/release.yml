@@ -249,11 +249,13 @@ jobs:
         with:
           shared-key: devpulse-hub-${{ matrix.target }}
 
-      - name: Build statically linked devpulse-hub
+      - name: Build statically linked devpulse-hub, bot & plugin CLI
         env:
           TARGET: ${{ matrix.target }}
           MIAOMO_BUILD_COMMIT: ${{ needs.prepare.outputs.commit }}
           DEVPULSE_BUILD_COMMIT: ${{ needs.prepare.outputs.commit }}
+          MIAOMO_RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          DEVPULSE_RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
           CARGO_BUILD_JOBS: "4"
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "4"
         run: |
@@ -266,11 +268,13 @@ jobs:
           fi
           export RUSTFLAGS="-C target-feature=+crt-static"
           cargo build --release --locked --target "${TARGET}" -p devpulse-hub -p devpulse-bot
+          cargo build --release --locked --target "${TARGET}" -p devpulse-runner --bin miaomo-plugin
 
       - name: Verify static linkage and live /api/health smoke test
         env:
           TARGET: ${{ matrix.target }}
           COMMIT: ${{ needs.prepare.outputs.commit }}
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
           BIN="target/${TARGET}/release/devpulse-hub"
@@ -299,8 +303,8 @@ jobs:
             "http://127.0.0.1:${PORT}/api/health" -o "$TMPDATA/health.json"
           cat "$TMPDATA/health.json"
           echo ""
-          jq -es --arg sha "$COMMIT" \
-            'length == 1 and .[0].ok == true and .[0].service == "devpulse-hub" and .[0].commit == $sha and .[0].initialized == false and .[0].setup_token_required == false' \
+          jq -es --arg sha "$COMMIT" --arg ver "$VERSION" \
+            'length == 1 and .[0].ok == true and .[0].service == "devpulse-hub" and .[0].version == $ver and .[0].commit == $sha and .[0].initialized == false and .[0].setup_token_required == false' \
             "$TMPDATA/health.json"
           "$BIN" --listen "127.0.0.1:${PORT}" --healthcheck
           kill -TERM "$HUB_PID"
@@ -317,14 +321,19 @@ jobs:
           mkdir -p "$STAGE"
           BOT="target/${TARGET}/release/miaomo-bot"
           LEGACY_BOT="target/${TARGET}/release/devpulse-bot"
+          PLUGIN_CLI="target/${TARGET}/release/miaomo-plugin"
           file "$BOT" | grep -Eqi 'statically linked|static-pie linked'
           "$BOT" --help
+          file "$PLUGIN_CLI" | grep -Eqi 'statically linked|static-pie linked'
+          "$PLUGIN_CLI" --help
           cp "$BOT" "$STAGE/miaomo-bot-linux-${ARCH}-musl"
           cp "$LEGACY_BOT" "$STAGE/devpulse-bot-linux-${ARCH}-musl"
+          cp "$PLUGIN_CLI" "$STAGE/miaomo-plugin-linux-${ARCH}-musl"
           chmod 0755 "target/${TARGET}/release/devpulse-hub"
+          ln -sf devpulse-hub "target/${TARGET}/release/miaomo-hub"
           tar --owner=0 --group=0 --numeric-owner \
             -C "target/${TARGET}/release" \
-            -czf "${STAGE}/${ASSET}" devpulse-hub
+            -czf "${STAGE}/${ASSET}" devpulse-hub miaomo-hub
           (
             cd "$STAGE"
             sha256sum "$ASSET" > "${ASSET}.sha256"
@@ -454,13 +463,16 @@ jobs:
           Write-Host "[release] 已校验 latest.json（version=$($manifest.version)，平台：$($manifest.platforms.PSObject.Properties.Name -join ', ')）"
           Get-ChildItem $outDir | Select-Object Name, Length | Format-Table -AutoSize
 
-      - name: Stage Windows Bot CLI
+      - name: Stage Windows Bot & Plugin CLI
         shell: pwsh
         run: |
           cargo build --locked --release -p devpulse-bot --bins
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --locked --release -p devpulse-runner --bin miaomo-plugin
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item target/release/miaomo-bot.exe "apps/desktop/dist-release/${{ needs.prepare.outputs.tag }}/miaomo-bot-windows-x86_64.exe"
           Copy-Item target/release/devpulse-bot.exe "apps/desktop/dist-release/${{ needs.prepare.outputs.tag }}/devpulse-bot-windows-x86_64.exe"
+          Copy-Item target/release/miaomo-plugin.exe "apps/desktop/dist-release/${{ needs.prepare.outputs.tag }}/miaomo-plugin-windows-x86_64.exe"
 
       - name: Upload Windows release artifacts
         uses: actions/upload-artifact@v4
@@ -576,10 +588,11 @@ jobs:
           UPD_BIN="$RUNNER_TEMP/updater/Miaomo.app/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$RUNNER_TEMP/updater/Miaomo.app/Contents/Info.plist")"
           lipo -archs "$UPD_BIN" | tr ' ' '\n' | grep -qx "arm64"
 
-      - name: Stage macOS Bot CLI
+      - name: Stage macOS Bot & Plugin CLI
         run: |
           cargo build --locked --release --target aarch64-apple-darwin -p devpulse-bot --bins
-          for bin_name in miaomo-bot devpulse-bot; do
+          cargo build --locked --release --target aarch64-apple-darwin -p devpulse-runner --bin miaomo-plugin
+          for bin_name in miaomo-bot devpulse-bot miaomo-plugin; do
             BIN="target/aarch64-apple-darwin/release/${bin_name}"
             codesign --force --sign - "$BIN"
             cp "$BIN" "apps/desktop/dist-release/$TAG/${bin_name}-macos-aarch64"
@@ -648,8 +661,10 @@ jobs:
             cp "hub-staged/${asset}" "release-assets/${asset}"
             cp "hub-staged/miaomo-bot-linux-${arch}-musl" release-assets/
             cp "hub-staged/devpulse-bot-linux-${arch}-musl" release-assets/
+            cp "hub-staged/miaomo-plugin-linux-${arch}-musl" release-assets/
             (cd release-assets && sha256sum "miaomo-bot-linux-${arch}-musl" > "miaomo-bot-linux-${arch}-musl.sha256")
             (cd release-assets && sha256sum "devpulse-bot-linux-${arch}-musl" > "devpulse-bot-linux-${arch}-musl.sha256")
+            (cd release-assets && sha256sum "miaomo-plugin-linux-${arch}-musl" > "miaomo-plugin-linux-${arch}-musl.sha256")
           done
 
           X86_ASSET="devpulse-hub-linux-x86_64-musl.tar.gz"
@@ -718,7 +733,13 @@ jobs:
             echo "[release] Release ${TAG} 已存在，覆盖上传本次构建产物..."
             gh release upload "$TAG" "${FILES[@]}" --repo "${{ github.repository }}" --clobber
           else
-            echo "[release] 创建新 Release ${TAG}（prerelease=${IS_PRE}）..."
+            gh release list --repo "${{ github.repository }}" --limit 100 --json tagName,isDraft,isPrerelease,isLatest > releases-before.json
+            CHECK_ARGS=(apps/desktop/scripts/generate-latest-json.mjs --check-latest --tag "$TAG" --releases-file releases-before.json)
+            if [ "$IS_PRE" = "true" ]; then CHECK_ARGS+=(--prerelease); fi
+            DECISION_JSON="$(node "${CHECK_ARGS[@]}")"
+            SHOULD_LATEST="$(printf '%s' "$DECISION_JSON" | jq -r '.shouldMarkLatest')"
+            HIGHEST_EXISTING="$(printf '%s' "$DECISION_JSON" | jq -r '.highestExistingStableTag // ""')"
+            echo "[release] 创建新 Release ${TAG}（prerelease=${IS_PRE}, shouldMarkLatest=${SHOULD_LATEST}, highestExisting=${HIGHEST_EXISTING:-none}）..."
             ARGS=(release create "$TAG" "${FILES[@]}" --repo "${{ github.repository }}" --title "Miaomo ${TAG}")
             # 未手填时取 CHANGELOG.md 中该版本的内容，与应用内更新弹窗一致
             if [ -z "$(printf '%s' "$NOTES" | tr -d '[:space:]')" ]; then
@@ -731,10 +752,25 @@ jobs:
             fi
             if [ "$IS_PRE" = "true" ]; then
               ARGS+=(--prerelease)
-            else
+            elif [ "$SHOULD_LATEST" = "true" ]; then
               ARGS+=(--latest)
+            else
+              echo "::warning::线上已有更高正式版 ${HIGHEST_EXISTING}，跳过 --latest 标记以防旧版 ${TAG} 抢占 Latest。"
+              ARGS+=(--latest=false)
             fi
             gh "${ARGS[@]}"
+          fi
+
+          # 二次防并发竞态校准：核对线上正式版中 SemVer 最大值是否为当前 Latest，若被并发旧版覆盖立即修正
+          gh release list --repo "${{ github.repository }}" --limit 100 --json tagName,isDraft,isPrerelease,isLatest > releases-after.json
+          AFTER_ARGS=(apps/desktop/scripts/generate-latest-json.mjs --check-latest --tag "$TAG" --releases-file releases-after.json)
+          if [ "$IS_PRE" = "true" ]; then AFTER_ARGS+=(--prerelease); fi
+          AFTER_JSON="$(node "${AFTER_ARGS[@]}")"
+          HIGHEST_STABLE="$(printf '%s' "$AFTER_JSON" | jq -r '.highestStableTag // ""')"
+          CUR_LATEST="$(printf '%s' "$AFTER_JSON" | jq -r '.currentLatestTag // ""')"
+          if [ -n "$HIGHEST_STABLE" ] && [ "$CUR_LATEST" != "$HIGHEST_STABLE" ]; then
+            echo "[release] 检测到并发竞态（当前 Latest=${CUR_LATEST:-none}，最高正式版=${HIGHEST_STABLE}），自动校准 Latest 指向 ${HIGHEST_STABLE}..."
+            gh release edit "$HIGHEST_STABLE" --repo "${{ github.repository }}" --latest
           fi
 
   # 与 Windows / Hub 分开发布：macOS 排队或失败都不拖住主发布；失败后用 targets=macos 对同一标签补发
@@ -773,12 +809,23 @@ jobs:
           set -euo pipefail
           mkdir -p published
           if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release list --limit 100 --json tagName,isDraft,isPrerelease,isLatest > releases-before.json
+            CHECK_ARGS=(apps/desktop/scripts/generate-latest-json.mjs --check-latest --tag "$TAG" --releases-file releases-before.json)
+            if [ "$IS_PRE" = "true" ]; then CHECK_ARGS+=(--prerelease); fi
+            DECISION_JSON="$(node "${CHECK_ARGS[@]}")"
+            SHOULD_LATEST="$(printf '%s' "$DECISION_JSON" | jq -r '.shouldMarkLatest')"
             ARGS=(release create "$TAG" --title "Miaomo ${TAG}")
             if [ -z "$(printf '%s' "$NOTES" | tr -d '[:space:]')" ]; then
               NOTES="$(node apps/desktop/scripts/generate-latest-json.mjs --tag "$TAG" --repo "${{ github.repository }}" --print-notes)"
             fi
             if [ -n "$(printf '%s' "$NOTES" | tr -d '[:space:]')" ]; then ARGS+=(--notes "$NOTES"); else ARGS+=(--generate-notes); fi
-            if [ "$IS_PRE" = "true" ]; then ARGS+=(--prerelease); else ARGS+=(--latest); fi
+            if [ "$IS_PRE" = "true" ]; then
+              ARGS+=(--prerelease)
+            elif [ "$SHOULD_LATEST" = "true" ]; then
+              ARGS+=(--latest)
+            else
+              ARGS+=(--latest=false)
+            fi
             gh "${ARGS[@]}"
           fi
           # 以线上清单为底，只增改 darwin 条目
@@ -795,3 +842,15 @@ jobs:
           gh release upload "$TAG" macos-staged/* --clobber
           gh release upload "$TAG" latest.json --clobber
           jq -r '.platforms | keys[]' latest.json
+
+          # 兜底核对 Latest 指向线上最高正式版
+          gh release list --limit 100 --json tagName,isDraft,isPrerelease,isLatest > releases-after.json
+          AFTER_ARGS=(apps/desktop/scripts/generate-latest-json.mjs --check-latest --tag "$TAG" --releases-file releases-after.json)
+          if [ "$IS_PRE" = "true" ]; then AFTER_ARGS+=(--prerelease); fi
+          AFTER_JSON="$(node "${AFTER_ARGS[@]}")"
+          HIGHEST_STABLE="$(printf '%s' "$AFTER_JSON" | jq -r '.highestStableTag // ""')"
+          CUR_LATEST="$(printf '%s' "$AFTER_JSON" | jq -r '.currentLatestTag // ""')"
+          if [ -n "$HIGHEST_STABLE" ] && [ "$CUR_LATEST" != "$HIGHEST_STABLE" ]; then
+            echo "[release] 自动校准 Latest 指向最高正式版 ${HIGHEST_STABLE}（原 Latest=${CUR_LATEST:-none}）"
+            gh release edit "$HIGHEST_STABLE" --latest
+          fi

@@ -6,9 +6,11 @@ import {
   buildLatestManifest,
   buildReleaseAssetUrl,
   changelogNotes,
+  compareSemver,
   discoverUpdaterArtifacts,
   mergeLatestManifests,
   normalizeVersion,
+  resolveLatestDecision,
   stageReleaseDirectory,
 } from "../scripts/generate-latest-json.mjs";
 
@@ -174,4 +176,44 @@ test("未手填更新说明时取 CHANGELOG.md 对应版本，旧占位文字不
   expect(buildLatestManifest({ tag: "v0.2.134", artifacts, existingManifest }).notes).toContain("侧栏恢复文字");
   expect(buildLatestManifest({ tag: "v0.2.134", artifacts, notes: "手填" }).notes).toBe("手填");
   expect(buildLatestManifest({ tag: "v9.9.9", artifacts }).notes).toBe("Miaomo v9.9.9");
+});
+
+test("SemVer 比较与 Latest 竞态防护（B1 回归：旧版晚发布不得抢占新版 Latest）", () => {
+  expect(compareSemver("v0.2.144", "v0.2.145")).toBe(-1);
+  expect(compareSemver("v0.2.145", "v0.2.144")).toBe(1);
+  expect(compareSemver("v0.2.145", "v0.2.145")).toBe(0);
+  expect(compareSemver("v0.10.0", "v0.2.145")).toBe(1);
+  expect(compareSemver("v0.2.145-rc.1", "v0.2.145")).toBe(-1);
+  expect(compareSemver("v0.2.145-rc.2", "v0.2.145-rc.10")).toBe(-1);
+
+  const onlineWith145 = [
+    { tagName: "v0.2.145", isDraft: false, isPrerelease: false, isLatest: true },
+    { tagName: "v0.2.143", isDraft: false, isPrerelease: false, isLatest: false },
+    { tagName: "v0.3.0-rc.1", isDraft: false, isPrerelease: true, isLatest: false },
+    { tagName: "v0.9.9", isDraft: true, isPrerelease: false, isLatest: false },
+  ];
+
+  // v0.2.144 晚于 v0.2.145 完成发布：禁止标记 --latest，最高正式版仍为 v0.2.145
+  const oldLate = resolveLatestDecision("v0.2.144", onlineWith145);
+  expect(oldLate.shouldMarkLatest).toBe(false);
+  expect(oldLate.highestStableTag).toBe("v0.2.145");
+  expect(oldLate.currentLatestTag).toBe("v0.2.145");
+
+  // v0.2.147 高于所有线上正式版：允许标记 --latest
+  const newer = resolveLatestDecision("v0.2.147", onlineWith145);
+  expect(newer.shouldMarkLatest).toBe(true);
+  expect(newer.highestStableTag).toBe("v0.2.147");
+
+  // 预发布版本即使主版本更高也不标记 --latest
+  const pre = resolveLatestDecision("v0.3.0-beta.1", onlineWith145, { isPrerelease: true });
+  expect(pre.shouldMarkLatest).toBe(false);
+  expect(pre.highestStableTag).toBe("v0.2.145");
+
+  // 并发竞态后校准：若 v0.2.144 意外抢占了 Latest，应识别出最高正式版 v0.2.145 != currentLatestTag
+  const hijacked = resolveLatestDecision("v0.2.144", [
+    { tagName: "v0.2.145", isDraft: false, isPrerelease: false, isLatest: false },
+    { tagName: "v0.2.144", isDraft: false, isPrerelease: false, isLatest: true },
+  ]);
+  expect(hijacked.highestStableTag).toBe("v0.2.145");
+  expect(hijacked.currentLatestTag).toBe("v0.2.144");
 });
