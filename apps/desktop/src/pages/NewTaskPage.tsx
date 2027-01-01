@@ -5,7 +5,8 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { scanReposFlow } from "../components/RepoScanDialog";
-import { api, errText, type AgentOverrideScope, type AgentProbe, type AgentReadinessReport, type IgnoredConflictEntry, type KnowledgeManifest, type RuleResolutionEntry, type TaskProfile } from "../api";
+import { api, errText, type AgentOverrideScope, type AgentProbe, type AgentReadinessReport, type IgnoredConflictEntry, type KnowledgeManifest, type RuleResolutionEntry, type TaskProfile, type TaskSecurityPolicy } from "../api";
+import { SecurityPolicyPicker } from "../components/SecurityPolicyPicker";
 import { actions, activeSpaceOf, activeTeamOf, getState, scopedProjectsOf, toast, toastError, useStore } from "../store";
 import { formatDeviceName } from "../deviceName";
 import { HomeCenterpiece, HomeTopStatus } from "../components/HomeCenterpiece";
@@ -166,6 +167,18 @@ export function NewTaskPage({
   const inPlace = inPlaceChoice && !racing;
   const machine = useStore((s) => formatDeviceName(s.deviceId ? s.devices[s.deviceId] : null, { id: s.deviceId, isLocal: true }));
   const [readOnly, setReadOnly] = useState(!!fromFeishu || !!initialReadOnly);
+  const [securityPolicy, setSecurityPolicy] = useState<TaskSecurityPolicy | null>(null);
+  const globalMode = settings?.mode ?? "auto";
+  const effectivePolicy: TaskSecurityPolicy = readOnly ? "read_only" : (securityPolicy ?? globalMode);
+  const handlePolicyChange = (next: TaskSecurityPolicy) => {
+    if (next === "read_only") {
+      setReadOnly(true);
+      setSecurityPolicy("read_only");
+    } else {
+      setReadOnly(false);
+      setSecurityPolicy(next);
+    }
+  };
   const [baseRef, setBaseRef] = useState<string | null>(initialBaseRef ?? null);
   const [prompt, setPrompt] = useState(initialPrompt ?? "");
   const mention = useMention(promptRef, prompt, setPrompt);
@@ -750,6 +763,7 @@ export function NewTaskPage({
           excluded_kb: excludedKb,
           task_profile: taskProfileOverride,
           slot_overrides: slotOverrides,
+          security_policy: nextReadOnly ? "read_only" : securityPolicy,
         },
       );
       const ids = race ? race.entries.map((x) => x.task_id) : [d!.task.id];
@@ -1298,7 +1312,12 @@ export function NewTaskPage({
                     )}
                     {!relay && <label className="nt-row" title="AI 先排查原因并给出计划，你确认后再修改文件">
                       <span>先看方案，再动手改</span>
-                      <input type="checkbox" className="switch" checked={readOnly} onChange={(e) => setReadOnly(e.target.checked)} />
+                      <input type="checkbox" className="switch" checked={readOnly} onChange={(e) => {
+                        const checked = e.target.checked;
+                        setReadOnly(checked);
+                        if (checked) setSecurityPolicy("read_only");
+                        else if (securityPolicy === "read_only") setSecurityPolicy(null);
+                      }} />
                     </label>}
                     <label className="nt-row" title="不绑定代码仓库，适合提问、试跑或草稿">
                       <span>随便聊聊（不改项目）</span>
@@ -1371,7 +1390,10 @@ export function NewTaskPage({
                     <span className="nt-flag-chip">
                       <Icon name="shield" size={12} />
                       <span>先看方案，再动手改</span>
-                      <button type="button" className="nt-flag-x" aria-label="取消只看方案" onClick={() => setReadOnly(false)}>
+                      <button type="button" className="nt-flag-x" aria-label="取消只看方案" onClick={() => {
+                        setReadOnly(false);
+                        if (securityPolicy === "read_only") setSecurityPolicy(null);
+                      }}>
                         <Icon name="x" size={10} />
                       </button>
                     </span>
@@ -1423,6 +1445,13 @@ export function NewTaskPage({
                     <Icon name="plus" size={16} />
                   </button>
                   <span className="nt-bar-sep" aria-hidden="true" />
+                  {!externalBot && !relay && (
+                    <SecurityPolicyPicker
+                      value={effectivePolicy}
+                      globalMode={globalMode}
+                      onChange={handlePolicyChange}
+                    />
+                  )}
                   {!racing && !externalBot && (
                     <button type="button" className="btn small ghost race-add" title={relay ? "取消接力" : "多个 Agent 依次规划、执行、检查；也可在输入框里写 @Gemini规划→@Claude执行→@Grok检查"} aria-pressed={!!relay} onClick={() => (relay ? setRelay(null) : openRelay())}>
                       <Icon name="swap" size={13} /><span>{relay ? "取消接力" : "接力"}</span>

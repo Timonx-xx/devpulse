@@ -9,7 +9,9 @@ import { paneVar, Splitter, usePaneWidth } from "../components/Splitter";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { openPath } from "@tauri-apps/plugin-opener";
 import { agentDisplayName } from "../agent";
-import { api, type CommitSplitAdvice, type FileStat, type KnowledgeManifest, type RelayView, type TaskDetail, type TaskFork, type TaskGlance, type TaskHighlight, type TaskKbPrefs, type TaskPlaces, type TaskProfile, type Turn, type TurnItem, type TurnUsage, errText } from "../api";
+import { api, type CommitSplitAdvice, type FileStat, type KnowledgeManifest, type RelayView, type TaskDetail, type TaskFork, type TaskGlance, type TaskHighlight, type TaskKbPrefs, type TaskPlaces, type TaskProfile, type TaskSecurityPolicy, type Turn, type TurnItem, type TurnUsage, errText } from "../api";
+import { resolveEffectiveTaskPolicy, resolvePendingApprovals, securityPolicyLabel, type PendingApprovalItem } from "../approvalDock";
+import { SecurityPolicyPicker } from "../components/SecurityPolicyPicker";
 import { actions, activeTeamOf, getState, liveOf, toast, toastError, useStore } from "../store";
 import { getCapsuleAutoSync, subscribeCapsuleAutoSync, syncCompletedTurnToCapsule } from "../capsuleAutoSync";
 import { resolveTaskExecutionView } from "../taskState";
@@ -248,16 +250,6 @@ export function TaskPage({ taskId }: { taskId: string }) {
     };
   }, [taskId, detail?.task.status, running, inAnalysisPhase, foreignNow, canGitWorkspace, live.diffTick, splitCheckNonce]);
 
-  useEffect(() => {
-    const el = scroller.current;
-    if (el && stick.current) el.scrollTop = el.scrollHeight;
-    if (!el || typeof ResizeObserver === "undefined" || !el.firstElementChild) return;
-    const observer = new ResizeObserver(() => { if (stick.current) el.scrollTop = el.scrollHeight; });
-    observer.observe(el.firstElementChild);
-    observer.observe(el);   // 横幅晚于正文出现时滚动区变矮，也要重新贴底
-    return () => observer.disconnect();
-  }, [detail?.items.length, live, detail?.turns.length]);
-
   // 汇总最新回合只读阶段临时挂起的规则与外部写工具数（联动展示在只读分析横幅）
   const suspendedSummary = useMemo(() => {
     if (!detail || !inAnalysisPhase) return null;
@@ -406,6 +398,21 @@ export function TaskPage({ taskId }: { taskId: string }) {
     () => (foreignNow ? null : resolveDockedChecklist(detail, live, isLastTurnLive)),
     [foreignNow, detail, live, isLastTurnLive],
   );
+  const pendingApprovalsView = useMemo(
+    () => (foreignNow ? { items: [], ids: new Set<string>() } : resolvePendingApprovals(detail, pending)),
+    [foreignNow, detail, pending],
+  );
+  const latestPendingApprovalId = pendingApprovalsView.items.at(-1)?.approvalId ?? null;
+
+  useEffect(() => {
+    const el = scroller.current;
+    if (el && stick.current) el.scrollTop = el.scrollHeight;
+    if (!el || typeof ResizeObserver === "undefined" || !el.firstElementChild) return;
+    const observer = new ResizeObserver(() => { if (stick.current) el.scrollTop = el.scrollHeight; });
+    observer.observe(el.firstElementChild);
+    observer.observe(el);   // 横幅晚于正文出现时滚动区变矮，也要重新贴底
+    return () => observer.disconnect();
+  }, [detail?.items.length, live, detail?.turns.length, latestPendingApprovalId]);
 
   // 所有 hooks 必须在此行之前调用：详情异步到达前后 hooks 数量须一致，否则 React 抛 310 号错误导致整页崩溃。
   if (!detail && detailError) {
@@ -484,6 +491,9 @@ export function TaskPage({ taskId }: { taskId: string }) {
     setConfirmingExec(true);
     try {
       await api.taskConfirmExecute(task.id);
+      if (detail.security_policy === "read_only") {
+        actions.setTaskSecurityPolicy?.(task.id, null);
+      }
       toast("已开始执行", "已解除只读限制，Agent 将按确认方案修改代码", "success");
     } catch (e) {
       toastError(e, "启动执行失败");
@@ -762,6 +772,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
                 taskTerminal={taskTerminal}
                 stopping={stopping}
                 dockedPersistedItemId={dockedChecklist?.persistedItemId ?? null}
+                dockedApprovalIds={pendingApprovalsView.ids}
                 onCancel={handleForceStop}
                 kbPrefs={kbPrefs}
                 kbPreviewOverride={idx === detail.turns.length - 1 ? kbPreviewOverride : null}
@@ -832,7 +843,9 @@ export function TaskPage({ taskId }: { taskId: string }) {
             onJumpQuote={(q) => (q.sourceRole === "sidechat" ? openSideChat({ chatId: q.turnId }) : jumpToMessage(q.turnId, q.itemId))}
             onSideChat={openSideChat}
             dockedChecklist={dockedChecklist}
-            waitingApproval={detail.items.some((i) => i.kind === "approval_request" && pending.has(i.payload?.approvalId))}
+            pendingApprovals={pendingApprovalsView.items}
+            securityPolicy={detail.security_policy ?? null}
+            waitingApproval={pendingApprovalsView.items.length > 0}
           />
         )}
         {!foreign && selection && (
@@ -1374,6 +1387,7 @@ function TurnView({
   taskTerminal = false,
   stopping = false,
   dockedPersistedItemId = null,
+  dockedApprovalIds,
   onCancel,
   kbPrefs,
   kbPreviewOverride,
@@ -1400,6 +1414,7 @@ function TurnView({
   taskTerminal?: boolean;
   stopping?: boolean;
   dockedPersistedItemId?: string | null;
+  dockedApprovalIds?: Set<string>;
   onCancel?: () => void | Promise<void>;
   kbPrefs: TaskKbPrefs;
   kbPreviewOverride: KnowledgeManifest | null;
@@ -1476,6 +1491,7 @@ function TurnView({
             isLastTurn={isLastTurn}
             running={running}
             dockedPersistedItemId={dockedPersistedItemId}
+            dockedApprovalIds={dockedApprovalIds}
             hasKbNotice={hasKbNotice}
             l2Expanded={l2Expanded}
             kbPrefs={kbPrefs}
@@ -1669,6 +1685,7 @@ function ItemView({
   isLastTurn,
   running,
   dockedPersistedItemId,
+  dockedApprovalIds,
   hasKbNotice,
   l2Expanded,
   kbPrefs,
@@ -1693,6 +1710,7 @@ function ItemView({
   isLastTurn: boolean;
   running: boolean;
   dockedPersistedItemId: string | null;
+  dockedApprovalIds?: Set<string>;
   hasKbNotice: boolean;
   l2Expanded: L2ExpandedItem[];
   kbPrefs: TaskKbPrefs;
@@ -1750,6 +1768,7 @@ function ItemView({
       }
       return <div className="msg agent" {...agentAnchor}><Markdown inThread text={p.text ?? ""} /></div>;
     case "approval_request":
+      if (dockedApprovalIds?.has(p.approvalId)) return null;
       return <ApprovalCard payload={p} active={pending.has(p.approvalId)} decision={resolved[p.approvalId]} />;
     case "error":
       return <div className="err-card"><Icon name="alert" /><span>{p?.error?.message ?? p?.message ?? JSON.stringify(p).slice(0, 400)}</span></div>;
@@ -1989,7 +2008,21 @@ function ItemView({
 
 const DECISION_LABEL: Record<string, string> = { accept: "已允许一次", acceptForSession: "已允许（本会话）", decline: "已拒绝", cancel: "已取消" };
 
-function ApprovalCard({ payload, active, decision }: { payload: any; active: boolean; decision?: string }) {
+function ApprovalCard({
+  taskId,
+  payload,
+  active,
+  decision,
+  docked = false,
+  onAllowAllSession,
+}: {
+  taskId?: string;
+  payload: any;
+  active: boolean;
+  decision?: string;
+  docked?: boolean;
+  onAllowAllSession?: () => Promise<boolean>;
+}) {
   const [busy, setBusy] = useState(false);
   const params = payload.params ?? {};
   const isPermissions = payload.method === "item/permissions/requestApproval";
@@ -2005,8 +2038,26 @@ function ApprovalCard({ payload, active, decision }: { payload: any; active: boo
       setBusy(false);
     }
   };
+  const allowAllInSession = async () => {
+    setBusy(true);
+    try {
+      if (onAllowAllSession) {
+        const ok = await onAllowAllSession();
+        if (!ok) return;
+      } else if (taskId && typeof api.taskSecurityPolicySet === "function") {
+        const saved = await api.taskSecurityPolicySet(taskId, "full_access");
+        actions.setTaskSecurityPolicy?.(taskId, saved);
+      }
+      await api.respondApproval(payload.approvalId, "acceptForSession");
+      toast("本会话已切换为「全部允许」", "后续操作将自动放行，可随时在底部切换安全策略", "info");
+    } catch (e) {
+      toastError(e, "切换本会话全部允许失败");
+    } finally {
+      setBusy(false);
+    }
+  };
   return (
-    <div className={"approval" + (active ? " active" : "")}>
+    <div className={"approval" + (active ? " active" : "") + (docked ? " docked" : "")} data-approval-id={payload.approvalId}>
       <div className="approval-h">{!active && <Icon name="shield" />}<span>{isAcp ? (active ? "等待审批：ACP 权限请求" : "ACP 权限请求") : isCmd ? (active ? "等待审批命令" : "请求执行命令") : payload.method?.includes("fileChange") ? (active ? "等待审批：修改文件" : "请求修改文件") : active ? "等待审批：额外权限" : "请求额外权限"}</span>{active && <span className="tag warn">需人工确认</span>}</div>
       {isCmd && <pre className="out">{params.command}</pre>}
       {isPermissions && <pre className="out">{JSON.stringify(params.permissions ?? {}, null, 2)}</pre>}
@@ -2016,12 +2067,90 @@ function ApprovalCard({ payload, active, decision }: { payload: any; active: boo
         <div className="approval-a">
           <button className="btn primary small" disabled={busy} onClick={() => respond("accept")}>{isPermissions ? "本回合允许" : "允许一次"}</button>
           <button className="btn small" disabled={busy} onClick={() => respond("acceptForSession")}>本会话允许</button>
+          <button
+            className="btn small"
+            disabled={busy}
+            title="允许本次并将当前对话安全策略切换为「全部允许」（后续操作不再逐次询问）"
+            onClick={() => void allowAllInSession()}
+          >
+            本会话全部允许
+          </button>
           <button className="btn small ghost danger" disabled={busy} onClick={() => respond("decline")}>拒绝</button>
         </div>
       ) : (
         <div className="muted small">{isPermissions && decision === "accept" ? "本回合已允许" : decision ? DECISION_LABEL[decision] ?? decision : "已失效"}</div>
       )}
     </div>
+  );
+}
+
+/** 吸底待审批区：最新待审批永远置底/吸底可见，避免埋在对话中间；多条并发审批可翻页切换。 */
+function ApprovalDock({
+  taskId,
+  items,
+  onAllowAllSession,
+}: {
+  taskId: string;
+  items: PendingApprovalItem[];
+  onAllowAllSession?: () => Promise<boolean>;
+}) {
+  const latestId = items.at(-1)?.approvalId ?? null;
+  const [selectedId, setSelectedId] = useState<string | null>(latestId);
+  const prevLatestRef = useRef<string | null>(latestId);
+
+  useEffect(() => {
+    if (latestId !== prevLatestRef.current) {
+      prevLatestRef.current = latestId;
+      setSelectedId(latestId);
+    } else if (selectedId && !items.some((x) => x.approvalId === selectedId)) {
+      setSelectedId(latestId);
+    }
+  }, [items, latestId, selectedId]);
+
+  if (items.length === 0) return null;
+  const idx = Math.max(
+    0,
+    selectedId ? items.findIndex((x) => x.approvalId === selectedId) : items.length - 1,
+  );
+  const current = items[idx] ?? items[items.length - 1];
+  const isLatest = idx === items.length - 1;
+
+  return (
+    <section className="approval-dock" data-testid="approval-dock" aria-label="待审批操作">
+      {items.length > 1 && (
+        <div className="approval-dock-bar">
+          <span className="approval-dock-count">
+            {isLatest ? "最新待审批" : "较早待审批"} · {idx + 1} / {items.length}
+          </span>
+          <div className="approval-dock-nav">
+            <button
+              type="button"
+              className="btn small ghost"
+              disabled={idx <= 0}
+              onClick={() => setSelectedId(items[idx - 1].approvalId)}
+            >
+              上一条
+            </button>
+            <button
+              type="button"
+              className="btn small ghost"
+              disabled={idx >= items.length - 1}
+              onClick={() => setSelectedId(items[idx + 1].approvalId)}
+            >
+              下一条
+            </button>
+          </div>
+        </div>
+      )}
+      <ApprovalCard
+        key={current.approvalId}
+        taskId={taskId}
+        payload={current.payload}
+        active
+        docked
+        onAllowAllSession={onAllowAllSession}
+      />
+    </section>
   );
 }
 
@@ -2042,6 +2171,8 @@ function Composer({
   onJumpQuote,
   onSideChat,
   dockedChecklist,
+  pendingApprovals = [],
+  securityPolicy = null,
   waitingApproval = false,
   projectId = null,
   relayLeg = null,
@@ -2069,14 +2200,18 @@ function Composer({
   onJumpQuote?: (q: QuoteReply) => void;
   onSideChat?: (seed: Omit<SideSeed, "seq">) => void;
   dockedChecklist?: DockedChecklistState | null;
+  pendingApprovals?: PendingApprovalItem[];
+  securityPolicy?: TaskSecurityPolicy | null;
   waitingApproval?: boolean;
 }) {
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
-  const [keepReadOnly, setKeepReadOnly] = useState(inAnalysisPhase);
   const agents = useStore((s) => s.agents);
+  const globalMode = useStore((s) => s.settings?.mode);
   const live = useStore((s) => liveOf(s, taskId));
   const [agentId, setAgentId] = useState<string>(sessionEngine);
+  const [localPolicy, setLocalPolicy] = useState<TaskSecurityPolicy | null>(securityPolicy);
+  const [savingPolicy, setSavingPolicy] = useState(false);
   const [composerGuard, setComposerGuard] = useState<import("../api").AgentReadinessReport | null>(null);
   // 分叉会话沿用来源会话的模型，改动只记在本任务；换 Agent 后用该 Agent 自己的选择
   const inherited = fork?.model && fork.source_engine === agentId ? { model: fork.model, effort: fork.effort, custom: true } : undefined;
@@ -2095,8 +2230,38 @@ function Composer({
   }, [folded]);
 
   useEffect(() => {
-    setKeepReadOnly(inAnalysisPhase);
-  }, [taskId, inAnalysisPhase]);
+    setLocalPolicy(securityPolicy);
+  }, [taskId, securityPolicy]);
+
+  const effectivePolicy = resolveEffectiveTaskPolicy(
+    { security_policy: localPolicy },
+    inAnalysisPhase,
+    globalMode,
+  );
+
+  const onChangePolicy = async (next: TaskSecurityPolicy, silent = false): Promise<boolean> => {
+    const prev = localPolicy;
+    setLocalPolicy(next);
+    actions.setTaskSecurityPolicy?.(taskId, next);
+    if (typeof api.taskSecurityPolicySet !== "function") return true;
+    setSavingPolicy(true);
+    try {
+      const saved = await api.taskSecurityPolicySet(taskId, next);
+      setLocalPolicy(saved);
+      actions.setTaskSecurityPolicy?.(taskId, saved);
+      if (running && !silent) {
+        toast(`已切换安全策略：${securityPolicyLabel(next)}`, "将在下个回合生效", "info");
+      }
+      return true;
+    } catch (e) {
+      setLocalPolicy(prev);
+      actions.setTaskSecurityPolicy?.(taskId, prev);
+      toastError(e, "切换安全策略失败");
+      return false;
+    } finally {
+      setSavingPolicy(false);
+    }
+  };
 
   useEffect(() => {
     setAgentId(sessionEngine);
@@ -2166,7 +2331,8 @@ function Composer({
       }
       setComposerGuard(null);
     }
-    if (!(running ? false : inAnalysisPhase && keepReadOnly) && !(await confirmSharedDirectory(taskId))) return;
+    const willReadOnly = !running && effectivePolicy === "read_only";
+    if (!willReadOnly && !(await confirmSharedDirectory(taskId))) return;
     const payloadText = formatQuotedDispatch(quotes, t);
     setBusy(true);
     try {
@@ -2181,7 +2347,8 @@ function Composer({
           agent: switched ? agentId : null,
           model: mc.model,
           effort: mc.effort,
-          read_only: !running && inAnalysisPhase && keepReadOnly,
+          read_only: willReadOnly,
+          security_policy: !running && !sessionEngine.startsWith("bot:") ? effectivePolicy : null,
         },
       );
       setText("");
@@ -2199,6 +2366,13 @@ function Composer({
       {relaying && (
         <RelayStartDialog taskId={taskId} projectId={projectId} engine={agentId} choice={modelChoice} text={text.trim()} attachments={att.list.map((a) => a.path)}
           onClose={() => setRelaying(false)} onStarted={(v) => { setText(""); att.clear(); onRelay?.(v); }} />
+      )}
+      {pendingApprovals.length > 0 && (
+        <ApprovalDock
+          taskId={taskId}
+          items={pendingApprovals}
+          onAllowAllSession={() => onChangePolicy("full_access", true)}
+        />
       )}
       {composerGuard && (
         <AgentReadyGuardBanner
@@ -2258,11 +2432,13 @@ function Composer({
             )}
             {!running && relayLeg === null && <AgentPicker value={agentId} onChange={onSelectAgent} />}
             {!running && relayLeg === null && <ModelPicker agentId={agentId} value={modelChoice} onChange={onChangeModel} />}
-            {!running && inAnalysisPhase && (
-              <label className="chip small" title="回复补充信息时保持只读分析，不修改文件；确认后点上方「开始执行」或取消勾选即可开修">
-                <input type="checkbox" className="switch" checked={keepReadOnly} onChange={(e) => setKeepReadOnly(e.target.checked)} />
-                继续只读分析
-              </label>
+            {!sessionEngine.startsWith("bot:") && relayLeg === null && (
+              <SecurityPolicyPicker
+                value={effectivePolicy}
+                globalMode={globalMode}
+                disabled={savingPolicy}
+                onChange={(v) => void onChangePolicy(v)}
+              />
             )}
 {!running && !preparing && canRelay && relayLeg === null && (
               <button type="button" className="btn small ghost race-add" title="多个 Agent 依次规划、执行、检查；也可直接输入 @Gemini规划→@Claude执行→@Grok检查" onClick={() => setRelaying(true)}>

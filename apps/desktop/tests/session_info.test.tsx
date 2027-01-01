@@ -81,3 +81,42 @@ test("结束后不再显示当前进展；没有改动、工作区释放、其�
   expect(text()).toContain("改动详情仅在执行设备（书房主机）上可见");
   expect(card("环境")!.textContent).toContain("书房主机同步");
 });
+
+test("上下文与运行优先取本回合上报，运行中回退实时进度模型/思考强度，追问缺账单时回退同会话历史或分叉来源", async () => {
+  const d = detail("running");
+  (getState() as any).live = {
+    t: {
+      deltas: {},
+      running: {},
+      plan: null,
+      diffTick: 0,
+      progress: {
+        stage: "streaming",
+        label: "生成输出",
+        model: "gpt-5.4",
+        effort: "high",
+        startedAt: Date.now() - 5000,
+        lastActivityAt: Date.now(),
+        steps: [],
+      },
+    },
+  };
+  await show(d, glance);
+  expect(card("上下文与运行")!.textContent).toContain("gpt-5.4");
+  expect(card("上下文与运行")!.textContent).toContain("推理强度高");
+  expect(card("上下文与运行")!.textContent).not.toContain("未上报");
+
+  // 追问回合尚未上报 usage 时，回退同会话上一回合上报的 model/effort
+  (getState() as any).live = {};
+  const multiTurn = {
+    ...detail("completed"),
+    turns: [
+      { id: "u1", session_id: "s", status: "completed", started_at: Date.now() - 120_000, ended_at: Date.now() - 60_000 },
+      { id: "u2", session_id: "s", status: "completed", started_at: Date.now() - 30_000, ended_at: Date.now() },
+    ],
+    usage: [{ turn_id: "u1", model: "claude-sonnet-4-5", effort: "medium", input: 100, cached: 0, output: 50, reasoning: 0, total: 150 }],
+  } as unknown as TaskDetail;
+  await show(multiTurn, glance);
+  expect(card("上下文与运行")!.textContent).toContain("claude-sonnet-4-5");
+  expect(card("上下文与运行")!.textContent).toContain("推理强度中");
+});

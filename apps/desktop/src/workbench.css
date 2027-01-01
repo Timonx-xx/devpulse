@@ -65,8 +65,9 @@ html[data-os] .thread .msg.agent { line-height: 1.7; }
 html[data-os] .thread .tgroup-h { font-size: var(--fs-caption); }
 html[data-os] .thread .turn-foot { margin-top: 14px; gap: 8px; }
 
-html[data-os] .thread .approval { padding: 12px 14px; border-radius: 11px; }
-html[data-os] .thread .approval.active { background: var(--warning-subtle); border-color: var(--warning-border); box-shadow: none; }
+html[data-os] :is(.thread, .cmp-dock) .approval { padding: 12px 14px; border-radius: 11px; }
+html[data-os] :is(.thread, .cmp-dock) .approval.active { background: var(--warning-subtle); border-color: var(--warning-border); box-shadow: none; }
+html[data-os] .approval-dock { border-radius: 11px; }
 html[data-os] .approval.active .approval-h { justify-content: space-between; color: var(--warning-text); font-size: var(--fs-body); }
 html[data-os] .approval .out { margin: 0; border: 1px solid var(--border-default); background: var(--bg-surface); }
 html[data-os] .approval .approval-a { margin-top: 10px; align-items: center; }
@@ -149,7 +150,7 @@ html[data-os] .taskpage .cmp.cmp-fold { border-radius: 10px; } .cmp[hidden] { di
   html[data-os] .task-body > :not(:first-child).cscroll { padding-top: 12px; }
   html[data-os] .thread { font-size: var(--fs-body); }
   html[data-os] .thread .bubble { max-width: 88%; font-size: var(--fs-body); line-height: 20px; }
-  html[data-os] .thread .approval { padding: 9px 11px; }
+  html[data-os] :is(.thread, .cmp-dock) .approval { padding: 9px 11px; }
   html[data-os] .tb-main { min-height: 40px; padding: 6px 10px; } html[data-os] .tb-n { font-size: var(--fs-caption); }
   html[data-os] .tb-n > .icon, html[data-os] .tb-n .dstat { display: none; }
   html[data-os] .tb-n > b { font-size: var(--fs-caption); font-weight: var(--fw-regular); }

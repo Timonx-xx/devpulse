@@ -717,10 +717,13 @@ export interface WorkspaceFallbackInfo {
 
 /** 分叉来源：首条消息沿用其 Agent 模型与强度 */
 export interface TaskFork { source_task_id: string; source_title: string; source_engine: string; model: string | null; effort: string | null }
+/** 单对话安全策略（对标 Hermesh：只读 / 每次询问 / 工作区自动 / 全部允许） */
+export type TaskSecurityPolicy = "read_only" | "supervised" | "auto" | "full_access";
 export interface TaskDetail {
   source?: TaskSource | null;
   fork?: TaskFork | null;
   workspace_fallback?: WorkspaceFallbackInfo | null;
+  security_policy?: TaskSecurityPolicy | null;
   task: Task;
   sessions: Session[];
   turns: Turn[];
@@ -3468,6 +3471,7 @@ export const api = {
       excluded_kb?: string[];
       task_profile?: TaskProfile | null;
       slot_overrides?: Record<string, string>;
+      security_policy?: TaskSecurityPolicy | null;
     },
   ) =>
     invoke<TaskDetail>("create_task", {
@@ -3481,13 +3485,14 @@ export const api = {
       excludedKb: opts?.excluded_kb ?? null,
       taskProfile: opts?.task_profile ?? null,
       slotOverrides: opts?.slot_overrides && Object.keys(opts.slot_overrides).length > 0 ? opts.slot_overrides : null,
+      securityPolicy: opts?.security_policy ?? null,
     }),
   dispatch: (
     taskId: string,
     text: string,
     intent?: string,
     attachments: string[] = [],
-    opts?: { agent?: string | null; model?: string | null; effort?: string | null; read_only?: boolean; pinned_kb?: string[]; excluded_kb?: string[]; task_profile?: TaskProfile | null },
+    opts?: { agent?: string | null; model?: string | null; effort?: string | null; read_only?: boolean; pinned_kb?: string[]; excluded_kb?: string[]; task_profile?: TaskProfile | null; security_policy?: TaskSecurityPolicy | null },
   ) =>
     invoke<Turn>("dispatch", {
       taskId,
@@ -3502,8 +3507,11 @@ export const api = {
         pinned_kb: opts?.pinned_kb ?? [],
         excluded_kb: opts?.excluded_kb ?? [],
         task_profile: opts?.task_profile ?? null,
+        security_policy: opts?.security_policy ?? null,
       },
     }),
+  taskSecurityPolicySet: (taskId: string, policy: TaskSecurityPolicy | null) =>
+    invoke<TaskSecurityPolicy | null>("task_security_policy_set", { taskId, policy }),
   taskConfirmExecute: (taskId: string, prompt?: string | null) =>
     invoke<Turn>("task_confirm_execute", { taskId, prompt: prompt ?? null }),
   compactTask: (taskId: string) => invoke<Turn>("compact_task", { taskId }),

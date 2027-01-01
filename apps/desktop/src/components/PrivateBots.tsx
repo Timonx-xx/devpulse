@@ -998,7 +998,7 @@ export function PrivateBots() {
                 <code>{deviceSlug}/&lt;项目名&gt;</code>
               </>
             ) : (
-              "仅你本人可用 · 端到端加密 · 严格项目白名单与审批留桌面"
+              "仅你本人可用 · 端到端加密 · 严格项目白名单、支持代审批与独立工作区"
             )}
           </span>
         </div>

@@ -160,8 +160,28 @@ export function SessionInfo({ detail, project, glance, remoteUrl, close, act = {
   const agents = useStore(x => x.agents);
   const live = useStore(x => x.live?.[task.id]);
   const flags = useExpertFlags();
-  const last = turns.findLast(t => t.session_id === s.id);
-  const bill = usage.find(u => u.turn_id === last?.id);
+  const sessionTurns = turns.filter((t) => t.session_id === s.id);
+  const sessionTurnIds = new Set(sessionTurns.map((t) => t.id));
+  const last = sessionTurns.at(-1);
+  const bill = usage.find((u) => u.turn_id === last?.id);
+  const lastModelUsage = usage.findLast((u) => sessionTurnIds.has(u.turn_id) && !!u.model);
+  const lastEffortUsage = usage.findLast((u) => sessionTurnIds.has(u.turn_id) && !!u.effort);
+  const forkMatch = detail.fork?.source_engine === s.engine ? detail.fork : null;
+  const agentCfg = agents.find((a) => a.id === s.engine);
+  const displayModel =
+    bill?.model ||
+    live?.progress?.model ||
+    lastModelUsage?.model ||
+    forkMatch?.model ||
+    agentCfg?.default_model ||
+    null;
+  const displayEffort =
+    bill?.effort ||
+    live?.progress?.effort ||
+    lastEffortUsage?.effort ||
+    forkMatch?.effort ||
+    agentCfg?.default_effort ||
+    null;
   const execView = resolveTaskExecutionView(task, s, last, live);
   const now = useNow(execView.shouldTick);
   const clockNow = execView.isStopping ? (execView.frozenAt ?? now) : now;
@@ -199,8 +219,8 @@ export function SessionInfo({ detail, project, glance, remoteUrl, close, act = {
       </section>
       <section className="info-card" aria-label="上下文与运行">
         <h4>上下文与运行</h4>
-        <Row icon="cpu" title="模型">{bill?.model ? <code>{bill.model}</code> : <><span className="ic-suf">模型</span><b>未上报</b></>}</Row>
-        <Row icon="gauge"><span className="ic-suf">推理强度</span><b className="strong">{effortLabel(bill?.effort) || "未上报"}</b></Row>
+        <Row icon="cpu" title="模型">{displayModel ? <code>{displayModel}</code> : <><span className="ic-suf">模型</span><b>未上报</b></>}</Row>
+        <Row icon="gauge"><span className="ic-suf">推理强度</span><b className="strong">{effortLabel(displayEffort) || "未上报"}</b></Row>
         <hr />
         <Row icon="clock" title="状态 · 累计用时 · Token 用量"><b className={"strong " + (STATE_TONE[status] ?? (active ? "run" : ""))} data-state={status}>{status}</b>
           <span className="ic-suf" data-testid="info-elapsed">{turns.some(t => t.started_at != null) ? ` · ${clock(elapsed)}` : ""}{tokens > 0 ? ` · ${fmtTok(tokens)} Token` : ""}</span></Row>

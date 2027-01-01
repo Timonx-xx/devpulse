@@ -951,6 +951,10 @@ export const actions = {
       toastError(e, "加载后台任务失败");
     }
   },
+  /** 本地立即同步单任务安全策略覆盖（持久化由调用方经 `api.taskSecurityPolicySet` 完成）。 */
+  setTaskSecurityPolicy(taskId: string, policy: import("./api").TaskSecurityPolicy | null) {
+    patchDetail(taskId, (d) => ({ ...d, security_policy: policy }));
+  },
   /** 点击终止/取消时立即进入「终止中」态并冻结计时，避免子进程回收期间继续读秒。 */
   markStopping(taskId: string, frozenAt = Date.now()) {
     patchLive(taskId, (l) => {
