@@ -236,14 +236,54 @@ pub(super) async fn execute(
         s.task_detail(id)?
     };
     let normalize_decision = |raw: &str| -> Result<&'static str> {
-        match raw.trim() {
-            "" | "accept" | "allow" | "once" | "approve" => Ok("accept"),
-            "acceptForSession" | "accept_for_session" | "session" | "always" => {
-                Ok("acceptForSession")
+        let cleaned = raw
+            .trim()
+            .trim_end_matches(['.', '。', '!', '！', ',', '，', ';', '；'])
+            .trim();
+        let lower = cleaned.to_lowercase();
+        match lower.as_str() {
+            "" | "accept" | "allow" | "once" | "approve" | "approved" | "allow_once"
+            | "allow-once" | "同意" | "允许" | "批准" | "通过" | "放行" | "允许一次"
+            | "同意一次" | "批准一次" => Ok("accept"),
+            "acceptforsession" | "accept_for_session" | "accept-for-session" | "session"
+            | "always" | "allow_always" | "allow-always" | "allow_session" | "allow-session"
+            | "本会话允许" | "本次会话允许" | "本会话全部允许" | "会话允许" | "总是允许"
+            | "始终允许" | "全部允许" => Ok("acceptForSession"),
+            "decline" | "deny" | "denied" | "reject" | "rejected" | "reject_once"
+            | "reject-once" | "拒绝" | "不同意" | "不允许" | "驳回" | "否决" => {
+                Ok("decline")
             }
-            "decline" | "deny" | "reject" => Ok("decline"),
-            "cancel" => Ok("cancel"),
-            other => Err(format!("不支持的审批决定：{other}").into()),
+            "cancel" | "cancelled" | "canceled" | "取消" | "中止" => Ok("cancel"),
+            _ => Err(format!("不支持的审批决定：{raw}").into()),
+        }
+    };
+    let parse_approval_text = |raw: &str| -> Option<&'static str> {
+        let cleaned = raw
+            .trim()
+            .trim_end_matches(['.', '。', '!', '！', ',', '，', ';', '；'])
+            .trim();
+        if cleaned.is_empty() {
+            return None;
+        }
+        let lower = cleaned.to_lowercase();
+        match lower.as_str() {
+            "accept" | "allow" | "once" | "approve" | "approved" | "allow_once" | "allow-once"
+            | "allow once" | "accept once" | "approve once" | "yes" | "y" | "ok" | "同意"
+            | "允许" | "批准" | "通过" | "放行" | "允许一次" | "同意一次" | "批准一次"
+            | "确认" | "好的" | "好" | "批准执行" | "同意执行" | "允许执行" | "确认执行"
+            | "同意继续" | "批准继续" | "允许继续" | "放行继续" => Some("accept"),
+            "acceptforsession" | "accept_for_session" | "accept-for-session"
+            | "accept for session" | "allow for session" | "allow always" | "always allow"
+            | "session" | "always" | "allow_always" | "allow-always" | "allow_session"
+            | "allow-session" | "本会话允许" | "本次会话允许" | "本会话全部允许"
+            | "会话允许" | "总是允许" | "始终允许" | "全部允许" => Some("acceptForSession"),
+            "decline" | "deny" | "denied" | "reject" | "rejected" | "reject_once"
+            | "reject-once" | "deny once" | "reject once" | "no" | "n" | "拒绝" | "不同意"
+            | "不允许" | "驳回" | "否决" | "拒绝执行" | "不允许执行" => Some("decline"),
+            "cancel" | "cancelled" | "canceled" | "取消" | "中止" | "取消执行" | "取消审批" => {
+                Some("cancel")
+            }
+            _ => None,
         }
     };
     let respond_task_approval = async |approval_id_opt: Option<&str>, decision_raw: &str| -> Result<Value> {
@@ -263,11 +303,15 @@ pub(super) async fn execute(
                 .ok_or("当前任务没有待审批请求")?,
         };
         e.respond_approval(&aid, decision).await?;
+        let remaining = e.pending_approvals_for_task(id);
         Ok(json!({
             "ok": true,
+            "approved": true,
             "task_id": id,
             "approval_id": aid,
-            "decision": decision
+            "decision": decision,
+            "pending_approval": !remaining.is_empty(),
+            "pending_approvals": remaining
         }))
     };
     match op.rsplit('/').next().unwrap_or("") {
@@ -329,16 +373,60 @@ pub(super) async fn execute(
             e.archive_task(id).await?;
         }
         "answer" | "steer" | "follow_up" | "fresh_context" => {
-            // 若 answer 显式传入 decision 或 approval_id 且未附带回复正文，直接代审批
+            let sub_op = op.rsplit('/').next().unwrap_or("");
             let raw_text = v["text"].as_str().map(clean).unwrap_or_default();
-            if raw_text.trim().is_empty()
-                && (v["decision"].is_string() || v["approval_id"].is_string())
-            {
+            let trimmed_text = raw_text.trim();
+            let explicit_bool_decision = v["approve"]
+                .as_bool()
+                .or_else(|| v["approved"].as_bool())
+                .map(|yes| if yes { "accept" } else { "decline" });
+            let has_explicit_approval = v["decision"].is_string()
+                || v["approval_id"].is_string()
+                || v["id"].is_string()
+                || explicit_bool_decision.is_some();
+
+            // 1. 只要显式传入 decision / approval_id / approve(d)（无论是否附带 text），一律优先走真实代审批，绝不降级成 dispatch/steer 假成功
+            if has_explicit_approval {
                 let aid = v["approval_id"].as_str().or_else(|| v["id"].as_str());
-                let dec = v["decision"].as_str().unwrap_or("accept");
+                let dec = if let Some(d) = v["decision"].as_str() {
+                    d
+                } else if let Some(d) = explicit_bool_decision {
+                    d
+                } else if trimmed_text.is_empty() {
+                    "accept"
+                } else if let Some(parsed) = parse_approval_text(trimmed_text) {
+                    parsed
+                } else {
+                    return Err("已指定 approval_id，但未提供有效的审批决定（请传 --decision accept|acceptForSession|decline|cancel）".into());
+                };
                 return respond_task_approval(aid, dec).await;
             }
-            if raw_text.trim().is_empty() {
+
+            // 2. 当前任务存在待审批请求时：
+            //    - `answer` 传入明确审批口令（如 accept / allow / 同意 / 拒绝 / 本会话允许 / cancel）直接执行真实代审批；
+            //    - 其余情形（非审批口令正文或 steer / follow_up / fresh_context）一律明确报错，防止 Codex turn/steer 返回假 ok
+            let pending_list = e.pending_approvals_for_task(id);
+            if !pending_list.is_empty() {
+                if sub_op == "answer"
+                    && let Some(decision) = parse_approval_text(trimmed_text)
+                {
+                    return respond_task_approval(None, decision).await;
+                }
+                let latest_id = pending_list
+                    .last()
+                    .and_then(|x| x["approval_id"].as_str())
+                    .unwrap_or("");
+                let latest_cmd = pending_list
+                    .last()
+                    .and_then(|x| x["command"].as_str())
+                    .unwrap_or("");
+                return Err(format!(
+                    "当前任务正等待审批（approval_id={latest_id}，操作：{latest_cmd}），不能直接发送普通文本回复或纠偏；请先使用 remote approve --task {id} --decision accept|acceptForSession|decline|cancel（或 remote answer --task {id} --decision ... / --text 同意|拒绝）处理审批"
+                )
+                .into());
+            }
+
+            if trimmed_text.is_empty() {
                 return Err("回复或纠偏内容不能为空".into());
             }
             check_chain(bot, v, f.sent)?;
@@ -906,6 +994,39 @@ for line in sys.stdin:
         watch_res["pending_approvals"][0]["command"],
         json!("cargo test --workspace")
     );
+    let first_aid = watch_res["pending_approvals"][0]["approval_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 3.1 pending_approval 时，owner/answer 发普通非审批文本或 owner/steer 必须报错，绝不返回假 ok
+    let (st_bad_ans, bad_ans) = post_op(
+        "owner/answer",
+        json!({"task_id": task_id, "text": "顺便改一下 README"}),
+    )
+    .await;
+    assert_eq!(st_bad_ans, reqwest::StatusCode::OK);
+    assert!(bad_ans["error"].as_str().unwrap().contains("等待审批"));
+    assert!(bad_ans.get("ok").is_none());
+    assert!(e.has_pending_approval_for_task(&task_id));
+
+    let (st_bad_steer, bad_steer) = post_op(
+        "owner/steer",
+        json!({"task_id": task_id, "text": "同意"}),
+    )
+    .await;
+    assert_eq!(st_bad_steer, reqwest::StatusCode::OK);
+    assert!(bad_steer["error"].as_str().unwrap().contains("等待审批"));
+    assert!(e.has_pending_approval_for_task(&task_id));
+
+    let (st_bad_aid, bad_aid) = post_op(
+        "owner/answer",
+        json!({"task_id": task_id, "approval_id": first_aid, "text": "随便写点备注"}),
+    )
+    .await;
+    assert_eq!(st_bad_aid, reqwest::StatusCode::OK);
+    assert!(bad_aid["error"].as_str().unwrap().contains("有效的审批决定"));
+    assert!(e.has_pending_approval_for_task(&task_id));
 
     // 4. Bot 通过 owner/approve 代审批（无需手填 approval_id，默认批准最新一条）
     let (st_ap, ap_res) = post_op(
@@ -915,7 +1036,10 @@ for line in sys.stdin:
     .await;
     assert_eq!(st_ap, reqwest::StatusCode::OK);
     assert_eq!(ap_res["ok"], json!(true));
+    assert_eq!(ap_res["approved"], json!(true));
     assert_eq!(ap_res["decision"], json!("accept"));
+    assert_eq!(ap_res["pending_approval"], json!(false));
+    assert_eq!(ap_res["pending_approvals"], json!([]));
 
     // 等待回合正常完成
     tokio::time::timeout(Duration::from_secs(15), async {
@@ -925,6 +1049,77 @@ for line in sys.stdin:
     })
     .await
     .expect("turn did not finish after bot proxy approval");
+
+    // 4.1 再次触发审批：验证 owner/answer 仅传中文审批口令（--text 同意）可真实代审批并清空 pending_approval
+    let (st_re1, _) = post_op(
+        "owner/answer",
+        json!({"task_id": task_id, "text": "NEED_APPROVAL second check"}),
+    )
+    .await;
+    assert_eq!(st_re1, reqwest::StatusCode::OK);
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while !e.has_pending_approval_for_task(&task_id) {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .expect("second approval did not appear");
+
+    let (st_ans_ap, ans_ap_res) = post_op(
+        "owner/answer",
+        json!({"task_id": task_id, "text": "同意"}),
+    )
+    .await;
+    assert_eq!(st_ans_ap, reqwest::StatusCode::OK);
+    assert_eq!(ans_ap_res["ok"], json!(true));
+    assert_eq!(ans_ap_res["approved"], json!(true));
+    assert_eq!(ans_ap_res["decision"], json!("accept"));
+    assert_eq!(ans_ap_res["pending_approval"], json!(false));
+
+    let (_, watch_after_text_ap) = post_op("owner/watch", json!({"task_id": task_id})).await;
+    assert_eq!(watch_after_text_ap["pending_approval"], json!(false));
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while db(&e).is_task_busy(&task_id).unwrap() {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .expect("second turn did not finish after owner/answer text approval");
+
+    // 4.2 再次触发审批：验证 owner/answer 同时传 decision 与 text 时仍走真实代审批（不降级成 dispatch 假成功）
+    let (st_re2, _) = post_op(
+        "owner/answer",
+        json!({"task_id": task_id, "text": "NEED_APPROVAL third check"}),
+    )
+    .await;
+    assert_eq!(st_re2, reqwest::StatusCode::OK);
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while !e.has_pending_approval_for_task(&task_id) {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .expect("third approval did not appear");
+
+    let (st_both, both_res) = post_op(
+        "owner/answer",
+        json!({"task_id": task_id, "decision": "acceptForSession", "text": "批准本次会话执行"}),
+    )
+    .await;
+    assert_eq!(st_both, reqwest::StatusCode::OK);
+    assert_eq!(both_res["ok"], json!(true));
+    assert_eq!(both_res["approved"], json!(true));
+    assert_eq!(both_res["decision"], json!("acceptForSession"));
+    assert_eq!(both_res["pending_approval"], json!(false));
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while db(&e).is_task_busy(&task_id).unwrap() {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .expect("third turn did not finish after owner/answer decision+text approval");
 
     // 5. 回合结束后通过 owner/answer 继续追问，HTTP 200 成功
     let (st_ans, ans_res) = post_op(

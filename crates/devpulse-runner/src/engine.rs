@@ -3416,6 +3416,11 @@ impl Engine {
             if rt.dispatching_tasks.contains(task_id) {
                 return Err(EngineError::Invalid("当前任务正在派发中，请稍候".into()));
             }
+            if rt.approvals.values().any(|a| a.task_id == task_id) {
+                return Err(EngineError::Invalid(
+                    "当前任务存在待处理审批，请先完成审批或停止任务后再发送消息".into(),
+                ));
+            }
             let busy_non_codex = rt.active_tasks.contains(task_id);
             let codex_ctx = session.engine_thread_id.as_deref().and_then(|tid| rt.threads.get(tid));
             let busy_codex_active = codex_ctx.is_some_and(|t| t.active.is_some());
@@ -5059,7 +5064,7 @@ impl Engine {
         if let Ok(Some(it)) = lock(&self.store).append_item(&turn_id, ItemKind::ApprovalRequest, None, &payload) {
             self.emit(EngineEvent::ItemAppended { task_id: h.task_id.clone(), item: it });
         }
-        self.notify_bot_approval_needed(&h.task_id, &turn_id, title, "acp");
+        self.notify_bot_approval_needed(&h.task_id, &turn_id, &approval_id, title, "acp");
         if let Ok(s) = lock(&self.store).set_session_status(&h.session_id, SessionStatus::WaitingInput) {
             self.emit(EngineEvent::SessionUpdated { task_id: h.task_id.clone(), session: s });
         }
@@ -5845,7 +5850,7 @@ impl Engine {
                     if let Ok(Some(it)) = lock(&engine.store).append_item(&turn_id, ItemKind::ApprovalRequest, None, &payload) {
                         engine.emit(EngineEvent::ItemAppended { task_id: task_id.clone(), item: it });
                     }
-                    engine.notify_bot_approval_needed(&task_id, &turn_id, &title, "claude_tool");
+                    engine.notify_bot_approval_needed(&task_id, &turn_id, &approval_id, &title, "claude_tool");
                     if let Ok(s) = lock(&engine.store).set_session_status(&sess_id, SessionStatus::WaitingInput) {
                         engine.emit(EngineEvent::SessionUpdated { task_id: task_id.clone(), session: s });
                     }
@@ -8570,11 +8575,18 @@ impl Engine {
             additions: None,
             deletions: None,
         });
-        self.notify_bot_approval_needed(&task_id, &turn_id, &what, "codex");
+        self.notify_bot_approval_needed(&task_id, &turn_id, &approval_id, &what, "codex");
     }
 
-    /// 反向派活任务触发桌面审批时，即时向关联私人 Bot 投递 `news.approval_needed`（仅通知，审批仍严格留桌面）。
-    fn notify_bot_approval_needed(&self, task_id: &str, turn_id: &str, summary: &str, tool_category: &str) {
+    /// 反向派活任务触发审批时，即时向关联私人 Bot 投递 `news.approval_needed`（附带 `approval_id`，支持桌面或已授权 Bot 代审批）。
+    fn notify_bot_approval_needed(
+        &self,
+        task_id: &str,
+        turn_id: &str,
+        approval_id: &str,
+        summary: &str,
+        tool_category: &str,
+    ) {
         let s = lock(&self.store);
         let Ok(Some(bot_id)) = s.bot_remote(task_id) else {
             return;
@@ -8586,11 +8598,13 @@ impl Engine {
             "task_id": task_id,
             "handle": devpulse_core::bot::format_task_handle(&device_id, task_id),
             "turn_id": turn_id,
+            "approval_id": approval_id,
             "device_id": device_id,
             "device_slug": device_slug,
             "tool_category": tool_category,
             "summary": summary,
-            "approval_location": "desktop_only",
+            "can_bot_approve": true,
+            "approval_location": "desktop_or_bot",
         });
         if s.bot_enqueue_news(&bot_id, task_id, turn_id, "news.approval_needed", &body).is_ok() {
             crate::bot_gateway::notify_inbox();
@@ -11652,6 +11666,66 @@ for raw in sys.stdin:
         lock(&store).finish_turn(&turn.id, TurnStatus::Completed, None).unwrap();
         assert!(engine.respond_approval("ap", "accept").await.is_err());
         assert!(!engine.approval_pending("ap"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn dispatch_rejects_while_task_has_pending_approval() {
+        let dir = std::env::temp_dir().join(format!("dp-appr-disp-{}", ids::new_id()));
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let engine = Engine::new(store.clone(), dir.join("data"), Arc::new(|_: EngineEvent| {}));
+        let d = lock(&store)
+            .create_task(&NewTask { title: Some("Codex审批".into()), scratch: true, engine: Some("codex".into()), ..Default::default() })
+            .unwrap();
+        let turn = lock(&store).start_turn(&d.sessions[0].id, TurnIntent::Start, "run").unwrap();
+        lock(&store).set_session_thread(&d.sessions[0].id, "thr-1").unwrap();
+        {
+            let mut rt = lock(&engine.rt);
+            rt.threads.insert("thr-1".into(), ThreadCtx {
+                task_id: d.task.id.clone(),
+                session_id: d.sessions[0].id.clone(),
+                active: Some(("eng-turn-1".into(), turn.id.clone())),
+                pending_turn: None,
+                model: None,
+                effort: None,
+                overridden: false,
+                knowledge: HashSet::new(),
+                usage_track: HashMap::new(),
+                plan: None,
+                read_only: false,
+                runtime_mode: RuntimeMode::Auto,
+                kb_mcp_url: None,
+                pds_fp: None,
+                grafana_fp: None,
+                connectors_fp: None,
+                connectors_mounted: Vec::new(),
+                agent_env_fp: String::new(),
+                instruction_sources: Vec::new(),
+            });
+            rt.approvals.insert("ap-codex".into(), PendingApproval {
+                rpc_id: json!(1),
+                method: "item/commandExecution/requestApproval".into(),
+                params: json!({"command": "cargo test"}),
+                task_id: d.task.id.clone(),
+                turn_id: turn.id.clone(),
+                backend: ApprovalBackend::Codex,
+            });
+        }
+        for intent in ["auto", "steer"] {
+            let err = engine
+                .dispatch(
+                    &d.task.id,
+                    DispatchInput {
+                        text: "同意继续".into(),
+                        intent: Some(intent.into()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect_err("pending approval 时不得走 turn/steer 假成功");
+            assert!(err.to_string().contains("待处理审批"), "unexpected err: {err}");
+        }
+        assert!(engine.approval_pending("ap-codex"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1083,8 +1083,8 @@ pub async fn run() -> Result<()> {
              多设备反向派活与代审批:\n\
                remote devices\n\
                remote start --project <DEVICE/PROJECT|PROJECT> [--agent AGENT] --text TEXT [--policy read_only|supervised|auto|full_access] [--ttl 30m] [--idempotency-key K] [--json JSON]\n\
-               remote watch|events|diff|approvals|steer|answer|stop|archive --task <DTAG:TASK_ID|TASK_ID> [--text TEXT] [--json JSON]\n\
-               remote approve --task <DTAG:TASK_ID|TASK_ID> [--approval-id ID] [--decision accept|acceptForSession|decline|cancel]\n\
+               remote watch|events|diff|approvals|steer|answer|stop|archive --task <DTAG:TASK_ID|TASK_ID> [--text TEXT] [--decision accept|acceptForSession|decline|cancel] [--approval-id ID] [--json JSON]\n\
+               remote approve --task <DTAG:TASK_ID|TASK_ID> [--approval-id ID] [--decision accept|acceptForSession|decline|cancel | --allow | --allow-session | --decline | --cancel]\n\
              运维与唤醒:\n\
                wake --url URL --secret KEY [--auth 'Bearer ...'] [--as ROLE] [--allow-private] [--ticket T]\n\
                rotate | endpoint URL\n\
@@ -1545,6 +1545,8 @@ pub async fn run() -> Result<()> {
                     payload["decision"] = json!("acceptForSession");
                 } else if has_flag("--decline") || has_flag("--deny") {
                     payload["decision"] = json!("decline");
+                } else if has_flag("--cancel") {
+                    payload["decision"] = json!("cancel");
                 } else if has_flag("--allow") {
                     payload["decision"] = json!("accept");
                 }
