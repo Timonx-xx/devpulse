@@ -12,7 +12,11 @@ impl LastSeenAggregator {
 }
 fn maintain(h: &Hub) -> rusqlite::Result<()> {
     let mut db = h.db();
+    if migration::is_write_frozen(&db) {
+        return Ok(());
+    }
     let tx = db.transaction()?;
+    tx.execute("DELETE FROM hub_room_claims WHERE rowid IN (SELECT rowid FROM hub_room_claims WHERE expires<=? LIMIT 128)",[now_ms()])?;
     let now = now_ms();
     let mut seen = h.seen.0.lock().unwrap_or_else(|e| e.into_inner());
     let keys: Vec<_> = seen.keys().take(128).cloned().collect();
@@ -44,6 +48,14 @@ pub fn start(h: Hub) {
     });
     tokio::spawn(async move {
         loop {
+            let suspended = {
+                let db = h.db();
+                migration::is_write_frozen(&db) || ensure_open(&db).is_err()
+            };
+            if suspended {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                continue;
+            }
             let next = h.db().query_row(
                 "SELECT bot,device,ring,waiting,id FROM wake_tickets ORDER BY ts LIMIT 1",
                 [],
@@ -58,15 +70,13 @@ pub fn start(h: Hub) {
                 },
             );
             if let Ok((bot, device, ring, count, id)) = next {
-                private_bots::send_hub_wake(
-                    h.clone(),
-                    bot,
-                    device,
-                    ring,
-                    "mailbox.new".into(),
-                    count,
-                )
-                .await;
+                let intent = if device == "mesh" {
+                    "room.speak"
+                } else {
+                    "mailbox.new"
+                };
+                private_bots::send_hub_wake(h.clone(), bot, device, ring, intent.into(), count)
+                    .await;
                 let _ = h.db().execute("DELETE FROM wake_tickets WHERE id=?", [id]);
             } else {
                 tokio::time::sleep(std::time::Duration::from_millis(400)).await;

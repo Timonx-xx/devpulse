@@ -13,6 +13,7 @@ CREATE INDEX IF NOT EXISTS room_project ON hub_rooms(project,updated);
 CREATE TABLE IF NOT EXISTS hub_room_members(room TEXT,actor TEXT,PRIMARY KEY(room,actor));
 CREATE TABLE IF NOT EXISTS hub_room_envelopes(event TEXT,recipient TEXT,room TEXT,sender TEXT,frame TEXT NOT NULL,PRIMARY KEY(event,recipient));
 CREATE INDEX IF NOT EXISTS room_mail ON hub_room_envelopes(room,recipient);
+CREATE TABLE IF NOT EXISTS hub_room_claims(ticket TEXT PRIMARY KEY,expires INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS hub_room_tickets(id TEXT PRIMARY KEY,room TEXT,actor TEXT,expires INTEGER);
 CREATE TABLE IF NOT EXISTS hub_room_key_envelopes(room TEXT,actor TEXT,epoch INTEGER,wrapped TEXT,PRIMARY KEY(room,actor,epoch));
 "#;
@@ -77,11 +78,11 @@ pub async fn route(State(h): State<Hub>, headers: HeaderMap, Json(v): Json<Value
         project
     };
     let actor = if bot && private {
-        check(matches!(op, "reply" | "list"))?;
+        check(matches!(op, "reply" | "list" | "claim"))?;
         tx.query_row("SELECT id FROM hub_room_actors WHERE project=? AND pubkey=? AND id=? AND user_id IS NULL",params![project,key,field(&v,"binding")?],|r|r.get::<_,String>(0)).optional()?.ok_or_else(hidden)?
     } else if bot {
         let token = bearer(&headers)?;
-        check(matches!(op, "list" | "reply"))?;
+        check(matches!(op, "reply" | "list" | "claim"))?;
         tx.query_row("SELECT id FROM hub_room_actors WHERE project=? AND pubkey=? AND credential=? AND user_id IS NULL AND EXISTS(SELECT 1 FROM hub_projects WHERE id=? AND archived_at IS NULL)",params![project,key,hash(token),project],|r|r.get::<_,String>(0)).optional()?.ok_or_else(hidden)?
     } else {
         let user = h.auth_db(&tx, &headers)?;
@@ -127,6 +128,12 @@ pub async fn route(State(h): State<Hub>, headers: HeaderMap, Json(v): Json<Value
         .optional()?
         .ok_or_else(hidden)?
     };
+    if op == "claim" {
+        check(bot)?;
+        let count=tx.execute("INSERT OR IGNORE INTO hub_room_claims SELECT id,expires FROM hub_room_tickets WHERE actor=? AND id=? AND expires>?",params![actor,field(&v,"ticket")?,now_ms()])?;
+        tx.commit()?;
+        return Ok(Json(json!(count == 1)));
+    }
     if op == "list" {
         let mut rooms = vec![];
         let mut s=tx.prepare("SELECT r.id,r.state FROM hub_rooms r JOIN hub_room_members m ON m.room=r.id WHERE r.project=? AND m.actor=? ORDER BY updated DESC")?;
@@ -135,6 +142,15 @@ pub async fn route(State(h): State<Hub>, headers: HeaderMap, Json(v): Json<Value
         })? {
             let (id, state) = row?;
             let room: Value = serde_json::from_str(&state).map_err(|_| hidden())?;
+            if bot
+                && !room["pending"].as_array().is_some_and(|ts| {
+                    ts.iter().any(|t| {
+                        t["bot"] == actor && t["expires"].as_i64().unwrap_or_default() > now_ms()
+                    })
+                })
+            {
+                continue;
+            }
             let mut es=tx.prepare("SELECT frame,sender FROM hub_room_envelopes WHERE room=? AND recipient=? ORDER BY rowid DESC LIMIT 100")?;
             let events=es.query_map(params![id,actor],|r|Ok(json!({"frame":serde_json::from_str::<Value>(&r.get::<_,String>(0)?).unwrap_or_default(),"sender":r.get::<_,String>(1)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
             rooms.push(json!({"room":room,"events":events,"keys":keys(&tx,&id)?}));
@@ -347,6 +363,9 @@ async fn personal_mail_is_owner_scoped_and_does_not_need_online_desktop() {
     let view = call("bot", bot_list.clone()).await.unwrap().0["rooms"][0].clone();
     let ticket = &view["room"]["pending"][0]["id"];
     assert!(ticket.is_string());
+    let claim = json!({"op":"claim","key":bot.public(),"bot":true,"binding":"b","ticket":ticket});
+    assert_eq!(call("bot", claim.clone()).await.unwrap().0, json!(true));
+    assert_eq!(call("bot", claim).await.unwrap().0, json!(false));
     let pass = json!({"op":"reply","key":bot.public(),"bot":true,"binding":"b","ticket":ticket,"id":id,"pass":true});
     assert!(call("bot", pass.clone()).await.is_ok());
     assert!(call("bot", pass).await.is_err());
