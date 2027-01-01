@@ -736,6 +736,9 @@ fn fork_copies_ended_turns_only_and_leaves_source_untouched() {
     let t3 = s.start_turn(&sid2, TurnIntent::FollowUp, "三").unwrap();
     s.append_item(&t3.id, ItemKind::AgentMessage, None, &serde_json::json!({"text": "进行中"})).unwrap();
     s.meta_set(&format!("task_kb_prefs:{}", src.task.id), Some("{}")).unwrap();
+    assert_eq!(s.task_security_policy_set(&src.task.id, Some("supervised")).unwrap().as_deref(), Some("supervised"));
+    assert_eq!(s.task_detail(&src.task.id).unwrap().security_policy.as_deref(), Some("supervised"));
+    assert!(s.task_security_policy_set(&src.task.id, Some("invalid_mode")).is_err());
     let before = serde_json::to_value(s.task_detail(&src.task.id).unwrap()).unwrap();
     let activity = s.turn_activity(0).unwrap().len();
     std::thread::sleep(std::time::Duration::from_millis(3));
@@ -754,6 +757,9 @@ fn fork_copies_ended_turns_only_and_leaves_source_untouched() {
     assert_eq!(d.items.len(), 1, "知识库注入提示不复制");
     assert_eq!((d.items[0].payload["text"].as_str(), d.items[0].turn_id.as_str()), (Some("答一"), d.turns[0].id.as_str()));
     assert!(s.meta_get(&format!("task_kb_prefs:{}", dst.task.id)).unwrap().is_some());
+    assert_eq!(d.security_policy.as_deref(), Some("supervised"), "分叉会话继承原任务安全策略");
+    assert_eq!(s.task_security_policy_set(&dst.task.id, None).unwrap(), None);
+    assert_eq!(s.task_detail(&dst.task.id).unwrap().security_policy, None);
     assert_eq!(serde_json::to_value(s.task_detail(&src.task.id).unwrap()).unwrap(), before, "原会话不变");
 
     assert_eq!(s.turn_activity(0).unwrap().len(), activity, "复制的回合不重复计入统计");

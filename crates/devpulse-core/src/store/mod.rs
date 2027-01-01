@@ -1134,7 +1134,32 @@ impl Store {
         let workspace_fallback = sessions
             .last()
             .and_then(|s| self.get_session_workspace_fallback(&s.id).ok().flatten());
-        Ok(TaskDetail { source, fork, workspace_fallback, task, sessions, turns, items, usage })
+        let security_policy = self.task_security_policy_get(task_id)?;
+        Ok(TaskDetail { source, fork, workspace_fallback, security_policy, task, sessions, turns, items, usage })
+    }
+
+    /// 读取单任务安全策略覆盖（`read_only` / `supervised` / `auto` / `full_access`；未设置返回 `None`）。
+    pub fn task_security_policy_get(&self, task_id: &str) -> Result<Option<String>> {
+        let raw = self.meta_get(&format!("task_policy:{task_id}"))?;
+        Ok(match raw.as_deref().map(str::trim) {
+            Some("read_only") => Some("read_only".into()),
+            Some("supervised") => Some("supervised".into()),
+            Some("auto") => Some("auto".into()),
+            Some("full_access") => Some("full_access".into()),
+            _ => None,
+        })
+    }
+
+    /// 设置或清除单任务安全策略覆盖（仅本机 `meta`，不改动同步协议与 Hub Schema）。
+    pub fn task_security_policy_set(&mut self, task_id: &str, policy: Option<&str>) -> Result<Option<String>> {
+        let key = format!("task_policy:{task_id}");
+        let normalized = match policy.map(str::trim).filter(|s| !s.is_empty()) {
+            None => None,
+            Some(p @ ("read_only" | "supervised" | "auto" | "full_access")) => Some(p),
+            Some(other) => return Err(StoreError::Invalid(format!("不支持的安全策略：{other}"))),
+        };
+        self.meta_set(&key, normalized)?;
+        Ok(normalized.map(str::to_string))
     }
 
     pub fn rename_task(&mut self, id: &str, title: &str, source: TitleSource) -> Result<Task> {

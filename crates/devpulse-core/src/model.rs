@@ -486,6 +486,9 @@ pub struct TaskDetail {
     /// 当前会话由隔离工作区自动降级为直接改原目录时的说明与分支保护提示（仅本机）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_fallback: Option<WorkspaceFallbackInfo>,
+    /// 本任务单独指定的安全策略（`read_only` / `supervised` / `auto` / `full_access`；为空时跟随全局设置）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security_policy: Option<String>,
     pub task: Task,
     pub sessions: Vec<Session>,
     pub turns: Vec<Turn>,

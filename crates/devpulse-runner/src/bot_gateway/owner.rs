@@ -73,7 +73,7 @@ pub(super) async fn execute(
             .into_iter()
             .filter(|a| {
                 a.enabled
-                    && a.builtin
+                    && !a.id.starts_with("bot:")
                     && allowed_agents
                         .as_ref()
                         .is_none_or(|allow| allow.iter().any(|x| x == &a.id))
@@ -94,58 +94,84 @@ pub(super) async fn execute(
         let project_ref = v["project_id"]
             .as_str()
             .or_else(|| v["project"].as_str())
-            .ok_or("missing project_id")?;
-        let agent = field(v, "local_agent")?.trim().to_lowercase();
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("缺少项目标识（project_id / project）")?;
         let allowed_agents: Option<Vec<String>> = binding["allowed_agents"]
             .as_array()
             .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect());
-        if !e
+        let enabled_local_agents: Vec<String> = e
             .agents_list()
-            .iter()
-            .any(|a| a.id == agent && a.enabled && a.builtin && !agent.starts_with("bot:"))
-            || allowed_agents
-                .as_ref()
-                .is_some_and(|allow| !allow.iter().any(|x| x == &agent))
+            .into_iter()
+            .filter(|a| {
+                a.enabled
+                    && !a.id.starts_with("bot:")
+                    && allowed_agents
+                        .as_ref()
+                        .is_none_or(|allow| allow.iter().any(|x| x == &a.id))
+            })
+            .map(|a| a.id)
+            .collect();
+        let agent = match v["local_agent"]
+            .as_str()
+            .or_else(|| v["agent"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
         {
-            return Err("agent".into());
+            Some(a) => a.to_lowercase(),
+            None => enabled_local_agents
+                .first()
+                .cloned()
+                .ok_or("本机未启用允许调用的本地 Agent")?,
+        };
+        if !enabled_local_agents.iter().any(|a| a == &agent) {
+            return Err(format!("Agent「{agent}」未启用或不在该 Bot 的允许列表中").into());
         }
         let prompt = clean(field(v, "text")?);
         if prompt.trim().is_empty() {
-            return Err("empty".into());
+            return Err("任务内容不能为空".into());
         }
         let (task, device_id, device_slug) = {
             let mut s = db(e);
             let dev_id = s.device_id().to_string();
             let dev_slug = s.device_slug();
-            // 支持直接传 project_id、项目名或 `<device_slug>/<project>` 可读编址
+            // 支持直接传 project_id、项目名（不区分大小写）或 `<device_slug>/<project>` 可读编址
             let resolved_project = if let Some((pref_dev, pref_proj)) = project_ref.split_once('/') {
                 if normalize_device_slug(pref_dev) != dev_slug && pref_dev != dev_id {
-                    return Err("device".into());
+                    return Err("目标设备不匹配".into());
                 }
                 let want = normalize_device_slug(pref_proj);
                 s.list_projects()?
                     .into_iter()
-                    .find(|p| p.project.id == pref_proj || normalize_device_slug(&p.project.name) == want)
+                    .find(|p| {
+                        p.project.id == pref_proj
+                            || p.project.name.eq_ignore_ascii_case(pref_proj)
+                            || normalize_device_slug(&p.project.name) == want
+                    })
                     .map(|p| p.project.id)
-                    .ok_or("project")?
+                    .ok_or("未找到对应项目")?
             } else if s.get_project(project_ref).is_ok() {
                 project_ref.to_string()
             } else {
                 let want = normalize_device_slug(project_ref);
                 s.list_projects()?
                     .into_iter()
-                    .find(|p| normalize_device_slug(&p.project.name) == want)
+                    .find(|p| {
+                        p.project.name.eq_ignore_ascii_case(project_ref)
+                            || normalize_device_slug(&p.project.name) == want
+                    })
                     .map(|p| p.project.id)
-                    .ok_or("project")?
+                    .ok_or("未找到对应项目")?
             };
-            s.bot_grant(bot, &resolved_project, true)?;
+            s.bot_grant(bot, &resolved_project, true)
+                .map_err(|_| "该项目未在 Bot 白名单中，或未开启「允许 Bot 在本机开任务」")?;
             s.bot_limit(bot)?;
             if v["target_device_id"]
                 .as_str()
                 .is_some_and(|t| t != dev_id)
                 || s.get_project(&resolved_project)?.local_path.is_none()
             {
-                return Err("device".into());
+                return Err("目标设备不可用或项目未绑定本地路径".into());
             }
             let trace = v["origin_trace_id"]
                 .as_str()
@@ -171,10 +197,18 @@ pub(super) async fn execute(
             s.bot_mark_remote_with_as(&t.id, bot, &trace, v["as"].as_str())?;
             (t, dev_id, dev_slug)
         };
+        let security_policy = v["security_policy"]
+            .as_str()
+            .or_else(|| v["policy"].as_str())
+            .map(str::to_owned);
+        let read_only = v["read_only"].as_bool().unwrap_or(false)
+            || security_policy.as_deref() == Some("read_only");
         let input = DispatchInput {
             text: prompt,
             model: v["model"].as_str().map(str::to_owned),
             effort: v["effort"].as_str().map(str::to_owned),
+            read_only,
+            security_policy,
             ..Default::default()
         };
         e.dispatch(&task.id, input).await?;
@@ -189,12 +223,52 @@ pub(super) async fn execute(
     let (_, id) = parse_task_handle(raw_id);
     let detail = {
         let s = db(e);
-        if s.bot_remote(id)?.as_deref() != Some(bot) {
-            return Err("owner".into());
+        // 只要任务归属本项目白名单且已开启远程权限即可操作；仅阻止跨 Bot 越权访问其他 Bot 创建的任务
+        if let Some(owner_bot) = s.bot_remote(id)?
+            && owner_bot != *bot
+        {
+            return Err("该任务由其他 Bot 创建，无权访问".into());
         }
         let t = s.get_task(id)?;
-        s.bot_grant(bot, t.project_id.as_deref().ok_or("project")?, true)?;
+        let pid = t.project_id.as_deref().ok_or("该任务未绑定项目")?;
+        s.bot_grant(bot, pid, true)
+            .map_err(|_| "该项目未在 Bot 白名单中，或未开启「允许 Bot 在本机开任务」")?;
         s.task_detail(id)?
+    };
+    let normalize_decision = |raw: &str| -> Result<&'static str> {
+        match raw.trim() {
+            "" | "accept" | "allow" | "once" | "approve" => Ok("accept"),
+            "acceptForSession" | "accept_for_session" | "session" | "always" => {
+                Ok("acceptForSession")
+            }
+            "decline" | "deny" | "reject" => Ok("decline"),
+            "cancel" => Ok("cancel"),
+            other => Err(format!("不支持的审批决定：{other}").into()),
+        }
+    };
+    let respond_task_approval = async |approval_id_opt: Option<&str>, decision_raw: &str| -> Result<Value> {
+        let decision = normalize_decision(decision_raw)?;
+        let pending_list = e.pending_approvals_for_task(id);
+        let aid = match approval_id_opt.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(wanted) => {
+                if !pending_list.iter().any(|x| x["approval_id"].as_str() == Some(wanted)) {
+                    return Err("指定的审批请求不存在、已处理或不属于该任务".into());
+                }
+                wanted.to_string()
+            }
+            None => pending_list
+                .last()
+                .and_then(|x| x["approval_id"].as_str())
+                .map(str::to_owned)
+                .ok_or("当前任务没有待审批请求")?,
+        };
+        e.respond_approval(&aid, decision).await?;
+        Ok(json!({
+            "ok": true,
+            "task_id": id,
+            "approval_id": aid,
+            "decision": decision
+        }))
     };
     match op.rsplit('/').next().unwrap_or("") {
         "watch" | "events" | "stream" => {
@@ -215,9 +289,11 @@ pub(super) async fn execute(
                 })
                 .collect();
             let stat = e.diff_stat(id).unwrap_or_default();
+            let pending_approvals = e.pending_approvals_for_task(id);
             return Ok(json!({
                 "status": detail.task.status,
-                "pending_approval": e.has_pending_approval_for_task(id),
+                "pending_approval": !pending_approvals.is_empty(),
+                "pending_approvals": pending_approvals,
                 "items": items,
                 "files": stat.len(),
                 "additions": stat.iter().map(|i| i.additions).sum::<i64>(),
@@ -234,8 +310,18 @@ pub(super) async fn execute(
                 "changed_files": changed_files
             }));
         }
-        "approve" | "approval" | "approvals" | "respond_approval" => {
-            return Err("ApprovalDesktopOnly: 审批仅允许在桌面端处理".into());
+        "approvals" => {
+            let pending_approvals = e.pending_approvals_for_task(id);
+            return Ok(json!({
+                "task_id": id,
+                "pending_approval": !pending_approvals.is_empty(),
+                "pending_approvals": pending_approvals
+            }));
+        }
+        "approve" | "approval" | "respond_approval" => {
+            let aid = v["approval_id"].as_str().or_else(|| v["id"].as_str());
+            let dec = v["decision"].as_str().unwrap_or("accept");
+            return respond_task_approval(aid, dec).await;
         }
         "stop" => e.interrupt(id).await?,
         "archive" => {
@@ -243,9 +329,49 @@ pub(super) async fn execute(
             e.archive_task(id).await?;
         }
         "answer" | "steer" | "follow_up" | "fresh_context" => {
+            // 若 answer 显式传入 decision 或 approval_id 且未附带回复正文，直接代审批
+            let raw_text = v["text"].as_str().map(clean).unwrap_or_default();
+            if raw_text.trim().is_empty()
+                && (v["decision"].is_string() || v["approval_id"].is_string())
+            {
+                let aid = v["approval_id"].as_str().or_else(|| v["id"].as_str());
+                let dec = v["decision"].as_str().unwrap_or("accept");
+                return respond_task_approval(aid, dec).await;
+            }
+            if raw_text.trim().is_empty() {
+                return Err("回复或纠偏内容不能为空".into());
+            }
             check_chain(bot, v, f.sent)?;
+            let security_policy = v["security_policy"]
+                .as_str()
+                .or_else(|| v["policy"].as_str())
+                .map(str::to_owned);
+            let read_only = v["read_only"].as_bool().unwrap_or(false)
+                || security_policy.as_deref() == Some("read_only");
+            let req_agent = v["local_agent"]
+                .as_str()
+                .or_else(|| v["agent"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_lowercase);
+            if let Some(ref ag) = req_agent {
+                let allowed_agents: Option<Vec<String>> = binding["allowed_agents"]
+                    .as_array()
+                    .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect());
+                if ag.starts_with("bot:")
+                    || !e.agents_list().iter().any(|a| {
+                        a.id == *ag
+                            && a.enabled
+                            && allowed_agents
+                                .as_ref()
+                                .is_none_or(|allow| allow.iter().any(|x| x == &a.id))
+                    })
+                {
+                    return Err(format!("Agent「{ag}」未启用或不在该 Bot 的允许列表中").into());
+                }
+            }
             let input = DispatchInput {
-                text: clean(field(v, "text")?),
+                text: raw_text,
                 intent: Some(
                     match op.rsplit('/').next() {
                         Some("steer") => "steer",
@@ -254,6 +380,11 @@ pub(super) async fn execute(
                     }
                     .into(),
                 ),
+                agent: req_agent,
+                model: v["model"].as_str().map(str::to_owned),
+                effort: v["effort"].as_str().map(str::to_owned),
+                read_only,
+                security_policy,
                 ..Default::default()
             };
             e.dispatch(id, input).await?;
@@ -353,6 +484,16 @@ async fn bot_isolation_enforces_whitelist_remote_switch_and_desktop_approval_inn
     assert_eq!(e.effective_runtime_mode(&local_task), RuntimeMode::FullAccess);
     assert_eq!(e.effective_runtime_mode(&remote_task), RuntimeMode::Auto);
 
+    // 3a. 单对话安全策略覆盖：本地任务可自由切换 supervised / auto / full_access / read_only；Bot 反向任务受权限上限约束
+    assert_eq!(e.task_security_policy_set(&local_task, Some("supervised")).unwrap().as_deref(), Some("supervised"));
+    assert_eq!(e.effective_runtime_mode(&local_task), RuntimeMode::Supervised);
+    assert_eq!(e.task_security_policy_set(&local_task, Some("auto")).unwrap().as_deref(), Some("auto"));
+    assert_eq!(e.effective_runtime_mode(&local_task), RuntimeMode::Auto);
+    assert_eq!(e.task_security_policy_set(&local_task, Some("read_only")).unwrap().as_deref(), Some("read_only"));
+    assert_eq!(e.effective_runtime_mode(&local_task), RuntimeMode::FullAccess);
+    assert_eq!(e.task_security_policy_set(&local_task, None).unwrap(), None);
+    assert!(e.task_security_policy_set(&remote_task, Some("full_access")).is_err());
+
     // 3b. 配置 max_runtime_mode = "supervised" 与 allowed_agents 白名单时严格收紧到 Supervised 且过滤 Agent
     db(&e)
         .bot_permissions_ex(
@@ -365,6 +506,7 @@ async fn bot_isolation_enforces_whitelist_remote_switch_and_desktop_approval_inn
         )
         .unwrap();
     assert_eq!(e.effective_runtime_mode(&remote_task), RuntimeMode::Supervised);
+    assert!(e.task_security_policy_set(&remote_task, Some("auto")).is_err());
     let binding_strict = db(&e).bots().unwrap().remove(0);
     let strict_devices = execute(&e, &binding_strict, &f_dev, &json!({})).await.unwrap();
     let strict_agents: Vec<_> = strict_devices["agents"]
@@ -375,26 +517,48 @@ async fn bot_isolation_enforces_whitelist_remote_switch_and_desktop_approval_inn
         .collect();
     assert!(strict_agents.iter().all(|a| *a == "codex"));
 
-    for bad_op in ["owner/approve", "owner/approval", "owner/respond_approval"] {
-        let f = peer.seal(&bot, &owner.public(), bad_op, &json!({})).unwrap();
-        let err = execute(
-            &e,
-            &binding_remote,
-            &f,
-            &json!({"task_id":remote_task,"decision":"accept"}),
-        )
+    // 3c. Bot 可查询待审批列表并代审批白名单项目内任务（含本机桌面创建的白名单项目任务），非白名单任务仍被拒绝
+    let f_list = peer.seal(&bot, &owner.public(), "owner/approvals", &json!({})).unwrap();
+    let list_res = execute(&e, &binding_remote, &f_list, &json!({"task_id": local_task}))
         .await
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("ApprovalDesktopOnly"), "unexpected err for {bad_op}: {err}");
-    }
+        .unwrap();
+    assert_eq!(list_res["pending_approval"], json!(false));
+    assert_eq!(list_res["pending_approvals"], json!([]));
 
-    // 4. watch 仅提供只读 pending_approval 状态
+    let f_approve = peer.seal(&bot, &owner.public(), "owner/approve", &json!({})).unwrap();
+    let err_no_pending = execute(
+        &e,
+        &binding_remote,
+        &f_approve,
+        &json!({"task_id": remote_task, "decision": "accept"}),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err_no_pending.contains("没有待审批请求"),
+        "expected no-pending-approval message, got: {err_no_pending}"
+    );
+
+    // 非白名单项目的任务即使调用 approvals/watch/answer 仍严格拒绝
+    let blocked_task = db(&e)
+        .create_task(&serde_json::from_value(json!({"project_id": blocked, "engine": "codex"})).unwrap())
+        .unwrap()
+        .task
+        .id;
+    assert!(
+        execute(&e, &binding_remote, &f_list, &json!({"task_id": blocked_task}))
+            .await
+            .is_err()
+    );
+
+    // 4. watch 同时返回 pending_approval 布尔值与 pending_approvals 详情列表
     let f_watch = peer.seal(&bot, &owner.public(), "owner/watch", &json!({})).unwrap();
     let watch = execute(&e, &binding_remote, &f_watch, &json!({"task_id":remote_task}))
         .await
         .unwrap();
     assert_eq!(watch["pending_approval"], json!(false));
+    assert_eq!(watch["pending_approvals"], json!([]));
 }
 
 #[cfg(all(test, unix))]
@@ -560,5 +724,247 @@ for line in sys.stdin:
             .iter()
             .any(|w| w["target_kind"] == "owner")
     );
+    e.shutdown().await;
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn bot_remote_start_answer_steer_no_403_and_proxy_approve_works() {
+    tokio::time::timeout(Duration::from_secs(45), async {
+        bot_remote_start_answer_steer_no_403_and_proxy_approve_works_inner().await;
+    })
+    .await
+    .expect("bot_remote_start_answer_steer_no_403_and_proxy_approve_works timed out");
+}
+
+#[cfg(all(test, unix))]
+async fn bot_remote_start_answer_steer_no_403_and_proxy_approve_works_inner() {
+    use crate::{agents::AgentConfig, git};
+    use devpulse_core::bot::hash;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let repo = root.join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    for args in [
+        vec!["init", "-q", "-b", "main"],
+        vec![
+            "-c",
+            "user.name=Bot",
+            "-c",
+            "user.email=b@example.org",
+            "commit",
+            "-qm",
+            "init",
+            "--allow-empty",
+        ],
+    ] {
+        git::run(&repo, &args).unwrap();
+    }
+    // 模拟 ACP Agent：收到包含 "NEED_APPROVAL" 的提示时先向宿主发起 session/request_permission，拿到批准后结束回合
+    let script = root.join("mock_approve.py");
+    std::fs::write(
+        &script,
+        r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    m = json.loads(line)
+    if "id" not in m:
+        continue
+    method = m.get("method", "")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":m["id"],"result":{"protocolVersion":1,"agentCapabilities":{}}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":m["id"],"result":{"sessionId":"s-ap"}}), flush=True)
+    elif method == "session/prompt":
+        txt = json.dumps(m.get("params", {}), ensure_ascii=False)
+        if "NEED_APPROVAL" in txt:
+            print(json.dumps({
+                "jsonrpc":"2.0",
+                "id":"perm-1",
+                "method":"session/request_permission",
+                "params":{
+                    "sessionId":"s-ap",
+                    "toolCall":{"toolCallId":"tc-1","title":"cargo test --workspace","kind":"execute"},
+                    "options":[{"optionId":"allow_once","name":"Allow once","kind":"allow_once"}]
+                }
+            }), flush=True)
+            # 等待宿主把审批结果回写进来
+            for resp_line in sys.stdin:
+                rm = json.loads(resp_line)
+                if rm.get("id") == "perm-1":
+                    break
+        print(json.dumps({"jsonrpc":"2.0","id":m["id"],"result":{"stopReason":"end_turn"}}), flush=True)
+    else:
+        print(json.dumps({"jsonrpc":"2.0","id":m["id"],"result":{}}), flush=True)
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let e = Engine::new(
+        Arc::new(Mutex::new(Store::open_in_memory().unwrap())),
+        root.join("data"),
+        Arc::new(|_| {}),
+    );
+    let cfg: AgentConfig = serde_json::from_value(json!({
+        "id": "custom-acp",
+        "name": "Custom ACP",
+        "driver": "acp",
+        "command": script,
+        "enabled": true,
+        "builtin": false
+    }))
+    .unwrap();
+    e.agents_save(cfg).unwrap();
+    let project = db(&e)
+        .add_project("myproj", repo.to_str().unwrap(), None)
+        .unwrap()
+        .project
+        .id;
+    let bot = new_id();
+    let owner = Identity::generate().unwrap();
+    let peer = Identity::generate().unwrap();
+    save(&bot, &owner).unwrap();
+    {
+        let s = db(&e);
+        s.bot_invite(
+            &bot,
+            "127.0.0.1",
+            None,
+            &owner.public(),
+            "ticket",
+            std::slice::from_ref(&project),
+            true,
+        )
+        .unwrap();
+        let code = s
+            .bot_claim(&bot, "ticket", &peer.public(), &hash("token"), &json!({"name": "Muse"}))
+            .unwrap();
+        s.bot_confirm(&bot, &code).unwrap();
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/api/bot/v1", listener.local_addr().unwrap());
+    let server = serve(e.clone(), listener).unwrap();
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+
+    let post_op = async |op: &str, mut body: Value| -> (reqwest::StatusCode, Value) {
+        body["token"] = json!("token");
+        let f = peer.seal(&bot, &owner.public(), op, &body).unwrap();
+        let resp = http
+            .post(format!("{url}/{op}"))
+            .bearer_auth("token")
+            .header(devpulse_core::protocol::HEADER_MIAOMO, "1")
+            .json(&f)
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status();
+        let reply: Frame = resp.json().await.unwrap();
+        let plain = peer.open(&reply, &owner.public(), 300000).unwrap();
+        (status, plain["result"].clone())
+    };
+
+    // 1. 认证通过后的业务报错（如未知项目）返回 HTTP 200 + 结构化 error，不再误报 403
+    let (st_bad, res_bad) = post_op("owner/start", json!({"project":"nonexistent","text":"hi"})).await;
+    assert_eq!(st_bad, reqwest::StatusCode::OK);
+    assert!(res_bad["error"].as_str().unwrap().contains("未找到对应项目"));
+
+    // 2. owner/start 支持自定义已启用 ACP Agent 与审批流
+    let (st_start, res_start) = post_op(
+        "owner/start",
+        json!({"project":"myproj","agent":"custom-acp","text":"NEED_APPROVAL run tests"}),
+    )
+    .await;
+    assert_eq!(st_start, reqwest::StatusCode::OK);
+    let task_id = res_start["task_id"].as_str().expect("start should return task_id").to_string();
+
+    // 等待审批出现
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if e.has_pending_approval_for_task(&task_id) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .expect("approval did not appear");
+
+    // 3. owner/watch 与 owner/approvals 返回具体 pending_approvals 列表
+    let (st_watch, watch_res) = post_op("owner/watch", json!({"task_id": task_id})).await;
+    assert_eq!(st_watch, reqwest::StatusCode::OK);
+    assert_eq!(watch_res["pending_approval"], json!(true));
+    assert_eq!(watch_res["pending_approvals"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        watch_res["pending_approvals"][0]["command"],
+        json!("cargo test --workspace")
+    );
+
+    // 4. Bot 通过 owner/approve 代审批（无需手填 approval_id，默认批准最新一条）
+    let (st_ap, ap_res) = post_op(
+        "owner/approve",
+        json!({"task_id": task_id, "decision": "accept"}),
+    )
+    .await;
+    assert_eq!(st_ap, reqwest::StatusCode::OK);
+    assert_eq!(ap_res["ok"], json!(true));
+    assert_eq!(ap_res["decision"], json!("accept"));
+
+    // 等待回合正常完成
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while db(&e).is_task_busy(&task_id).unwrap() {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .expect("turn did not finish after bot proxy approval");
+
+    // 5. 回合结束后通过 owner/answer 继续追问，HTTP 200 成功
+    let (st_ans, ans_res) = post_op(
+        "owner/answer",
+        json!({"task_id": task_id, "text": "继续总结一下结果"}),
+    )
+    .await;
+    assert_eq!(st_ans, reqwest::StatusCode::OK);
+    assert_eq!(ans_res["ok"], json!(true));
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while db(&e).is_task_busy(&task_id).unwrap() {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .expect("follow-up answer turn did not finish");
+
+    // 6. 桌面创建的白名单项目任务同样允许 Bot remote steer/answer（不报 403/owner）
+    let desktop_task = db(&e)
+        .create_task(&serde_json::from_value(json!({"project_id": project, "engine": "custom-acp"})).unwrap())
+        .unwrap()
+        .task
+        .id;
+    let (st_steer, steer_res) = post_op(
+        "owner/steer",
+        json!({"task_id": desktop_task, "text": "帮我看下 main 分支"}),
+    )
+    .await;
+    assert_eq!(st_steer, reqwest::StatusCode::OK);
+    assert_eq!(steer_res["ok"], json!(true));
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while db(&e).is_task_busy(&desktop_task).unwrap() {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .expect("desktop task steer turn did not finish");
+
+    server.abort();
     e.shutdown().await;
 }

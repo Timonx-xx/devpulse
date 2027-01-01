@@ -2355,12 +2355,19 @@ async fn create_task(
     excluded_kb: Option<Vec<String>>,
     task_profile: Option<String>,
     slot_overrides: Option<std::collections::BTreeMap<String, String>>,
+    security_policy: Option<String>,
 ) -> CmdResult<TaskDetail> {
     let agent = input.engine.clone();
     let parsed_profile = task_profile
         .as_deref()
         .filter(|s| !s.is_empty() && *s != "auto")
         .and_then(knowledge::TaskProfile::parse);
+    let normalized_policy = security_policy
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let effective_read_only = read_only.unwrap_or(false) || normalized_policy.as_deref() == Some("read_only");
     st.engine
         .create_task(
             input,
@@ -2371,14 +2378,26 @@ async fn create_task(
                 agent,
                 model,
                 effort,
-                read_only: read_only.unwrap_or(false),
+                read_only: effective_read_only,
                 pinned_kb,
                 excluded_kb,
                 task_profile: parsed_profile,
                 slot_overrides,
+                security_policy: normalized_policy,
             },
         )
         .await
+        .map_err(err)
+}
+
+#[tauri::command]
+fn task_security_policy_set(
+    st: State<'_, AppState>,
+    task_id: String,
+    policy: Option<String>,
+) -> CmdResult<Option<String>> {
+    st.engine
+        .task_security_policy_set(&task_id, policy.as_deref())
         .map_err(err)
 }
 
@@ -2397,6 +2416,9 @@ async fn task_confirm_execute(
 ) -> CmdResult<Turn> {
     bot.mark_task_confirmed_from_desktop(&task_id);
     st.hub_bridge.mark_task_confirmed_from_desktop(&task_id);
+    if st.engine.task_security_policy_get(&task_id).as_deref() == Some("read_only") {
+        let _ = st.engine.task_security_policy_set(&task_id, None);
+    }
     let text = prompt
         .as_deref()
         .map(str::trim)
@@ -4437,6 +4459,7 @@ pub fn run() {
             kb_plan,
             task_kb_prefs_get,
             task_kb_prefs_set,
+            task_security_policy_set,
             kb_create,
             kb_save,
             kb_meta,

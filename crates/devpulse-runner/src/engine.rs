@@ -425,6 +425,9 @@ pub struct DispatchInput {
     /// 可选：用户通过账单栏「本次改用此项」显式翻转的规则槽位覆盖。
     #[serde(default)]
     pub slot_overrides: Option<BTreeMap<String, String>>,
+    /// 可选：对话下方显式选择的安全策略（`read_only` / `supervised` / `auto` / `full_access`）。
+    #[serde(default)]
+    pub security_policy: Option<String>,
 }
 
 impl From<String> for DispatchInput {
@@ -469,6 +472,8 @@ struct ThreadCtx {
     connectors_mounted: Vec<String>,
     /// 本线程当前生效的只读分析沙箱标记（仅控制按回合切换 `sandboxPolicy`，不改动系统提示词）。
     read_only: bool,
+    /// 本线程最近一次应用给 Codex 的非只读权限档位（切换对话安全策略时用于按回合下发新 `approvalPolicy`/`sandboxPolicy`）。
+    runtime_mode: RuntimeMode,
     /// 本线程是否已挂载 L2 知识库只读 MCP 端点。
     kb_mcp_url: Option<String>,
     /// 本线程的 Agent 环境指纹（涵盖 MCP 别名、停用列表、扩展覆盖等，用于线程复用判定）。
@@ -3331,8 +3336,18 @@ impl Engine {
                 active: None,
                 plan: None,
                 knowledge: prev_knowledge,
-                model: resp.get("model").and_then(Value::as_str).map(str::to_string),
-                effort: resp.get("reasoningEffort").and_then(Value::as_str).map(str::to_string),
+                model: resp
+                    .get("model")
+                    .or_else(|| resp.pointer("/thread/model"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                effort: resp
+                    .get("reasoningEffort")
+                    .or_else(|| resp.pointer("/thread/reasoningEffort"))
+                    .or_else(|| resp.get("effort"))
+                    .or_else(|| resp.pointer("/thread/effort"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
                 overridden: explicit,
                 usage_track: HashMap::new(),
                 pds_fp: desired_pds_fp,
@@ -3340,6 +3355,7 @@ impl Engine {
                 connectors_fp: desired_connectors_fp,
                 connectors_mounted,
                 read_only,
+                runtime_mode,
                 kb_mcp_url: kb_url,
                 agent_env_fp: final_env_fp,
                 instruction_sources,
@@ -3351,7 +3367,8 @@ impl Engine {
     /// 派发消息：首轮 / 追问 / 纠偏 / 新上下文；支持任意已配置 Agent（Codex / Claude / Grok / ACP）与自由切换。
     pub async fn dispatch(self: &Arc<Self>, task_id: &str, mut input: DispatchInput) -> Result<Turn> {
         let relay = self.relay_admit(task_id, &mut input).await?;
-        let res = self.dispatch_turn(task_id, input).await;
+        let relay_active = relay.is_some();
+        let res = self.dispatch_turn_inner(task_id, input, relay_active).await;
         if let (Some(prev), Err(_)) = (&relay, &res) {
             self.relay_admit_failed(prev);
         }
@@ -3360,6 +3377,10 @@ impl Engine {
     }
 
     pub(crate) async fn dispatch_turn(self: &Arc<Self>, task_id: &str, input: DispatchInput) -> Result<Turn> {
+        self.dispatch_turn_inner(task_id, input, false).await
+    }
+
+    async fn dispatch_turn_inner(self: &Arc<Self>, task_id: &str, mut input: DispatchInput, relay_active: bool) -> Result<Turn> {
         let _guard = self.workspace_gate.read().await;
         let text = input.text.trim().to_string();
         if text.is_empty() {
@@ -3467,6 +3488,17 @@ impl Engine {
                 prefs.slot_overrides = ov.clone();
             }
             let _ = self.task_kb_prefs_set(task_id, &prefs);
+        }
+        // 对话级安全策略：显式携带时先持久化并校验 Bot 上限；未显式携带且非接力棒时尊重已选 `read_only`
+        if let Some(ref p) = input.security_policy
+            && !p.trim().is_empty()
+        {
+            let saved = self.task_security_policy_set(task_id, Some(p))?;
+            if saved.as_deref() == Some("read_only") {
+                input.read_only = true;
+            }
+        } else if !relay_active && !input.read_only && self.task_security_policy_get(task_id).as_deref() == Some("read_only") {
+            input.read_only = true;
         }
         {
             let mut rt = lock(&self.rt);
@@ -3598,7 +3630,7 @@ impl Engine {
             self.mark_task_stopped_preserving_workspace(task_id, &session.id);
             return Err(EngineError::Invalid("任务已手动停止".into()));
         }
-        let (thread_was_read_only, kb_mcp_mounted, mcp_mounted) = {
+        let (thread_was_read_only, thread_runtime_mode, kb_mcp_mounted, mcp_mounted) = {
             let rt = lock(&self.rt);
             rt.threads
                 .get(&tid)
@@ -3614,9 +3646,9 @@ impl Engine {
                         list.push(grafana::GRAFANA_MCP_SERVER_NAME.to_string());
                     }
                     list.extend(t.connectors_mounted.iter().cloned());
-                    (t.read_only, t.kb_mcp_url.is_some(), list)
+                    (t.read_only, Some(t.runtime_mode), t.kb_mcp_url.is_some(), list)
                 })
-                .unwrap_or((false, false, Vec::new()))
+                .unwrap_or((false, None, false, Vec::new()))
         };
         let (model, effort) = self
             .turn_model_with_override(
@@ -3743,12 +3775,16 @@ impl Engine {
             &text,
             coauthor_tail.as_deref(),
         );
+        let runtime_mode = self.effective_runtime_mode(task_id);
         {
             let mut rt = lock(&self.rt);
             if let Some(t) = rt.threads.get_mut(&tid) {
                 t.pending_turn = Some(turn.id.clone());
                 t.plan = None;
                 t.read_only = read_only;
+                if !read_only {
+                    t.runtime_mode = runtime_mode;
+                }
             }
         }
         self.begin_turn_guard(task_id, &session.id, &turn.id, read_only);
@@ -3758,12 +3794,11 @@ impl Engine {
         self.emit_task(task_id);
 
         self.record_attachments(task_id, &turn.id, &files);
-        let runtime_mode = self.effective_runtime_mode(task_id);
         let mut params = json!({"threadId": tid, "input": inputs, "clientUserMessageId": turn.id});
         if read_only {
             params["approvalPolicy"] = json!("never");
             params["sandboxPolicy"] = json!({"type": "readOnly"});
-        } else if was_prev_read_only || thread_was_read_only {
+        } else if was_prev_read_only || thread_was_read_only || thread_runtime_mode != Some(runtime_mode) {
             params["approvalPolicy"] = json!(runtime_mode.approval());
             params["sandboxPolicy"] = runtime_mode.sandbox_policy();
         }
@@ -3774,12 +3809,23 @@ impl Engine {
             params["effort"] = json!(e);
         }
         let server = self.server().await?;
+        let (progress_model, progress_effort) = {
+            let rt = lock(&self.rt);
+            let t = rt.threads.get(&tid);
+            (
+                model
+                    .clone()
+                    .or_else(|| t.and_then(|x| x.model.clone()))
+                    .or_else(|| model_hint.clone()),
+                effort.clone().or_else(|| t.and_then(|x| x.effort.clone())),
+            )
+        };
         self.emit_progress(
             task_id,
             "turn_start",
             format!("正在等待 {} 开始响应…", agent_cfg.name),
-            model.as_deref().or(model_hint.as_deref()),
-            effort.as_deref(),
+            progress_model.as_deref(),
+            progress_effort.as_deref(),
         );
         let prep_rx = self.arm_prep_cancel(task_id);
         let res = tokio::select! {
@@ -3804,6 +3850,34 @@ impl Engine {
                 if let Some(eid) = r.pointer("/turn/id").and_then(Value::as_str) {
                     self.bind_turn(&tid, eid);
                 }
+                let turn_reported_model = r
+                    .pointer("/turn/model")
+                    .or_else(|| r.get("model"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let turn_reported_effort = r
+                    .pointer("/turn/effort")
+                    .or_else(|| r.pointer("/turn/reasoningEffort"))
+                    .or_else(|| r.get("reasoningEffort"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let (stream_model, stream_effort) = {
+                    let mut rt = lock(&self.rt);
+                    if let Some(t) = rt.threads.get_mut(&tid) {
+                        if let Some(m) = turn_reported_model {
+                            t.model = Some(m);
+                        }
+                        if let Some(e) = turn_reported_effort {
+                            t.effort = Some(e);
+                        }
+                        (
+                            t.model.clone().or_else(|| progress_model.clone()),
+                            t.effort.clone().or_else(|| progress_effort.clone()),
+                        )
+                    } else {
+                        (progress_model.clone(), progress_effort.clone())
+                    }
+                };
                 if let Some(ref plan) = kb_plan {
                     self.record_knowledge_plan(task_id, Some(&tid), &turn.id, plan);
                 }
@@ -3818,8 +3892,8 @@ impl Engine {
                     task_id,
                     "streaming",
                     format!("{} 已接手，等待输出流…", agent_cfg.name),
-                    model.as_deref().or(model_hint.as_deref()),
-                    effort.as_deref(),
+                    stream_model.as_deref(),
+                    stream_effort.as_deref(),
                 );
                 Ok(lock(&self.store).get_turn(&turn.id)?)
             }
@@ -4182,12 +4256,17 @@ impl Engine {
         let s = lock(&self.store).set_session_status(&session.id, SessionStatus::Running)?;
         self.emit(EngineEvent::SessionUpdated { task_id: task_id.clone(), session: s });
         self.emit(EngineEvent::TurnUpdated { task_id: task_id.clone(), turn: turn.clone() });
+        let effective_effort = lock(&handle.thought)
+            .current
+            .clone()
+            .or_else(|| input.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+            .or_else(|| agent_cfg.default_effort.clone());
         self.emit_progress(
             &task_id,
             "streaming",
             format!("{} 已接手，等待输出流…", agent_cfg.name),
             effective_model.as_deref(),
-            input.effort.as_deref().or(agent_cfg.default_effort.as_deref()),
+            effective_effort.as_deref(),
         );
         self.emit_task(&task_id);
 
@@ -4262,7 +4341,7 @@ impl Engine {
                 }
                 let raw_usage = res.as_ref().ok().and_then(|v| v.get("usage")).filter(|x| x.is_object());
                 let acp_usage = raw_usage.and_then(Tokens::parse);
-                if acp_usage.is_some() || at.model.is_some() {
+                if acp_usage.is_some() || at.model.is_some() || at.effort.is_some() {
                     let t = acp_usage.unwrap_or_default();
                     let field = |keys: &[&str]| {
                         keys.iter().find_map(|k| raw_usage?.get(*k)?.as_i64()).filter(|&n| n > 0)
@@ -5434,7 +5513,9 @@ impl Engine {
         let turn_id = turn.id.clone();
         let stream_agent_id = session.engine.clone();
         tokio::spawn(async move {
-            let mut detected_model = model;
+            let mut detected_model = model.clone();
+            let latest_model = Mutex::new(model);
+            let recorded_usage = AtomicBool::new(false);
             let recorded_agent_msg = AtomicBool::new(false);
             let mut pending_tools: HashMap<String, (ItemKind, String, String)> = HashMap::new();
             let plan_tracker = Mutex::new(StreamPlanTracker::default());
@@ -5453,7 +5534,15 @@ impl Engine {
                     }
                 }
                 stream_cli::StreamCliEvent::Model(m) => {
-                    detected_model = Some(m);
+                    detected_model = Some(m.clone());
+                    *lock(&latest_model) = Some(m.clone());
+                    engine.emit_progress(
+                        &task_id,
+                        "streaming",
+                        "正在生成输出…",
+                        Some(m.as_str()),
+                        effort.as_deref(),
+                    );
                 }
                 stream_cli::StreamCliEvent::Delta { item_id, kind, text } => {
                     engine.emit(EngineEvent::Delta {
@@ -5540,7 +5629,26 @@ impl Engine {
                     }
                     engine.track_tool(&turn_id, &id, true);
                     if kind == ItemKind::FileChange {
-                        engine.emit(EngineEvent::DiffUpdated { task_id: task_id.clone(), turn_id: turn_id.clone() });
+                        if calls == 0 && (detected_model.is_some() || effort.is_some()) {
+                let u = TurnUsage {
+                    turn_id: turn_id.clone(),
+                    model: detected_model.clone(),
+                    effort: effort.clone(),
+                    input: cum.input,
+                    cached: cum.cache_read.unwrap_or(0),
+                    output: cum.output,
+                    reasoning: cum.reasoning,
+                    total: cum.total,
+                    calls,
+                    last_context,
+                    peak_context,
+                    context_window,
+                    cache_write: cum.cache_write,
+                };
+                let _ = lock(&engine.store).set_turn_usage(&u, cum.evidence(false, false));
+                engine.emit(EngineEvent::UsageUpdated { task_id: task_id.clone(), usage: u });
+            }
+            engine.emit(EngineEvent::DiffUpdated { task_id: task_id.clone(), turn_id: turn_id.clone() });
                         engine.observe_turn_guard(
                             &task_id,
                             &sess_id,
@@ -5654,6 +5762,7 @@ impl Engine {
                         cache_write: cum.cache_write,
                     };
                     let _ = lock(&engine.store).set_turn_usage(&u, cum.evidence(calls_exact, false));
+                    recorded_usage.store(true, Ordering::Relaxed);
                     engine.check_l3_threshold(&task_id, &sess_id, &turn_id, &u);
                     engine.emit(EngineEvent::UsageUpdated { task_id: task_id.clone(), usage: u });
                 }
@@ -5903,6 +6012,28 @@ impl Engine {
                     &json!({"type": "planSnapshot", "plan": plan.get("plan"), "explanation": plan.get("explanation")}),
                 ) {
                     engine.emit(EngineEvent::ItemAppended { task_id: task_id.clone(), item: it });
+                }
+            }
+            if !recorded_usage.load(Ordering::Relaxed) {
+                let fallback_model = lock(&latest_model).clone();
+                if fallback_model.is_some() || effort.is_some() {
+                    let u = TurnUsage {
+                        turn_id: turn_id.clone(),
+                        model: fallback_model,
+                        effort: effort.clone(),
+                        input: 0,
+                        cached: 0,
+                        output: 0,
+                        reasoning: 0,
+                        total: 0,
+                        calls: 0,
+                        last_context: 0,
+                        peak_context: 0,
+                        context_window: None,
+                        cache_write: None,
+                    };
+                    let _ = lock(&engine.store).set_turn_usage(&u, Tokens::default().evidence(false, false));
+                    engine.emit(EngineEvent::UsageUpdated { task_id: task_id.clone(), usage: u });
                 }
             }
             engine.emit(EngineEvent::DiffUpdated { task_id: task_id.clone(), turn_id: turn_id.clone() });
@@ -6913,16 +7044,85 @@ impl Engine {
             .any(|a| a.task_id == task_id)
     }
 
-    /// 私人 Bot 反向派活任务权限收紧：绝不继承全局 `FullAccess`，强制保留桌面审批（审批留桌面）；
-    /// 若该 Bot 配置了 `max_runtime_mode = "supervised"`，则进一步收紧为每步均需桌面确认。
+    /// 列出指定任务当前所有待审批请求（按 UUIDv7 时间升序，最后一项为最新待审批）。
+    pub fn pending_approvals_for_task(&self, task_id: &str) -> Vec<Value> {
+        let mut items: Vec<(String, Value)> = lock(&self.rt)
+            .approvals
+            .iter()
+            .filter(|(_, a)| a.task_id == task_id)
+            .map(|(aid, a)| {
+                let command = a
+                    .params
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .or_else(|| a.params.pointer("/toolCall/title").and_then(Value::as_str))
+                    .unwrap_or("");
+                let reason = a
+                    .params
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .or_else(|| a.params.pointer("/toolCall/kind").and_then(Value::as_str))
+                    .unwrap_or("");
+                (
+                    aid.clone(),
+                    json!({
+                        "approval_id": aid,
+                        "turn_id": a.turn_id,
+                        "method": a.method,
+                        "command": command,
+                        "reason": reason,
+                        "grant_root": a.params.get("grantRoot").and_then(Value::as_str),
+                    }),
+                )
+            })
+            .collect();
+        items.sort_by(|a, b| a.0.cmp(&b.0));
+        items.into_iter().map(|(_, v)| v).collect()
+    }
+
+    /// 读取单任务安全策略覆盖（`read_only` / `supervised` / `auto` / `full_access`；未设置返回 `None`）。
+    pub fn task_security_policy_get(&self, task_id: &str) -> Option<String> {
+        lock(&self.store).task_security_policy_get(task_id).ok().flatten()
+    }
+
+    /// 设置或清除单任务安全策略覆盖；私人 Bot 反向派活任务仍受 `max_runtime_mode` 权限隔离封顶。
+    pub fn task_security_policy_set(&self, task_id: &str, policy: Option<&str>) -> Result<Option<String>> {
+        let mut db = lock(&self.store);
+        let normalized = policy.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(cap) = db.bot_remote_max_mode(task_id).ok().flatten() {
+            if normalized == Some("full_access") {
+                return Err(EngineError::Invalid(
+                    "该任务由私人 Bot 发起，受权限隔离约束不可切换为「全部允许」".into(),
+                ));
+            }
+            if cap == "supervised" && normalized == Some("auto") {
+                return Err(EngineError::Invalid(
+                    "该私人 Bot 已锁定为每步桌面确认，不可放宽至「工作区自动」".into(),
+                ));
+            }
+        }
+        Ok(db.task_security_policy_set(task_id, normalized)?)
+    }
+
+    /// 解析任务实际生效的运行时权限档位：
+    /// 1. 优先采用单任务显式安全策略（`supervised` / `auto` / `full_access`），否则继承全局默认；
+    /// 2. 私人 Bot 反向派活任务权限收紧：绝不继承全局 `FullAccess`，强制保留桌面审批（审批留桌面）；
+    ///    若该 Bot 配置了 `max_runtime_mode = "supervised"`，则进一步收紧为每步均需桌面确认。
     pub(crate) fn effective_runtime_mode(&self, task_id: &str) -> RuntimeMode {
-        let mode = self.settings().mode;
-        if let Some(cap) = lock(&self.store).bot_remote_max_mode(task_id).ok().flatten() {
+        let policy = lock(&self.store).task_security_policy_get(task_id).ok().flatten();
+        let mut mode = match policy.as_deref() {
+            Some("supervised") => RuntimeMode::Supervised,
+            Some("auto") => RuntimeMode::Auto,
+            Some("full_access") => RuntimeMode::FullAccess,
+            _ => self.settings().mode,
+        };
+        let cap = lock(&self.store).bot_remote_max_mode(task_id).ok().flatten();
+        if let Some(cap) = cap {
             if cap == "supervised" {
                 return RuntimeMode::Supervised;
             }
             if mode == RuntimeMode::FullAccess {
-                return RuntimeMode::Auto;
+                mode = RuntimeMode::Auto;
             }
         }
         mode
@@ -9039,7 +9239,7 @@ mod tests {
         };
         lock(&e.rt).threads.insert("th".into(), ThreadCtx {
             session_id: sid.clone(), task_id: task.clone(), pending_turn: None, active: None, plan: None, knowledge: HashSet::new(),
-            model: Some("m".into()), effort: None, overridden: false, usage_track: HashMap::new(), pds_fp: None, grafana_fp: None, connectors_fp: None, connectors_mounted: Vec::new(), read_only: false, kb_mcp_url: None, agent_env_fp: String::new(), instruction_sources: Vec::new(),
+            model: Some("m".into()), effort: None, overridden: false, usage_track: HashMap::new(), pds_fp: None, grafana_fp: None, connectors_fp: None, connectors_mounted: Vec::new(), read_only: false, runtime_mode: RuntimeMode::Auto, kb_mcp_url: None, agent_env_fp: String::new(), instruction_sources: Vec::new(),
         });
         let send = |turn: &str, total: i64, last: i64| {
             let b = |n: i64| json!({"inputTokens": n - 2, "cachedInputTokens": 1, "outputTokens": 2, "reasoningOutputTokens": 1, "totalTokens": n});
@@ -9771,6 +9971,7 @@ for line in sys.stdin:
                 connectors_fp: None,
                 connectors_mounted: Vec::new(),
                 read_only: false,
+                runtime_mode: RuntimeMode::Auto,
                 kb_mcp_url: None,
                 agent_env_fp: String::new(),
                 instruction_sources: Vec::new(),
@@ -10066,6 +10267,7 @@ for line in sys.stdin:
                 connectors_fp: None,
                 connectors_mounted: Vec::new(),
                 read_only: false,
+                runtime_mode: RuntimeMode::Auto,
                 kb_mcp_url: None,
                 agent_env_fp: String::new(),
                 instruction_sources: Vec::new(),
@@ -11308,6 +11510,7 @@ for raw in sys.stdin:
             connectors_fp: None,
             connectors_mounted: Vec::new(),
             read_only: false,
+            runtime_mode: RuntimeMode::Auto,
             kb_mcp_url: None,
             agent_env_fp: String::new(),
             instruction_sources: Vec::new(),

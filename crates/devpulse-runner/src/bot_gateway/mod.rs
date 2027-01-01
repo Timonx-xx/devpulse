@@ -559,10 +559,12 @@ pub async fn process(e: &Arc<Engine>, f: &Frame, bearer: Option<&str>) -> Result
             let result = match execute(e, &binding, f, &req).await {
                 Ok(v) => v,
                 Err(err) => {
-                    if bearer.is_some() {
+                    let msg = err.to_string();
+                    if bearer.is_some() && msg.starts_with("LoopDetected") {
                         return Err(err);
                     }
-                    json!({"error":"请求被拒绝或已过期"})
+                    // 认证与验签已通过：业务错误随加密 reply 返回明确原因，不再误报 HTTP 403 或累加爆破失败计数
+                    json!({"error": msg})
                 }
             };
             if bearer.is_none() {

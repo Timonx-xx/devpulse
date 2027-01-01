@@ -100,6 +100,10 @@ impl Store {
             params![target, source],
         )?;
         tx.execute(
+            "INSERT OR REPLACE INTO meta(key,value) SELECT 'task_policy:' || ?1, value FROM meta WHERE key='task_policy:' || ?2",
+            params![target, source],
+        )?;
+        tx.execute(
             "INSERT OR IGNORE INTO task_requirement_links(task_id,source,requirement_id,requirement_title,requirement_summary,baseline_doc_path,
                baseline_hash,baseline_snapshot,feishu_item_id,acceptance_criteria_json,allowed_paths_json,forbidden_paths_json,created_at,updated_at)
              SELECT ?1,source,requirement_id,requirement_title,requirement_summary,baseline_doc_path,

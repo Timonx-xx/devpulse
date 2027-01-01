@@ -500,6 +500,9 @@ fn positional_after(index: usize) -> Vec<String> {
                         | "--agent"
                         | "--task"
                         | "--text"
+                        | "--approval-id"
+                        | "--decision"
+                        | "--policy"
                         | "--ttl"
                         | "--idempotency-key"
                         | "--json"
@@ -1077,10 +1080,11 @@ pub async fn run() -> Result<()> {
                outbox list | outbox cancel <MSG_ID>\n\
                emit --turn ID [--seq N] [--event-id ID] [--device DEV] --kind KIND --text TEXT\n\
                daemon --handler FILE\n\
-             多设备反向派活:\n\
+             多设备反向派活与代审批:\n\
                remote devices\n\
-               remote start --project <DEVICE/PROJECT|PROJECT> --agent AGENT --text TEXT [--ttl 30m] [--idempotency-key K] [--json JSON]\n\
-               remote watch|events|diff|steer|answer|stop|archive --task <DTAG:TASK_ID|TASK_ID> [--text TEXT] [--json JSON]\n\
+               remote start --project <DEVICE/PROJECT|PROJECT> [--agent AGENT] --text TEXT [--policy read_only|supervised|auto|full_access] [--ttl 30m] [--idempotency-key K] [--json JSON]\n\
+               remote watch|events|diff|approvals|steer|answer|stop|archive --task <DTAG:TASK_ID|TASK_ID> [--text TEXT] [--json JSON]\n\
+               remote approve --task <DTAG:TASK_ID|TASK_ID> [--approval-id ID] [--decision accept|acceptForSession|decline|cancel]\n\
              运维与唤醒:\n\
                wake --url URL --secret KEY [--auth 'Bearer ...'] [--as ROLE] [--allow-private] [--ticket T]\n\
                rotate | endpoint URL\n\
@@ -1531,6 +1535,24 @@ pub async fn run() -> Result<()> {
                 }
                 if let Some(task) = arg("--task") {
                     payload["task_id"] = json!(task);
+                }
+                if let Some(aid) = arg("--approval-id") {
+                    payload["approval_id"] = json!(aid);
+                }
+                if let Some(dec) = arg("--decision") {
+                    payload["decision"] = json!(dec);
+                } else if has_flag("--allow-session") {
+                    payload["decision"] = json!("acceptForSession");
+                } else if has_flag("--decline") || has_flag("--deny") {
+                    payload["decision"] = json!("decline");
+                } else if has_flag("--allow") {
+                    payload["decision"] = json!("accept");
+                }
+                if let Some(policy) = arg("--policy") {
+                    payload["security_policy"] = json!(policy);
+                }
+                if has_flag("--read-only") {
+                    payload["read_only"] = json!(true);
                 }
                 if let Some(idem) = arg("--idempotency-key") {
                     payload["idempotency_key"] = json!(idem);
