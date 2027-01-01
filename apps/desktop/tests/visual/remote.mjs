@@ -36,6 +36,13 @@ export function remoteScenes(now) {
   const pane = (p) => ({ kind: "settings", pane: p });
   const scroll = `document.querySelector('[data-testid="remote-access"]')?.scrollIntoView()`;
   return [
+    ["rooms", {kind:"rooms"}, undefined, {space:"sp-local",cmd:{
+      "private_bot:list": [bot("b1","Claude",{peer:"a"}),bot("b2","Gemini",{peer:"b"})],
+      "private_bot:rooms": [{id:"r1",name:"支付网关评审",members:["b1","b2"],lead:"b1",rounds:2,pending:[],proposal:"为重复回调补充并发测试",history:[
+        {author:"",text:"回调偶尔重复到达，应该先检查哪里？",at:now-120000},
+        {author:"b1",text:"先核对订单号和渠道流水号。同一笔支付的两次通知应命中同一个幂等键。",at:now-95000},
+        {author:"b2",text:"建议补一条并发测试，同时发送两次相同的回调，确认只记账一次。",at:now-45000,conclusion:true},
+        {author:"",text:"/派活 为重复回调补充并发测试",at:now}]}]}}],
     ["bots", pane("bot"), undefined, { cmd }],
     ["bots-empty", pane("bot"), undefined, { cmd: { ...cmd, "private_bot:list": [] } }],
     ["bots-wizard-all", pane("bot"), [text("连接 Bot"), `document.querySelector('[aria-label="授权所有项目"]')?.click()`], { cmd }],

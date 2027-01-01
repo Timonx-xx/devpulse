@@ -401,6 +401,7 @@ export function Sidebar() {
             <span className="nav-k" aria-hidden="true">{hint("N")}</span>
           </button>
           {nav({ kind: "overview" }, "概览", "overview", "1", overviewLight)}
+          {nav({ kind: "rooms" }, "群聊", "chat")}
           <div className="side-group" role="group" aria-label="工作区">
             <button type="button" className="sec-h clickable" aria-expanded={wsOpen} onClick={() => taskGroupPrefs.toggle(WORKSPACE_FOLD)}>
               <Icon name="chevron" size={12} className="sec-chev" />工作区

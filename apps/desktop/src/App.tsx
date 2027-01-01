@@ -1,3 +1,4 @@
+import { RoomsPage } from "./pages/RoomsPage";
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -378,6 +379,9 @@ export default function App() {
     case "task":
     case "new":
       page = <SplitCanvas view={view} render={canvasPage} header={<RaceArena />} />;
+      break;
+    case "rooms":
+      page = <RoomsPage />;
       break;
     case "overview":
       page = <OverviewPage />;

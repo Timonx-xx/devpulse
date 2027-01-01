@@ -24,6 +24,7 @@ export type View =
       fromFeishu?: { author?: string | null; itemId: string; externalId?: string | null; tableId?: string | null; sourceKind?: string | null; title: string; sourceUrl: string; bindingTitle: string; tableName?: string | null; itemType: string };
     }
   | { kind: "task"; id: string }
+  | { kind: "rooms" }
   | { kind: "overview" }
   | { kind: "git"; projectId?: string }
   | { kind: "docs"; projectId?: string; path?: string }

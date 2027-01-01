@@ -52,7 +52,7 @@ const plan = { plan: [{ step: "一", status: "completed" }, { step: "二", statu
 
 describe.each(["mac", "windows"] as const)("侧栏布局（%s）", (os) => {
   const names = () => [...el.querySelectorAll(".nav-l")].map((n) => n.textContent);
-  const all = ["新任务", "概览", "代码与分支", "项目知识库", "飞书文档"];
+  const all = ["新任务", "概览", "群聊", "代码与分支", "项目知识库", "飞书文档"];
 
   test("每个入口都有图标和文字，归在可收起的「工作区」下；收起后仍保留当前页", async () => {
     data.feishu = "bot_only";
@@ -66,7 +66,7 @@ describe.each(["mac", "windows"] as const)("侧栏布局（%s）", (os) => {
     expect(getState().view.kind).toBe("docs");
     await click(head);
     expect(head.getAttribute("aria-expanded")).toBe("false");
-    expect(names()).toEqual(["新任务", "概览", "项目知识库"]);
+    expect(names()).toEqual(["新任务", "概览", "群聊", "项目知识库"]);
     await click(head);
     expect(names()).toEqual(all);
   });

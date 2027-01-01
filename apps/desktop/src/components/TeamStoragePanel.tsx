@@ -155,7 +155,7 @@ export function TeamStoragePanel({ spaceId }: { spaceId: string }) {
           <div className="banner warn" role="alert" data-testid="storage-watermark-warn" style={{ margin: "8px 0 6px" }}>
             <Icon name="alert" />
             <span className="banner-t">
-              <b>存储水位告警</b>：当前已用 {usage.usage_percent}%（{formatBytesHuman(usage.used_bytes)} / {formatBytesHuman(policy.max_team_bytes)}），已达到告警阈值 {policy.warn_percent}%，请及时清理大附件胶囊或调高团队配额。
+              <b>存储用量告警</b>：当前已用 {usage.usage_percent}%（{formatBytesHuman(usage.used_bytes)} / {formatBytesHuman(policy.max_team_bytes)}），已达到告警阈值 {policy.warn_percent}%，请及时清理大附件胶囊或调高团队配额。
             </span>
           </div>
         )}
@@ -165,7 +165,7 @@ export function TeamStoragePanel({ spaceId }: { spaceId: string }) {
         </div>
         <div className="row-flex small muted" style={{ margin: "0 0 8px", justifyContent: "space-between" }}>
           <span>已用（去重后）：<b>{formatBytesHuman(usage.used_bytes)}</b> / {formatBytesHuman(policy.max_team_bytes)}（{usage.usage_percent}%）</span>
-          <span>告警水位：{policy.warn_percent}% · 保留期：{policy.retention_days} 天</span>
+          <span>告警阈值：{policy.warn_percent}% · 保留期：{policy.retention_days} 天</span>
         </div>
 
         <div className="storage-kpi-grid">
@@ -231,7 +231,7 @@ export function TeamStoragePanel({ spaceId }: { spaceId: string }) {
                 <input className="input" type="number" min={1} max={365} value={retentionDays} onChange={(e) => setRetentionDays(e.target.value)} />
               </label>
               <label className="field">
-                水位告警阈值 (%)
+                用量告警阈值 (%)
                 <input className="input" type="number" min={50} max={95} value={warnPercent} onChange={(e) => setWarnPercent(e.target.value)} />
               </label>
             </div>

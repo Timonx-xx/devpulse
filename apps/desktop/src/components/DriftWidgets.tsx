@@ -418,7 +418,7 @@ export function TaskRequirementModal({
 
             <div className="drift-form-row">
               <label className="field" style={{ flex: 1 }}>
-                允许改动路径（每行一条，支持目录前缀与 glob 如 `crates/devpulse-runner/`、`apps/desktop/src/**/*.tsx`）
+                允许改动路径（每行一条，支持目录前缀与 glob 如 `crates/runner/`、`apps/desktop/src/**/*.tsx`）
                 <textarea
                   className="input"
                   rows={3}
@@ -434,7 +434,7 @@ export function TaskRequirementModal({
                   rows={3}
                   value={forbiddenText}
                   onChange={(e) => setForbiddenText(e.target.value)}
-                  placeholder="如 crates/devpulse-hub/"
+                  placeholder="如 apps/desktop/"
                 />
               </label>
             </div>

@@ -1656,7 +1656,7 @@ function Storage({ s, save, onOpenAutoArchive }: { s: EngineSettings | null; sav
         <p>目标位置：<code>{dest}</code></p>
         <p className="muted small">
           {migrateExisting
-            ? `将数据复制到新目录并校验${cleanupOld ? "，通过后删除原目录中的 Miaomo / DevPulse 数据" : "，原目录保留备份"}。`
+            ? `将数据复制到新目录并校验${cleanupOld ? "，通过后删除原目录中的 Miaomo 数据" : "，原目录保留备份"}。`
             : "原数据保留在原目录，目标目录没有数据时将新建数据库。"}
         </p>
       </div>,
@@ -1702,7 +1702,7 @@ function Storage({ s, save, onOpenAutoArchive }: { s: EngineSettings | null; sav
   };
   const [execNow, ...execOld] = info?.exec_roots ?? [];
 
-  const sourceLabel = !info ? "—" : info.from_env ? "环境变量（MIAOMO_DATA_DIR / DEVPULSE_DATA_DIR）" : info.configured_dir ? "自定义目录" : info.legacy_data_dir ? "已承接旧版 DevPulse 目录" : "默认目录";
+  const sourceLabel = !info ? "—" : info.from_env ? "环境变量（MIAOMO_DATA_DIR）" : info.configured_dir ? "自定义目录" : info.legacy_data_dir ? "已承接旧版数据目录" : "默认目录";
 
   return (
     <>
@@ -1757,7 +1757,7 @@ function Storage({ s, save, onOpenAutoArchive }: { s: EngineSettings | null; sav
       {s && <WorktreeQuotaSection s={s} save={save} onCleaned={load} />}
 
       <Group title="更改数据目录" note="请等所有任务结束后再迁移。单独指定的执行区不受影响。">
-        <Row stack label="新数据目录" desc={info?.on_c_drive ? "建议选择 D 盘等非系统盘路径" : "可选择空目录（迁移现有数据）或已有的 Miaomo / DevPulse 数据目录（仅切换）"}>
+        <Row stack label="新数据目录" desc={info?.on_c_drive ? "建议选择 D 盘等非系统盘路径" : "可选择空目录（迁移现有数据）或已有的 Miaomo 数据目录（仅切换）"}>
           <div className="dir-line">
             <input
               className="input"
@@ -1776,7 +1776,7 @@ function Storage({ s, save, onOpenAutoArchive }: { s: EngineSettings | null; sav
         </label>
         {migrateExisting && (
           <label className="fr">
-            <div className="fr-t">迁移校验通过后清理原目录<small>只删除 Miaomo / DevPulse 数据，保留其他文件</small></div>
+            <div className="fr-t">迁移校验通过后清理原目录<small>只删除 Miaomo 数据，保留其他文件</small></div>
             <input type="checkbox" className="switch" disabled={busy || !!info?.from_env} checked={cleanupOld} onChange={(e) => setCleanupOld(e.target.checked)} />
           </label>
         )}

@@ -111,7 +111,7 @@ export function SyncSection() {
 
   if (!st.enabled) return (
     <Group title="GitHub 私有仓" note={note}>
-      <Row stack label="私有仓库地址"><input className="input" aria-label="私有仓库地址" value={url} onChange={(e) => setUrl(e.target.value)} placeholder="git@github.com:<owner>/devpulse-sync.git" /></Row>
+      <Row stack label="私有仓库地址"><input className="input" aria-label="私有仓库地址" value={url} onChange={(e) => setUrl(e.target.value)} placeholder="git@github.com:<owner>/miaomo-sync.git" /></Row>
       <Row stack label="本机名称" desc="会显示在其他设备上"><input className="input" aria-label="本机名称" value={name} onChange={(e) => setName(e.target.value)} placeholder="例如：书房主机" /></Row>
       {shareRow}
       <Row label="同步状态" desc="当前未启用"><button className="btn small primary" disabled={busy || !url.trim()} onClick={() => run(async () => { await api.syncConfigure(url, name); await syncNow(); })}>{busy ? "正在验证…" : "启用同步"}</button></Row>
