@@ -317,7 +317,7 @@ jobs:
         run: |
           set -euo pipefail
           STAGE="dist-hub"
-          ASSET="devpulse-hub-linux-${ARCH}-musl.tar.gz"
+          ASSET="miaomo-hub-linux-${ARCH}-musl.tar.gz"
           mkdir -p "$STAGE"
           BOT="target/${TARGET}/release/miaomo-bot"
           PLUGIN_CLI="target/${TARGET}/release/miaomo-plugin"
@@ -757,7 +757,7 @@ jobs:
           set -euo pipefail
           mkdir -p release-assets
           for arch in x86_64 aarch64; do
-            asset="devpulse-hub-linux-${arch}-musl.tar.gz"
+            asset="miaomo-hub-linux-${arch}-musl.tar.gz"
             test -f "hub-staged/${asset}"
             test -f "hub-staged/${asset}.sha256"
             (cd hub-staged && sha256sum -c "${asset}.sha256")
@@ -768,8 +768,8 @@ jobs:
             (cd release-assets && sha256sum "miaomo-plugin-linux-${arch}-musl" > "miaomo-plugin-linux-${arch}-musl.sha256")
           done
 
-          X86_ASSET="devpulse-hub-linux-x86_64-musl.tar.gz"
-          ARM_ASSET="devpulse-hub-linux-aarch64-musl.tar.gz"
+          X86_ASSET="miaomo-hub-linux-x86_64-musl.tar.gz"
+          ARM_ASSET="miaomo-hub-linux-aarch64-musl.tar.gz"
           X86_SHA="$(awk '{print $1}' "hub-staged/${X86_ASSET}.sha256")"
           ARM_SHA="$(awk '{print $1}' "hub-staged/${ARM_ASSET}.sha256")"
           X86_SIZE="$(stat -c '%s' "release-assets/${X86_ASSET}")"
@@ -804,15 +804,19 @@ jobs:
                   size: $arm_size
                 }
               }
-            }' > release-assets/devpulse-hub-manifest.json
+            }' > release-assets/miaomo-hub-manifest.json
+          # 已部署的旧更新脚本固定读取 devpulse-hub 清单与校验文件；内容指向同一批 miaomo-hub 程序包
+          cp release-assets/miaomo-hub-manifest.json release-assets/devpulse-hub-manifest.json
 
           (
             cd release-assets
-            sha256sum "$X86_ASSET" "$ARM_ASSET" devpulse-hub-manifest.json > devpulse-hub-SHA256SUMS.txt
-            sha256sum -c devpulse-hub-SHA256SUMS.txt
+            for name in miaomo-hub devpulse-hub; do
+              sha256sum "$X86_ASSET" "$ARM_ASSET" "${name}-manifest.json" > "${name}-SHA256SUMS.txt"
+              sha256sum -c "${name}-SHA256SUMS.txt"
+            done
           )
-          cat release-assets/devpulse-hub-SHA256SUMS.txt
-          cat release-assets/devpulse-hub-manifest.json
+          cat release-assets/miaomo-hub-SHA256SUMS.txt
+          cat release-assets/miaomo-hub-manifest.json
 
       - name: Publish or update GitHub Release
         env:

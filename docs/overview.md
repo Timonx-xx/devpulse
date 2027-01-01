@@ -74,7 +74,7 @@ cd apps/desktop && pnpm install && pnpm tauri dev
 - 运维先停服冷备整个卷，再更新 Hub 并核对团队 ID 和 `features` 中的 `store_layouts`、`store_plugins`、`replica_backup`，最后更新桌面。见[面板或 Compose 更新与回滚](hub-deploy.md#7-多端备份上线与回滚)。
 - [25 套产品映射](../crates/devpulse-core/src/agent_layouts.json) 用于目录发现、安装写入与冲突检查。规则、技能、MCP 的适用范围由具体映射决定。
 - 「团队 → 共享中心」可浏览和上架规则、技能、MCP 模板与标准插件（`.mpkg`），范围选「通用」或「项目专属」；专属条目只有项目成员能看到。管理员可推荐、下架或标记插件安全风险（`security_flag = 1`，客户端同步后自动停止并禁用该插件），不能改别人的内容。可以从本机 Agent 目录导入规则与技能、从 JSON 导入 MCP 模板，或上传签名 `.mpkg` 插件包。预览展示文件/权限清单、版本差异与安全扫描结果，Hub 在入库前复扫与验签。可查版本历史和操作记录，作者能将历史版本重新发布为新版本。可预览安装、钉住版本、查看更新提示和卸载，见[本机安装说明](store-install.md)。
-- 团队中心支持免 Docker 轻量原生二进制部署（GitHub Release 随版发布 `x86_64`/`aarch64` Linux musl 纯静态二进制、`devpulse-hub-SHA256SUMS.txt` 与 `devpulse-hub-manifest.json`，配套 `systemd` 单元、Caddy 自动 HTTPS 示例及哈希校验/自动回滚一键更新脚本 `deploy/hub/native/devpulse-hub-update.sh`）以及 Docker / GHCR 预构建镜像部署，详见 [hub-deploy.md](hub-deploy.md)。
+- 团队中心支持免 Docker 轻量原生二进制部署（GitHub Release 随版发布 `x86_64`/`aarch64` Linux musl 纯静态二进制、`miaomo-hub-SHA256SUMS.txt` 与 `miaomo-hub-manifest.json`，配套 `systemd` 单元、Caddy 自动 HTTPS 示例及哈希校验/自动回滚一键更新脚本 `deploy/hub/native/devpulse-hub-update.sh`）以及 Docker / GHCR 预构建镜像部署，详见 [hub-deploy.md](hub-deploy.md)。
 - 「团队」页讲清三种用法：单人使用不用连服务器；加入已有团队填中心地址与邀请码即可；自己部署中心按 3 步指引启动 `devpulse-hub`、初始化首位管理员并生成邀请码发给同事。
 - 管理员可在「邀请码」管理区按角色、可用次数与有效期生成邀请码、一键复制邀请文案并随时作废，也可在「通讯录」调整成员角色、重置密码（生成一次性临时密码并强制下线、解除登录锁定；管理员账号由超级管理员重置，全部管理员忘记密码可由运维停服执行 `devpulse-hub password reset <用户名>`）、停用/启用、强制下线（吊销令牌）或永久注销账号（历史协作胶囊保留并显示为“已注销成员”）；本人可在通讯录本人行随时修改登录密码。停用、重置密码和变更角色都会强制重新登录。
 - 登录连续失败 5 次后需等本轮 60 秒窗口结束。令牌签发 30 天后过期。「断开」会清除本机登录并请求中心注销当前令牌，离线时可请管理员吊销。

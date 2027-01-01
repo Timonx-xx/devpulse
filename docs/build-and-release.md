@@ -46,7 +46,7 @@ cd apps/desktop && node scripts/generate-latest-json.mjs --tag v0.2.136 --print-
 - **执行环境与产出资产（同一次 Release 原子发布）**：
   1. **Windows 桌面端（`windows-latest`）**：原生 MSVC 构建 NSIS 安装包（跳过 `cargo-xwin`，不占用 本机 macOS 开发机 磁盘与算力），产出 `.exe`、`.sig`、`miaomo-bot-windows-x86_64.exe`、`miaomo-plugin-windows-x86_64.exe` 与合并后的 `latest.json`；
   2. **macOS 桌面端（`macos-26-intel` 矩阵并行构建 Apple Silicon `aarch64-apple-darwin` 与 Intel `x86_64-apple-darwin`）**：统一使用 macOS 26 SDK（保持 Tahoe 窗口圆角与红绿灯尺寸一致），并行产出两套独立架构包，既避开 GitHub 标准 macOS arm64 池容量拥堵，又避免 Universal 包翻倍下载体积与单任务超时。分别产出 `Miaomo_<版本>_aarch64.dmg` / `Miaomo_<版本>_x64.dmg`（`.app/Contents/MacOS/Miaomo`）、应用内更新用的 `Miaomo_<版本>_aarch64.app.tar.gz` / `Miaomo_<版本>_x64.app.tar.gz` 与 `.sig`，以及两套架构的 `miaomo-bot-macos-*` / `miaomo-plugin-macos-*`。打包后各自重新挂载 dmg，校验 `Applications` 软链、整包 ad-hoc 签名、目标架构、版本号、非系统动态库依赖及更新包签名一致性（其中 `x86_64` 在 `macos-26-intel` 原生执行完整启动冒烟，`aarch64` 走 `--no-launch` 静态校验）。在 Windows 与 Hub 发布之后统一追加到同一个 Release，并把 `darwin-aarch64` 与 `darwin-x86_64` 条目一并合并进 `latest.json`，不改动 `windows-x86_64` 条目；
-  3. **Hub Linux 静态二进制（`ubuntu-24.04` + `ubuntu-24.04-arm`）**：分别构建 `x86_64-unknown-linux-musl` 与 `aarch64-unknown-linux-musl` 纯静态二进制（注入完整 40 位 `MIAOMO_BUILD_COMMIT` 与发布标签 `MIAOMO_RELEASE_TAG`），在各自原生 Runner 上执行静态链接核验、实跑 `/api/health` 版本号与提交号校验及 `--healthcheck` / `SIGTERM` 冒烟，打包为 `devpulse-hub-linux-x86_64-musl.tar.gz`、`devpulse-hub-linux-aarch64-musl.tar.gz`（包内含 `devpulse-hub` 与 `miaomo-hub` 软链），并同步发布 `miaomo-bot-linux-*-musl`、`miaomo-plugin-linux-*-musl`（均附 `.sha256`）与 `devpulse-hub-manifest.json`、`devpulse-hub-SHA256SUMS.txt`。
+  3. **Hub Linux 静态二进制（`ubuntu-24.04` + `ubuntu-24.04-arm`）**：分别构建 `x86_64-unknown-linux-musl` 与 `aarch64-unknown-linux-musl` 纯静态二进制（注入完整 40 位 `MIAOMO_BUILD_COMMIT` 与发布标签 `MIAOMO_RELEASE_TAG`），在各自原生 Runner 上执行静态链接核验、实跑 `/api/health` 版本号与提交号校验及 `--healthcheck` / `SIGTERM` 冒烟，打包为 `miaomo-hub-linux-x86_64-musl.tar.gz`、`miaomo-hub-linux-aarch64-musl.tar.gz`（包内含 `devpulse-hub` 与 `miaomo-hub` 软链），并同步发布 `miaomo-bot-linux-*-musl`、`miaomo-plugin-linux-*-musl`（均附 `.sha256`）与 `miaomo-hub-manifest.json`、`miaomo-hub-SHA256SUMS.txt`。
   4. **全平台 `Latest` 门禁与产物上传重试（防 macOS 缺条目）**：全平台正式发版（`targets=all`）时，`publish-release` 先以 `--latest=false` 上传 Windows 与 Hub 产物，待 `publish-macos` 将 `darwin-aarch64` 与 `darwin-x86_64` 全部合并进 `latest.json`、校验三端桌面条目（`windows-x86_64`、`darwin-aarch64`、`darwin-x86_64`）齐全并上传全部资产后，再由 `generate-latest-json.mjs --check-latest`（`shouldPromoteTarget`）核对 SemVer 并原子提升为 `Latest`——杜绝构建时间窗或任一架构偶发失败导致线上 `Latest` 残缺，同时不倒退覆盖更高正式版；各构建 job 的 `actions/upload-artifact@v4` 与 `gh release upload` 均内置 3 次重试以抗 GitHub Twirp 瞬时超时。
 - **签名私钥配置（Secrets 占位，绝不入库也不经手 Agent）**：
   由仓库管理员在 GitHub 仓库 **Settings → Secrets and variables → Actions** 手动新增：
@@ -149,7 +149,7 @@ pnpm release:manifest -- --tag "$DEVPULSE_RELEASE_TAG"
 ---
 
 ## 团队中心
-- **轻量服务器免 Docker 原生部署（推荐 1 核 2G VPS）**：随 GitHub Release 发布 `x86_64` / `aarch64` musl 纯静态二进制与 `devpulse-hub-SHA256SUMS.txt`，配套 `systemd` 单元、Caddy 自动 HTTPS 示例与一键更新自动回滚脚本 `deploy/hub/native/devpulse-hub-update.sh`，详见 [hub-deploy.md](hub-deploy.md#2-轻量服务器原生二进制部署免-docker推荐-1-核-2g-vps)。
+- **轻量服务器免 Docker 原生部署（推荐 1 核 2G VPS）**：随 GitHub Release 发布 `x86_64` / `aarch64` musl 纯静态二进制与 `miaomo-hub-SHA256SUMS.txt`，配套 `systemd` 单元、Caddy 自动 HTTPS 示例与一键更新自动回滚脚本 `deploy/hub/native/devpulse-hub-update.sh`，详见 [hub-deploy.md](hub-deploy.md#2-轻量服务器原生二进制部署免-docker推荐-1-核-2g-vps)。
 - **Docker / GHCR 预构建镜像部署**：完整教程见 [hub-deploy.md](hub-deploy.md#1-docker-compose-快速部署推荐)。
 - **本地开发单二进制运行**：
   ```bash

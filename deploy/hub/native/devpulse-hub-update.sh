@@ -2,7 +2,7 @@
 # DevPulse Hub 原生二进制一键更新脚本（轻量服务器免 Docker，systemd 托管）
 #
 # 功能：
-#   1. 从 GitHub Release 下载 devpulse-hub-manifest.json、devpulse-hub-SHA256SUMS.txt 与目标架构静态二进制包；
+#   1. 从 GitHub Release 下载 miaomo-hub-manifest.json、miaomo-hub-SHA256SUMS.txt（旧版本为 devpulse-hub-*）与目标架构静态二进制包；
 #   2. 严格校验 manifest 与二进制压缩包的 SHA-256 哈希，并在替换前预检二进制可执行性；
 #   3. 备份当前旧二进制（保留最近 KEEP_BACKUPS 份），通过同目录原子 rename 替换避免 ETXTBSY；
 #   4. 重启 systemd 服务并轮询 /api/health，严格核对 ok=true 与 40 位完整 commit；
@@ -347,7 +347,7 @@ download_file() {
     "$url"
 }
 
-# 解析 devpulse-hub-manifest.json（优先 jq，缺 jq 时退回纯 POSIX awk/sed，零额外依赖）
+# 解析发布清单（优先 jq，缺 jq 时退回纯 POSIX awk/sed，零额外依赖）
 MANIFEST_TAG=""
 MANIFEST_COMMIT=""
 ASSET_FILE=""
@@ -378,11 +378,11 @@ parse_manifest() {
   fi
 
   if [ -z "$MANIFEST_TAG" ] || ! [[ "$MANIFEST_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
-    log "清单校验失败：devpulse-hub-manifest.json 缺少有效 tag 或 40 位 commit"
+    log "清单校验失败：发布清单 缺少有效 tag 或 40 位 commit"
     return 1
   fi
   if [ -z "$ASSET_FILE" ] || ! [[ "$ASSET_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
-    log "清单校验失败：devpulse-hub-manifest.json 缺少架构 ${arch_key} 的有效 file 或 sha256"
+    log "清单校验失败：发布清单 缺少架构 ${arch_key} 的有效 file 或 sha256"
     return 1
   fi
   if [[ "$ASSET_FILE" == */* ]] || [[ "$ASSET_FILE" == *..* ]]; then
@@ -577,28 +577,32 @@ cleanup_tmp() {
 }
 
 fetch_and_verify_manifest() {
-  local base_url=$1 sums_file manifest_file expected_manifest_sha actual_manifest_sha sums_asset_sha
-  sums_file="${TMP_DIR}/devpulse-hub-SHA256SUMS.txt"
-  manifest_file="${TMP_DIR}/devpulse-hub-manifest.json"
+  local base_url=$1 name="miaomo-hub" sums_file manifest_file expected_manifest_sha actual_manifest_sha sums_asset_sha
 
   log "拉取发布清单与校验文件：${base_url}"
-  if ! download_file "${base_url}/devpulse-hub-SHA256SUMS.txt" "$sums_file"; then
-    log "下载 devpulse-hub-SHA256SUMS.txt 失败（${base_url}）"
-    return 1
+  if ! download_file "${base_url}/${name}-SHA256SUMS.txt" "${TMP_DIR}/${name}-SHA256SUMS.txt"; then
+    # v0.2.171 之前的版本只有旧文件名；仅在新文件名下载不到时改用，校验失败不会改用
+    name="devpulse-hub"
+    if ! download_file "${base_url}/${name}-SHA256SUMS.txt" "${TMP_DIR}/${name}-SHA256SUMS.txt"; then
+      log "下载 miaomo-hub-SHA256SUMS.txt 与旧名 devpulse-hub-SHA256SUMS.txt 均失败（${base_url}）"
+      return 1
+    fi
   fi
-  if ! download_file "${base_url}/devpulse-hub-manifest.json" "$manifest_file"; then
-    log "下载 devpulse-hub-manifest.json 失败（${base_url}）"
+  sums_file="${TMP_DIR}/${name}-SHA256SUMS.txt"
+  manifest_file="${TMP_DIR}/${name}-manifest.json"
+  if ! download_file "${base_url}/${name}-manifest.json" "$manifest_file"; then
+    log "下载 ${name}-manifest.json 失败（${base_url}）"
     return 1
   fi
 
-  expected_manifest_sha="$(lookup_sha256sum "$sums_file" "devpulse-hub-manifest.json")"
+  expected_manifest_sha="$(lookup_sha256sum "$sums_file" "${name}-manifest.json")"
   if ! [[ "$expected_manifest_sha" =~ ^[0-9a-f]{64}$ ]]; then
-    log "校验失败：devpulse-hub-SHA256SUMS.txt 缺少 devpulse-hub-manifest.json 的有效 SHA-256"
+    log "校验失败：${name}-SHA256SUMS.txt 缺少 ${name}-manifest.json 的有效 SHA-256"
     return 1
   fi
   actual_manifest_sha="$(sha256_of "$manifest_file")"
   if [ "$actual_manifest_sha" != "$expected_manifest_sha" ]; then
-    log "校验失败：devpulse-hub-manifest.json 哈希不匹配（期望 ${expected_manifest_sha}，实际 ${actual_manifest_sha}）"
+    log "校验失败：${name}-manifest.json 哈希不匹配（期望 ${expected_manifest_sha}，实际 ${actual_manifest_sha}）"
     return 1
   fi
 

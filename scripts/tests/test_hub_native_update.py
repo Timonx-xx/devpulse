@@ -80,14 +80,16 @@ class HubNativeUpdateTest(unittest.TestCase):
         broken_bin: bool = False,
         tamper_tarball: bool = False,
         tamper_manifest: bool = False,
+        legacy_only: bool = False,
     ):
+        prefix = "devpulse-hub" if legacy_only else "miaomo-hub"
         work = self.root / f"pkg-{time.time_ns()}"
         work.mkdir()
         bin_file = work / "devpulse-hub"
         self.write_fake_binary(bin_file, commit, broken=broken_bin)
 
-        x86_name = "devpulse-hub-linux-x86_64-musl.tar.gz"
-        arm_name = "devpulse-hub-linux-aarch64-musl.tar.gz"
+        x86_name = f"{prefix}-linux-x86_64-musl.tar.gz"
+        arm_name = f"{prefix}-linux-aarch64-musl.tar.gz"
         for name in (x86_name, arm_name):
             tar_path = self.release_dir / name
             with tarfile.open(tar_path, "w:gz") as tf:
@@ -113,21 +115,21 @@ class HubNativeUpdateTest(unittest.TestCase):
                 },
             },
         }
-        manifest_path = self.release_dir / "devpulse-hub-manifest.json"
-        manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
-        manifest_sha = sha256_file(manifest_path)
-
-        sums_path = self.release_dir / "devpulse-hub-SHA256SUMS.txt"
-        sums_path.write_text(
-            f"{x86_sha}  {x86_name}\n"
-            f"{arm_sha}  {arm_name}\n"
-            f"{manifest_sha}  devpulse-hub-manifest.json\n"
-        )
+        # 新版本同时附带旧名清单，供已部署的旧更新脚本读取；旧版本只有旧名
+        for name in {prefix, "devpulse-hub"}:
+            manifest_path = self.release_dir / f"{name}-manifest.json"
+            manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
+            (self.release_dir / f"{name}-SHA256SUMS.txt").write_text(
+                f"{x86_sha}  {x86_name}\n"
+                f"{arm_sha}  {arm_name}\n"
+                f"{sha256_file(manifest_path)}  {name}-manifest.json\n"
+            )
 
         if tamper_tarball:
-            target = self.release_dir / f"devpulse-hub-linux-{arch}-musl.tar.gz"
+            target = self.release_dir / f"{prefix}-linux-{arch}-musl.tar.gz"
             target.write_bytes(target.read_bytes() + b"CORRUPTED")
         if tamper_manifest:
+            manifest_path = self.release_dir / f"{prefix}-manifest.json"
             manifest_path.write_text(manifest_path.read_text() + " ")
 
     def install_curl_stub(self):
@@ -282,6 +284,11 @@ printf '%s' "$bin_commit" > "{self.running_commit_file}"
 
         code, out = self.run_update("check")
         self.assertEqual((code, out["status"]), (0, "up_to_date"))
+
+    def test_old_release_with_only_legacy_names_still_updates(self):
+        self.build_release(legacy_only=True)
+        code, out = self.run_update("update")
+        self.assertEqual((code, out["status"], out["running_commit"]), (0, "updated", NEW_COMMIT))
 
     def test_tarball_sha256_mismatch_aborts_untouched(self):
         self.build_release(tamper_tarball=True)

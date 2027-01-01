@@ -92,7 +92,7 @@ docker build \
 ## 2. 轻量服务器原生二进制部署（免 Docker，推荐 1 核 2G VPS）
 
 适合 **1 核 2G 及以上轻量云服务器 / 内网 Linux 虚拟机**，无需安装 Docker、containerd 或 Rust 编译环境：
-- **纯静态 musl 二进制**：GitHub Release 每次发版自动产出 `devpulse-hub-linux-x86_64-musl.tar.gz` 与 `devpulse-hub-linux-aarch64-musl.tar.gz`，附带 `devpulse-hub-SHA256SUMS.txt` 与 `devpulse-hub-manifest.json`（内置完整 40 位提交号）。静态链接无宿主机 glibc 版本要求（Ubuntu / Debian / Rocky / Alma / CentOS 7+ / Alpine 通用），内置 SQLite 与 `rustls`（`webpki-roots`），不依赖宿主机 OpenSSL。
+- **纯静态 musl 二进制**：GitHub Release 每次发版自动产出 `miaomo-hub-linux-x86_64-musl.tar.gz` 与 `miaomo-hub-linux-aarch64-musl.tar.gz`，附带 `miaomo-hub-SHA256SUMS.txt` 与 `miaomo-hub-manifest.json`（内置完整 40 位提交号）。静态链接无宿主机 glibc 版本要求（Ubuntu / Debian / Rocky / Alma / CentOS 7+ / Alpine 通用），内置 SQLite 与 `rustls`（`webpki-roots`），不依赖宿主机 OpenSSL。
 - **1 核 2G 资源基线**：常驻内存约 `20–50 MiB`，配合 systemd 默认资源上限（`MemoryHigh=512M`、`MemoryMax=1G`、`CPUQuota=90%`、`TasksMax=256`、`LimitNOFILE=65536`），与 Caddy 同机运行仍保留 `> 1.4 GiB` 内存裕量，彻底告别服务器本机编译或 Docker 引擎占内存引发的 OOM。
 - **内置模板路径**：
   - systemd 单元：[deploy/hub/native/devpulse-hub.service](../deploy/hub/native/devpulse-hub.service)
@@ -111,7 +111,7 @@ docker build \
    sudo install -d -o root -g devpulse -m 0750 /etc/devpulse-hub
    ```
 2. **下载、校验 SHA-256 并安装静态二进制**（两种方式任选）：
-   - **方式 A（推荐）：用一键更新脚本首次安装**（自动识别 `x86_64` / `aarch64`、校验 `devpulse-hub-SHA256SUMS.txt` 与 `devpulse-hub-manifest.json` 并预检可执行性）：
+   - **方式 A（推荐）：用一键更新脚本首次安装**（自动识别 `x86_64` / `aarch64`、校验 `miaomo-hub-SHA256SUMS.txt` 与 `miaomo-hub-manifest.json` 并预检可执行性）：
      ```bash
      sudo curl -fsSL https://raw.githubusercontent.com/Timonx-xx/miaomo/main/deploy/hub/native/devpulse-hub-update.sh \
        -o /usr/local/bin/devpulse-hub-update.sh
@@ -123,10 +123,10 @@ docker build \
      ```bash
      BASE="https://github.com/Timonx-xx/miaomo/releases/latest/download"
      TMP="$(mktemp -d)"
-     curl -fsSL "$BASE/devpulse-hub-SHA256SUMS.txt" -o "$TMP/devpulse-hub-SHA256SUMS.txt"
-     curl -fsSL "$BASE/devpulse-hub-linux-x86_64-musl.tar.gz" -o "$TMP/devpulse-hub-linux-x86_64-musl.tar.gz"
-     (cd "$TMP" && grep 'devpulse-hub-linux-x86_64-musl.tar.gz' devpulse-hub-SHA256SUMS.txt | sha256sum -c -)
-     tar -xzf "$TMP/devpulse-hub-linux-x86_64-musl.tar.gz" -C "$TMP" devpulse-hub
+     curl -fsSL "$BASE/miaomo-hub-SHA256SUMS.txt" -o "$TMP/miaomo-hub-SHA256SUMS.txt"
+     curl -fsSL "$BASE/miaomo-hub-linux-x86_64-musl.tar.gz" -o "$TMP/miaomo-hub-linux-x86_64-musl.tar.gz"
+     (cd "$TMP" && grep 'miaomo-hub-linux-x86_64-musl.tar.gz' miaomo-hub-SHA256SUMS.txt | sha256sum -c -)
+     tar -xzf "$TMP/miaomo-hub-linux-x86_64-musl.tar.gz" -C "$TMP" devpulse-hub
      sudo install -m 0755 "$TMP/devpulse-hub" /usr/local/bin/devpulse-hub
      rm -rf "$TMP"
      ```
@@ -180,10 +180,10 @@ sudo devpulse-hub-update.sh rollback --restore-db /var/lib/devpulse-hub/hub.db.p
 ```
 
 脚本完整执行链路与安全护栏：
-1. **下载与双源 SHA-256 校验**：拉取 `devpulse-hub-SHA256SUMS.txt` 与 `devpulse-hub-manifest.json`，先验清单哈希、交叉核对目标架构压缩包哈希，下载后再验压缩包实际 SHA-256；任一不符立即中止，不碰现有进程与二进制。
+1. **下载与双源 SHA-256 校验**：拉取 `miaomo-hub-SHA256SUMS.txt` 与 `miaomo-hub-manifest.json`，先验清单哈希、交叉核对目标架构压缩包哈希，下载后再验压缩包实际 SHA-256；任一不符立即中止，不碰现有进程与二进制。
 2. **预检与备份旧二进制**：解压后先执行 `devpulse-hub --help` 验证架构与可执行性，再将当前二进制备份到 `/var/lib/devpulse-hub/backups/bin/devpulse-hub.<时间>.<提交前8位>.bak`（维护 `devpulse-hub.prev` 软链并自动按 `KEEP_BACKUPS=5` 滚动清理）。
 3. **原子替换与重启**：先在 `/usr/local/bin/` 同目录写临时文件再 `mv -f` 原子替换（POSIX `rename`，避免正在运行二进制报 `ETXTBSY`），随后执行 `systemctl restart devpulse-hub`。
-4. **严格校验 `/api/health` 提交号**：轮询 `http://127.0.0.1:7878/api/health`，必须同时满足 `ok: true` 且 `commit` 严格等于 `devpulse-hub-manifest.json` 中的 **40 位完整提交号**，且 systemd 未进入 `failed`。
+4. **严格校验 `/api/health` 提交号**：轮询 `http://127.0.0.1:7878/api/health`，必须同时满足 `ok: true` 且 `commit` 严格等于 `miaomo-hub-manifest.json` 中的 **40 位完整提交号**，且 systemd 未进入 `failed`。
 5. **失败自动回滚**：若重启失败、健康检查超时或 `commit` 不符，脚本**自动把备份旧二进制原子写回、重启旧服务并复检旧提交健康状态**，再以非零退出码告警。
    > **跨数据库版本升级**：旧版打不开已升级的数据库，所以新版若已升级数据库再出问题，脚本会先停服，把当前库改名为 `hub.db.failed-<时间>` 留存，再用本次升级前自动生成的 `hub.db.pre-v<N>-<毫秒>.bak` 恢复，最后启动旧版。更新期间写入的数据不在恢复后的库中，只在留存文件里，结果消息会写明路径。数据库没有升级过时不会动它。
    >
