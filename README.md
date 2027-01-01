@@ -43,13 +43,13 @@
   <tr>
     <td colspan="2">
       <img src="docs/assets/widget-idle.png" alt="空闲时的猫咪" />
-      <br /><sub><strong>空闲时的猫咪</strong>　没有任务时，猫咪把下巴搁在前爪上，卷起尾巴打盹。鼠标移近，它就睁眼、抬头、翘起尾巴。点击「去派活」即可新建任务。</sub>
+      <br /><sub><strong>空闲时的猫咪</strong>　空闲时，线条小猫守着爪边的蓝色毛线球打盹。鼠标移近，它就睁眼、抬头、翘起尾巴。点击「去派活」即可新建任务。</sub>
     </td>
   </tr>
   <tr>
     <td colspan="2">
-      <img src="docs/assets/desktop-widget.png" alt="猫尾抛接品牌毛线球，浮云与吊牌分别显示任务进度、待审批、失败和完成未读" />
-      <br /><sub><strong>桌面状态小组件（macOS + Windows）</strong>　看球上的标志就知道哪个 Agent 在工作。猫尾抛接运行中的球，举起待审批的球，收拢已完成的球。悬停定格，用「浮云」或「吊牌」查看进度，点击直达任务。</sub>
+      <img src="docs/assets/desktop-widget.png" alt="小猫用前爪拨动品牌毛线球，浮云与吊牌分别显示任务进度、待审批、失败和完成未读" />
+      <br /><sub><strong>桌面状态小组件（macOS + Windows）</strong>　看球上的标志就知道哪个 Agent 在工作。前爪拨球表示运行，抬头停球表示待审批。失败时球滚远，完成时球回到爪边。悬停定格，用「浮云」或「吊牌」查看进度，点击直达任务。</sub>
     </td>
   </tr>
   <tr>

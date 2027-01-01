@@ -1,7 +1,6 @@
 import type { WidgetTaskStatus } from "./widgetModel";
 
-// All coordinates are in the cat SVG's viewBox. The tip touches the bottom
-// of the ball (half the stroke is 54), including during compression.
+// 每拍为时间、拨球高度、线的松弛度和头部角度。
 const beats = [
   [0, 524, 192, 0], [140, 604, 112, 3], [280, 364, 64, -3],
   [560, 484, 72, -4], [840, 452, 160, 1], [980, 596, 184, 2],
@@ -9,11 +8,11 @@ const beats = [
 ];
 const settled = {
   attention: [388, 176, -3],
-  failed: [612, 208, 4],
-  unread: [540, 200, 3],
+  failed: [678, 208, 3],
+  unread: [655, 76, 0],
 };
 
-export function tailPose(ms: number, count: number, status: WidgetTaskStatus) {
+export function yarnPose(ms: number, count: number, status: WidgetTaskStatus) {
   const radius = count > 1 ? 100 : 134;
   const t = ms % 1860;
   const index = beats.findIndex(([time]) => time > t);
@@ -25,7 +24,7 @@ export function tailPose(ms: number, count: number, status: WidgetTaskStatus) {
   const u = status === "running" ? Math.max(0, Math.min(1, (t - 280) / 560)) : 0;
   const lift = 4 * u * (1 - u);
   // 留出大号窗口顶部的安全边距，连同球半径和悬停放大一起计算。
-  const balls = [{ x: 1006 - 60 * lift, y: lift ? 364 + 88 * u - 382 * lift : y }];
+  const balls = [{ x: (status === "failed" ? 1120 : status === "unread" ? 982 : 1030) - 60 * lift, y: lift ? 364 + 88 * u - 382 * lift : y }];
   if (count > 1) {
     // Stagger the landings. Every ball reaches the same point on the tail.
     const phase = ms * 2 * Math.PI / (count * 780);
@@ -42,7 +41,10 @@ export function tailPose(ms: number, count: number, status: WidgetTaskStatus) {
   return { balls, radius, y, curl, lean };
 }
 
-export function tailPath(x: number, top: number, curl: number) {
-  const h = top + 54;
-  return `M604 776 C734 780 ${x - 200} ${h} ${x} ${h} Q${x + curl * .87} ${h} ${x + curl} ${h - curl * .86}`;
+// 前爪绕 (62,80) 转动，端点与旋转中心相距 88 个局部单位。
+export function pawThread(angle: number, ball: { x: number; y: number }, slack: number) {
+  const radians = angle * Math.PI / 180;
+  const x = 459 + 396 * Math.cos(radians);
+  const y = 798 + 396 * Math.sin(radians);
+  return `M${x} ${y} C${x + slack / 2} ${y + 42} ${ball.x + slack / 3} ${ball.y + slack} ${ball.x} ${ball.y}`;
 }

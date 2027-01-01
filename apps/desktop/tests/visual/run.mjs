@@ -299,7 +299,7 @@ async function capture(theme, [name, view, action, scene = {}]) {
           return !!tip?.getAttribute("d") && !!document.querySelector("[data-ball-core]") &&
             !!pop && pop.left >= 0 && pop.top >= 0 && pop.right <= innerWidth && pop.bottom <= innerHeight;
         })()`);
-        if (!ok) failures.push(`${name}/${theme}: 猫尾、球体缺失或悬停卡越界`);
+        if (!ok) failures.push(`${name}/${theme}: 爪尖毛线、球体缺失或悬停卡越界`);
       } else if (!(await tab.eval("!!document.querySelector('[data-testid=widget-relay]')"))) {
         failures.push(`${name}/${theme}: 小组件没有画出接力`);
       }

@@ -2,12 +2,12 @@ import { relayTrack, type NodeState, type TrackNode } from "../relayTrack";
 import type { WidgetTaskItem, WidgetTaskStatus } from "./widgetModel";
 import { YarnBallGlyph } from "./CatStage";
 
-/** 三个棒位的圆心；猫尾尖在左下，是第 1 棒的起抛点。 */
+/** 三个棒位的圆心；前爪在左下，是第 1 棒的起抛点。 */
 const SPOTS = [{ x: 815, y: 330 }, { x: 1000, y: 130 }, { x: 1202, y: 350 }];
-const TAIL = { x: 878, y: 690 };
+const PAW = { x: 747, y: 803 };
 /** 各段抛物线的拱高（弧顶高出两端连线中点的距离）。 */
 const HOPS = [195, 225];
-const TAIL_HOP = 60;
+const PAW_HOP = 60;
 const R_NOW = 110, R_REST = 84;
 
 const BALL_STATUS: Record<NodeState, WidgetTaskStatus> = { ok: "running", now: "running", idle: "running", wait: "attention", next: "attention", bad: "failed" };
@@ -33,7 +33,7 @@ const Bead = ({ x, y, n, done, gradId }: { x: number; y: number; n: number; grad
 
 export const legKey = (taskId: string, ordinal: number) => `${taskId}#${ordinal}`;
 
-/** 小组件接力：猫尾发力，毛线球沿抛物线从上一棒飞进当前棒；停下时球定在弧顶，全程只动 transform 与 opacity。 */
+/** 小组件接力：从爪尖出发，毛线球沿抛物线从上一棒飞进当前棒；停下时球定在弧顶，全程只动 transform 与 opacity。 */
 export function RelayStage({ task, animate, sphereGradId, codexGradId, hoveredKey, onHover, onLeave, onClick }: {
   task: WidgetTaskItem; animate: boolean; sphereGradId: string; codexGradId: string; hoveredKey: string | null;
   onHover: (key: string, el: SVGGElement) => void; onLeave: () => void; onClick: (taskId: string) => void;
@@ -42,15 +42,15 @@ export function RelayStage({ task, animate, sphereGradId, codexGradId, hoveredKe
   const t = relayTrack(task.relay!, blocked);
   const arcs = t.nodes.slice(1).map((n, i) => ({ n, d: arcPath(SPOTS[i], SPOTS[i + 1], HOPS[i]) }));
   const ball = t.ball;
-  const from = ball ? (ball.from === null ? TAIL : SPOTS[ball.from]) : null;
+  const from = ball ? (ball.from === null ? PAW : SPOTS[ball.from]) : null;
   const to = ball ? SPOTS[ball.to] : null;
-  const hop = ball?.from == null ? TAIL_HOP : HOPS[ball.from];
+  const hop = ball?.from == null ? PAW_HOP : HOPS[ball.from];
   const toneOf = (i: number, n: TrackNode) => (ball?.to === i && ball.from !== null ? (t.phase === "running" ? "now" : "wait") : n.state === "idle" ? "idle" : "ok");
   const last = t.nodes.length - 1;
 
   return (
     <g className="relay-stage" data-testid="widget-relay" data-phase={t.phase}>
-      <path className={`relay-arc ${ball?.from === null && t.phase === "running" ? "now" : "tail"}`} d={arcPath(TAIL, SPOTS[0], TAIL_HOP)} />
+      <path className={`relay-arc ${ball?.from === null && t.phase === "running" ? "now" : "tail"}`} d={arcPath(PAW, SPOTS[0], PAW_HOP)} />
       {arcs.map((a, i) => <path key={a.n.ordinal} className={`relay-arc ${toneOf(i + 1, a.n)}`} d={a.d} />)}
 
       {/* 抛球画在棒位下层，从上一棒身后飞出、落进当前棒 */}

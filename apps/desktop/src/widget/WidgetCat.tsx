@@ -2,57 +2,40 @@ import type { WidgetTaskStatus } from "./widgetModel";
 
 type Mood = "sleep" | "awake" | WidgetTaskStatus;
 
-/** 脸、胸口和前爪共用同一套轮廓，抛接尾巴由舞台按球的位置绘制。 */
+/** 以设计稿尾尖为横轴原点。前爪端点 (150,80) 在任务舞台映射到 (855,798)。 */
 export function WidgetCat({ mood }: { mood: Mood }) {
   const idle = mood === "sleep" || mood === "awake";
-  const worried = mood === "failed";
-  const eyesClosed = mood === "sleep" || mood === "unread";
   return (
     <g className="kitten" data-testid={idle ? "widget-idle-cat" : "widget-task-cat"}
       data-mood={mood} data-awake={mood === "awake"}
-      transform={idle ? "translate(290 276) scale(6)" : "translate(146 300) scale(5.7)"}
+      transform={idle ? "translate(210 400) scale(4.5)" : "translate(180 438) scale(4.5)"}
       strokeLinecap="round" strokeLinejoin="round">
-      <rect x="7" y="11" width="126" height="80" rx="20" fill="transparent" />
+      <rect x="5" y="25" width={idle ? 222 : 144} height="62" rx="23" fill="transparent" stroke="none" />
       <g pointerEvents="none">
-        <path className="kitten-coat" d="M30 77C20 57 54 31 89 32C134 32 146 89 103 90H52Q33 90 30 77Z" />
-        <path className="kitten-bib" d="M33 66Q68 47 86 81Q80 91 36 88Z" />
+        <path className="kitten-tail" d="M14 73C-15 43 42 30 23 6C17 -2 5 -1 0 7" fill="none" />
+        <path className="kitten-coat" stroke="none" d="M14 73L73 35L97 44L121 63L109 79L62 80Z" />
+        <path className="kitten-coat" d="M14 73C13 50 42 25 69 31C83 34 90 41 97 44M62 80Q61 85 48 85H28Q14 85 14 73" />
         <g data-lean="">
           <g className="kitten-head">
-            <path className="kitten-coat" d="M9 47C8 36 10 15 16 14Q21 12 36 25Q47 22 58 25C71 13 77 11 80 17Q84 26 83 45C94 69 75 81 47 81C17 81 0 69 9 47Z" />
-            <path className="kitten-pink" d="M15 39Q14 30 17 21Q21 22 29 30Q22 32 15 39ZM64 30Q72 22 76 21Q79 28 78 39Q72 32 64 30Z" />
-            <path className="kitten-bib" d="M11 60C25 63 32 62 40 50Q46 40 52 50C60 62 68 63 82 60C80 72 65 79 46 79C28 79 13 72 11 60Z" />
-            {eyesClosed || worried ? (
-              <path className="kitten-lids" fill="none" strokeWidth="3.2"
-                d={worried ? "M20 47L30 51L20 54M72 47L62 51L72 54" :
-                  mood === "sleep" ? "M19 50Q25 57 32 50M60 50Q67 57 73 50" : "M19 53Q25 44 32 53M60 53Q67 44 73 53"} />
-            ) : (
-              <g>
-                {[25, 65].map(x => (
-                  <g key={x} transform={`translate(${x} 50)`}>
-                    <ellipse className="kitten-iris" rx="7" ry="8" />
-                    <g data-gaze="">
-                      <ellipse className="kitten-ink" rx="5" ry="6" />
-                      <circle className="kitten-bib" cx="-1.6" cy="-3" r="2" />
-                    </g>
-                  </g>
-                ))}
-              </g>
-            )}
-            <path className="kitten-mouth" d={worried ? "M42 68Q46 63 50 68" : "M38 64Q42 68 46 63Q50 68 54 64"} fill="none" strokeWidth="2.1" />
-            <path className="kitten-nose" d="M42 60Q41 57 46 57T50 60L47 63Q46 64 45 63Z" />
-            <path className="kitten-whiskers" d="M19 62L3 59M19 66L5 69M73 62L89 59M73 66L87 69" fill="none" strokeWidth="1.6" />
+            <path className="kitten-coat" d="M97 44Q105 29 118 23Q121 22 123 37Q137 27 139 29L137 44Q142 52 138 62Q144 68 134 73Q125 78 110 69" />
+            {mood === "running" || mood === "awake" || mood === "attention" ?
+              <circle data-gaze="" cx="130" cy="59" r="2.45" fill="currentColor" stroke="none" /> :
+              <path fill="none" d={mood === "failed" ? "M127 56L133 59L127 61" :
+                mood === "unread" ? "M126 60Q130 54 134 60" : "M126 59Q130 63 134 59"} />}
           </g>
         </g>
-        <path className="kitten-paws" d="M18 86C17 75 38 73 39 85Q39 91 29 91Q18 91 18 86ZM48 86C47 75 67 73 68 85Q68 91 58 91Q48 91 48 86Z" />
+        <g data-paw="">
+          <path className="kitten-paws kitten-coat" d="M110 69Q117 75 133 75Q151 74 150 81Q150 87 135 85Q105 81 88 84Q72 84 62 80" />
+        </g>
+        <path className="kitten-coat" d="M44 69C60 66 70 80 57 84Q54 85 47 85" />
         {idle && (
-          <g className="kitten-tail" fill="none">
-            <path d="M79 83C112 89 135 68 119 52C108 41 95 51 101 61" className="kitten-edge" strokeWidth="21" />
-            <path d="M79 83C112 89 135 68 119 52C108 41 95 51 101 61" className="kitten-dark" strokeWidth="16" />
+          <g className="kitten-toy" fill="none">
+            <path d="M151 82C170 88 169 72 188 80Q197 85 209 85" />
+            <circle cx="209" cy="70" r="15" />
+            <path d="M195 76Q199 61 212 56M202 83Q206 66 220 61M196 64Q213 67 219 81M201 58Q217 61 223 74" />
           </g>
         )}
-        {mood === "sleep" && <path d="M88 18H96L88 26H96M103 3H115L103 15H115" fill="none" stroke="var(--accent)" strokeWidth="3" />}
-        {(mood === "attention" || mood === "awake") &&
-          <path d="M87 8L92 -1M96 16L107 11" fill="none" stroke="var(--accent)" strokeWidth="3.5" />}
+        {mood === "attention" && <path className="kitten-toy" d="M140 18L145 10M146 24L156 20" />}
       </g>
     </g>
   );

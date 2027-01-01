@@ -1,6 +1,5 @@
 import { WidgetCat } from "./WidgetCat";
-import wool from "./wool.png?inline";
-import { tailPose, tailPath } from "./tailMotion";
+import { yarnPose, pawThread } from "./yarnMotion";
 import { useId, useLayoutEffect, useRef, type MouseEvent as ReactMouseEvent } from "react";
 import { RelayStage } from "./RelayStage";
 import {
@@ -91,15 +90,6 @@ function AgentGlyphInBall({
   );
 }
 
-// WebKit ignores CSS hue-rotate on SVG images. Use a local SVG filter in sRGB.
-const DYES: Record<string, [number, number]> = {
-  claude: [132, 1.65], amp: [132, 1.65], kilo: [132, 1.65],
-  gemini: [-78, 1], auggie: [-78, 1], junie: [-78, 1],
-  grok: [0, .12], cursor: [0, .12], kimi: [0, .12], aider: [0, .12],
-  codebuddy: [-40, 1], deepseek: [-40, 1], opencode: [-40, 1],
-  goose: [90, 1], droid: [90, 1],
-};
-
 export function YarnBallGlyph({
   dashed = false,
   task,
@@ -115,23 +105,15 @@ export function YarnBallGlyph({
   codexGradId: string;
 }) {
   const tone = yarnToneClassFor(task.engine);
-  const [hue, saturation] = DYES[tone.slice("wgt-tone-".length)] ?? [-12, 1];
-  const dye = useId().replace(/[^a-zA-Z0-9_-]/g, "") + "-dye";
   const badge = task.status === "attention" ? "M0 -20 V5 M0 21 v1"
     : task.status === "failed" ? "M-15 -15 L15 15 M15 -15 L-15 15" : "M-20 0 L-5 15 L21 -15";
   return (
     <g className={`jball-spin ${tone}${hovered ? " is-hov-pop" : ""}`} opacity={dashed ? .55 : 1}>
       <circle data-ball-core="" r={radius} fill="transparent" />
       <g transform={`scale(${radius / 100})`} pointerEvents="none">
-        <path d="M72 56 Q115 104 127 57" fill="none" className="yarn-ball-stroke" strokeWidth="12" strokeLinecap="round" />
-        <defs>
-          <filter id={dye} colorInterpolationFilters="sRGB">
-            <feColorMatrix type="hueRotate" values={String(hue)} />
-            <feColorMatrix type="saturate" values={String(saturation)} />
-          </filter>
-        </defs>
-        <g filter={`url(#${dye})`}>
-          <image className="wool" href={wool} x="-103" y="-103" width="206" height="206" />
+        <g className="wool yarn-ball-stroke" strokeWidth="10" fill="none">
+          <circle r="95" className="wool-patch" />
+          <path d="M-90 29Q-61 -65 21 -92M-64 70Q-43 -34 66 -69M-26 91Q-16 9 90 -30M-80 -51Q42 -35 67 68M-93 -17Q3 -1 28 91M-54 -78Q56 -63 91 25M-73 61Q-14 35 18 93M-46 83Q-6 43 78 53" />
         </g>
         <circle r="66" className="wool-patch" />
         <AgentGlyphInBall engine={task.engine} radius={84} codexGradId={codexGradId} />
@@ -205,20 +187,22 @@ export function CatStage({
   const count = Math.max(1, juggleCount);
   const mirror = active && side === "left";
   const trackIds = JSON.stringify(scene.juggleBalls.map(t => t.id));
-  const first = tailPose(0, count, status);
+  const first = yarnPose(0, count, status);
   const pose = useRef(first);
 
   useLayoutEffect(() => {
     const svg = stageRef.current;
     if (!svg || !active) {
       elapsed.current = 0;
+      svg?.querySelector("[data-paw]")?.removeAttribute("transform");
       svg?.querySelector("[data-lean]")?.removeAttribute("transform");
       svg?.querySelectorAll("[data-gaze]").forEach(el => el.removeAttribute("transform"));
       return;
     }
     const nodes = svg.querySelectorAll<SVGGElement>("[data-toss]");
-    const tails = svg.querySelectorAll<SVGPathElement>("[data-tip]");
-    const textures = svg.querySelectorAll<SVGImageElement>("[data-toss] image.wool");
+    const threads = svg.querySelectorAll<SVGPathElement>("[data-tip]");
+    const textures = svg.querySelectorAll<SVGGElement>("[data-toss] .wool");
+    const paw = svg.querySelector<SVGGElement>("[data-paw]");
     const head = svg.querySelector<SVGGElement>("[data-lean]");
     const gaze = svg.querySelectorAll<SVGGElement>("[data-gaze]");
     const start = pose.current;
@@ -232,8 +216,8 @@ export function CatStage({
       last = now;
       duration += dt;
       if (moving && (!transition || duration >= 400)) elapsed.current += dt;
-      const next = paused && start.balls.length === count && !reducedMotion
-        ? start : tailPose(elapsed.current, count, status);
+      const next = paused && shouldAnimate && start.balls.length === count && !reducedMotion
+        ? start : yarnPose(elapsed.current, count, status);
       if (transition && duration < 400) {
         const t = duration / 400;
         const f = t * t * (3 - 2 * t);
@@ -244,11 +228,12 @@ export function CatStage({
         if (status === "unread") next.balls[0].y -= Math.sin(t * Math.PI) * 88;
       }
       pose.current = next;
-      const path = tailPath(count > 1 ? 1040 : 1006, next.y + next.radius, next.curl);
-      tails.forEach(el => el.setAttribute("d", path));
-      head?.setAttribute("transform", `rotate(${next.lean} 45 78)`);
+      const angle = Math.min(0, (next.y - 625) / 32);
+      paw?.setAttribute("transform", `rotate(${angle} 62 80)`);
+      threads.forEach((el, i) => el.setAttribute("d", pawThread(angle, next.balls[i], next.curl)));
+      head?.setAttribute("transform", `rotate(${next.lean} 97 44)`);
       const highest = next.balls.reduce((y, ball) => Math.min(y, ball.y), 612);
-      gaze.forEach(el => el.setAttribute("transform", `translate(1.2 ${Math.max(-1.5, (highest - 525) / 260)})`));
+      gaze.forEach(el => el.setAttribute("transform", `translate(0 ${Math.max(-3, (highest - 525) / 160)})`));
       nodes.forEach((el, i) => {
         const { x, y } = next.balls[i];
         el.setAttribute("transform", `translate(${x} ${y})`);
@@ -295,14 +280,17 @@ export function CatStage({
         <g transform={mirror ? "translate(1420 0) scale(-1 1)" : undefined}>
         <ellipse
           cx={scene.mode === "idle" ? 710 : 512}
-          cy="854"
+          cy={scene.mode === "idle" ? 811 : 854}
           rx={scene.mode === "idle" ? 342 : 286}
           ry="24"
           transform={relayPose}
           className="cat-floor-shadow"
         />
 
-        {/* 空闲趴睡与任务抛接共用拖拽和点击入口 */}
+        {active && [...scene.juggleBalls, ...resting].slice(0, count).map(task => (
+          <path key={task.id} data-tip="" className={`yarn-ball-stroke ${yarnToneClassFor(task.engine)}`}
+            fill="none" strokeWidth="12" strokeLinecap="round" pointerEvents="none" />
+        ))}
         <g
           className="wgt-cat-body-hit"
           transform={relayPose}
@@ -313,16 +301,6 @@ export function CatStage({
           onClick={onCatClick}
         >
           <WidgetCat mood={scene.mode === "idle" ? (isIdleHover ? "awake" : "sleep") : scene.relay?.status ?? status} />
-          {(active || scene.relay) && (
-            <g className={scene.relay && shouldAnimate ? "anim-tail-relay" : undefined}
-              style={{ transformOrigin: "604px 776px" }} fill="none" strokeLinecap="round">
-              {[true, false].map(edge => (
-                <path key={String(edge)} data-tip={active ? "" : undefined}
-                  d={scene.relay ? "M604 776Q875 855 1010 664" : undefined}
-                  className={edge ? "kitten-edge" : "kitten-dark"} strokeWidth={edge ? 132 : 108} />
-              ))}
-            </g>
-          )}
         </g>
 
         {scene.relay && (

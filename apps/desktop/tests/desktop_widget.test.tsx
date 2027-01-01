@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { tailPose } from "../src/widget/tailMotion";
+import { pawThread, yarnPose } from "../src/widget/yarnMotion";
 import { agentAsset } from "../src/components/agentAssets";
 import { KNOWN_AGENT_YARN_TONES, WIDGET_STAGE_METRICS } from "../src/widget/widgetModel";
 import { act } from "react";
@@ -482,15 +482,30 @@ describe("WidgetApp v5 cloud & hangtag UI interactions", () => {
   });
 });
 
-describe("猫尾抛接与品牌毛线球", () => {
-  it("起抛、落回和卸力共用尾尖接触点", () => {
+describe("前爪拨球与品牌毛线球", () => {
+  it("线头固定在前爪，另一端随球移动", () => {
+    expect(pawThread(0, { x: 1030, y: 524 }, 192)).toMatch(/^M855 798 C.* 1030 524$/);
+    for (const count of [1, 2, 3]) {
+      for (let ms = 0; ms < 2400; ms += 20) {
+        const { balls, y, curl } = yarnPose(ms, count, "running");
+        for (const ball of balls) {
+          const d = pawThread(Math.min(0, (y - 625) / 32), ball, curl);
+          const [x0, y0] = d.slice(1).split(" ").map(Number);
+          expect(Math.hypot(x0 - 459, y0 - 798)).toBeCloseTo(396);
+          expect(d.endsWith(` ${ball.x} ${ball.y}`)).toBe(true);
+        }
+      }
+    }
+  });
+
+  it("起抛、落回和卸力共用拨球节拍", () => {
     for (let ms = 0; ms <= 1860; ms += 5) {
-      const { balls: [ball], y } = tailPose(ms, 1, "running");
+      const { balls: [ball], y } = yarnPose(ms, 1, "running");
       if (ms > 280 && ms < 840) expect(ball.y).toBeLessThan(y);
       else expect(ball.y).toBeCloseTo(y);
     }
-    expect(tailPose(840, 1, "running").y).toBeLessThan(tailPose(980, 1, "running").y);
-    expect(tailPose(0, 1, "running")).toEqual(tailPose(1860, 1, "running"));
+    expect(yarnPose(840, 1, "running").y).toBeLessThan(yarnPose(980, 1, "running").y);
+    expect(yarnPose(0, 1, "running")).toEqual(yarnPose(1860, 1, "running"));
   });
 
   it("最大尺寸下，悬停放大也不会裁掉球顶", () => {
@@ -498,16 +513,16 @@ describe("猫尾抛接与品牌毛线球", () => {
     const top = winH - svgH - 6;
     let min = Infinity;
     for (let ms = 0; ms < 1860; ms++) {
-      const {balls, radius} = tailPose(ms, 1, "running");
+      const {balls, radius} = yarnPose(ms, 1, "running");
       min = Math.min(min, top + (balls[0].y + 35 - radius * 1.035) * svgH / 935);
     }
     expect(min).toBeGreaterThan(0);
   });
 
-  it("2、3 颗球轮流接触尾尖，球体在周期内互不重叠", () => {
+  it("2、3 颗球轮流落回爪边，球体在周期内互不重叠", () => {
     for (const count of [2, 3]) {
       for (let ms = 0; ms < count * 780; ms += 10) {
-        const { balls, radius, y } = tailPose(ms, count, "running");
+        const { balls, radius, y } = yarnPose(ms, count, "running");
         if (ms % 780 === 0) expect(balls.some(b => Math.abs(b.y - y) < .01)).toBe(true);
         for (let i = 0; i < balls.length; i++) {
           const a = balls[i], b = balls[(i + 1) % count];
@@ -524,7 +539,7 @@ describe("猫尾抛接与品牌毛线球", () => {
         const regions = computeHitRegions({size, side, hasActiveBalls: true, hasHeadBall: true, hasPopover: false});
         const points = [{x:284,y:90}, {x:522,y:90}, {x:754,y:85}];
         for (let t = 0; t < 2340; t += 20) {
-          for (const n of [1,2,3]) points.push(...tailPose(t,n,"running").balls);
+          for (const n of [1,2,3]) points.push(...yarnPose(t,n,"running").balls);
         }
         const missed = points.filter(p => {
           const dx = 8 + (p.x - 130) * m.svgW / 1160;

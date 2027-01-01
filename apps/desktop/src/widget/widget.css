@@ -157,26 +157,31 @@ html.widget-window #root {
   fill: var(--badge-cut);
 }
 
-/* 奶白围脖、袜爪和琥珀眼在两种主题下保持同一毛色。 */
-.wgt-stage { --coat: #303044; --milk: #fff5df; }
-.kitten-coat { fill: var(--coat); stroke: var(--milk); stroke-width: 1.9; }
-.kitten-pink { fill: #ed998b; }
-.kitten-nose { fill: #b96157; }
-.kitten-bib { fill: var(--milk); }
-.kitten-lids, .kitten-edge { stroke: var(--milk); }
-.kitten-iris { fill: #ffcb77; }
-.kitten-ink { fill: #191929; }
-.kitten-mouth, .kitten-dark { stroke: var(--coat); }
-.kitten-whiskers { stroke: #94877f; }
-.kitten-paws { fill: var(--milk); stroke: var(--coat); stroke-width: 1.7; }
-.kitten-head { transform-origin: 44px 79px; transition: transform 220ms ease-out; }
-.kitten-tail { transform-origin: 77px 82px; transition: transform 320ms ease-out; }
-.kitten[data-mood="running"] .kitten-head { transform: translate(4px, -10px) rotate(6deg); }
-.kitten[data-mood="attention"] .kitten-head { transform: translateY(-12px) rotate(-9deg); }
-.kitten[data-mood="failed"] .kitten-head { transform: translateY(2px) rotate(4deg); }
-.kitten[data-mood="unread"] .kitten-head { transform: translateY(-5px) rotate(-3deg); }
-.kitten[data-awake="true"] .kitten-head { transform: translateY(-11px) rotate(-5deg); }
-.kitten[data-awake="true"] .kitten-tail { transform: rotate(-19deg); }
+/* 毛线猫在深浅壁纸上均保留封闭的纸色轮廓。 */
+.kitten {
+  --paper: #fffaf1;
+  stroke: currentColor;
+  stroke-width: 2.5;
+}
+.theme-dark .kitten { --paper: #272934; }
+.kitten-coat { fill: var(--paper); }
+.kitten-toy { stroke: var(--accent); }
+.kitten-head { transform-origin: 97px 44px; transition: transform 220ms ease-out; }
+.kitten-tail { transform-origin: 14px 73px; transition: transform 300ms ease-out; }
+.kitten[data-awake="true"] .kitten-tail { transform: rotate(10deg); }
+.kitten[data-awake="true"] .kitten-head,
+.kitten[data-mood="attention"] .kitten-head { transform: rotate(-8deg); }
+.kitten[data-mood="failed"] .kitten-tail { transform: rotate(-14deg) scaleY(.76); }
+.kitten[data-mood="unread"] .kitten-tail { transform: rotate(14deg); }
+.kitten[data-mood="sleep"] .kitten-tail { transform: scaleY(.82); }
+
+.wgt-stage[data-mode="relay"][data-animate="true"] .kitten-head {
+  animation: wgt-relay-watch 2s ease-in-out infinite;
+}
+@keyframes wgt-relay-watch {
+  0%, 100% { transform: rotate(-2deg); }
+  35%, 58% { transform: rotate(-11deg); }
+}
 
 .jball-hit {
   cursor: pointer;
@@ -232,7 +237,7 @@ html.widget-window #root {
 .relay-y { animation: wgt-relay-y 2s linear infinite; will-change: transform; }
 .relay-x.g1, .relay-y.g1 { animation-delay: 0.07s; }
 .relay-x.g2, .relay-y.g2 { animation-delay: 0.14s; }
-.anim-tail-relay { animation: wgt-tail-relay 2s infinite; will-change: transform; }
+
 
 @keyframes wgt-relay-x {
   0%        { opacity: 0; transform: translate(0, 0); }
@@ -257,13 +262,6 @@ html.widget-window #root {
   0%, 56%   { opacity: 0; transform: scale(1); }
   60%       { opacity: 0.6; }
   90%, 100% { opacity: 0; transform: scale(1.38); }
-}
-
-@keyframes wgt-tail-relay {
-  0%        { transform: rotate(3deg);  animation-timing-function: cubic-bezier(0.18, 1, 0.32, 1); }
-  14%       { transform: rotate(-7deg); animation-timing-function: cubic-bezier(0.37, 0, 0.63, 1); }
-  48%, 88%  { transform: rotate(0deg);  animation-timing-function: ease-in-out; }
-  100%      { transform: rotate(3deg); }
 }
 
 /* ========== 毛线牵引线（位于猫与毛球外缘、浮窗孔眼之下，绝不遮压文字与图标） ========== */

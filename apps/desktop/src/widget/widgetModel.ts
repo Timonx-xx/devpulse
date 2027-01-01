@@ -87,7 +87,7 @@ export interface WidgetScene {
   relay: WidgetTaskItem | null;
   /** 空中抛接的运行中毛线球（最多 3 颗，1 / 2 / 3 对应不同物理周期） */
   juggleBalls: WidgetTaskItem[];
-  /** 离轨高悬的待审批毛球（运行态/混合态离轨高悬，单态时尾尖稳托） */
+  /** 离轨高悬的待审批毛球（运行态/混合态离轨高悬，单态时牵线悬停） */
   attentionBall: WidgetTaskItem | null;
   /** 滚落桌面脚旁并散出红线的失败毛球 */
   failedBall: WidgetTaskItem | null;
@@ -342,12 +342,12 @@ export function computeHitRegions(opts: {
     kind: "circle", cx: stageLeft + m.svgW * (flip ? .67 : .33),
     cy: stageTop + m.svgH * .64, r: m.svgH * .38,
   } : {
-    kind: "rect", x: stageLeft + m.svgW * .16, y: stageTop + m.svgH * .39,
-    w: m.svgW * .68, h: m.svgH * .54,
+    kind: "rect", x: stageLeft + m.svgW * .06, y: stageTop + m.svgH * .43,
+    w: m.svgW * .88, h: m.svgH * .48,
   }];
 
   if (opts.hasActiveBalls) {
-    // 尾尖空中抛接与离轨提醒球覆盖区
+    // 前爪拨球与离轨提醒球覆盖区
     regions.push({
       kind: "circle",
       cx: stageLeft + m.svgW * (flip ? .22 : .78),
@@ -359,7 +359,7 @@ export function computeHitRegions(opts: {
       kind: "circle", cx: stageLeft + m.svgW * (flip ? .30 : .70),
       cy: stageTop + m.svgH * .07, r: m.svgH * .16,
     });
-    // 尾尖及接力提醒球
+    // 落地球及接力提醒球
     regions.push({
       kind: "circle",
       cx: stageLeft + m.svgW * (flip ? .16 : .84),
