@@ -118,7 +118,7 @@ html.widget-window #root {
   --paw-wm: rgba(158, 176, 255, 0.09);
 }
 
-/* ========== 雕塑蜷猫与多球空中抛接（纯 CSS 合成器 transform，零 Canvas/WebGL） ========== */
+/* ========== 线条小猫与多球空中抛接（纯 CSS 合成器 transform，零 Canvas/WebGL） ========== */
 .wgt-stage {
   position: absolute;
   bottom: 6px;

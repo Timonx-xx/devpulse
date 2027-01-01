@@ -316,7 +316,7 @@ export function formatCompletedMeta(task: WidgetTaskItem, nowMs: number): string
 
 /**
  * 计算窗口内所有交互实体的逻辑像素命中区：
- * - 未悬停时：仅覆盖蜷猫与球轨区域，云泡/吊牌预留侧 100% 穿透
+ * - 未悬停时：仅覆盖小猫与球轨区域，云泡/吊牌预留侧 100% 穿透
  * - 悬停时：追加云泡/吊牌及毛线牵引桥接区域，让鼠标平稳移入云泡点击
  */
 export function computeHitRegions(opts: {

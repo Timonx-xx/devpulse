@@ -1,19 +1,53 @@
 import { Icon } from "./Icon";
-import { ART } from "../overview/miaomo";
+import { KITTEN_PATHS } from "../widget/WidgetCat";
 
-/** 方案 D 蜷猫主视觉轮廓（采用 neon 蜷云精修版单闭合路径，单色 currentColor 适配深浅双主题）。 */
-export function MiaomoCurlMark({ size = 60 }: { size?: number }) {
-  const [vx, vy, vw, vh] = ART.logo.viewBox;
+/** 延续桌面小组件线条小猫与蓝色毛线球形象的新任务首页主视觉插画。 */
+export function HomeKittenPlayArt() {
   return (
     <svg
-      width={size}
-      height={size}
-      viewBox={`${vx} ${vy} ${vw} ${vh}`}
+      className="nt-home-kitten-svg"
+      viewBox="185 275 1175 495"
       fill="none"
       xmlns="http://www.w3.org/2000/svg"
-      aria-hidden="true"
-      dangerouslySetInnerHTML={{ __html: ART.logo.body }}
-    />
+      role="img"
+      aria-label="Miaomo 小猫玩毛线球"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      {/* 柔和地面投影，区分伏地猫身与轻跃的毛线球 */}
+      <ellipse className="nt-kitten-shadow" cx="600" cy="738" rx="318" ry="15" />
+      <ellipse className="nt-kitten-ball-shadow" cx="1212" cy="738" rx="64" ry="11" />
+
+      {/* 与桌面小组件同源的线条小猫，微扬前爪与抬眼注视毛线球 */}
+      <g className="nt-kitten-cat">
+        <path className="nt-kitten-tail" d={KITTEN_PATHS.tail} fill="none" />
+        <path className="nt-kitten-coat" stroke="none" d={KITTEN_PATHS.coatFill} />
+        <path className="nt-kitten-coat" d={KITTEN_PATHS.body} />
+        <g className="nt-kitten-head">
+          <path className="nt-kitten-coat" d={KITTEN_PATHS.head} />
+          <circle className="nt-kitten-eye" cx="856" cy="594" r="10.5" stroke="none" />
+        </g>
+        <g className="nt-kitten-paw">
+          <path className="nt-kitten-coat" d={KITTEN_PATHS.paws} />
+        </g>
+      </g>
+
+      {/* 品牌蓝毛线与轻弹毛线球（悬停时随猫爪轻弹，静态态 0 FPS） */}
+      <g className="nt-kitten-yarn" fill="none">
+        <path
+          className="nt-kitten-thread"
+          d="M947 666C1016 724 1084 712 1126 672C1154 646 1170 638 1190 633"
+        />
+        <g className="nt-kitten-ball">
+          <g transform="translate(-33 -86)">
+            <circle className="nt-kitten-ball-fill" cx="1245" cy="647" r="74" />
+            <path d={KITTEN_PATHS.ballWeave} />
+          </g>
+          <path className="nt-kitten-spark" d="M1292 495Q1315 516 1317 546" />
+          <path className="nt-kitten-spark" d="M1269 467Q1288 474 1298 488" />
+        </g>
+      </g>
+    </svg>
   );
 }
 
@@ -66,7 +100,7 @@ export function HomeTopStatus({
   );
 }
 
-/** 方案 D 上方静谧主视觉：同心细线 + 蜷猫勋章 + 标题 + 项目路径/工作区摘要。 */
+/** 新任务首页上方主视觉：小猫玩毛线球插画 + 品牌字标 + 项目路径/工作区摘要（仅空态或临时会话显示提示标题）。 */
 export function HomeCenterpiece({
   externalBot,
   scratch,
@@ -104,19 +138,19 @@ export function HomeCenterpiece({
     ? "随手一记，不惊动代码库"
     : !hasProjects
       ? (inTeam ? "暂无可用的团队项目" : "先添加一个项目")
-      : "蜷在静处，随时开工";
+      : null;
 
   return (
     <div className="nt-home-upper" data-tauri-drag-region>
       <div className="nt-home-centerpiece" data-testid="nt-home-centerpiece">
-        <div className="nt-home-orbit" aria-hidden="true">
-          <span className="nt-home-axis" />
-          <div className="nt-home-medal" title="Miaomo">
-            <MiaomoCurlMark size={60} />
+        <div className="nt-home-stage" data-testid="nt-home-kitten">
+          <span className="nt-home-axis" aria-hidden="true" />
+          <div className="nt-home-kitten-frame" title="Miaomo">
+            <HomeKittenPlayArt />
           </div>
         </div>
         <span className="nt-home-kicker">MIAOMO</span>
-        <h1 className="nt-home-title">{title}</h1>
+        {title && <h1 className="nt-home-title">{title}</h1>}
 
         {!scratch && !hasProjects ? (
           <>

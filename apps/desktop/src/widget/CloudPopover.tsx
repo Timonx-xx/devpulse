@@ -127,14 +127,14 @@ export function CloudPopover({
   let row2Right: React.ReactNode = null;
 
   if (target.kind === "idle") {
-    title = "Miaomo 蜷在静处";
+    title = "Miaomo";
     row1Right = (
       <span className="txt-idle">
         <i className="dot dot-idle" />
         空闲中
       </span>
     );
-    row2Left = "暂无进行中任务，随时开工";
+    row2Left = "暂无进行中任务";
     row2Right = (
       <span className="txt-run">
         去派活 <ArrowUpRight />

@@ -1,4 +1,4 @@
-/* 新任务首页 · 方案 D（去可继续列表 · 蜷猫几何主视觉 · 单层沉底输入舱）。
+/* 新任务首页 · 小猫玩毛线球主视觉 · 单层沉底输入舱。
  * 独立收敛在单一文件，减少与并行会话在公共样式上的合并冲突。
  */
 
@@ -7,10 +7,11 @@
   --nt-well: rgba(255, 255, 255, 0.86);
   --nt-ring: rgba(20, 20, 22, 0.052);
   --nt-ring-outer: rgba(20, 20, 22, 0.03);
-  --nt-medal-bg: linear-gradient(180deg, #ffffff 0%, #f5f5f3 100%);
-  --nt-medal-border: rgba(20, 20, 22, 0.09);
-  --nt-medal-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.95), 0 1px 2px rgba(16, 16, 20, 0.04), 0 12px 32px rgba(16, 16, 20, 0.055);
-  --nt-cat-ink: #161618;
+  --nt-cat-paper: #fef9f0;
+  --nt-cat-ink: #393939;
+  --nt-cat-toy: #4986db;
+  --nt-cat-toy-fill: rgba(73, 134, 219, 0.08);
+  --nt-cat-shadow: rgba(20, 20, 24, 0.055);
   --nt-card-bg: #ffffff;
   --nt-collar-bg: rgba(20, 20, 22, 0.02);
   --nt-card-border: rgba(20, 20, 22, 0.11);
@@ -36,10 +37,11 @@
   --nt-well: rgba(255, 255, 255, 0.026);
   --nt-ring: rgba(255, 255, 255, 0.048);
   --nt-ring-outer: rgba(255, 255, 255, 0.025);
-  --nt-medal-bg: linear-gradient(180deg, #26262b 0%, #1d1d21 100%);
-  --nt-medal-border: rgba(255, 255, 255, 0.095);
-  --nt-medal-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.085), 0 2px 6px rgba(0, 0, 0, 0.42), 0 16px 40px rgba(0, 0, 0, 0.36);
-  --nt-cat-ink: #f0f0f2;
+  --nt-cat-paper: #272934;
+  --nt-cat-ink: #f8f7fc;
+  --nt-cat-toy: #8bb8ff;
+  --nt-cat-toy-fill: rgba(139, 184, 255, 0.11);
+  --nt-cat-shadow: rgba(0, 0, 0, 0.28);
   --nt-card-bg: #202024;
   --nt-collar-bg: rgba(255, 255, 255, 0.024);
   --nt-card-border: rgba(255, 255, 255, 0.10);
@@ -116,7 +118,7 @@ html[data-os] .newtask.nt-home .nt-home-body,
   background: none;
 }
 
-/* 上半区：蜷猫雕塑主视觉（去掉可继续任务列表） */
+/* 上半区：小猫玩毛线球主视觉（延续桌面小组件形象） */
 .nt-home-upper {
   flex: 1 0 auto;
   width: 100%;
@@ -136,17 +138,17 @@ html[data-os] .newtask.nt-home .nt-home-body,
   max-width: 100%;
 }
 
-.nt-home-orbit {
+.nt-home-stage {
   position: relative;
-  width: 112px;
-  height: 112px;
+  width: 288px;
+  height: 128px;
   display: grid;
   place-items: center;
-  margin-bottom: 24px;
+  margin-bottom: 18px;
 }
 
-.nt-home-orbit::before,
-.nt-home-orbit::after {
+.nt-home-stage::before,
+.nt-home-stage::after {
   content: "";
   position: absolute;
   left: 50%;
@@ -156,15 +158,15 @@ html[data-os] .newtask.nt-home .nt-home-body,
   pointer-events: none;
 }
 
-.nt-home-orbit::before {
-  width: 184px;
-  height: 184px;
+.nt-home-stage::before {
+  width: 236px;
+  height: 236px;
   border: 1px solid var(--nt-ring);
 }
 
-.nt-home-orbit::after {
-  width: 312px;
-  height: 312px;
+.nt-home-stage::after {
+  width: 356px;
+  height: 356px;
   border: 1px solid var(--nt-ring-outer);
 }
 
@@ -172,44 +174,117 @@ html[data-os] .newtask.nt-home .nt-home-body,
   position: absolute;
   left: 50%;
   top: 50%;
-  width: 380px;
+  width: 440px;
   height: 1px;
   transform: translate(-50%, -50%);
   pointer-events: none;
   background: linear-gradient(
     90deg,
     transparent 0%,
-    var(--nt-ring-outer) 26%,
-    transparent 42%,
-    transparent 58%,
-    var(--nt-ring-outer) 74%,
+    var(--nt-ring-outer) 18%,
+    transparent 34%,
+    transparent 66%,
+    var(--nt-ring-outer) 82%,
     transparent 100%
   );
 }
 
-.nt-home-medal {
+.nt-home-kitten-frame {
   position: relative;
   z-index: 2;
-  width: 92px;
-  height: 92px;
-  border-radius: 26px;
-  background: var(--nt-medal-bg);
-  border: 1px solid var(--nt-medal-border);
-  box-shadow: var(--nt-medal-shadow);
   display: grid;
   place-items: center;
-  color: var(--nt-cat-ink);
-  transition: transform var(--t-mid) var(--ease);
 }
 
-.nt-home-medal:hover {
-  transform: translateY(-2px);
-}
-
-.nt-home-medal svg {
-  width: 60px;
-  height: 60px;
+.nt-home-kitten-svg {
+  width: 280px;
+  height: 118px;
   display: block;
+  overflow: visible;
+}
+
+.nt-kitten-shadow,
+.nt-kitten-ball-shadow {
+  fill: var(--nt-cat-shadow);
+  transition: transform 240ms var(--ease), opacity 240ms var(--ease);
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+.nt-kitten-cat {
+  color: var(--nt-cat-ink);
+  stroke: currentColor;
+  stroke-width: 9.2;
+}
+
+.nt-kitten-coat {
+  fill: var(--nt-cat-paper);
+}
+
+.nt-kitten-eye {
+  fill: currentColor;
+}
+
+.nt-kitten-tail {
+  transform-origin: 284px 664px;
+  transition: transform 280ms ease-out;
+}
+
+.nt-kitten-head {
+  transform-origin: 690px 524px;
+  transform: rotate(-4deg);
+  transition: transform 220ms ease-out;
+}
+
+.nt-kitten-paw {
+  transform-origin: 517.8px 708px;
+  transform: rotate(-5.5deg);
+  transition: transform 220ms ease-out;
+}
+
+.nt-kitten-yarn {
+  stroke: var(--nt-cat-toy);
+  stroke-width: 9.2;
+}
+
+.nt-kitten-ball-fill {
+  fill: var(--nt-cat-toy-fill);
+}
+
+.nt-kitten-ball {
+  transform-origin: 1212px 561px;
+  transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.nt-kitten-spark {
+  stroke-width: 7.5;
+  opacity: 0.52;
+  transition: opacity 220ms ease-out;
+}
+
+.nt-home-kitten-frame:hover .nt-kitten-tail {
+  transform: rotate(9deg);
+}
+
+.nt-home-kitten-frame:hover .nt-kitten-head {
+  transform: rotate(-8deg);
+}
+
+.nt-home-kitten-frame:hover .nt-kitten-paw {
+  transform: rotate(-8.5deg);
+}
+
+.nt-home-kitten-frame:hover .nt-kitten-ball {
+  transform: translate(6px, -16px) rotate(10deg);
+}
+
+.nt-home-kitten-frame:hover .nt-kitten-ball-shadow {
+  transform: scaleX(0.86);
+  opacity: 0.65;
+}
+
+.nt-home-kitten-frame:hover .nt-kitten-spark {
+  opacity: 0.85;
 }
 
 .nt-home-kicker {
@@ -222,20 +297,20 @@ html[data-os] .newtask.nt-home .nt-home-body,
   text-transform: uppercase;
   padding-left: 0.24em;
   color: var(--text-tertiary);
-  margin-bottom: 10px;
+  margin-bottom: 4px;
 }
 
 .nt-home-title {
-  margin: 0;
-  font-size: 28px;
+  margin: 6px 0 0;
+  font-size: 24px;
   font-weight: var(--fw-strong);
-  letter-spacing: -0.025em;
-  line-height: 36px;
+  letter-spacing: -0.02em;
+  line-height: 32px;
   color: var(--text-primary);
 }
 
 .nt-home-meta {
-  margin-top: 12px;
+  margin-top: 8px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -728,27 +803,22 @@ html[data-os] .newtask.nt-home .btn.primary.send.nt-send-pill,
   .nt-home-upper {
     padding: 12px 24px 16px;
   }
-  .nt-home-orbit {
-    width: 88px;
-    height: 88px;
-    margin-bottom: 14px;
+  .nt-home-stage {
+    width: 224px;
+    height: 100px;
+    margin-bottom: 12px;
   }
-  .nt-home-orbit::before {
-    width: 144px;
-    height: 144px;
+  .nt-home-stage::before {
+    width: 184px;
+    height: 184px;
   }
-  .nt-home-orbit::after {
-    width: 240px;
-    height: 240px;
+  .nt-home-stage::after {
+    width: 276px;
+    height: 276px;
   }
-  .nt-home-medal {
-    width: 74px;
-    height: 74px;
-    border-radius: 20px;
-  }
-  .nt-home-medal svg {
-    width: 48px;
-    height: 48px;
+  .nt-home-kitten-svg {
+    width: 218px;
+    height: 92px;
   }
   .nt-home-dock {
     padding: 0 20px 16px;
@@ -765,12 +835,25 @@ html[data-os] .newtask.nt-home .btn.primary.send.nt-send-pill,
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .nt-home-medal,
+  .nt-kitten-tail,
+  .nt-kitten-head,
+  .nt-kitten-paw,
+  .nt-kitten-ball,
+  .nt-kitten-ball-shadow,
+  .nt-kitten-spark,
   .newtask.nt-home .nt-card,
   .newtask.nt-home .btn.primary.send {
     transition: none;
   }
-  .nt-home-medal:hover {
+  .nt-home-kitten-frame:hover .nt-kitten-tail,
+  .nt-home-kitten-frame:hover .nt-kitten-ball,
+  .nt-home-kitten-frame:hover .nt-kitten-ball-shadow {
     transform: none;
+  }
+  .nt-home-kitten-frame:hover .nt-kitten-head {
+    transform: rotate(-4deg);
+  }
+  .nt-home-kitten-frame:hover .nt-kitten-paw {
+    transform: rotate(-5.5deg);
   }
 }

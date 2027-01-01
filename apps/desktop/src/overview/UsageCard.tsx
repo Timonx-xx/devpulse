@@ -155,7 +155,7 @@ export function UsageCard({ data }: { data: UsageCardData }) {
       <div className="mm-hero">
         <Artwork name="trail" className="mm-trail" />
         <div className="mm-post">
-          <div className="mm-photo"><Artwork name="cat" label="蜷着尾巴小憩的 Miaomo" /></div>
+          <div className="mm-photo"><Artwork name="cat" label="小憩中的 Miaomo" /></div>
           <div className="mm-tape" />
           <div className="mm-seal"><Artwork name="paw" />连续使用 <b>{data.streak}</b> 天</div>
         </div>

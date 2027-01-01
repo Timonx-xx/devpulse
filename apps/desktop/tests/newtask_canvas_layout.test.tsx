@@ -308,12 +308,14 @@ describe("NewTaskPage progressive disclosure & continuable tasks", () => {
     expect(host.querySelectorAll(".nt-recent-item")).toHaveLength(0);
     expect(glanceSpy).not.toHaveBeenCalled();
 
-    // 上半区蜷猫主视觉与顶栏就绪态
+    // 上半区小猫玩毛线球主视觉（延续桌面小组件形象，去除旧标语）与顶栏就绪态
     const centerpiece = host.querySelector('[data-testid="nt-home-centerpiece"]');
     expect(centerpiece).not.toBeNull();
-    expect(centerpiece!.querySelector(".nt-home-medal svg")).not.toBeNull();
+    expect(centerpiece!.querySelector('[data-testid="nt-home-kitten"] svg')).not.toBeNull();
+    expect(centerpiece!.querySelector("h1.nt-home-title")).toBeNull();
     expect(centerpiece!.textContent).toContain("MIAOMO");
-    expect(centerpiece!.textContent).toContain("蜷在静处，随时开工");
+    expect(centerpiece!.textContent).not.toContain("蜷");
+    expect(centerpiece!.textContent).not.toContain("随时开工");
     expect(host.querySelector('[data-testid="nt-home-status"]')).not.toBeNull();
 
     // 下半区单层沉底输入舱：一体式顶栏槽（项目/分支/工作区 + Agent/模型）与底栏（附件/赛马/高级/发送）

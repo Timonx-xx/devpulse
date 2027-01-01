@@ -1,5 +1,5 @@
 /**
- * Miaomo 用量卡的图形：蜷猫、标志、文字标、爪印与条码，取自 docs/design-usage-codex.html 定稿。
+ * Miaomo 用量卡的图形：小猫、标志、文字标、爪印与条码，取自 docs/design-usage-codex.html 定稿。
  * 屏幕卡片直接内嵌，长图把同一份 SVG 换成实际色值后画到画布，两边不会走样。内容全部是常量，不含用户数据。
  */
 const PAW = `<g fill="currentColor"><ellipse cx="4" cy="10" rx="2.6" ry="3.7" transform="rotate(-25 4 10)"/><ellipse cx="9.2" cy="5.4" rx="2.7" ry="3.9" transform="rotate(-9 9.2 5.4)"/><ellipse cx="15.7" cy="5.4" rx="2.7" ry="3.9" transform="rotate(9 15.7 5.4)"/><ellipse cx="21" cy="10" rx="2.6" ry="3.7" transform="rotate(25 21 10)"/><path d="M5 19C5 16 9 11 12.5 11S20 16 20 19C20 25 15 22 12.5 22S5 25 5 19Z"/></g>`;

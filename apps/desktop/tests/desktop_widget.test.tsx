@@ -392,9 +392,12 @@ describe("WidgetApp v5 cloud & hangtag UI interactions", () => {
     expect(stage.className).toContain("is-idle-hov");
     const idleCloud = host.querySelector('[data-testid="widget-popover-cloud"]')!;
     expect(idleCloud).not.toBeNull();
-    expect(idleCloud.textContent).toContain("Miaomo 蜷在静处");
+    expect(idleCloud.textContent).toContain("Miaomo");
     expect(idleCloud.textContent).toContain("空闲中");
+    expect(idleCloud.textContent).toContain("暂无进行中任务");
     expect(idleCloud.textContent).toContain("去派活");
+    expect(idleCloud.textContent).not.toContain("蜷");
+    expect(idleCloud.textContent).not.toContain("随时开工");
 
     await act(async () => {
       idleCloud.dispatchEvent(new MouseEvent("click", { bubbles: true }));
