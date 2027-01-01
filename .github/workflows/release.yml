@@ -495,6 +495,11 @@ jobs:
           Copy-Item target/release/miaomo-bot.exe "apps/desktop/dist-release/${{ needs.prepare.outputs.tag }}/miaomo-bot-windows-x86_64.exe"
           Copy-Item target/release/devpulse-bot.exe "apps/desktop/dist-release/${{ needs.prepare.outputs.tag }}/devpulse-bot-windows-x86_64.exe"
           Copy-Item target/release/miaomo-plugin.exe "apps/desktop/dist-release/${{ needs.prepare.outputs.tag }}/miaomo-plugin-windows-x86_64.exe"
+          foreach ($name in "miaomo-bot-windows-x86_64.exe", "devpulse-bot-windows-x86_64.exe", "miaomo-plugin-windows-x86_64.exe") {
+            $file = "apps/desktop/dist-release/${{ needs.prepare.outputs.tag }}/$name"
+            $sum = (Get-FileHash $file -Algorithm SHA256).Hash.ToLower()
+            [IO.File]::WriteAllText("$PWD/$file.sha256", "$sum  $name`n")
+          }
 
       - name: Upload Windows release artifacts (attempt 1)
         id: upload_win_1
@@ -666,6 +671,7 @@ jobs:
             BIN="target/${{ matrix.target }}/release/${bin_name}"
             codesign --force --sign - "$BIN"
             cp "$BIN" "apps/desktop/dist-release/$TAG/${bin_name}-macos-${{ matrix.arch }}"
+            (cd "apps/desktop/dist-release/$TAG" && shasum -a 256 "${bin_name}-macos-${{ matrix.arch }}" > "${bin_name}-macos-${{ matrix.arch }}.sha256")
           done
 
       - name: Upload macOS release artifacts (attempt 1)

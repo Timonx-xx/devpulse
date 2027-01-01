@@ -1,3 +1,5 @@
+mod hook;
+
 use devpulse_core::bot::{
     Frame, Identity, device_tag, fingerprint, hash, normalize_device_slug, open_bytes_with_key,
     parse_task_handle, random, seal_bytes_with_key,
@@ -1223,6 +1225,9 @@ pub async fn run() -> Result<()> {
                remote start --project <DEVICE/PROJECT|PROJECT> [--agent AGENT] --text TEXT [--policy read_only|supervised|auto|full_access] [--ttl 30m] [--idempotency-key K] [--json JSON]\n\
                remote watch|events|diff|approvals|steer|answer|stop|archive --task <DTAG:TASK_ID|TASK_ID> [--text TEXT] [--decision accept|acceptForSession|decline|cancel] [--approval-id ID] [--json JSON]\n\
                remote approve --task <DTAG:TASK_ID|TASK_ID> [--approval-id ID] [--decision accept|acceptForSession|decline|cancel | --allow | --allow-session | --decline | --cancel]\n\
+             在 Claude Code / Codex 里自动收信:\n\
+               hook claude|codex --install [--dir 目录] [--profile P]   在该目录的会话里自动带入新消息\n\
+               hook claude|codex --uninstall [--dir 目录]\n\
              运维与唤醒:\n\
                wake [--link]                                       生成 30 分钟一次性唤醒配置链接转交主人\n\
                wake --url URL [--secret KEY] [--auth 'Bearer ...'] [--as ROLE] [--allow-private] [--ticket T]\n\
@@ -1232,7 +1237,25 @@ pub async fn run() -> Result<()> {
         return Ok(());
     }
 
+    let hook_event = if cmd == "hook" {
+        if hook::manage(&env::args().nth(2).unwrap_or_default())? {
+            return Ok(());
+        }
+        let Some(event) = hook::trigger() else { return Ok(()) };
+        Some(event)
+    } else {
+        None
+    };
+
     let store = CredentialStore::from_env_and_args(profile_name(), arg("--store"));
+    if let Some(event) = hook_event {
+        if let Ok((raw, _)) = store.load_raw()
+            && let Ok(mut p) = serde_json::from_str::<Profile>(&Zeroizing::new(raw))
+        {
+            hook::deliver(&mut p, event).await;
+        }
+        return Ok(());
+    }
 
     if (cmd == "auth" && env::args().nth(2).as_deref() == Some("migrate")) || cmd == "migrate" {
         let out = store.migrate_from_keyring(has_flag("--remove-keyring"))?;
