@@ -4,6 +4,14 @@
 
 ## 近期重点版本速览
 
+### [v0.2.165](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.165)（修复审批卡「本会话全部允许」点击无响应、支持切 `full_access` 回合内即时生效）
+
+- **修复审批卡「本会话全部允许」点击无响应问题**：
+  - 区分「远程 Bot 自提权」与「本机桌面端本人手动授权」：远程 Bot 通过 `remote start / answer / steer` 仍受 `max_runtime_mode` 权限上限严格约束，且未手动覆盖时绝不默认继承全局 `FullAccess`；但在本机桌面端审批卡点击 **「本会话全部允许」** 或在底部安全策略选择器手动切换 **「全部允许（`full_access`）」** 时，私人 Bot 发起的任务同样可立即落盘生效，不再被后台静默拦截。
+  - **并发待审批一键放行与内联报错**：同一任务存在多条并发待审批时，点击「本会话全部允许」会一次性放行全部待审批项，避免切完后又立刻弹出其余旧卡片；若切换或审批失败，审批卡内直接展示内联错误提示，不再出现无反馈假象。
+  - **回合内即时生效（ACP / Codex / Claude 全驱动）**：运行中切换至 `full_access` 后，ACP、Codex 与 Claude 驱动均动态读取当前生效权限档位，自动放行同回合后续非只读且未被插件拦截的审批请求。
+- 相比 v0.2.164 **无需升级 Hub**，Schema 仍为 v13。
+
 ### [v0.2.164](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.164)（修复 Bot `remote answer` 代审批假成功、用量分享卡 5 倍高清导出）
 
 - **修复私人 Bot `remote answer` 返回 `ok` 但仍 `pending_approval` 的代审批假成功**：

@@ -1,5 +1,16 @@
 # 变更记录
 
+## devpulse：修复审批卡「本会话全部允许」切 `full_access` 无响应并支持回合内热生效（v0.2.165）（Hub 同步：无需升级）
+
+- **Hub 同步说明（无需升级 Hub · Schema 仍为 v13）**：全部改动位于本机 Runner 与桌面端，不涉及 Hub 服务端协议或数据库迁移。
+- **1. 引擎权限边界重构与全驱动回合内热生效（`crates/devpulse-runner/src/{engine.rs,bot_gateway/owner.rs}`）**：
+  - 新增 `Engine::validate_bot_requested_security_policy`，在 `owner/start` 与 `owner/answer|steer|follow_up|fresh_context` 入口继续严格拦阻远程 Bot 自行提权至 `full_access`（`supervised` 上限时亦拒绝 `auto`）；未显式覆盖时 Bot 反向任务仍不继承全局 `FullAccess`（回落 `Auto` / `Supervised`）。
+  - 本机桌面端调用 `Engine::task_security_policy_set(task_id, Some("full_access"))` 允许持久化并在 `effective_runtime_mode` 即时生效为 `RuntimeMode::FullAccess`，解决私人 Bot 任务在桌面点击「本会话全部允许」被拒的问题。
+  - ACP（`on_acp_request`）、Codex（`on_server_request`，并补齐插件 `ForceHuman` 判定）与 Claude（`StreamCliEvent::ApprovalRequest`）在非只读且未被插件拦截时均动态读取 `effective_runtime_mode`，回合进行中切 `full_access` 后立即自动放行同回合后续审批请求；新增真实 ACP 子进程端到端回归测试。
+- **2. 审批卡并发放行、内联错误反馈与策略一致性（`apps/desktop/src/{pages/TaskPage.tsx,approvalDock.ts,styles.css}`、`tests/approval_dock_and_policy.test.tsx`）**：
+  - 点击「本会话全部允许」切换 `full_access` 成功后，一并放行当前任务的全部并发待审批条目，避免切完立刻重弹旧审批卡；失败时在审批卡内联展示 `[role="alert"]` 错误原因，避免仅弹右上角 Toast 导致用户感知为点击无反应；补齐内联 `ApprovalCard` 的 `taskId` 透传与按钮 `type="button"`。
+  - `resolveEffectiveTaskPolicy` 同步对齐私人 Bot 未覆盖时的默认显示（不误显全局 `full_access`，桌面授权后立即显示 `full_access`）。
+
 ## devpulse：修复 Bot `remote answer` 代审批假成功与用量分享卡 5 倍高清导出（v0.2.164）（Hub 同步：无需升级）
 
 - **Hub 同步说明（无需升级 Hub · Schema 仍为 v13）**：全部改动位于本机 Runner、`miaomo-bot` CLI 与桌面端，不涉及 Hub 服务端协议或数据库迁移。

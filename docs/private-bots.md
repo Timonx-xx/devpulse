@@ -36,7 +36,7 @@
 - **严格隔离执行**：
   - 项目白名单：未勾选项目对 Bot 彻底不可见；取消勾选或删除项目后立即中断关联回合与本机任务；
   - 允许调用的本机 Agent 白名单：支持所有已启用的本地内置及自定义 ACP 编码 Agent（按白名单过滤）；
-  - 独立 worktree、权限上限与 Bot 代审批：Bot 发起的本机任务强制使用独立 Git worktree、绝不继承全局 `FullAccess`（`supervised` 模式每步均需确认），触发审批时推送附带 `approval_id` 的 `news.approval_needed`；已授权 Bot 可在白名单项目内通过 `remote watch` / `remote approvals` 查看待审批详情并通过 `remote approve`（或 `remote answer --decision ...` / 明确审批口令）真实代审批并回传最新 `pending_approval` 状态（待审批期间发送普通非审批文本或 `steer` 一律明确报错，绝不静默 `turn/steer` 返回假成功）；认证通过后的业务错误均随加密响应返回可读原因，不再误报 403；
+  - 独立 worktree、权限上限与 Bot 代审批：Bot 发起的本机任务强制使用独立 Git worktree、默认绝不继承全局 `FullAccess`（`supervised` 模式每步均需确认，远程 Bot RPC 自身亦不可通过 `security_policy` 自行提权至 `full_access`；若由用户在**本机桌面端**审批卡点击「本会话全部允许」或在底部安全策略选择器手动授权 `full_access`，则按桌面本人意愿即时生效并自动放行同回合后续审批），触发审批时推送附带 `approval_id` 的 `news.approval_needed`；已授权 Bot 可在白名单项目内通过 `remote watch` / `remote approvals` 查看待审批详情并通过 `remote approve`（或 `remote answer --decision ...` / 明确审批口令）真实代审批并回传最新 `pending_approval` 状态（待审批期间发送普通非审批文本或 `steer` 一律明确报错，绝不静默 `turn/steer` 返回假成功）；认证通过后的业务错误均随加密响应返回可读原因，不再误报 403；
   - 单机停用 vs 全局吊销：Hub v2 可在单台电脑点「停用本机」（不影响他机），点「全局吊销」通过 Hub SSE `private_bot.revoked` 广播让所有在线设备即时终止关联任务。
 
 ## 4. 默认 `0600` 文件凭据存储与已有钥匙串迁移（对标 Hermesh）
