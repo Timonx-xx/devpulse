@@ -155,10 +155,6 @@ html.widget-window #root {
   transition: transform 0.26s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.wgt-cat-pose.is-perked {
-  transform: translateY(-18px) rotate(-3.2deg);
-}
-
 .wgt-cat-pose.is-nudged {
   transform: translateY(-6px) rotate(-1.2deg);
 }
@@ -181,15 +177,17 @@ html.widget-window #root {
   fill: var(--badge-cut);
 }
 
-.idle-paws,
-.done-paws {
-  color: var(--text-primary);
-  transition: opacity 0.22s ease;
-}
-
-.idle-paws.is-awake {
-  color: var(--accent-text);
-}
+.nap { --nap-detail: #fff7ee; }
+.theme-dark .nap { --nap-detail: #252334; }
+.nap-fur { fill: currentColor; stroke: var(--cat-halo-stroke); stroke-width: 1.5; }
+.nap-ink { color: var(--nap-detail); }
+.nap-tail-edge { stroke: var(--nap-detail); }
+.nap-rose { fill: #f29390; }
+.nap-paws { fill: var(--nap-detail); stroke: currentColor; stroke-width: 2; }
+.nap-head { transform-origin: 44px 79px; transition: transform 220ms ease-out; }
+.nap-tail { transform-origin: 77px 82px; transition: transform 320ms ease-out; }
+.nap[data-awake="true"] .nap-head { transform: translateY(-11px) rotate(-5deg); }
+.nap[data-awake="true"] .nap-tail { transform: rotate(-19deg); }
 
 .jball-hit {
   cursor: pointer;
@@ -221,17 +219,6 @@ html.widget-window #root {
     animation: none !important;
     transition: none !important;
   }
-}
-
-.anim-tail-idle {
-  animation: wgt-idle-tail-wag .48s ease-out both;
-  will-change: transform;
-}
-
-@keyframes wgt-idle-tail-wag {
-  0%   { transform: rotate(-10deg); }
-  45%  { transform: rotate(2deg); }
-  100% { transform: rotate(-10deg); }
 }
 
 /* ========== 接力：毛线球沿抛物线从上一棒抛进当前棒（2.0s，直线位移与拱高分两层） ========== */

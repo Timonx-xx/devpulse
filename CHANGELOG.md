@@ -4,6 +4,12 @@
 
 ## 近期重点版本速览
 
+### [v0.2.159](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.159)（桌面猫咪趴睡与悬停唤醒）
+
+- 桌面小组件空闲时改为闭眼趴睡，前爪和卷尾清晰可见。悬停时猫咪睁眼、抬头、翘尾，点击「去派活」新建任务。移开后恢复静止。
+- macOS 和 Windows 共用新版矢量猫与命中区。系统开启减弱动态效果时直接切换姿势。任务毛线球与抛接逻辑保持不变。
+- 相比 v0.2.158 无需更新 Hub。若从更早版本升级并启用多设备私人 Bot 邮局 v2，请先将 Hub 升至 Schema v13。纯本地使用无需 Hub。
+
 ### [v0.2.158](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.158)（私人 Bot 一 Bot 控多设备、一键授权、真双向 E2EE 邮局 v2、Wake 2.0 与无头凭据回退 · **需先升级 Hub 至 Schema v13**）
 
 - **Bot 身份拆分（一 Bot 控多设备）与首台配对其余一键授权**：将私人 Bot 拆分为账号级 `BotIdentity` × 本机固定 `DeviceIdentity` × 每机本地自决授权与加密目录卡（`sealed_catalog`）。首台电脑完成一次 `miaomo-bot pair` 后，其余电脑打开「设置 → Bot」即可看到同账号 Bot（附公钥短指纹与各设备在线状态），勾选本地项目点一次「允许控制本机」即刻接入（0 次 CLI 操作）；零 Hub 局域网/Tailscale 场景亦支持 `miaomo-bot pair --join` 复用同一 `bot_key` 聚合多机。支持单机「停用本机」与「全局吊销（SSE 广播跨设备即时中断）」。

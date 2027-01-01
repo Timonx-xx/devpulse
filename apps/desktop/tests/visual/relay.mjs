@@ -106,6 +106,8 @@ export function relayMotionScenes(now) {
     ["relay-overview", { kind: "overview" }, null, { cmd: relayOverview(now, ["run", "wait"]) }],
     ["relay-overview-more", { kind: "overview" }, null, { cmd: relayOverview(now, ["long", "quota", "first"]) }],
     toss,
+    widgetScene("widget-nap", []),
+    ["widget-awake", null, `document.querySelector('[data-testid="widget-cat-body"]').dispatchEvent(new MouseEvent("mouseover", { bubbles: true }))`, widgetScene("widget-awake", [])[3]],
     widgetScene("widget-tail-tag", [w("a", "attention", null, { engine: "claude" })], "a", "md", "hangtag", "right"),
     widgetScene("widget-tail-cloud", [w("a", "unread", null, { ended_at: now, files_changed: 3, additions: 142, deletions: 28 })], "a"),
     widgetScene("widget-tail-failed", [w("a", "failed", null, { engine: "cursor" })], "a", "sm", "hangtag"),

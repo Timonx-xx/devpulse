@@ -336,12 +336,15 @@ export function computeHitRegions(opts: {
   const stageLeft = opts.side === "left" ? m.winW - m.svgW - padRight : padRight;
   const stageTop = m.winH - m.svgH - padBottom;
 
-  // 猫身核心圆区（空闲态猫略靠右居中，活动态居中偏左；略带容错边缘便于平滑移入与拖拽）
   const flip = opts.side === "left" && !opts.relay;
-  const catCx = stageLeft + m.svgW * (opts.hasActiveBalls ? (flip ? .67 : .33) : .50);
-  const catCy = stageTop + m.svgH * 0.64;
-  const catR = m.svgH * 0.38;
-  const regions: HitRegion[] = [{ kind: "circle", cx: catCx, cy: catCy, r: catR }];
+  // 趴睡猫横向展开，命中区覆盖抬头后的耳尖与卷尾，避免悬停时原生窗口穿透。
+  const regions: HitRegion[] = [opts.hasActiveBalls ? {
+    kind: "circle", cx: stageLeft + m.svgW * (flip ? .67 : .33),
+    cy: stageTop + m.svgH * .64, r: m.svgH * .38,
+  } : {
+    kind: "rect", x: stageLeft + m.svgW * .16, y: stageTop + m.svgH * .39,
+    w: m.svgW * .68, h: m.svgH * .54,
+  }];
 
   if (opts.hasActiveBalls) {
     // 尾尖空中抛接与离轨提醒球覆盖区

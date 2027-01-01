@@ -1,5 +1,11 @@
 # 变更记录
 
+## devpulse：桌面猫咪趴睡与悬停唤醒（v0.2.159）（Hub 同步：无需升级）
+
+- 桌面小组件空闲时改为闭眼趴睡，前爪和卷尾清晰可见。悬停时猫咪睁眼、抬头、翘尾，点击「去派活」新建任务。移开后恢复静止。
+- macOS 和 Windows 共用新版矢量猫与命中区。系统开启减弱动态效果时直接切换姿势。任务毛线球与抛接逻辑保持不变。
+- 相比 v0.2.158 无需更新 Hub。若从更早版本升级并启用多设备私人 Bot 邮局 v2，请先将 Hub 升至 Schema v13。纯本地使用无需 Hub。
+
 ## devpulse：私人 Bot 一 Bot 控多设备、首台配对其余一键授权、真双向 E2EE 邮局 v2、Wake 2.0 与无头凭据回退（v0.2.158）（Hub 同步：需先升级 Hub 至 Schema v13）
 
 - **Hub 同步说明（需先升级 Hub · Schema v12 → v13）**：本次为 Hub 新增 `hub_owner_devices`、`hub_account_bots`、`hub_bot_device_grants`、`hub_bot_mailbox`、`hub_bot_wakes` 五张零知识表及 `/api/bot/v2/{*action}` 接口（`FEATURES` 新增 `private_bots_v2`），请**先升级 Hub 再启用多设备账号级 Bot 与双向邮局 v2**；纯本机直连、零 Hub `--join` 及存量 `/api/bot/v1/*` 单机绑定保持向下兼容。

@@ -283,11 +283,16 @@ async function capture(theme, [name, view, action, scene = {}]) {
     }
     // 小组件是独立的透明窗口，没有主界面的字号与控件清单，只核对能画出来
     if (scene.widget) {
-      for (let i = 0; i < 100 && !(await tab.eval("!!document.querySelector('[data-testid=widget-cat-stage]:not([data-mode=idle])')").catch(() => false)); i++) await sleep(100);
+      const idle = name === "widget-nap" || name === "widget-awake";
+      const selector = idle ? "[data-testid=widget-idle-cat]" : "[data-testid=widget-cat-stage]:not([data-mode=idle])";
+      for (let i = 0; i < 100 && !(await tab.eval(`!!document.querySelector('${selector}')`).catch(() => false)); i++) await sleep(100);
       await tab.eval(`document.body.style.cssText += ";background:${theme === "dark" ? "#1b1d24" : "#eaf0fa"} !important"`);
       await sleep(300);
       for (const step of [action ?? []].flat()) { await tab.eval(step); await sleep(400); }
-      if (name.startsWith("widget-tail-")) {
+      if (idle) {
+        const awake = await tab.eval("document.querySelector('[data-testid=widget-idle-cat]')?.dataset.awake");
+        if (awake !== String(name === "widget-awake")) failures.push(`${name}/${theme}: 空闲猫姿态错误`);
+      } else if (name.startsWith("widget-tail-")) {
         const ok = await tab.eval(`(() => {
           const tip = document.querySelector("[data-tip]");
           const pop = document.querySelector(".wgt-pop-wrap")?.getBoundingClientRect();

@@ -373,6 +373,7 @@ describe("WidgetApp v5 cloud & hangtag UI interactions", () => {
 
     const stage = host.querySelector('[data-testid="widget-cat-stage"]')!;
     expect(stage.getAttribute("data-idle-hover")).toBe("false");
+    expect(host.querySelector('[data-testid="widget-idle-cat"]')?.getAttribute("data-awake")).toBe("false");
     expect(host.querySelector('[data-testid="widget-popover-cloud"]')).toBeNull();
 
     const catBody = host.querySelector('[data-testid="widget-cat-body"]')!;
@@ -382,6 +383,7 @@ describe("WidgetApp v5 cloud & hangtag UI interactions", () => {
     });
 
     expect(stage.getAttribute("data-idle-hover")).toBe("true");
+    expect(host.querySelector('[data-testid="widget-idle-cat"]')?.getAttribute("data-awake")).toBe("true");
     expect(stage.className).toContain("is-idle-hov");
     const idleCloud = host.querySelector('[data-testid="widget-popover-cloud"]')!;
     expect(idleCloud).not.toBeNull();

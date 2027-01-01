@@ -458,7 +458,7 @@ function DesktopExperienceSection({ children }: { children: ReactNode }) {
       <label className="fr">
         <div className="fr-t">
           桌面状态小组件
-          <small>异形透明蜷猫浮窗：尾巴抛接运行中 Agent 毛线球，悬停展开云泡/吊牌，空闲自动 0 FPS 停帧</small>
+          <small>空闲时猫咪趴睡，悬停唤醒。运行时猫尾抛接 Agent 毛线球，悬停展开浮云或吊牌</small>
         </div>
         <input
           type="checkbox"
@@ -487,7 +487,7 @@ function DesktopExperienceSection({ children }: { children: ReactNode }) {
               ]}
             />
           </Row>
-          <Row label="小组件尺寸与位置" desc="三档纯等比缩放；拖拽猫身可自由摆放，靠屏幕左侧时自动向右展开云泡">
+          <Row label="小组件尺寸与位置" desc="三档纯等比缩放；拖拽猫身可自由摆放，靠屏幕左侧时自动向右展开浮云">
             <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
               <Select
                 label="小组件尺寸"
