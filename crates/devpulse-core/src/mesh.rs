@@ -262,3 +262,52 @@ mod tests {
         assert!(r.owner("approve", &v).is_err());
     }
 }
+
+// Each recipient gets a signed ciphertext. Never forward the local UI payload directly.
+pub fn encrypt_event(
+    key: &crate::bot::Identity,
+    room: &str,
+    recipients: &Value,
+    text: &str,
+) -> Result<Value, String> {
+    let event = new_id();
+    let mut frames = serde_json::Map::new();
+    for (actor, peer) in recipients.as_object().ok_or("缺少群成员密钥")? {
+        let peer = peer.as_str().ok_or("成员密钥无效")?;
+        if peer.len() != 128 || !peer.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return Err("成员密钥无效".into());
+        }
+        let frame = key.seal_v2(room, &event, peer, "room.message", &json!({"text":text}))?;
+        frames.insert(actor.clone(), json!(frame));
+    }
+    Ok(json!({"event":event,"frames":frames}))
+}
+pub fn decrypt_events(key: &crate::bot::Identity, entry: &mut Value) -> Result<(), String> {
+    let id = field(&entry["room"], "id")?.to_owned();
+    let mut texts = std::collections::HashMap::new();
+    for e in entry["events"].as_array().ok_or("消息格式错误")? {
+        let f: crate::bot::Frame =
+            serde_json::from_value(e["frame"].clone()).map_err(|_| "密文格式错误")?;
+        if f.bot != id || f.op != "room.message" {
+            return Err("群消息来源错误".into());
+        }
+        let event = f.device.clone().ok_or("缺少事件编号")?;
+        let body = key.open_v2(&f, &event, field(e, "sender")?, u64::MAX)?;
+        texts.insert(event, body["text"].clone());
+    }
+    let r = &mut entry["room"];
+    for m in r["history"].as_array_mut().ok_or("缺少消息")? {
+        m["text"] = texts
+            .get(field(m, "text")?)
+            .cloned()
+            .unwrap_or(json!("此设备没有该消息的密钥"));
+    }
+    if let Some(k) = r["conclusion"].as_str() {
+        r["conclusion"] = texts.get(k).cloned().unwrap_or(json!(""));
+    }
+    entry
+        .as_object_mut()
+        .ok_or("消息格式错误")?
+        .remove("events");
+    Ok(())
+}

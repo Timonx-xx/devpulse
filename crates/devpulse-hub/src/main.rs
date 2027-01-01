@@ -30,6 +30,7 @@ mod relay;
 mod stream;
 mod private_bots;
 mod kernel;
+mod mesh;
 #[cfg(test)]
 mod remote_tests;
 #[cfg(test)]
@@ -326,6 +327,7 @@ pub(crate) fn run_all_migrations(
     cipher: &feishu::HubSecretCipher,
 ) -> Result<(), String> {
     conn.execute_batch(SCHEMA).map_err(|e| format!("初始化基础表失败：{e}"))?;
+    conn.execute_batch(mesh::SCHEMA).map_err(|e|e.to_string())?;
     conn.execute_batch(kernel::SCHEMA).map_err(|e|e.to_string())?;
     conn.execute_batch(private_bots::SCHEMA).map_err(|e| e.to_string())?;
     conn.execute_batch(private_bots::SCHEMA_V2).map_err(|e| e.to_string())?;
@@ -574,7 +576,7 @@ fn create_user(hub: &Hub, req: &SetupReq, setup: bool) -> Result<Json<Value>, Ap
 }
 
 /// 本程序具备的可选能力，桌面端据此判断功能是否可用；新增能力时追加。
-const FEATURES: &[&str] = &["private_bots", "private_bots_v2", "bot_wake_link", "owner", "audit", "store", "store_mcp", "store_scan", "store_history", "store_layouts", "store_plugins", "replica_backup", "backup_restore", "hub_migration", "feishu_intake_mapping", "dispatch_hold", "agent_readiness_guard", "capsule_subtasks", "password_reset", "remote_mcp", "device_rpc", "phone_approval"];
+const FEATURES: &[&str] = &["mesh_rooms_v1", "private_bots", "private_bots_v2", "bot_wake_link", "owner", "audit", "store", "store_mcp", "store_scan", "store_history", "store_layouts", "store_plugins", "replica_backup", "backup_restore", "hub_migration", "feishu_intake_mapping", "dispatch_hold", "agent_readiness_guard", "capsule_subtasks", "password_reset", "remote_mcp", "device_rpc", "phone_approval"];
 
 /// 双读环境变量：优先新命名 `MIAOMO_*`，兼容回退旧命名 `DEVPULSE_*`。
 pub(crate) fn env_dual(miaomo_key: &str, legacy_key: &str) -> Option<String> {
@@ -3590,6 +3592,7 @@ fn app(hub: Hub) -> Router {
         .route("/api/store/updates", post(store::updates))
         .route("/api/plugins/channels/{slug}/intake", post(plugins::http_channel_intake))
         .route("/api/plugins/channels/{slug}/card-action", post(plugins::http_channel_card_action))
+        .route("/api/mesh", post(mesh::route))
         .route("/api/projects", get(projects::list_projects).post(projects::create_project))
         .route("/api/projects/{id}", axum::routing::put(projects::update_project).delete(projects::delete_project))
         .route("/api/projects/{id}/members", get(projects::list_project_members).post(projects::upsert_project_member))
