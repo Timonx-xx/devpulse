@@ -926,7 +926,7 @@ fn validate_wake_url(raw: &str, allow_private: bool) -> Result<reqwest::Url, Api
     Ok(url)
 }
 
-async fn send_hub_wake(
+pub(crate) async fn send_hub_wake(
     h: Hub,
     bot_id: String,
     device_id: String,
@@ -1286,7 +1286,7 @@ pub async fn route_v2(
     let mut notify_owner: Option<(String, i64)> = None;
     let mut notify_bot_mail: Option<String> = None;
     let mut notify_revoked: Option<(String, String)> = None;
-    let mut wake_task: Option<(String, String, String, i64)> = None;
+
 
     let result = {
         let db = h.db();
@@ -1592,7 +1592,7 @@ pub async fn route_v2(
                                 |r| r.get(0),
                             )
                             .unwrap_or(1);
-                        wake_task = Some((bot.to_string(), device_id.to_string(), ring, waiting_count));
+                        tx.execute("INSERT OR REPLACE INTO wake_tickets VALUES(?,?,?,?,?,?)",params![bot,device_id,ring,waiting_count,now,devpulse_core::ids::new_id()])?;
                     }
                     json!({"seq": seq, "msg_id": frame.id})
                 }
@@ -2254,15 +2254,6 @@ pub async fn route_v2(
             }
         };
 
-        // 定期清理过期未配对记录和超过 7 天终态信件
-        let _ = tx.execute(
-            "DELETE FROM hub_account_bots WHERE bot_pub_key IS NULL AND expires<=?1",
-            [now],
-        );
-        let _ = tx.execute(
-            "DELETE FROM hub_bot_mailbox WHERE expires_at<=?1 AND state IN ('handled','held','refused','expired')",
-            [now - 86_400_000],
-        );
         tx.commit().map_err(|_| hidden())?;
         res
     };
@@ -2275,12 +2266,6 @@ pub async fn route_v2(
     }
     if let Some((uid, bot_id)) = notify_revoked {
         h.stream.notify_private_bot_revoked(uid, bot_id);
-    }
-    if let Some((bot_id, device_id, ring, waiting)) = wake_task {
-        let hub_bg = h.clone();
-        tokio::spawn(async move {
-            let _ = send_hub_wake(hub_bg, bot_id, device_id, ring, "mailbox.new".into(), waiting).await;
-        });
     }
     Ok(Json(result).into_response())
 }

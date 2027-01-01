@@ -1132,7 +1132,7 @@ mod tests {
         let enc_file = test_dir.join("capsule-objects").join(object_rel_path(&small_sha));
         assert!(enc_file.exists());
         let disk_raw = std::fs::read(&enc_file).unwrap();
-        assert!(disk_raw.starts_with(b"DPENC1"));
+        assert!(disk_raw.starts_with(b"DPENC2"));
         assert!(!disk_raw.windows(8).any(|w| w == &small_png[..8]));
 
         // 下载解密还原明文且哈希一致

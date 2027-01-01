@@ -496,29 +496,15 @@ impl HubSecretCipher {
     }
 
     pub fn encrypt(&self, field: &str, plaintext: &str) -> Result<String, String> {
-        let mut nonce = [0u8; 16];
-        getrandom::fill(&mut nonce).map_err(|e| format!("生成随机数失败：{e}"))?;
-        let (mut enc_key, mut mac_key) = {
-            let m = self.master.read().unwrap_or_else(|e| e.into_inner());
-            derive_subkeys(&m.0, field)
-        };
-        let ct = xor_keystream(&enc_key, &nonce, plaintext.as_bytes());
-        enc_key.zeroize();
-        let mac = compute_mac(&mac_key, 1, field, &nonce, &ct);
-        mac_key.zeroize();
-        let env = CipherEnvelope {
-            v: 1,
-            nonce: base64::engine::general_purpose::STANDARD.encode(nonce),
-            ciphertext: base64::engine::general_purpose::STANDARD.encode(&ct),
-            mac: base64::engine::general_purpose::STANDARD.encode(mac),
-        };
-        serde_json::to_string(&env).map_err(|e| format!("编码密文信封失败：{e}"))
+        let bytes = self.encrypt_bytes(field,plaintext.as_bytes())?;
+        let b64 = base64::engine::general_purpose::STANDARD;
+        serde_json::to_string(&CipherEnvelope {v:2, nonce:b64.encode(&bytes[6..30]), ciphertext:b64.encode(&bytes[30..]), mac:String::new()}).map_err(|e|e.to_string())
     }
 
     pub fn decrypt(&self, field: &str, encoded: &str) -> Result<String, String> {
         let env: CipherEnvelope =
             serde_json::from_str(encoded).map_err(|_| "Hub 飞书密文格式已损坏，请管理员重新保存配置".to_string())?;
-        if env.v != 1 {
+        if !matches!(env.v,1|2) {
             return Err("不支持的 Hub 飞书密文版本".into());
         }
         let nonce = base64::engine::general_purpose::STANDARD
@@ -527,6 +513,11 @@ impl HubSecretCipher {
         let ct = base64::engine::general_purpose::STANDARD
             .decode(&env.ciphertext)
             .map_err(|_| "Hub 飞书密文内容已损坏".to_string())?;
+        if env.v==2 {
+            if nonce.len()!=24 || !env.mac.is_empty(){return Err("密文格式错误".into())}
+            let bytes=[b"DPENC2".as_slice(),&nonce,&ct].concat();
+            return String::from_utf8(self.decrypt_bytes(field,&bytes)?).map_err(|_|"密文编码错误".into())
+        }
         let mac = base64::engine::general_purpose::STANDARD
             .decode(&env.mac)
             .map_err(|_| "Hub 飞书密文校验码已损坏".to_string())?;
@@ -556,28 +547,22 @@ impl HubSecretCipher {
         }
     }
 
-    /// 二进制对象加密（Encrypt-then-MAC）：`b"DPENC1"`(6B) + nonce(16B) + mac(32B) + ciphertext。
-    pub fn encrypt_bytes(&self, field: &str, plaintext: &[u8]) -> Result<Vec<u8>, String> {
-        let mut nonce = [0u8; 16];
-        getrandom::fill(&mut nonce).map_err(|e| format!("生成随机数失败：{e}"))?;
-        let (mut enc_key, mut mac_key) = {
-            let m = self.master.read().unwrap_or_else(|e| e.into_inner());
-            derive_subkeys(&m.0, field)
-        };
-        let ct = xor_keystream(&enc_key, &nonce, plaintext);
-        enc_key.zeroize();
-        let mac = compute_mac(&mac_key, 1, field, &nonce, &ct);
-        mac_key.zeroize();
-        let mut out = Vec::with_capacity(6 + 16 + 32 + ct.len());
-        out.extend_from_slice(b"DPENC1");
-        out.extend_from_slice(&nonce);
-        out.extend_from_slice(&mac);
-        out.extend_from_slice(&ct);
-        Ok(out)
+    /// DPENC2 binds the field name as associated data. Keep DPENC1 readable.
+    pub fn encrypt_bytes(&self,field:&str,plaintext:&[u8])->Result<Vec<u8>,String>{
+        use chacha20poly1305::{XChaCha20Poly1305,KeyInit,aead::{Aead,Payload}};
+        let mut nonce=[0u8;24];
+        getrandom::fill(&mut nonce).map_err(|e|e.to_string())?;
+        let m=self.master.read().unwrap_or_else(|e|e.into_inner());
+        let ct=XChaCha20Poly1305::new((&m.0).into()).encrypt((&nonce).into(),Payload{msg:plaintext,aad:field.as_bytes()}).map_err(|_|"加密失败")?;
+        Ok([b"DPENC2".as_slice(),&nonce,&ct].concat())
     }
 
-    /// 二进制对象解密并常量时间验证 MAC。
     pub fn decrypt_bytes(&self, field: &str, encoded: &[u8]) -> Result<Vec<u8>, String> {
+        if encoded.starts_with(b"DPENC2") && encoded.len()>=46 {
+            use chacha20poly1305::{XChaCha20Poly1305,KeyInit,aead::{Aead,Payload}};
+            let m=self.master.read().unwrap_or_else(|e|e.into_inner());
+            return XChaCha20Poly1305::new((&m.0).into()).decrypt(encoded[6..30].into(),Payload{msg:&encoded[30..],aad:field.as_bytes()}).map_err(|_|"密文完整性校验失败".into())
+        }
         if encoded.len() < 6 + 16 + 32 || &encoded[0..6] != b"DPENC1" {
             return Err("密文对象头格式无效或已损坏".into());
         }

@@ -29,6 +29,7 @@ mod mcp;
 mod relay;
 mod stream;
 mod private_bots;
+mod kernel;
 #[cfg(test)]
 mod remote_tests;
 #[cfg(test)]
@@ -186,6 +187,7 @@ struct Hub {
     collab_cursor: Arc<AtomicI64>,
     next_prune: Arc<std::sync::atomic::AtomicI64>,
     /// 私人 Bot v2 最近真实认证活跃时间（内存态，零 Schema 变更）。
+    seen: Arc<kernel::LastSeenAggregator>,
     bot_last_seen: Arc<Mutex<std::collections::HashMap<String, i64>>>,
     /// 私人 Bot v2 30 分钟一次性唤醒票据（内存态，key 为 ticket SHA-256，零 Schema 变更）。
     bot_wake_tickets: Arc<Mutex<std::collections::HashMap<String, private_bots::HubWakeTicket>>>,
@@ -324,6 +326,7 @@ pub(crate) fn run_all_migrations(
     cipher: &feishu::HubSecretCipher,
 ) -> Result<(), String> {
     conn.execute_batch(SCHEMA).map_err(|e| format!("初始化基础表失败：{e}"))?;
+    conn.execute_batch(kernel::SCHEMA).map_err(|e|e.to_string())?;
     conn.execute_batch(private_bots::SCHEMA).map_err(|e| e.to_string())?;
     conn.execute_batch(private_bots::SCHEMA_V2).map_err(|e| e.to_string())?;
     conn.execute_batch(mcp::SCHEMA).map_err(|e| e.to_string())?;
@@ -375,6 +378,7 @@ impl Hub {
             stream: stream::StreamBus::new(),
             writeback_notify: Arc::new(tokio::sync::Notify::new()),
             collab_cursor: Arc::new(AtomicI64::new(last_seq)),
+            seen: Default::default(),
             bot_last_seen: Arc::new(Mutex::new(std::collections::HashMap::new())),
             bot_wake_tickets: Arc::new(Mutex::new(std::collections::HashMap::new())),
             mcp: Arc::default(),
@@ -436,7 +440,7 @@ impl Hub {
     }
 
     fn auth(&self, headers: &HeaderMap) -> Result<User, ApiError> {
-        self.auth_db(&self.db(), headers)
+        self.auth_db(&self.read_db(), headers)
     }
 
     /// 仅校验令牌而不写入 `last_seen`，供只读连接池并发查询使用。
@@ -454,19 +458,8 @@ impl Hub {
     }
 
     fn auth_db(&self, db: &Connection, headers: &HeaderMap) -> Result<User, ApiError> {
-        let token = bearer(headers)?;
-        let now = now_ms();
-        let u = db
-            .query_row(
-                "SELECT u.id,u.username,u.display_name,u.role FROM tokens t JOIN users u ON u.id=t.user_id WHERE t.token_hash=?1
-                 AND t.created_at>?2 AND u.id NOT IN (SELECT user_id FROM disabled_users)",
-                params![sha(token), now-TOKEN_TTL],
-                |r| Ok(User { id: r.get(0)?, username: r.get(1)?, display_name: r.get(2)?, role: r.get(3)? }),
-            )
-            .optional()?
-            .ok_or_else(|| ApiError(StatusCode::UNAUTHORIZED, "令牌无效或已失效，请重新登录".into()))?;
-        db.execute("UPDATE tokens SET last_seen=?1 WHERE token_hash=?2", params![now, sha(token)])?;
-        db.execute("UPDATE users SET last_seen=?1 WHERE id=?2", params![now, u.id])?;
+        let u=self.auth_readonly(db,headers)?;
+        self.seen.record(sha(bearer(headers)?));
         Ok(u)
     }
 
@@ -3899,6 +3892,7 @@ async fn main() {
     }
     std::fs::create_dir_all(&data).expect("创建数据目录");
     let hub = Hub::open(&data.join("hub.db")).expect("打开数据库");
+    kernel::start(hub.clone());
     hub.sync_feishu_ws();
     backup::spawn_auto_snapshot(hub.clone());
     feishu_sync::spawn_poll_loop(hub.clone());
