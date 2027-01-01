@@ -8,7 +8,6 @@
 
 # Miaomo
 
-> 原 **DevPulse**，现正式更名为 **Miaomo**（仓库同步更名为 `Timonx-xx/miaomo`，旧地址 `Timonx-xx/devpulse` 保留 GitHub 301 重定向）。旧版 DevPulse 用户可直接通过应用内更新或覆盖安装无缝升级，原有数据目录、系统凭据与团队连接自动承接，无需重新配置。
 
 本地优先的桌面研发工作台：给编码 Agent 派活、认领提单、拆解需求、交接工作。
 
@@ -18,6 +17,10 @@
 [![Release](https://img.shields.io/github/v/release/Timonx-xx/miaomo?label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC)](https://github.com/Timonx-xx/miaomo/releases/latest)
 
 </div>
+
+## 多 Bot 群聊
+
+在「群聊」邀请已绑定的 Bot，指定主 Bot，或让成员进行圆桌讨论。互相点名默认 2 轮，可按群设置。个人群经本人授权后可填写任务，团队群只能转为协作胶囊。本机群不需要服务器，跨设备和团队群需要 Hub Schema 15。详见[群聊图文手册](docs/rooms.md)。
 
 ## 私人绑定 Bot 与轻量标准插件
 
@@ -139,7 +142,7 @@
 
 ## 这是什么
 
-Miaomo（原 DevPulse）调用你电脑上已安装并登录的编码 Agent 命令行工具（Codex、Claude Code、Gemini CLI、Grok、OpenCode 等），让它们在本地仓库里干活，并补上周边环节：任务隔离、改动审阅、项目知识库、需求拆解与偏离检测、飞书提单和同事间的交接。
+Miaomo调用你电脑上已安装并登录的编码 Agent 命令行工具（Codex、Claude Code、Gemini CLI、Grok、OpenCode 等），让它们在本地仓库里干活，并补上周边环节：任务隔离、改动审阅、项目知识库、需求拆解与偏离检测、飞书提单和同事间的交接。
 
 它不提供模型，也不转售额度。个人使用不需要服务器；团队可以自托管一个轻量的团队中心，用来管理账号、提单、交接、共享知识与共享中心。
 

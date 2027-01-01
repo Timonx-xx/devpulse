@@ -379,6 +379,8 @@ server {
 
 ## 5. 升级与备份
 
+**v0.2.175 升级至 Schema 15**。先备份数据库、对象目录与主密钥，升级 Hub 后再升级桌面和 Bot。检查 `/api/health` 的 `schema` 为 15，功能列表包含 `mesh_rooms_v1` 和 `attachment_binary_v1`。首次升级自动产生 `hub.db.pre-v15-*.bak`。新写入使用新版加密格式，旧版仍可读取原来的密文。需要降级时停服，同时还原旧二进制和升级前的数据及对象目录。不要让旧版服务直接写入新版库。群聊设备私钥保留在各自设备，Hub 备份不包含这些私钥。
+
 > **升级到 v0.2.170（Schema v13 → v14）**：先升级 Hub，再升级桌面端。首次启动自动备份并迁移数据库。升级后访问 `/api/health`，确认 `schema` 为 `14` 且 `features` 含 `remote_mcp`、`device_rpc`、`phone_approval`。反向代理需放行 `/mcp`、`/oauth/`、`/.well-known/`、`/phone` 与 `/api/phone/`，转发 `Host` 与 `X-Forwarded-Proto`，且不要记录 `Authorization` 与请求体。手机签批和远程 MCP 必须使用 HTTPS。旧版 Hub 打不开 v14 数据库，回退时须连同升级前的备份一起恢复。远程 MCP 连接器的密钥由 Hub 保管，请按敏感数据保护数据目录与备份。
 
 > **升级到 v0.2.130（Schema v9 → v10）**：先升级 Hub，再升级桌面端。首次启动会自动升级数据库，并在数据目录留存 `hub.db.pre-v10-<毫秒>.bak`。升级后访问 `/api/health`，确认 `schema` 为 `10` 且 `features` 含 `capsule_subtasks`。旧版 Hub 打不开 v10 数据库，需要回退时必须连同该备份一起恢复。群聊多人协作单默认开启，不想使用的项目可在桌面端「团队管理」页关闭。

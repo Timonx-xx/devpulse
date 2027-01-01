@@ -8,7 +8,6 @@
 
 # Miaomo
 
-> Formerly **DevPulse**, officially renamed to **Miaomo** (repository renamed to `Timonx-xx/miaomo`, with permanent GitHub 301 redirect from `Timonx-xx/devpulse`). Existing DevPulse users can upgrade seamlessly in-app or via the new installer—existing data directories, OS keychain credentials, and Hub sessions are adopted automatically.
 
 A local-first desktop workbench for dispatching coding agents, picking up tickets, splitting requirements, and handing work over.
 
@@ -18,6 +17,10 @@ A local-first desktop workbench for dispatching coding agents, picking up ticket
 [![Release](https://img.shields.io/github/v/release/Timonx-xx/miaomo?label=latest)](https://github.com/Timonx-xx/miaomo/releases/latest)
 
 </div>
+
+## Group chat
+
+Invite bound bots, choose a lead, or start a roundtable. Follow-up mentions default to two rounds per room. Personal rooms require explicit approval before opening a task draft. Team rooms use isolated project bots and can export a reviewed conclusion to the project pool. Local rooms work offline. Cross-device and team rooms require Hub schema 15 and use end-to-end encrypted messages. See the [illustrated guide](docs/rooms.md).
 
 ## Private bots & standard plugins
 
@@ -129,7 +132,7 @@ A local-first desktop workbench for dispatching coding agents, picking up ticket
 
 ## What it is
 
-Miaomo (formerly DevPulse) runs the coding agent CLIs already installed and signed in on your machine (Codex, Claude Code, Gemini CLI, Grok, OpenCode and others) against your local repositories. It adds the parts around them: task isolation, diff review, a project knowledge base, requirement splitting & drift detection, Feishu (Lark) tickets, and handoffs between teammates.
+Miaomo runs the coding agent CLIs already installed and signed in on your machine (Codex, Claude Code, Gemini CLI, Grok, OpenCode and others) against your local repositories. It adds the parts around them: task isolation, diff review, a project knowledge base, requirement splitting & drift detection, Feishu (Lark) tickets, and handoffs between teammates.
 
 It does not provide models or resell quota. Solo use needs no server. Teams can self-host a small Hub for accounts, tickets, handoffs, shared knowledge, and a Shared Center.
 
