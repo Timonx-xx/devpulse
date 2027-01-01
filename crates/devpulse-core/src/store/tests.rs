@@ -1099,6 +1099,27 @@ fn project_worktree_preflight_and_session_fallback_persist_locally() {
 }
 
 #[test]
+fn bot_all_projects_covers_new_projects_and_revokes_cleanly() {
+    let mut s = Store::open_in_memory().unwrap();
+    let a = s.add_project("a", "/tmp/all-a", None).unwrap().project.id;
+    s.bot_authorize_existing("b1", "https://h", "sp", &"a".repeat(128), &"b".repeat(128), "Muse", &[], true, true, None, "auto").unwrap();
+    assert!(s.bot_grant("b1", &a, true).is_ok());
+    let b = s.add_project("b", "/tmp/all-b", None).unwrap().project.id;
+    assert!(s.bot_grant("b1", &b, true).is_ok(), "以后新增的项目自动包含");
+    // 关闭开任务：已登记过的项目不能残留旧权限
+    s.bot_permissions_ex("b1", &[], false, true, None, "auto").unwrap();
+    for p in [&a, &b] {
+        assert!(s.bot_grant("b1", p, true).is_err());
+        assert!(s.bot_grant("b1", p, false).is_ok());
+    }
+    // 改回指定项目：其余项目立即收回
+    s.bot_permissions_ex("b1", &[a.clone()], true, false, None, "auto").unwrap();
+    assert!(s.bot_grant("b1", &a, true).is_ok());
+    assert!(s.bot_grant("b1", &b, false).is_err());
+    assert!(s.bot_permissions_ex("b1", &[], true, false, None, "auto").is_err());
+}
+
+#[test]
 fn bot_grant_ttl_expires_settles_and_renews() {
     let mut s = Store::open_in_memory().unwrap();
     let p = s.add_project("p", "/tmp/ttl-p", None).unwrap().project.id;

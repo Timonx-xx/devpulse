@@ -729,6 +729,10 @@ impl Store {
                 [id],
             )?;
         }
+        if all_projects {
+            // 已按项目登记过的行也要跟随新的开任务开关，否则关闭后仍会残留旧权限
+            tx.execute("UPDATE external_bot_projects SET remote=? WHERE bot=?", params![remote, id])?;
+        }
         for project in projects {
             tx.execute("INSERT INTO external_bot_projects VALUES(?,?,?,?) ON CONFLICT(bot,project) DO UPDATE SET remote=excluded.remote",params![id,project,remote,new_id()])?;
         }

@@ -103,6 +103,7 @@ function DeviceDialog({ space, device, accountBots, onClose }: { space: string; 
   const [all, setAll] = useState(false);
   const [bot, setBot] = useState("");
   const [projects, setProjects] = useState<string[]>([]);
+  const [allProjects, setAllProjects] = useState(false);
   const [remote, setRemote] = useState(false);
   const [ttl, setTtl] = useState("30");
   const alive = useRef(true);
@@ -133,8 +134,8 @@ function DeviceDialog({ space, device, accountBots, onClose }: { space: string; 
   const target = accountBots.find((b) => b.id === bot);
   const grant = () => act("grant", {
     action: "bot/grant", bot, bot_pub_key: target?.bot_pub_key, bot_name: target?.bot_name || "Bot", hosted: target?.hosted === true,
-    projects, remote, max_runtime_mode: "supervised", ttl_days: Number(ttl),
-  }, () => ["已授权", `「${target?.bot_name || "Bot"}」可访问 ${device.name} 上的 ${projects.length} 个项目`]);
+    projects: allProjects ? [] : projects, all_projects: allProjects, remote, max_runtime_mode: "supervised", ttl_days: Number(ttl),
+  }, () => ["已授权", `「${target?.bot_name || "Bot"}」可访问 ${device.name} 上的${allProjects ? "所有项目" : ` ${projects.length} 个项目`}`]);
   return (
     <Dialog title={`管理「${device.name}」`} wide onClose={onClose} actions={<button type="button" className="btn primary" onClick={onClose}>完成</button>}>
       {error && <p className="banner warn" role="alert">{error}</p>}
@@ -160,18 +161,19 @@ function DeviceDialog({ space, device, accountBots, onClose }: { space: string; 
           {accountBots.length > 0 && (
             <Group title="给 Bot 授权" note="只在那台电脑上生效，到期自动收回；每步操作仍需你审批。">
               <Row label="Bot"><Select label="Bot" value={bot} options={accountBots.map((b) => ({ value: b.id, label: b.bot_name || "Bot", hint: b.fingerprint ?? undefined }))} onChange={setBot} /></Row>
-              <Row label="项目" stack>
+              <Row label="授权所有项目" desc="包括那台电脑以后新增的项目"><input type="checkbox" className="switch" aria-label="授权那台电脑的所有项目" checked={allProjects} onChange={(e) => setAllProjects(e.target.checked)} /></Row>
+              {!allProjects && <Row label="项目" stack>
                 <div className="ra-projects">
                   {status.projects.length === 0 ? <span className="muted">那台电脑还没有项目</span> : status.projects.map((p) => (
                     <label key={p.id}><input type="checkbox" checked={projects.includes(p.id)} onChange={(e) => setProjects((l) => e.target.checked ? [...l, p.id] : l.filter((x) => x !== p.id))} />{p.name}</label>
                   ))}
                 </div>
-              </Row>
+              </Row>}
               <Row label="允许它在那台电脑开任务"><input type="checkbox" className="switch" aria-label="允许它在那台电脑开任务" checked={remote} onChange={(e) => setRemote(e.target.checked)} /></Row>
               <Row label="有效期">
                 <div className="agent-detail-val">
                   <Select label="有效期" value={ttl} options={TTL_OPTIONS} onChange={setTtl} />
-                  <button type="button" className="btn small primary" disabled={!!busy || !target?.bot_pub_key || projects.length === 0} onClick={() => void grant()}>{busy === "grant" ? "授权中…" : "授权"}</button>
+                  <button type="button" className="btn small primary" disabled={!!busy || !target?.bot_pub_key || (!allProjects && projects.length === 0)} onClick={() => void grant()}>{busy === "grant" ? "授权中…" : "授权"}</button>
                 </div>
               </Row>
             </Group>

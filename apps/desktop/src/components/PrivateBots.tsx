@@ -76,6 +76,7 @@ export type Binding = {
   fingerprint?: string;
   device_slug?: string;
   all_projects?: number;
+  remote_default?: number;
   allowed_agents?: string[] | null;
   max_runtime_mode?: "auto" | "supervised" | string;
   binding_state?: BindingState;
@@ -255,11 +256,16 @@ function statusMeta(state: BindingState): { label: string; cls: string } {
   }
 }
 
+/** 是否允许开任务：「所有项目」看默认开关，指定项目看各自登记。 */
+const canOpenTasks = (b: Binding) => (b.all_projects ? b.remote_default === 1 : b.projects.some((p) => !!p.remote));
+
 type ScopeEditorProps = {
   projects: { id: string; name: string; local_path?: string | null }[];
   builtinAgents: { id: string; name: string }[];
   selected: string[];
   onSelectedChange: (ids: string[]) => void;
+  all: boolean;
+  onAllChange: (v: boolean) => void;
   remote: boolean;
   onRemoteChange: (v: boolean) => void;
   restrictAgents: boolean;
@@ -275,6 +281,8 @@ function PermissionScopeEditor({
   builtinAgents,
   selected,
   onSelectedChange,
+  all,
+  onAllChange,
   remote,
   onRemoteChange,
   restrictAgents,
@@ -313,9 +321,9 @@ function PermissionScopeEditor({
         <div className="bot-proj-head">
           <div className="bot-proj-title">
             <span>可见项目白名单</span>
-            <small>只勾选需要交给 Bot 的项目，未勾选的项目对 Bot 完全不可见。</small>
+            <small>{all ? "Bot 可访问这台电脑登记的全部项目。" : "只勾选需要交给 Bot 的项目，未勾选的项目对 Bot 完全不可见。"}</small>
           </div>
-          {projects.length > 0 && (
+          {!all && projects.length > 0 && (
             <div className="bot-proj-head-acts">
               <span className="bot-proj-count">
                 已选 {selected.length} / {projects.length}
@@ -333,7 +341,17 @@ function PermissionScopeEditor({
           )}
         </div>
 
-        {projects.length > 6 && (
+        <Row label="授权所有项目" desc="不用逐个勾选，以后新增的项目也会自动包含">
+          <input
+            type="checkbox"
+            className="switch"
+            aria-label="授权所有项目"
+            checked={all}
+            onChange={(e) => onAllChange(e.target.checked)}
+          />
+        </Row>
+
+        {!all && projects.length > 6 && (
           <input
             className="input"
             aria-label="筛选白名单项目"
@@ -343,7 +361,7 @@ function PermissionScopeEditor({
           />
         )}
 
-        {projects.length === 0 ? (
+        {all ? null : projects.length === 0 ? (
           <div className="bot-proj-empty">还没有登记项目，请先到「设置 → 项目」添加本机代码仓库。</div>
         ) : (
           <div className="bot-proj-list" role="group" aria-label="允许访问的项目白名单">
@@ -372,7 +390,7 @@ function PermissionScopeEditor({
 
       <Row
         label="允许 Bot 在本机开任务"
-        desc="打开后，Bot 可以在上面勾选的项目里调用本机 Agent 干活。任务强制在独立副本运行，涉及命令与改动的审批始终留在桌面由你确认。"
+        desc="打开后，Bot 可以在上面授权的项目里调用本机 Agent 干活。任务强制在独立副本运行，涉及命令与改动的审批始终留在桌面由你确认。"
       >
         <input
           className="switch"
@@ -589,6 +607,7 @@ export function PrivateBots() {
   const [wizardOpen, setWizardOpen] = useState(false);
   const [wizardStep, setWizardStep] = useState<WizardStep>("scope");
   const [wizSelected, setWizSelected] = useState<string[]>([]);
+  const [wizAll, setWizAll] = useState(false);
   const [wizRemote, setWizRemote] = useState(false);
   const [wizRestrictAgents, setWizRestrictAgents] = useState(false);
   const [wizAllowedAgents, setWizAllowedAgents] = useState<string[]>([]);
@@ -616,6 +635,7 @@ export function PrivateBots() {
   const [permBot, setPermBot] = useState<Binding | null>(null);
   const [authBot, setAuthBot] = useState<AccountBot | null>(null);
   const [editSelected, setEditSelected] = useState<string[]>([]);
+  const [editAll, setEditAll] = useState(false);
   const [editRemote, setEditRemote] = useState(false);
   const [editRestrictAgents, setEditRestrictAgents] = useState(false);
   const [editAllowedAgents, setEditAllowedAgents] = useState<string[]>([]);
@@ -719,6 +739,7 @@ export function PrivateBots() {
 
   const openConnectWizard = () => {
     setWizSelected([]);
+    setWizAll(false);
     setWizRemote(false);
     setWizRestrictAgents(false);
     setWizAllowedAgents([]);
@@ -746,7 +767,8 @@ export function PrivateBots() {
   const resumePendingConfirm = (b: Binding) => {
     setWizBotId(b.id);
     setWizSelected(b.projects.map((p) => p.id));
-    setWizRemote(b.projects.some((p) => !!p.remote));
+    setWizAll(!!b.all_projects);
+    setWizRemote(canOpenTasks(b));
     setWizMaxMode(b.max_runtime_mode === "supervised" ? "supervised" : "auto");
     setWizAllowedAgents(b.allowed_agents ?? []);
     setWizRestrictAgents(Boolean(b.allowed_agents && b.allowed_agents.length > 0));
@@ -760,7 +782,7 @@ export function PrivateBots() {
   };
 
   async function generateInvite(replaceOldId?: string) {
-    if (wizSelected.length === 0) {
+    if (!wizAll && wizSelected.length === 0) {
       toast("请先勾选项目白名单", "至少选择一个允许 Bot 接触的项目", "warn");
       return;
     }
@@ -781,7 +803,8 @@ export function PrivateBots() {
         await request("cancel_invite", { id: replaceOldId }).catch(() => {});
       }
       const res = await request<InviteResult>("invite", {
-        projects: wizSelected,
+        projects: wizAll ? [] : wizSelected,
+        all_projects: wizAll,
         remote: wizRemote,
         allowed_agents: wizRemote && wizRestrictAgents ? wizAllowedAgents : null,
         max_runtime_mode: wizRemote ? wizMaxMode : "auto",
@@ -890,7 +913,8 @@ export function PrivateBots() {
   const openPermDialog = (b: Binding) => {
     setPermBot(b);
     setEditSelected(b.projects.map((p) => p.id));
-    setEditRemote(b.projects.some((p) => !!p.remote));
+    setEditAll(!!b.all_projects);
+    setEditRemote(canOpenTasks(b));
     const hasRestricted = Boolean(b.allowed_agents && b.allowed_agents.length > 0);
     setEditRestrictAgents(hasRestricted);
     setEditAllowedAgents(b.allowed_agents ?? []);
@@ -901,6 +925,7 @@ export function PrivateBots() {
   const openAuthorizeDialog = (ab: AccountBot) => {
     setAuthBot(ab);
     setEditSelected(projects.length === 1 ? [projects[0].id] : []);
+    setEditAll(false);
     setEditRemote(ab.hosted === true);
     setEditRestrictAgents(false);
     setEditAllowedAgents([]);
@@ -910,7 +935,7 @@ export function PrivateBots() {
 
   async function savePermissions() {
     if (!permBot) return;
-    if (editSelected.length === 0) {
+    if (!editAll && editSelected.length === 0) {
       toast("请至少保留一个白名单项目", "如需彻底收回访问，请点「吊销」或「停用本机」", "warn");
       return;
     }
@@ -922,7 +947,8 @@ export function PrivateBots() {
     try {
       await request("permissions", {
         id: permBot.id,
-        projects: editSelected,
+        projects: editAll ? [] : editSelected,
+        all_projects: editAll,
         remote: editRemote,
         allowed_agents: editRemote && editRestrictAgents ? editAllowedAgents : null,
         max_runtime_mode: editRemote ? editMaxMode : "auto",
@@ -955,7 +981,7 @@ export function PrivateBots() {
 
   async function confirmAuthorizeExisting() {
     if (!authBot) return;
-    if (editSelected.length === 0) {
+    if (!editAll && editSelected.length === 0) {
       toast("请先勾选项目白名单", "最小权限原则：请明确选择允许该 Bot 访问的本机项目", "warn");
       return;
     }
@@ -971,15 +997,15 @@ export function PrivateBots() {
         bot_pub_key: authBot.bot_pub_key,
         bot_name: authBot.bot_name || "Bot",
         bot_last_seen_at: authBot.bot_last_seen_at ?? null,
-        projects: editSelected,
+        projects: editAll ? [] : editSelected,
+        all_projects: editAll,
         remote: editRemote,
         allowed_agents: editRemote && editRestrictAgents ? editAllowedAgents : null,
         max_runtime_mode: editRemote ? editMaxMode : "auto",
-        all_projects: false,
         ttl_days: Number(editTtl),
         hosted: authBot.hosted === true,
       });
-      toast("已授权控制本机", `「${authBot.bot_name || "Bot"}」已按勾选白名单接入本机`, "success");
+      toast("已授权控制本机", `「${authBot.bot_name || "Bot"}」已按授权范围接入本机`, "success");
       setAuthBot(null);
       await refresh();
       await actions.refreshAgents();
@@ -1211,7 +1237,8 @@ export function PrivateBots() {
       if (action === "reset") {
         await request("revoke", { id: b.id });
         setWizSelected(b.projects.map((p) => p.id));
-        setWizRemote(b.projects.some((p) => !!p.remote));
+        setWizAll(!!b.all_projects);
+    setWizRemote(canOpenTasks(b));
         setWizMaxMode(b.max_runtime_mode === "supervised" ? "supervised" : "auto");
         setWizAllowedAgents(b.allowed_agents ?? []);
         setWizRestrictAgents(Boolean(b.allowed_agents && b.allowed_agents.length > 0));
@@ -1380,7 +1407,7 @@ export function PrivateBots() {
           boundBots.map((b) => {
             const st = resolveBindingState(b);
             const badge = statusMeta(st);
-            const canOpenLocal = b.projects.some((p) => !!p.remote);
+            const canOpenLocal = canOpenTasks(b);
             const projNames = b.projects
               .map((p) => projects.find((x) => x.id === p.id)?.name)
               .filter((n): n is string => Boolean(n));
@@ -1503,7 +1530,7 @@ export function PrivateBots() {
 
                 <div className="bot-perm-meta">
                   <span>
-                    项目白名单：{projNames.length > 0 ? `${projNames.join("、")}（共 ${projNames.length} 个）` : "暂无"}
+                    项目白名单：{b.all_projects ? "所有项目（含以后新增）" : projNames.length > 0 ? `${projNames.join("、")}（共 ${projNames.length} 个）` : "暂无"}
                   </span>
                   <span className="bot-perm-dot" aria-hidden="true">
                     ·
@@ -1609,7 +1636,7 @@ export function PrivateBots() {
                 <button
                   type="button"
                   className="btn primary"
-                  disabled={busy || wizSelected.length === 0}
+                  disabled={busy || (!wizAll && wizSelected.length === 0)}
                   onClick={() => void generateInvite()}
                 >
                   生成配对命令
@@ -1721,6 +1748,8 @@ export function PrivateBots() {
                   builtinAgents={builtinAgents}
                   selected={wizSelected}
                   onSelectedChange={setWizSelected}
+                  all={wizAll}
+                  onAllChange={setWizAll}
                   remote={wizRemote}
                   onRemoteChange={setWizRemote}
                   restrictAgents={wizRestrictAgents}
@@ -1892,7 +1921,7 @@ export function PrivateBots() {
                     </span>
                   </div>
                   <div className="bot-perm-meta">
-                    <span>已授权 {wizSelected.length} 个白名单项目</span>
+                    <span>{wizAll ? "已授权所有项目" : `已授权 ${wizSelected.length} 个白名单项目`}</span>
                     <span className="bot-perm-dot">·</span>
                     <span>
                       {wizRemote
@@ -2520,7 +2549,7 @@ export function PrivateBots() {
               <button
                 type="button"
                 className="btn primary"
-                disabled={busy || editSelected.length === 0}
+                disabled={busy || (!editAll && editSelected.length === 0)}
                 onClick={() => void savePermissions()}
               >
                 保存权限
@@ -2534,6 +2563,8 @@ export function PrivateBots() {
               builtinAgents={builtinAgents}
               selected={editSelected}
               onSelectedChange={setEditSelected}
+              all={editAll}
+              onAllChange={setEditAll}
               remote={editRemote}
               onRemoteChange={setEditRemote}
               restrictAgents={editRestrictAgents}
@@ -2562,7 +2593,7 @@ export function PrivateBots() {
               <button
                 type="button"
                 className="btn primary"
-                disabled={busy || editSelected.length === 0}
+                disabled={busy || (!editAll && editSelected.length === 0)}
                 onClick={() => void confirmAuthorizeExisting()}
               >
                 确认授权本机
@@ -2586,6 +2617,8 @@ export function PrivateBots() {
               builtinAgents={builtinAgents}
               selected={editSelected}
               onSelectedChange={setEditSelected}
+              all={editAll}
+              onAllChange={setEditAll}
               remote={editRemote}
               onRemoteChange={setEditRemote}
               restrictAgents={editRestrictAgents}

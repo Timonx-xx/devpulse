@@ -110,6 +110,14 @@ pub fn spawn(app: AppHandle) {
             }
         }
     });
+    let catalogs = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let mut seen: HashMap<String, (String, i64)> = HashMap::new();
+        loop {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            sync_catalogs(&catalogs, &mut seen).await;
+        }
+    });
     tauri::async_runtime::spawn(async move {
         let mut sent: HashMap<String, (String, i64)> = HashMap::new();
         loop {
@@ -117,6 +125,34 @@ pub fn spawn(app: AppHandle) {
             publish(&app, &mut sent).await;
         }
     });
+}
+
+/// 授权了「所有项目」的 Bot：本机项目增删改名后刷新它看到的目录；失败一分钟后重试。
+async fn sync_catalogs(app: &AppHandle, seen: &mut HashMap<String, (String, i64)>) {
+    let st = app.state::<AppState>();
+    let (bots, projects) = {
+        let s = store(&st);
+        let bots: Vec<Value> = s
+            .bots()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|b| b["enabled"] == 1 && b["all_projects"] == 1 && b["mode"] == "hub_v2" && b["grant_expired"] != true)
+            .collect();
+        if bots.is_empty() {
+            return;
+        }
+        let Ok(list) = s.list_projects() else { return };
+        let list: Vec<_> = list.into_iter().map(|p| (p.project.id, p.project.name, p.local_path.is_some())).collect();
+        (bots, hash(&json!(list).to_string()))
+    };
+    for b in bots {
+        let id = b["id"].as_str().unwrap_or_default().to_string();
+        if seen.get(&id).is_some_and(|(done, retry)| *done == projects || *retry > now_ms()) {
+            continue;
+        }
+        let ok = private_bots::push_catalog(&st.engine, &st.hub, &b).await.is_ok();
+        seen.insert(id, if ok { (projects.clone(), 0) } else { (String::new(), now_ms() + 60_000) });
+    }
 }
 
 async fn relay_loop(app: &AppHandle, space: &str) {
@@ -188,7 +224,7 @@ async fn handle(app: &AppHandle, space: &str, item: &Value) {
 async fn grant_from_peer(app: &AppHandle, space: &str, v: &Value) -> Result<Value, String> {
     let data = json!({
         "id": v["bot"], "space": space, "bot_pub_key": v["bot_pub_key"], "bot_name": v["bot_name"],
-        "projects": v["projects"], "all_projects": false, "remote": v["remote"] == true,
+        "projects": v["projects"], "all_projects": v["all_projects"] == true, "remote": v["remote"] == true,
         "allowed_agents": v["allowed_agents"], "max_runtime_mode": v["max_runtime_mode"],
         "ttl_days": v["ttl_days"], "hosted": v["hosted"] == true,
     });

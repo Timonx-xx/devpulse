@@ -36,6 +36,7 @@ export function remoteScenes(now) {
   const scroll = `document.querySelector('[data-testid="remote-access"]')?.scrollIntoView()`;
   return [
     ["bots", pane("bot"), undefined, { cmd }],
+    ["bots-wizard-all", pane("bot"), [text("连接 Bot"), `document.querySelector('[aria-label="授权所有项目"]')?.click()`], { cmd }],
     ["bots-wizard-scope", pane("bot"), [text("连接 Bot"), `document.querySelector(".bot-ttl")?.scrollIntoView()`], { cmd }],
     ["bots-wake", pane("bot"), [text("唤醒配置")], { cmd: { ...cmd, "private_bot:wake_status": { wake_configured: true, wake_summary: { url: "https://bot.example.com/wake", has_auth_header: true }, wake_history: [], ticket_active: false } } }],
     ["bots-remote", pane("bot"), scroll, { cmd }],

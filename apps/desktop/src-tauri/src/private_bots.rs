@@ -247,6 +247,37 @@ async fn bridge(
     .await
 }
 
+/// 把本机对某个 Bot 开放的项目目录卡加密上传到 Hub；非 Hub v2 绑定无需上传。
+pub(crate) async fn push_catalog(e: &std::sync::Arc<Engine>, hub: &HubClient, b: &Value) -> Result<(), String> {
+    let (Some(id), Some(space)) = (b["id"].as_str(), b["space"].as_str()) else { return Ok(()) };
+    if b["mode"] != "hub_v2" {
+        return Ok(());
+    }
+    let catalog = gw::build_sealed_catalog(e, id).map_err(err)?;
+    let dev_key = gw::device_identity(e)?;
+    let (did, slug) = {
+        let s = e.store().lock().unwrap_or_else(|p| p.into_inner());
+        (s.device_id().to_string(), s.device_slug())
+    };
+    bridge_v2(
+        e,
+        hub,
+        space,
+        "bot/grant",
+        json!({
+            "bot": id,
+            "device_id": did,
+            "device_slug": slug,
+            "os": std::env::consts::OS,
+            "device_pub_key": dev_key.public(),
+            "grant_version": b["grant_version"].as_i64().unwrap_or(1),
+            "sealed_catalog": catalog
+        }),
+    )
+    .await
+    .map(|_| ())
+}
+
 pub(crate) async fn bridge_v2(
     e: &Engine,
     hub: &HubClient,
@@ -1238,32 +1269,8 @@ pub async fn private_bot(
                 .bots()
                 .ok()
                 .and_then(|bs| bs.into_iter().find(|b| b["id"] == id));
-            if let Some(b) = binding
-                && b["mode"] == "hub_v2"
-                && let Some(space) = b["space"].as_str()
-                && let Ok(catalog) = gw::build_sealed_catalog(&st.engine, id)
-                && let Ok(dev_key) = gw::device_identity(&st.engine)
-            {
-                let (did, slug) = {
-                    let s = store(&st);
-                    (s.device_id().to_string(), s.device_slug())
-                };
-                let _ = bridge_v2(
-                    &st.engine,
-                    &st.hub,
-                    space,
-                    "bot/grant",
-                    json!({
-                        "bot": id,
-                        "device_id": did,
-                        "device_slug": slug,
-                        "os": std::env::consts::OS,
-                        "device_pub_key": dev_key.public(),
-                        "grant_version": b["grant_version"].as_i64().unwrap_or(1),
-                        "sealed_catalog": catalog
-                    }),
-                )
-                .await;
+            if let Some(b) = binding {
+                let _ = push_catalog(&st.engine, &st.hub, &b).await;
             }
             Ok(json!(true))
         }

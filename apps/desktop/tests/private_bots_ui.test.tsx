@@ -814,3 +814,24 @@ test("一次性链接用完后可重新生成；Authorization 直接可见，可
     vi.useRealTimers();
   }
 });
+
+test("授权所有项目：无需逐个勾选，保存后包含以后新增的项目，改回时恢复逐个选择", async () => {
+  await act(async () => root.render(<PrivateBots />));
+  const click = (el: HTMLElement) => act(async () => el.click());
+  await click([...container.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("连接 Bot"))!);
+  const wizard = document.body.querySelector('[data-testid="bot-connect-wizard"]')!;
+  const submit = [...wizard.closest("[role=dialog]")!.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("生成配对命令"))!;
+  const all = wizard.querySelector<HTMLInputElement>('input[aria-label="授权所有项目"]')!;
+  expect(all.checked).toBe(false);
+  await click(all);
+  expect(wizard.querySelectorAll(".bot-proj-item")).toHaveLength(0);
+  await click(all);
+  expect(wizard.querySelectorAll(".bot-proj-item")).toHaveLength(2);
+  await click(all);
+  expect(submit.disabled).toBe(false);
+  await click(submit);
+  expect(mocks.invoke).toHaveBeenCalledWith("private_bot", expect.objectContaining({
+    action: "invite",
+    data: expect.objectContaining({ all_projects: true, projects: [] }),
+  }));
+});
