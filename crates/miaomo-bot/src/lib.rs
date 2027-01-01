@@ -1226,15 +1226,17 @@ pub fn run_handler_process(handler: &str, item: &Value) -> HandlerOutcome {
         Ok(c) => c,
         Err(e) => return HandlerOutcome::Retryable(e.to_string()),
     };
-    if let Some(mut stdin) = child.stdin.take()
-        && let Err(e) = stdin.write_all(item.to_string().as_bytes())
-    {
+    // A handler can explicitly refuse before reading stdin. Reap it and preserve
+    // exit 77 even if the parent races its close and gets EPIPE.
+    let write_error = child.stdin.take().and_then(|mut stdin| {
+        stdin.write_all(item.to_string().as_bytes()).err()
+    });
+    if write_error.as_ref().is_some_and(|e| e.kind() != std::io::ErrorKind::BrokenPipe) {
         let _ = child.kill();
-        return HandlerOutcome::Retryable(e.to_string());
     }
     match child.wait_with_output() {
         Ok(out) => match out.status.code() {
-            Some(0) => HandlerOutcome::Handled,
+            Some(0) if write_error.is_none() => HandlerOutcome::Handled,
             Some(77) => {
                 let msg = String::from_utf8_lossy(&out.stderr)
                     .lines()
@@ -1248,6 +1250,7 @@ pub fn run_handler_process(handler: &str, item: &Value) -> HandlerOutcome {
                     msg
                 })
             }
+            _ if write_error.is_some() => HandlerOutcome::Retryable(write_error.unwrap().to_string()),
             code => HandlerOutcome::Retryable(format!("exit code {:?}", code)),
         },
         Err(e) => HandlerOutcome::Retryable(e.to_string()),
@@ -2143,6 +2146,9 @@ mod tests {
         };
         let ok_sh = make_script("ok.sh", "#!/bin/sh\ncat >/dev/null\nexit 0\n");
         let deny_sh = make_script("deny.sh", "#!/bin/sh\necho 'quota exceeded' >&2\nexit 77\n");
+        let room_sh = make_script("room.sh", "#!/bin/sh\ncat >/dev/null\ntest \"$MIAOMO_CONTEXT\" = room\n");
+        assert_eq!(run_handler_process(&room_sh,&json!({"kind":"room.speak"})),HandlerOutcome::Handled);
+        assert_eq!(run_handler_process(&deny_sh,&json!({"text":"x".repeat(2_000_000)})),HandlerOutcome::Refused("quota exceeded".into()));
         let fail_sh = make_script("fail.sh", "#!/bin/sh\nexit 75\n");
 
         assert_eq!(run_handler_process(&ok_sh, &json!({"seq": 1})), HandlerOutcome::Handled);
