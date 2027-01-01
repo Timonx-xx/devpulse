@@ -621,6 +621,12 @@ async fn execute(e: &Arc<Engine>, binding: &Value, f: &Frame, v: &Value) -> Resu
     } else {
         f.op.as_str()
     } {
+        "room/list" | "room/pull" => Ok(db(e).rooms(Some(bot))?),
+        "room/send" | "room/pass" => {
+            let result=db(e).change_room(Some(bot),"reply",v)?;
+            notify_inbox();
+            Ok(result)
+        }
         "commands/pull" | "commands/stream" => {
             let until = now_ms() + v["wait"].as_i64().unwrap_or(0).clamp(0, 25000);
             let limit = v["limit"].as_i64().unwrap_or(20);

@@ -414,4 +414,6 @@ ALTER TABLE project_checkouts ADD COLUMN worktree_preflight_json TEXT;
     super::bots::SCHEMA_V3,
     // 0027 —— 从本机 Claude Code / Codex 导入的原生会话登记，防止重复导入，仅本机使用
     super::imports::SCHEMA,
+    // 0028 群聊仅驻留本机
+    super::rooms::SCHEMA,
 ];

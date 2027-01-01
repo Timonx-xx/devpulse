@@ -2370,3 +2370,4 @@ fn backfill_legacy_feishu_task_titles(conn: &mut Connection, device_id: &str) ->
 
 #[cfg(test)]
 mod tests;
+pub mod rooms;

@@ -928,7 +928,7 @@ impl Store {
                AND EXISTS(
                  SELECT 1 FROM external_bots b
                  WHERE b.id=i.bot AND b.enabled=1 AND (
-                   b.all_projects=1 OR EXISTS(
+                   i.kind='room.speak' OR b.all_projects=1 OR EXISTS(
                      SELECT 1 FROM external_bot_projects p
                      WHERE p.bot=i.bot AND p.slot=i.slot AND EXISTS(SELECT 1 FROM projects WHERE id=p.project AND deleted_at IS NULL)
                    )

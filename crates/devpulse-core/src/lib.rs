@@ -38,3 +38,4 @@ pub mod bot;
 pub mod phone;
 pub mod private_file;
 pub mod wake_page;
+pub mod mesh;

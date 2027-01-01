@@ -697,6 +697,12 @@ pub async fn private_bot(
 ) -> Result<Value, String> {
     let id = data["id"].as_str().unwrap_or_default();
     match action.as_str() {
+        "rooms" => store(&st).rooms(None).map_err(err),
+        op if op.starts_with("room/") => {
+            let value=store(&st).change_room(None,&op[5..],&data).map_err(err)?;
+            gw::notify_inbox();
+            Ok(value)
+        }
         "list" => {
             let now = now_ms();
             let (mut bots, active_project_ids, hub_spaces_logged_in) = {

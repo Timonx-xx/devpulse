@@ -1215,7 +1215,9 @@ pub enum HandlerOutcome {
 }
 
 pub fn run_handler_process(handler: &str, item: &Value) -> HandlerOutcome {
-    let mut child = match Command::new(handler)
+    let mut command = Command::new(handler);
+    if item["kind"]=="room.speak" {command.env("MIAOMO_CONTEXT","room");}
+    let mut child = match command
         .stdin(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -1274,6 +1276,9 @@ fn collect_seqs() -> Result<Vec<i64>> {
 pub async fn run() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     let cmd = args.first().cloned().unwrap_or_default();
+    if env::var("MIAOMO_CONTEXT").as_deref()==Ok("room") && !matches!(cmd.as_str(),"room"|"help"|"version"){
+        return Err("群聊处理器只能使用 room 命令".into());
+    }
     if matches!(cmd.as_str(), "--version" | "-V" | "version") {
         println!("miaomo-bot {}", update::VERSION);
         return Ok(());
@@ -1669,6 +1674,26 @@ pub async fn run() -> Result<()> {
     }
 
     let v = match cmd.as_str() {
+        "room"=>{
+            let sub=args.get(1).map(String::as_str).unwrap_or("list");
+            if !matches!(sub,"list"|"pull"|"send"|"pass"){return Err("room list|pull|send|pass".into())}
+            let op=format!("room/{sub}");
+            if matches!(sub,"list"|"pull"){
+                if p.is_hub_v2(){
+                    let inbox=p.pull(0,true,false).await?;
+                    json!(inbox.as_array().into_iter().flatten().filter(|i|i["kind"]=="room.speak").collect::<Vec<_>>())
+                }else{p.call(&op,payload).await?}
+            }else{
+                for k in ["id","ticket","mention"]{if let Some(s)=arg(&format!("--{k}")){payload[k]=json!(s);}}
+                payload["pass"]=json!(sub=="pass");
+                if p.is_hub_v2(){
+                    if p.devices.is_empty(){p.refresh_hub_catalog().await?;}
+                    let dev=p.resolve_target_device(arg("--device").as_deref(),None,None)?.clone();
+                    let frame=p.key.seal_v2(&p.bot,&dev.device_id,&dev.device_pub_key,&op,&payload)?;
+                    p.hub_v2_post("mail/send",json!({"bot":p.bot,"device_id":dev.device_id,"frame":frame})).await?
+                }else{p.call(&op,payload).await?}
+            }
+        }
         "pull" => p.pull(wait_ms()?, has_flag("--peek"), !has_flag("--peek")).await?,
         "ack" | "claim" => {
             let seqs = collect_seqs()?;
