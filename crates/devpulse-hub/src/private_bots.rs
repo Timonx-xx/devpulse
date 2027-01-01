@@ -738,6 +738,7 @@ async fn send_hub_wake(
 }
 
 fn auth_bot_v2(
+    h: &Hub,
     tx: &rusqlite::Transaction<'_>,
     bot: &str,
     token: &str,
@@ -747,16 +748,25 @@ fn auth_bot_v2(
         "UPDATE hub_account_bots SET token_hash=next_hash,next_hash=NULL WHERE id=?1 AND next_hash=?2",
         params![bot, digest],
     );
-    let (uid, bpub): (String, Option<String>) = tx
+    let (uid, bpub, confirmed): (String, Option<String>, i64) = tx
         .query_row(
-            "SELECT owner_user_id,bot_pub_key FROM hub_account_bots
+            "SELECT owner_user_id,bot_pub_key,confirmed FROM hub_account_bots
              WHERE id=?1 AND token_hash=?2
                AND owner_user_id NOT IN (SELECT user_id FROM disabled_users)",
             params![bot, digest],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .map_err(|_| hidden())?;
-    Ok((uid, bpub.ok_or_else(hidden)?))
+    let bpub = bpub.ok_or_else(hidden)?;
+    if confirmed == 1 {
+        let now = now_ms();
+        let mut seen = h.bot_last_seen.lock().unwrap_or_else(|p| p.into_inner());
+        let entry = seen.entry(bot.to_string()).or_insert(0);
+        if now > *entry {
+            *entry = now;
+        }
+    }
+    Ok((uid, bpub))
 }
 
 fn pull_mailbox_rows(
@@ -889,7 +899,7 @@ pub async fn route_v2(
                 let db = h.db();
                 ensure_open(&db)?;
                 let tx = db.unchecked_transaction().map_err(|_| hidden())?;
-                let _ = auth_bot_v2(&tx, &bot, &token)?;
+                let _ = auth_bot_v2(&h, &tx, &bot, &token)?;
                 let list = pull_mailbox_rows(
                     &tx,
                     &bot,
@@ -1059,6 +1069,24 @@ pub async fn route_v2(
                             .map_err(|_| hidden())?;
                         let fp = bpub.as_deref().map(fingerprint);
                         let sas_code = bpub.as_deref().map(|bp| sas(&cpub, bp));
+                        let db_bot_seen: Option<i64> = tx
+                            .query_row(
+                                "SELECT max(created_at) FROM hub_bot_mailbox WHERE bot_id=?1 AND direction='to_device' AND instr(CAST(e2ee_frame AS TEXT),'\"op\":\"pair/claim\"')=0",
+                                [&bid],
+                                |r| r.get(0),
+                            )
+                            .ok()
+                            .flatten();
+                        let mem_bot_seen = h
+                            .bot_last_seen
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .get(&bid)
+                            .copied();
+                        let bot_last_seen_at = match (db_bot_seen, mem_bot_seen) {
+                            (Some(a), Some(b)) => Some(a.max(b)),
+                            (a, b) => a.or(b),
+                        };
                         bots.push(json!({
                             "id": bid,
                             "creator_device_id": cdev,
@@ -1070,6 +1098,7 @@ pub async fn route_v2(
                             "confirmed": confirmed == 1,
                             "expires": expires,
                             "created_at": created_at,
+                            "bot_last_seen_at": bot_last_seen_at,
                             "devices": devices,
                         }));
                     }
@@ -1448,7 +1477,7 @@ pub async fn route_v2(
                     })
                 }
                 "catalog" => {
-                    let (uid, _) = auth_bot_v2(&tx, bot, &token)?;
+                    let (uid, _) = auth_bot_v2(&h, &tx, bot, &token)?;
                     let confirmed: bool = tx
                         .query_row(
                             "SELECT confirmed=1 FROM hub_account_bots WHERE id=?1",
@@ -1495,7 +1524,7 @@ pub async fn route_v2(
                     json!({"bot": bot, "confirmed": confirmed, "devices": devices})
                 }
                 "mail/send" => {
-                    let (uid, bpub) = auth_bot_v2(&tx, bot, &token)?;
+                    let (uid, bpub) = auth_bot_v2(&h, &tx, bot, &token)?;
                     let device_id = field(&v, "device_id")?;
                     let ring = v["ring"].as_str().unwrap_or("").chars().take(80).collect::<String>();
                     let ttl = v["ttl_ms"]
@@ -1552,7 +1581,7 @@ pub async fn route_v2(
                     })
                 }
                 "mail/ack" => {
-                    let _ = auth_bot_v2(&tx, bot, &token)?;
+                    let _ = auth_bot_v2(&h, &tx, bot, &token)?;
                     let final_state = v["state"].as_str().unwrap_or("handled");
                     check(matches!(final_state, "handled" | "held" | "refused"))?;
                     let note = v["note"].as_str().map(|s| s.chars().take(500).collect::<String>());
@@ -1585,7 +1614,7 @@ pub async fn route_v2(
                     json!({"ok": true, "acked": seqs.len(), "state": final_state})
                 }
                 "mail/nack" => {
-                    let _ = auth_bot_v2(&tx, bot, &token)?;
+                    let _ = auth_bot_v2(&h, &tx, bot, &token)?;
                     let seqs: Vec<i64> = v["seqs"]
                         .as_array()
                         .ok_or_else(hidden)?
@@ -1606,7 +1635,7 @@ pub async fn route_v2(
                     json!({"ok": true, "released": released})
                 }
                 "mail/status" => {
-                    let _ = auth_bot_v2(&tx, bot, &token)?;
+                    let _ = auth_bot_v2(&h, &tx, bot, &token)?;
                     let ids: Vec<String> = v["msg_ids"]
                         .as_array()
                         .ok_or_else(hidden)?
@@ -1644,7 +1673,7 @@ pub async fn route_v2(
                     json!({"items": items})
                 }
                 "outbox/list" => {
-                    let _ = auth_bot_v2(&tx, bot, &token)?;
+                    let _ = auth_bot_v2(&h, &tx, bot, &token)?;
                     tx.execute(
                         "UPDATE hub_bot_mailbox SET state='expired',taken_until=NULL,updated_at=?1
                          WHERE bot_id=?2 AND direction='to_device' AND state='waiting' AND expires_at<=?1",
@@ -1677,7 +1706,7 @@ pub async fn route_v2(
                     json!({"items": items})
                 }
                 "outbox/cancel" => {
-                    let _ = auth_bot_v2(&tx, bot, &token)?;
+                    let _ = auth_bot_v2(&h, &tx, bot, &token)?;
                     let msg_id = field(&v, "msg_id")?;
                     let n = tx
                         .execute(
@@ -1690,7 +1719,7 @@ pub async fn route_v2(
                     json!({"ok": true, "msg_id": msg_id, "state": "expired"})
                 }
                 "rotate" => {
-                    let _ = auth_bot_v2(&tx, bot, &token)?;
+                    let _ = auth_bot_v2(&h, &tx, bot, &token)?;
                     let next_hash = field(&v, "next_hash")?;
                     check(valid(next_hash, 64))?;
                     tx.execute(
@@ -1701,7 +1730,7 @@ pub async fn route_v2(
                     json!({"ok": true})
                 }
                 "wake/configure" => {
-                    let _ = auth_bot_v2(&tx, bot, &token)?;
+                    let _ = auth_bot_v2(&h, &tx, bot, &token)?;
                     let as_role = v["as_role"].as_str().unwrap_or("").trim().chars().take(80).collect::<String>();
                     let allow_private = v["allow_private"].as_bool().unwrap_or(false);
                     let url = validate_wake_url(field(&v, "url")?, allow_private)?;
@@ -1886,11 +1915,14 @@ async fn v2_multi_device_one_bot_bidirectional_e2ee_mailbox_and_offline_outbox()
         )
         .unwrap();
 
-    // 5. Bot 1 RTT 拉取全量目录卡，同时解密看到 Mac（在线）和 Windows（离线）项目
+    // 5. Bot 1 RTT 拉取全量目录卡，同时解密看到 Mac（在线）和 Windows（离线）项目，且 Hub 记录真实 bot_last_seen_at
     let cat_resp = call("catalog", "bot-tok", json!({"bot": bot_id})).await.unwrap();
     let cat_body: Value = serde_json::from_slice(&axum::body::to_bytes(cat_resp.into_body(), 1024 * 1024).await.unwrap()).unwrap();
     let devs = cat_body["devices"].as_array().unwrap();
     assert_eq!(devs.len(), 2);
+    let list_resp = call("bridge/bot/list", &own, json!({})).await.unwrap();
+    let list_body: Value = serde_json::from_slice(&axum::body::to_bytes(list_resp.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert!(list_body["bots"][0]["bot_last_seen_at"].as_i64().is_some());
     let win_dev = devs.iter().find(|d| d["device_id"] == "dev-win").unwrap();
     assert_eq!(win_dev["online"], false);
     let win_cat_frame: Frame = serde_json::from_value(win_dev["sealed_catalog"].clone()).unwrap();

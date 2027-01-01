@@ -320,6 +320,30 @@ impl Store {
         }
         Ok(list)
     }
+    /// 清理已过期且未确认的配对邀请，防止无效僵尸记录长期堆积。
+    pub fn bot_prune_expired(&self) -> Result<usize> {
+        let n = self.conn.execute(
+            "DELETE FROM external_bots WHERE enabled=0 AND expires<=?",
+            [now_ms()],
+        )?;
+        Ok(n)
+    }
+    /// 取消未完成的配对邀请（仅允许删除 enabled=0 的待配对记录，绝不影响已绑定 Bot）。
+    pub fn bot_cancel_invite(&mut self, id: &str) -> Result<bool> {
+        let n = self.conn.execute(
+            "DELETE FROM external_bots WHERE id=? AND enabled=0",
+            [id],
+        )?;
+        Ok(n > 0)
+    }
+    /// 记录真实认证活跃时间（所有经过密钥签名与令牌校验的 Bot 请求均应刷新）。
+    pub fn bot_touch_seen(&self, id: &str, ts: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE external_bots SET last_seen=max(coalesce(last_seen,0), ?1) WHERE id=?2 AND enabled=1",
+            params![ts, id],
+        )?;
+        Ok(())
+    }
     pub fn bot_claim(
         &self,
         id: &str,
@@ -366,17 +390,41 @@ impl Store {
             .map_err(|_| denied())?;
         Ok(sas(&owner, peer))
     }
-    pub fn bot_confirm(&self, id: &str, code: &str) -> Result<()> {
-        let (owner, peer): (String, String) = self.conn.query_row(
-            "SELECT owner_key,peer FROM external_bots WHERE id=? AND expires>? AND NOT enabled",
-            params![id, now_ms()],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        if sas(&owner, &peer) != code {
-            return Err(denied());
+    /// 仅校验 6 位确认码与待确认状态（不改写 enabled），供 Hub v2 先完成远端确认与授权后再原子提交本地状态。
+    pub fn bot_verify_sas(&self, id: &str, code: &str) -> Result<String> {
+        let normalized: String = code.chars().filter(|c| c.is_ascii_digit()).collect();
+        if normalized.len() != 6 {
+            return Err(StoreError::Invalid("请输入 6 位数字确认码".into()));
         }
+        let row: Option<(String, Option<String>, i64, i64)> = self
+            .conn
+            .query_row(
+                "SELECT owner_key,peer,expires,enabled FROM external_bots WHERE id=?",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((owner, peer, expires, enabled)) = row else {
+            return Err(StoreError::Invalid("配对请求不存在或已被取消".into()));
+        };
+        if enabled != 0 {
+            return Err(StoreError::Invalid("该 Bot 已完成确认".into()));
+        }
+        if expires <= now_ms() {
+            return Err(StoreError::Invalid("配对请求已过期，请重新生成配对命令".into()));
+        }
+        let Some(peer) = peer else {
+            return Err(StoreError::Invalid("尚未收到 Bot 端配对连接，请先在 Bot 端运行配对命令".into()));
+        };
+        if sas(&owner, &peer) != normalized {
+            return Err(StoreError::Invalid("确认码不匹配，请核对 Bot 端显示的 6 位数字".into()));
+        }
+        Ok(normalized)
+    }
+    pub fn bot_confirm(&self, id: &str, code: &str) -> Result<()> {
+        let _ = self.bot_verify_sas(id, code)?;
         self.conn
-            .execute("UPDATE external_bots SET enabled=1 WHERE id=?", [id])?;
+            .execute("UPDATE external_bots SET enabled=1 WHERE id=? AND enabled=0", [id])?;
         Ok(())
     }
     pub fn bot_rotate(&self, id: &str, digest: &str) -> Result<()> {
@@ -469,6 +517,20 @@ impl Store {
             .conn
             .query_row(
                 "SELECT bot FROM bot_tasks WHERE task=? AND remote",
+                [task],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+    /// 查询远程 Bot 发起任务对应的审批上限策略（`supervised` | `auto`）。
+    pub fn bot_remote_max_mode(&self, task: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT coalesce(eb.max_runtime_mode, 'auto')
+                 FROM bot_tasks bt
+                 LEFT JOIN external_bots eb ON eb.id=bt.bot
+                 WHERE bt.task=? AND bt.remote=1",
                 [task],
                 |r| r.get(0),
             )
@@ -1459,6 +1521,85 @@ mod tests {
         let hist = s.bot_wake_history(&bot, 10).unwrap();
         assert_eq!(hist.len(), 1);
         assert_eq!(hist[0]["status_code"], 200);
+    }
+
+    #[test]
+    fn sas_verify_cancel_prune_touch_seen_and_max_runtime_mode() {
+        let mut s = Store::open_in_memory().unwrap();
+        let pid = s.add_project("alpha", "/tmp/alpha", None).unwrap().project.id;
+
+        // 1. 取消未确认邀请与自动清理过期邀请
+        let pending_id = new_id();
+        s.bot_invite_v2(
+            &pending_id,
+            "127.0.0.1",
+            None,
+            "owner-pub",
+            "tkt-pending",
+            std::slice::from_ref(&pid),
+            true,
+            false,
+            Some(&["codex".into()]),
+            "supervised",
+            "direct",
+        )
+        .unwrap();
+        // 未 claim 时 verify_sas 明确提示尚未收到 Bot 连接
+        assert!(s.bot_verify_sas(&pending_id, "123456").is_err());
+        assert!(s.bot_cancel_invite(&pending_id).unwrap());
+        assert!(s.bots().unwrap().is_empty());
+
+        // 过期未确认记录可被 bot_prune_expired 清理
+        let exp_id = new_id();
+        s.bot_invite(&exp_id, "127.0.0.1", None, "owner-pub", "tkt-exp", std::slice::from_ref(&pid), false)
+            .unwrap();
+        s.conn
+            .execute("UPDATE external_bots SET expires=? WHERE id=?", params![now_ms() - 1000, exp_id])
+            .unwrap();
+        assert_eq!(s.bot_prune_expired().unwrap(), 1);
+
+        // 2. SAS 校验支持空格格式（123 456）、不提前写 enabled=1、支持 touch_seen 与 supervised 上限
+        let bot = new_id();
+        s.bot_invite_v2(
+            &bot,
+            "127.0.0.1",
+            None,
+            "owner-pub-2",
+            "tkt-ok",
+            std::slice::from_ref(&pid),
+            true,
+            false,
+            Some(&["codex".into()]),
+            "supervised",
+            "direct",
+        )
+        .unwrap();
+        let code = s
+            .bot_claim(&bot, "tkt-ok", "peer-pub-2", &hash("tok-ok"), &json!({"name": "Muse"}))
+            .unwrap();
+        assert!(s.bot_verify_sas(&bot, "000000").is_err());
+        let spaced = format!("{} {}", &code[..3], &code[3..]);
+        assert_eq!(s.bot_verify_sas(&bot, &spaced).unwrap(), code);
+        // verify_sas 绝不提前把 enabled 改 1
+        assert_eq!(s.bots().unwrap()[0]["enabled"], 0);
+        s.bot_confirm(&bot, &spaced).unwrap();
+        assert_eq!(s.bots().unwrap()[0]["enabled"], 1);
+        // 已绑定 Bot 不可被 bot_cancel_invite 误删
+        assert!(!s.bot_cancel_invite(&bot).unwrap());
+
+        // touch_seen 更新真实活跃时间
+        let ts = now_ms();
+        s.bot_touch_seen(&bot, ts).unwrap();
+        assert_eq!(s.bots().unwrap()[0]["seen"], ts);
+
+        // remote task 读取 supervised 上限
+        let rtask = s
+            .create_task(&serde_json::from_value(json!({"project_id": pid, "engine": "codex"})).unwrap())
+            .unwrap()
+            .task
+            .id;
+        s.bot_mark_remote(&rtask, &bot, "trace-sup").unwrap();
+        assert_eq!(s.bot_remote_max_mode(&rtask).unwrap().as_deref(), Some("supervised"));
     }
 }
 

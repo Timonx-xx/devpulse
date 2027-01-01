@@ -101,12 +101,12 @@ impl CredentialStore {
     pub fn from_env_and_args(profile: String, store_arg: Option<String>) -> Self {
         let mode_raw = store_arg
             .or_else(|| env::var("MIAOMO_BOT_STORE").ok())
-            .unwrap_or_else(|| "auto".into())
+            .unwrap_or_else(|| "file".into())
             .to_ascii_lowercase();
         let kind = match mode_raw.as_str() {
-            "file" => StoreKind::File,
             "keyring" => StoreKind::Keyring,
-            _ => StoreKind::Auto,
+            "auto" => StoreKind::Auto,
+            _ => StoreKind::File,
         };
         let config_dir = env::var("MIAOMO_BOT_CONFIG_DIR")
             .ok()
@@ -174,24 +174,17 @@ impl CredentialStore {
         Ok(())
     }
 
-    /// 配对前可写预检：在触发网络 `pair/claim` 消费 15 分钟一次性票据之前，先验证选定后端可写可回读。
+    /// 配对前可写预检：默认对标 Hermesh 使用 `0600` 文件存储（SSH / 无头 / 后台常驻稳定可读），
+    /// 仅当显式指定 `--store keyring` 时才使用系统钥匙串。
     pub fn preflight(&self) -> std::result::Result<StoreKind, String> {
         match self.kind {
             StoreKind::Keyring => {
                 self.probe_keyring()?;
                 Ok(StoreKind::Keyring)
             }
-            StoreKind::File => {
+            StoreKind::File | StoreKind::Auto => {
                 self.probe_file()?;
                 Ok(StoreKind::File)
-            }
-            StoreKind::Auto => {
-                if !is_headless_env() && self.probe_keyring().is_ok() {
-                    Ok(StoreKind::Keyring)
-                } else {
-                    self.probe_file()?;
-                    Ok(StoreKind::File)
-                }
             }
         }
     }
@@ -206,50 +199,154 @@ impl CredentialStore {
                     .map_err(|e| format!("写入系统凭据库失败：{e}"))?;
                 Ok(StoreKind::Keyring)
             }
-            StoreKind::File => {
-                self.write_file_profile(raw)?;
-                Ok(StoreKind::File)
-            }
-            StoreKind::Auto => {
-                // 若已有文件凭据或处于无头环境，优先落盘 0600 文件；否则先试钥匙串，失败无缝回退文件
-                let file_exists = self.profile_file().is_file() || self.alt_profile_file().is_file();
-                if !file_exists && !is_headless_env() {
-                    if let Ok(ent) = self.keyring_entry()
-                        && ent.set_password(raw).is_ok()
-                    {
-                        return Ok(StoreKind::Keyring);
-                    }
-                }
+            StoreKind::File | StoreKind::Auto => {
                 self.write_file_profile(raw)?;
                 Ok(StoreKind::File)
             }
         }
     }
 
-    pub fn load_raw(&self) -> std::result::Result<(String, StoreKind), String> {
-        if self.kind != StoreKind::Keyring {
-            if let Some(raw) = self.read_file_profile()? {
-                return Ok((raw, StoreKind::File));
-            }
-            if self.kind == StoreKind::File {
-                return Err(format!(
-                    "未找到文件凭据（{}），请先执行 miaomo-bot pair",
-                    self.profile_file().display()
-                ));
-            }
-        }
+    /// 读取系统钥匙串中已有的旧凭据（支持 `dev.miaomo.bot.client` 与旧 `dev.devpulse.bot.client`）。
+    fn read_keyring_compat(&self) -> std::result::Result<(String, &'static str), String> {
         match self.keyring_entry().and_then(|e| Ok(e.get_password()?)) {
-            Ok(raw) => Ok((raw, StoreKind::Keyring)),
+            Ok(raw) => Ok((raw, KEYRING_SERVICE)),
             Err(_) => match self
                 .legacy_keyring_entry()
                 .and_then(|e| Ok(e.get_password()?))
             {
-                Ok(raw) => Ok((raw, StoreKind::Keyring)),
-                Err(err) => Err(format!(
-                    "未找到凭据（已检查 0600 文件与系统钥匙串）：{err}"
-                )),
+                Ok(raw) => Ok((raw, LEGACY_KEYRING_SERVICE)),
+                Err(err) => Err(format!("系统钥匙串中未找到凭据：{err}")),
             },
         }
+    }
+
+    fn delete_keyring_compat(&self) -> bool {
+        let mut removed = false;
+        if let Ok(e) = self.keyring_entry()
+            && e.delete_credential().is_ok()
+        {
+            removed = true;
+        }
+        if let Ok(e) = self.legacy_keyring_entry()
+            && e.delete_credential().is_ok()
+        {
+            removed = true;
+        }
+        removed
+    }
+
+    /// 将指定来源的凭据原子迁入 `0600` 文件并回读校验（幂等：若目标 `0600` 文件已存在则跳过覆盖）。
+    pub fn migrate_payload_to_file(
+        &self,
+        raw: &str,
+        source: &str,
+    ) -> std::result::Result<Value, String> {
+        let target = self.profile_file();
+        if target.is_file() || self.alt_profile_file().is_file() {
+            let existing = if target.is_file() {
+                target
+            } else {
+                self.alt_profile_file()
+            };
+            check_private_file_mode(&existing)?;
+            return Ok(json!({
+                "migrated": false,
+                "already_file": true,
+                "path": existing.display().to_string(),
+                "mode": "0600",
+                "encrypted": self.master_key.is_some(),
+                "source": "file"
+            }));
+        }
+        self.write_file_profile(raw)?;
+        // 回读校验，确保 0600 权限且内容完整一致
+        let verified = self
+            .read_file_profile()?
+            .ok_or_else(|| "迁移后回读 0600 凭据文件失败".to_string())?;
+        if verified != raw {
+            return Err("迁移后 0600 凭据文件回读内容不一致".into());
+        }
+        Ok(json!({
+            "migrated": true,
+            "already_file": false,
+            "path": target.display().to_string(),
+            "mode": "0600",
+            "encrypted": self.master_key.is_some(),
+            "source": source
+        }))
+    }
+
+    /// 显式将已有钥匙串凭据迁移到默认 `0600` 文件存储；可选清理旧钥匙串条目。
+    pub fn migrate_from_keyring(&self, remove_keyring: bool) -> std::result::Result<Value, String> {
+        if let Some(_existing) = self.read_file_profile()? {
+            let path = if self.profile_file().is_file() {
+                self.profile_file()
+            } else {
+                self.alt_profile_file()
+            };
+            let removed = if remove_keyring {
+                self.delete_keyring_compat()
+            } else {
+                false
+            };
+            return Ok(json!({
+                "migrated": false,
+                "already_file": true,
+                "path": path.display().to_string(),
+                "mode": "0600",
+                "encrypted": self.master_key.is_some(),
+                "keyring_removed": removed
+            }));
+        }
+        let (raw, source) = self.read_keyring_compat().map_err(|_| {
+            format!(
+                "未在系统钥匙串中找到 profile「{}」的旧凭据，且 0600 文件（{}）尚不存在；请先执行 miaomo-bot pair",
+                self.profile,
+                self.profile_file().display()
+            )
+        })?;
+        let mut out = self.migrate_payload_to_file(&raw, source)?;
+        let removed = if remove_keyring {
+            self.delete_keyring_compat()
+        } else {
+            false
+        };
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("keyring_removed".into(), json!(removed));
+        }
+        Ok(out)
+    }
+
+    /// 读取凭据（默认优先 `0600` 文件；若旧凭据仅存于系统钥匙串，则自动回退读取并透明迁入 `0600` 文件）。
+    pub fn load_raw_with_meta(&self) -> std::result::Result<(String, StoreKind, bool), String> {
+        if self.kind != StoreKind::Keyring {
+            if let Some(raw) = self.read_file_profile()? {
+                return Ok((raw, StoreKind::File, false));
+            }
+        }
+        match self.read_keyring_compat() {
+            Ok((raw, source)) => {
+                if self.kind != StoreKind::Keyring {
+                    if self.migrate_payload_to_file(&raw, source).is_ok() {
+                        eprintln!(
+                            "已将系统钥匙串中的旧凭据自动迁移至 0600 文件：{}",
+                            self.profile_file().display()
+                        );
+                        return Ok((raw, StoreKind::File, true));
+                    }
+                }
+                Ok((raw, StoreKind::Keyring, false))
+            }
+            Err(err) => Err(format!(
+                "未找到凭据（已检查 0600 文件 {} 与系统钥匙串）：{err}",
+                self.profile_file().display()
+            )),
+        }
+    }
+
+    pub fn load_raw(&self) -> std::result::Result<(String, StoreKind), String> {
+        let (raw, kind, _) = self.load_raw_with_meta()?;
+        Ok((raw, kind))
     }
 
     fn write_file_profile(&self, raw: &str) -> std::result::Result<(), String> {
@@ -298,19 +395,6 @@ fn default_config_dir() -> PathBuf {
         .or_else(|_| env::var("USERPROFILE"))
         .unwrap_or_else(|_| ".".into());
     PathBuf::from(home).join(".miaomo-bot")
-}
-
-fn is_headless_env() -> bool {
-    if env::var("SSH_CONNECTION").is_ok() || env::var("SSH_TTY").is_ok() {
-        return true;
-    }
-    #[cfg(target_os = "linux")]
-    {
-        if env::var("DBUS_SESSION_BUS_ADDRESS").is_err() && env::var("DISPLAY").is_err() {
-            return true;
-        }
-    }
-    false
 }
 
 fn ensure_private_dir(dir: &Path) -> std::result::Result<(), String> {
@@ -582,11 +666,12 @@ impl Profile {
         Ok(resp.json().await?)
     }
 
-    /// Hub v2 1 RTT 拉取并解密全部授权设备目录卡（支持离线设备项目展示）。
-    async fn refresh_hub_catalog(&mut self) -> Result<Vec<CachedDevice>> {
+    /// Hub v2 1 RTT 拉取并解密全部授权设备目录卡（支持离线设备项目展示），同时返回 Hub 确认态。
+    async fn refresh_hub_catalog_status(&mut self) -> Result<(bool, Vec<CachedDevice>)> {
         let v = self
             .hub_v2_post("catalog", json!({"bot": self.bot}))
             .await?;
+        let confirmed = v["confirmed"].as_bool().unwrap_or(false);
         let mut out = Vec::new();
         for item in v["devices"].as_array().cloned().unwrap_or_default() {
             let did = item["device_id"].as_str().unwrap_or_default().to_string();
@@ -621,6 +706,11 @@ impl Profile {
             }
         }
         self.devices = out.clone();
+        Ok((confirmed, out))
+    }
+
+    async fn refresh_hub_catalog(&mut self) -> Result<Vec<CachedDevice>> {
+        let (_, out) = self.refresh_hub_catalog_status().await?;
         Ok(out)
     }
 
@@ -975,9 +1065,10 @@ pub async fn run() -> Result<()> {
     if cmd.is_empty() || cmd == "--help" || cmd == "-h" {
         println!(
             "miaomo-bot (兼容别名 devpulse-bot) — 单 Bot 控多设备 / 双向 E2EE 邮局 v2\n\
-             配对与自检:\n\
-               pair ENDPOINT --bot ID --peer-key KEY --ticket T [--name Muse] [--roles a,b] [--relay] [--v2] [--join] [--store auto|file|keyring]\n\
+             配对、自检与凭据迁移（默认 0600 文件存储，对标 Hermesh，SSH/无头稳定可读）:\n\
+               pair ENDPOINT --bot ID --peer-key KEY --ticket T [--name Muse] [--roles a,b] [--relay] [--v2] [--join] [--store file|keyring]\n\
                auth status\n\
+               auth migrate [--remove-keyring]     将已有系统钥匙串凭据迁入 ~/.miaomo-bot/profiles/ (0600)\n\
              收发与确认:\n\
                pull [--wait 25s] [--as ROLE] [--limit 20] [--peek]\n\
                ack <SEQ...> [--seq N] [--held | --refused --reason TEXT]\n\
@@ -993,15 +1084,21 @@ pub async fn run() -> Result<()> {
              运维与唤醒:\n\
                wake --url URL --secret KEY [--auth 'Bearer ...'] [--as ROLE] [--allow-private] [--ticket T]\n\
                rotate | endpoint URL\n\
-             环境变量：MIAOMO_AS / DEVPULSE_AS、MIAOMO_BOT_STORE=auto|file|keyring、MIAOMO_BOT_CONFIG_DIR、MIAOMO_BOT_MASTER_KEY"
+             环境变量：MIAOMO_AS / DEVPULSE_AS、MIAOMO_BOT_STORE=file|keyring（默认 file）、MIAOMO_BOT_CONFIG_DIR、MIAOMO_BOT_MASTER_KEY"
         );
         return Ok(());
     }
 
     let store = CredentialStore::from_env_and_args(profile_name(), arg("--store"));
 
+    if (cmd == "auth" && env::args().nth(2).as_deref() == Some("migrate")) || cmd == "migrate" {
+        let out = store.migrate_from_keyring(has_flag("--remove-keyring"))?;
+        println!("{out}");
+        return Ok(());
+    }
+
     if cmd == "auth" && env::args().nth(2).as_deref() == Some("status") {
-        let loaded = store.load_raw();
+        let loaded = store.load_raw_with_meta();
         match loaded {
             Err(reason) => {
                 println!(
@@ -1010,25 +1107,78 @@ pub async fn run() -> Result<()> {
                 );
                 std::process::exit(3);
             }
-            Ok((raw, backend)) => {
+            Ok((raw, backend, migrated_from_keyring)) => {
                 let mut p: Profile = serde_json::from_str(&Zeroizing::new(raw))?;
                 let fp = fingerprint(&p.key.public());
-                let check = if p.is_hub_v2() {
-                    p.refresh_hub_catalog().await.map(|d| d.len())
+                let cred_path = (backend == StoreKind::File)
+                    .then(|| store.profile_file().display().to_string());
+                let check: std::result::Result<(bool, usize), String> = if p.is_hub_v2() {
+                    match p.refresh_hub_catalog_status().await {
+                        Ok((confirmed, devs)) => Ok((confirmed, devs.len())),
+                        Err(e) => Err(e.to_string()),
+                    }
                 } else {
-                    p.pull(0, true, false).await.map(|_| 1 + p.peers.len())
+                    match p.pull(0, true, false).await {
+                        Ok(_) => Ok((true, 1 + p.peers.len())),
+                        Err(e) => Err(e.to_string()),
+                    }
                 };
                 match check {
-                    Ok(dev_count) => {
+                    Ok((false, dev_count)) => {
+                        println!(
+                            "{}",
+                            json!({
+                                "ready": false,
+                                "code": 3,
+                                "confirmed": false,
+                                "bot": p.bot,
+                                "protocol": p.protocol,
+                                "relay": p.relay,
+                                "store": format!("{backend:?}").to_lowercase(),
+                                "credential_path": cred_path,
+                                "migrated_from_keyring": migrated_from_keyring,
+                                "fingerprint": fp,
+                                "devices": dev_count,
+                                "endpoint": p.endpoint,
+                                "error": "尚未在 Miaomo 桌面端输入 6 位确认码完成确认"
+                            })
+                        );
+                        std::process::exit(3);
+                    }
+                    Ok((true, 0)) if p.is_hub_v2() => {
+                        println!(
+                            "{}",
+                            json!({
+                                "ready": false,
+                                "code": 3,
+                                "confirmed": true,
+                                "bot": p.bot,
+                                "protocol": p.protocol,
+                                "relay": p.relay,
+                                "store": format!("{backend:?}").to_lowercase(),
+                                "credential_path": cred_path,
+                                "migrated_from_keyring": migrated_from_keyring,
+                                "fingerprint": fp,
+                                "devices": 0,
+                                "endpoint": p.endpoint,
+                                "error": "当前没有任何已授权本机访问的设备，请在桌面端「设置 → Bot」点「配置权限并接入本机」"
+                            })
+                        );
+                        std::process::exit(3);
+                    }
+                    Ok((true, dev_count)) => {
                         println!(
                             "{}",
                             json!({
                                 "ready": true,
                                 "code": 0,
+                                "confirmed": true,
                                 "bot": p.bot,
                                 "protocol": p.protocol,
                                 "relay": p.relay,
                                 "store": format!("{backend:?}").to_lowercase(),
+                                "credential_path": cred_path,
+                                "migrated_from_keyring": migrated_from_keyring,
                                 "fingerprint": fp,
                                 "devices": dev_count,
                                 "endpoint": p.endpoint
@@ -1043,8 +1193,11 @@ pub async fn run() -> Result<()> {
                                 "ready": false,
                                 "code": 4,
                                 "bot": p.bot,
+                                "store": format!("{backend:?}").to_lowercase(),
+                                "credential_path": cred_path,
+                                "migrated_from_keyring": migrated_from_keyring,
                                 "fingerprint": fp,
-                                "error": err.to_string()
+                                "error": err
                             })
                         );
                         std::process::exit(4);
@@ -1173,11 +1326,32 @@ pub async fn run() -> Result<()> {
         };
 
         let saved_backend = store.save_raw(&Zeroizing::new(serde_json::to_string(&profile)?))?;
+        let fp = fingerprint(&profile.key.public());
+        let cred_path = (saved_backend == StoreKind::File)
+            .then(|| store.profile_file().display().to_string());
         let mut out = result;
         if out.is_object() {
             out["store"] = json!(format!("{saved_backend:?}").to_lowercase());
             out["preflight"] = json!(format!("{backend:?}").to_lowercase());
-            out["fingerprint"] = json!(fingerprint(&profile.key.public()));
+            out["credential_path"] = json!(cred_path);
+            out["fingerprint"] = json!(fp);
+            out["verify_command"] = json!("miaomo-bot auth status");
+            out["hint"] = json!("请将 6 位确认码 (sas) 发给用户在 Miaomo 桌面端输入确认，确认后运行 miaomo-bot auth status 完成真实连通校验");
+        }
+        if let Some(sas_code) = out["sas"].as_str() {
+            let pretty = if sas_code.len() == 6 {
+                format!("{} {}", &sas_code[..3], &sas_code[3..])
+            } else {
+                sas_code.to_string()
+            };
+            eprintln!("┌──────────────────────────────────────────────┐");
+            eprintln!("│  Miaomo Bot 配对确认码：{pretty:<20} │");
+            eprintln!("│  Bot 指纹：{fp:<33} │");
+            eprintln!("└──────────────────────────────────────────────┘");
+            if let Some(ref p) = cred_path {
+                eprintln!("凭据已默认落盘为 0600 文件：{p}");
+            }
+            eprintln!("请在 Miaomo 桌面端输入以上 6 位确认码完成绑定，然后运行 `miaomo-bot auth status` 验证连通。");
         }
         println!("{out}");
         return Ok(());
@@ -1482,6 +1656,45 @@ mod tests {
                 .unwrap();
             assert!(store.load_raw().is_err());
         }
+    }
+
+    #[test]
+    fn default_store_is_0600_file_and_supports_idempotent_keyring_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CredentialStore {
+            kind: StoreKind::Auto,
+            profile: "default-hermesh".into(),
+            config_dir: dir.path().to_path_buf(),
+            master_key: None,
+        };
+        // 对标 Hermesh：Auto 与默认配置均优先 0600 文件，不依赖系统钥匙串
+        assert_eq!(store.preflight().unwrap(), StoreKind::File);
+
+        // 模拟已有钥匙串旧凭据迁入 0600 文件
+        let legacy_json = r#"{"bot":"bot-legacy","token":"dpb_legacy_tok"}"#;
+        let first = store
+            .migrate_payload_to_file(legacy_json, LEGACY_KEYRING_SERVICE)
+            .unwrap();
+        assert_eq!(first["migrated"], true);
+        assert_eq!(first["mode"], "0600");
+        assert!(store.profile_file().is_file());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(store.profile_file()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // 再次迁移幂等，不覆盖已有 0600 文件
+        let second = store
+            .migrate_payload_to_file(r#"{"bot":"other"}"#, KEYRING_SERVICE)
+            .unwrap();
+        assert_eq!(second["migrated"], false);
+        assert_eq!(second["already_file"], true);
+        let (loaded, kind) = store.load_raw().unwrap();
+        assert_eq!(kind, StoreKind::File);
+        assert_eq!(loaded, legacy_json);
     }
 
     #[test]

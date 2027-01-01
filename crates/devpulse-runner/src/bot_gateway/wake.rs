@@ -108,9 +108,8 @@ pub fn configure_direct(
         "allow_private": allow_private,
         "as_role": role,
     });
-    entry(&format!("wake-{bot}"))?
-        .set_password(&Zeroizing::new(cfg.to_string()))
-        .map_err(|_| "无法保存唤醒配置到凭据库".into())
+    save_secret_0600(&format!("wake-{bot}"), &Zeroizing::new(cfg.to_string()))
+        .map_err(|_| "无法保存唤醒配置到 0600 凭据文件".into())
 }
 
 pub(super) fn configure(e: &Engine, bot: &str, v: &Value) -> Result<Value> {
@@ -126,16 +125,19 @@ pub(super) fn configure(e: &Engine, bot: &str, v: &Value) -> Result<Value> {
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
     db(e).bot_use_ticket(bot, field(v, "ticket")?)?;
-    entry(&format!("wake-{bot}"))?.set_password(&Zeroizing::new(
-        json!({
-            "url": url.as_str(),
-            "secret": secret,
-            "auth_header": auth,
-            "allow_private": false,
-            "as_role": v["as_role"].as_str().unwrap_or("")
-        })
-        .to_string(),
-    ))?;
+    save_secret_0600(
+        &format!("wake-{bot}"),
+        &Zeroizing::new(
+            json!({
+                "url": url.as_str(),
+                "secret": secret,
+                "auth_header": auth,
+                "allow_private": false,
+                "as_role": v["as_role"].as_str().unwrap_or("")
+            })
+            .to_string(),
+        ),
+    )?;
     Ok(json!({"ok":true}))
 }
 

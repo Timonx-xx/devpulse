@@ -68,14 +68,132 @@ fn entry(id: &str) -> std::result::Result<Arc<keyring::Entry>, String> {
 fn legacy_entry(id: &str) -> std::result::Result<Arc<keyring::Entry>, String> {
     entry(&format!("legacy:{id}"))
 }
-pub(crate) fn read_secret_compat(id: &str) -> Result<String> {
-    match entry(id)?.get_password() {
-        Ok(v) => Ok(v),
-        Err(keyring::Error::NoEntry) => Ok(legacy_entry(id)?.get_password()?),
-        Err(e) => Err(e.into()),
+#[cfg(not(test))]
+static SECRETS_DIR: std::sync::LazyLock<Mutex<Option<PathBuf>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// 注册桌面端 Bot 本地 `0600` 凭据目录（默认位于 `<data_dir>/bot-secrets`），对标 Hermesh 避免仅依赖系统钥匙串。
+pub fn register_secrets_dir(dir: PathBuf) {
+    #[cfg(not(test))]
+    {
+        *SECRETS_DIR.lock().unwrap_or_else(|p| p.into_inner()) = Some(dir);
     }
+    #[cfg(test)]
+    let _ = dir;
 }
+
+#[cfg(not(test))]
+fn secret_file_path(id: &str) -> Option<PathBuf> {
+    let safe: String = id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') { c } else { '_' })
+        .collect();
+    if safe.is_empty() {
+        return None;
+    }
+    let dir = SECRETS_DIR
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+        .or_else(|| {
+            std::env::var("HOME")
+                .or_else(|_| std::env::var("USERPROFILE"))
+                .ok()
+                .map(|h| PathBuf::from(h).join(".miaomo-bot").join("desktop-secrets"))
+        })?;
+    Some(dir.join(format!("{safe}.key")))
+}
+
+fn write_file_0600(path: &std::path::Path, content: &str) -> std::result::Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|err| format!("创建凭据目录失败：{err}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let tmp = path.with_extension(format!("key.tmp-{}", devpulse_core::ids::new_id()));
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|err| format!("创建 0600 凭据文件失败：{err}"))?;
+        f.write_all(content.as_bytes())
+            .map_err(|err| format!("写入 0600 凭据文件失败：{err}"))?;
+        let _ = f.sync_all();
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&tmp, content.as_bytes())
+            .map_err(|err| format!("写入凭据文件失败：{err}"))?;
+    }
+    std::fs::rename(&tmp, path).map_err(|err| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("落盘 0600 凭据文件失败：{err}")
+    })
+}
+
+fn read_file_0600(path: &std::path::Path) -> Option<String> {
+    if !path.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(path)
+            && (meta.permissions().mode() & 0o077) != 0
+        {
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    std::fs::read_to_string(path).ok()
+}
+
+pub(crate) fn save_secret_0600(id: &str, value: &str) -> std::result::Result<(), String> {
+    #[cfg(not(test))]
+    {
+        if let Some(path) = secret_file_path(id) {
+            return write_file_0600(&path, value);
+        }
+    }
+    entry(id)?
+        .set_password(value)
+        .map_err(|_| "无法保存 Bot 凭据".into())
+}
+
+pub(crate) fn read_secret_compat(id: &str) -> Result<String> {
+    #[cfg(not(test))]
+    {
+        if let Some(path) = secret_file_path(id)
+            && let Some(raw) = read_file_0600(&path)
+        {
+            return Ok(raw);
+        }
+    }
+    let from_keyring = match entry(id)?.get_password() {
+        Ok(v) => v,
+        Err(keyring::Error::NoEntry) => legacy_entry(id)?.get_password()?,
+        Err(e) => return Err(e.into()),
+    };
+    // 已有钥匙串凭据自动迁入 0600 文件，避免后续 SSH / 无头 / macOS ad-hoc 更新读不到钥匙串
+    #[cfg(not(test))]
+    if let Some(path) = secret_file_path(id) {
+        let _ = write_file_0600(&path, &from_keyring);
+    }
+    Ok(from_keyring)
+}
+
 pub fn delete_secret_compat(id: &str) {
+    #[cfg(not(test))]
+    if let Some(path) = secret_file_path(id) {
+        let _ = std::fs::remove_file(path);
+    }
     if let Ok(e) = entry(id) {
         let _ = e.delete_credential();
     }
@@ -83,61 +201,37 @@ pub fn delete_secret_compat(id: &str) {
         let _ = e.delete_credential();
     }
 }
+
 pub fn save(id: &str, key: &Identity) -> std::result::Result<(), String> {
-    entry(id)?
-        .set_password(&Zeroizing::new(serde_json::to_string(key).unwrap()))
-        .map_err(|_| "无法保存 Bot 身份".into())
+    let serialized = Zeroizing::new(serde_json::to_string(key).unwrap());
+    save_secret_0600(id, &serialized)
 }
+
 fn device_identity_file(data_dir: &std::path::Path) -> PathBuf {
     data_dir.join("bot-device-identity.key")
 }
-/// 读取或生成本机唯一的 `DeviceIdentity`（优先系统凭据库，不可用时自动回退 0600 文件）。
+
+/// 读取或生成本机唯一的 `DeviceIdentity`（默认落盘 `0600` 文件对标 Hermesh；若旧凭据存于系统钥匙串则自动迁移到 `0600` 文件）。
 pub fn device_identity(e: &Engine) -> std::result::Result<Identity, String> {
-    let device_id = db(e).device_id().to_string();
-    let slot = format!("device-{device_id}");
-    if let Ok(raw) = read_secret_compat(&slot)
+    register_secrets_dir(e.data_dir().join("bot-secrets"));
+    let path = device_identity_file(&e.data_dir());
+    if let Some(raw) = read_file_0600(&path)
         && let Ok(id) = serde_json::from_str::<Identity>(&Zeroizing::new(raw))
     {
         return Ok(id);
     }
-    let path = device_identity_file(&e.data_dir());
-    if let Ok(raw) = std::fs::read_to_string(&path)
-        && let Ok(id) = serde_json::from_str::<Identity>(&Zeroizing::new(raw))
+    let device_id = db(e).device_id().to_string();
+    let slot = format!("device-{device_id}");
+    if let Ok(raw) = read_secret_compat(&slot)
+        && let Ok(id) = serde_json::from_str::<Identity>(&Zeroizing::new(raw.clone()))
     {
+        // 自动将已有钥匙串中的设备身份迁入 0600 文件
+        let _ = write_file_0600(&path, &raw);
         return Ok(id);
     }
     let generated = Identity::generate()?;
     let serialized = Zeroizing::new(serde_json::to_string(&generated).map_err(|e| e.to_string())?);
-    if entry(&slot)
-        .and_then(|ent| ent.set_password(&serialized).map_err(|_| "keyring".into()))
-        .is_ok()
-    {
-        return Ok(generated);
-    }
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let tmp = path.with_extension("key.tmp");
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .mode(0o600)
-            .open(&tmp)
-            .map_err(|err| format!("保存设备密钥失败：{err}"))?;
-        f.write_all(serialized.as_bytes())
-            .map_err(|err| format!("写入设备密钥失败：{err}"))?;
-        std::fs::rename(&tmp, &path).map_err(|err| format!("落盘设备密钥失败：{err}"))?;
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(&path, serialized.as_bytes())
-            .map_err(|err| format!("保存设备密钥失败：{err}"))?;
-    }
+    write_file_0600(&path, &serialized)?;
     Ok(generated)
 }
 fn load(id: &str) -> Result<Identity> {
@@ -250,6 +344,7 @@ pub async fn process_mailbox_frame(e: &Arc<Engine>, f: &Frame) -> Result<Option<
         )?;
         return Ok(Some(reply));
     }
+    let _ = db(e).bot_touch_seen(id, now_ms());
     let receipt = format!("{id}:{}", f.id);
     let cached = db(e).bot_receipt(&receipt, f.sent + 86_400_000)?;
     let result = if let Some(prev) = cached {
@@ -437,6 +532,7 @@ pub async fn process(e: &Arc<Engine>, f: &Frame, bearer: Option<&str>) -> Result
         if db(e).bot_auth(id, token)? != peer {
             return Err("auth".into());
         }
+        let _ = db(e).bot_touch_seen(id, now_ms());
         let receipt = format!("{id}:{}", f.id);
         // Streaming text is transient. Keep its replay window off disk too.
         let transient = f.op == "events"
@@ -827,5 +923,46 @@ mod tests {
             call("commands/pull", json!({})).await.unwrap()[0]["kind"],
             "task.archive"
         );
+    }
+
+    #[test]
+    fn device_identity_defaults_to_0600_file_and_migrates_from_keyring() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(
+            Arc::new(Mutex::new(Store::open_in_memory().unwrap())),
+            dir.path().to_owned(),
+            Arc::new(|_| {}),
+        );
+        let id1 = device_identity(&e).unwrap();
+        let file = device_identity_file(dir.path());
+        assert!(file.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let id2 = device_identity(&e).unwrap();
+        assert_eq!(id1.public(), id2.public());
+
+        let dir2 = tempfile::tempdir().unwrap();
+        let s2 = Store::open_in_memory().unwrap();
+        let dev_id = s2.device_id().to_string();
+        let legacy_key = Identity::generate().unwrap();
+        entry(&format!("device-{dev_id}"))
+            .unwrap()
+            .set_password(&serde_json::to_string(&legacy_key).unwrap())
+            .unwrap();
+        let e2 = Engine::new(Arc::new(Mutex::new(s2)), dir2.path().to_owned(), Arc::new(|_| {}));
+        let migrated = device_identity(&e2).unwrap();
+        assert_eq!(migrated.public(), legacy_key.public());
+        let file2 = device_identity_file(dir2.path());
+        assert!(file2.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file2).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
     }
 }

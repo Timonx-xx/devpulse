@@ -353,6 +353,28 @@ async fn bot_isolation_enforces_whitelist_remote_switch_and_desktop_approval_inn
     assert_eq!(e.effective_runtime_mode(&local_task), RuntimeMode::FullAccess);
     assert_eq!(e.effective_runtime_mode(&remote_task), RuntimeMode::Auto);
 
+    // 3b. 配置 max_runtime_mode = "supervised" 与 allowed_agents 白名单时严格收紧到 Supervised 且过滤 Agent
+    db(&e)
+        .bot_permissions_ex(
+            &bot,
+            std::slice::from_ref(&allowed),
+            true,
+            false,
+            Some(&["codex".into()]),
+            "supervised",
+        )
+        .unwrap();
+    assert_eq!(e.effective_runtime_mode(&remote_task), RuntimeMode::Supervised);
+    let binding_strict = db(&e).bots().unwrap().remove(0);
+    let strict_devices = execute(&e, &binding_strict, &f_dev, &json!({})).await.unwrap();
+    let strict_agents: Vec<_> = strict_devices["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|a| a.as_str())
+        .collect();
+    assert!(strict_agents.iter().all(|a| *a == "codex"));
+
     for bad_op in ["owner/approve", "owner/approval", "owner/respond_approval"] {
         let f = peer.seal(&bot, &owner.public(), bad_op, &json!({})).unwrap();
         let err = execute(

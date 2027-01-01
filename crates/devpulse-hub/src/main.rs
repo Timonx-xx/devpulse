@@ -181,6 +181,8 @@ struct Hub {
     /// 协作单通知已推送到的事件序号。
     collab_cursor: Arc<AtomicI64>,
     next_prune: Arc<std::sync::atomic::AtomicI64>,
+    /// 私人 Bot v2 最近真实认证活跃时间（内存态，零 Schema 变更）。
+    bot_last_seen: Arc<Mutex<std::collections::HashMap<String, i64>>>,
 }
 
 #[derive(Debug)]
@@ -362,6 +364,7 @@ impl Hub {
             stream: stream::StreamBus::new(),
             writeback_notify: Arc::new(tokio::sync::Notify::new()),
             collab_cursor: Arc::new(AtomicI64::new(last_seq)),
+            bot_last_seen: Arc::new(Mutex::new(std::collections::HashMap::new())),
         })
     }
 

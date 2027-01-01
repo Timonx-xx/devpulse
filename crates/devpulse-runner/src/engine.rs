@@ -6913,16 +6913,19 @@ impl Engine {
             .any(|a| a.task_id == task_id)
     }
 
-    /// 私人 Bot 反向派活任务权限收紧：绝不继承全局 `FullAccess`，强制保留桌面审批（审批留桌面）。
+    /// 私人 Bot 反向派活任务权限收紧：绝不继承全局 `FullAccess`，强制保留桌面审批（审批留桌面）；
+    /// 若该 Bot 配置了 `max_runtime_mode = "supervised"`，则进一步收紧为每步均需桌面确认。
     pub(crate) fn effective_runtime_mode(&self, task_id: &str) -> RuntimeMode {
         let mode = self.settings().mode;
-        if mode == RuntimeMode::FullAccess
-            && lock(&self.store).bot_remote(task_id).ok().flatten().is_some()
-        {
-            RuntimeMode::Auto
-        } else {
-            mode
+        if let Some(cap) = lock(&self.store).bot_remote_max_mode(task_id).ok().flatten() {
+            if cap == "supervised" {
+                return RuntimeMode::Supervised;
+            }
+            if mode == RuntimeMode::FullAccess {
+                return RuntimeMode::Auto;
+            }
         }
+        mode
     }
 
     async fn send_approval(self: &Arc<Self>, pending: &PendingApproval, decision: &str) -> Result<()> {
