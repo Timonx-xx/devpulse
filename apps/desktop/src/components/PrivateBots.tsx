@@ -9,7 +9,7 @@ import { Group, Row } from "./Form";
 import { Icon } from "./Icon";
 import { confirmDialog } from "./Modals";
 import { RemoteAccess } from "./RemoteAccess";
-import { botTeamOf } from "../botAdmin";
+import { botTeamOf, defaultBotProjects } from "../botAdmin";
 import { Select } from "./Select";
 
 export type WakeHistoryItem = {
@@ -569,7 +569,6 @@ export function PrivateBots() {
   const spaces = useStore((s) => s.spaces) ?? [];
   const agents = useStore((s) => s.agents) ?? [];
   const teamSpaces = spaces.filter((s) => s.kind === "team");
-  // 默认绑定到自己管理的团队，不需要选 Hub；没有团队时只能直连本机
   const botTeam = useStore(botTeamOf);
   const defaultChannel: ChannelMode = botTeam ? `relay:${botTeam}` : "local";
   const builtinAgents = useMemo(
@@ -741,8 +740,19 @@ export function PrivateBots() {
     setTimeout(() => setWizCopied((cur) => (cur === kind ? null : cur)), 2000);
   };
 
-  const openConnectWizard = () => {
-    setWizSelected([]);
+  async function defaultSelection(space: string | null) {
+    if (!space) return [];
+    try {
+      const visible = await api.hub<{ projects: {id: string}[] }>("GET", "/api/projects", undefined, space);
+      return defaultBotProjects(projects, space, visible.projects);
+    } catch {
+      toast("无法获取项目权限", "未默认选择任何项目，请核对授权范围", "warn");
+      return [];
+    }
+  }
+
+  const openConnectWizard = async () => {
+    setWizSelected(await defaultSelection(botTeam));
     setWizAll(false);
     setWizRemote(false);
     setWizRestrictAgents(false);
@@ -928,9 +938,10 @@ export function PrivateBots() {
     setEditTtl(ttlOf(b.grant_ttl_ms));
   };
 
-  const openAuthorizeDialog = (ab: AccountBot) => {
+  const openAuthorizeDialog = async (ab: AccountBot) => {
+    const defaults = await defaultSelection(ab.space);
     setAuthBot(ab);
-    setEditSelected(projects.length === 1 ? [projects[0].id] : []);
+    setEditSelected(defaults);
     setEditAll(false);
     setEditRemote(ab.hosted === true);
     setEditRestrictAgents(false);
@@ -1788,7 +1799,7 @@ export function PrivateBots() {
                         <Select
                           label="连接方式"
                           value={wizChannel}
-                          onChange={(v) => setWizChannel(v as ChannelMode)}
+                          onChange={(v) => { setWizSelected([]); setWizAll(false); setWizChannel(v as ChannelMode); }}
                           options={connOptions}
                         />
                       </Row>

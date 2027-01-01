@@ -37,7 +37,6 @@ import { Toolbar } from "../components/Toolbar";
 import { AgentsSection } from "./AgentsSection";
 import { BotsSection } from "./BotsSection";
 import { ConnectorsSection } from "./ConnectorsSection";
-import { canManageBots } from "../botAdmin";
 import { PluginsSection } from "./PluginsSection";
 import { EnvCheckPage } from "./EnvCheckPage";
 import { scanReposFlow } from "../components/RepoScanDialog";
@@ -137,10 +136,9 @@ export function SettingsPage({
     about: <About onOpenStorage={() => setPane("storage")} />,
   };
   const slot = useSideSlot();
-  const botsAllowed = useStore(canManageBots);
   const nav = (
         <nav className="set-nav" aria-label="设置分类">
-          {PANES.filter(([k]) => k !== "bot" || botsAllowed).map(([k, label, icon]) => (
+          {PANES.map(([k, label, icon]) => (
             <button key={k} className={"nav" + (pane === k ? " sel" : "") + (GAP_BEFORE.has(k) ? " gap" : "")} aria-current={pane === k ? "page" : undefined} onClick={() => setPane(k)}><Icon name={icon} /><span className="nav-l">{label}</span>{k === "sync" && syncConflicts > 0 && <NavLight tone="attention" label={`${syncConflicts} 项同步冲突需要你选择保留哪一份`} />}</button>
           ))}
         </nav>

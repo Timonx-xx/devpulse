@@ -267,21 +267,21 @@ async fn wake_update_keeps_hub_authorization_and_actually_sends_it() {
 }
 
 #[tokio::test]
-async fn only_team_admin_can_add_bots() {
+async fn members_can_bind_private_bots_but_mcp_requires_admin() {
     let t = start().await;
     let key = Identity::generate().unwrap().public();
-    let hash = "ab".repeat(32);
-    let v2 = || json!({"bot": devpulse_core::ids::new_id(), "device_id": "mac", "device_pub_key": key, "ticket_hash": hash});
+    let hash = || devpulse_core::bot::hash(&devpulse_core::ids::new_id());
+    let v2 = || json!({"bot": devpulse_core::ids::new_id(), "device_id": "mac", "device_pub_key": key, "ticket_hash": hash()});
     let mcp = || json!({"name": "Claude", "device_id": "mac", "device_pub_key": key});
     let v1 = || async {
-        let body = json!({"bot": devpulse_core::ids::new_id(), "owner_key": key, "ticket_hash": hash});
+        let body = json!({"bot": devpulse_core::ids::new_id(), "owner_key": key, "ticket_hash": hash()});
         t.http.post(format!("{}/api/bot/v1/bridge/register", t.base)).bearer_auth(&t.token).json(&body).send().await.unwrap().status().as_u16()
     };
     assert_eq!((t.bridge("bot/register", v2()).await.0, t.bridge("mcp/create", mcp()).await.0, v1().await), (200, 200, 200));
     t.hub.db().execute("UPDATE users SET role='member'", []).unwrap();
     let (code, body) = t.bridge("bot/register", v2()).await;
-    assert!(code == 403 && body["error"].as_str().unwrap().contains("管理员"), "{body}");
-    assert_eq!((t.bridge("mcp/create", mcp()).await.0, v1().await), (403, 403));
+    assert_eq!(code,200,"{body}");
+    assert_eq!((t.bridge("mcp/create", mcp()).await.0, v1().await), (403, 200));
     // 已有的 Bot 仍可查看
     assert_eq!(t.bridge("bot/list", json!({})).await.0, 200);
 }

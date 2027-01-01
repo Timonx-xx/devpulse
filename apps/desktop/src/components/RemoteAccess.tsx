@@ -20,9 +20,10 @@ type RemoteVersion = { id: string; latest?: string | null; has_update: boolean; 
 const call = <T,>(action: string, data: object) => invoke<T>("remote_access", { action, data });
 const when = (t?: number | null) => (t ? new Date(t).toLocaleString() : "从未");
 
-/** 设置 → Bot：我的其他电脑、手机签批与远程 MCP。都经自己管理的团队 Hub 中转密文，不需要选择。 */
+/** 设置 → Bot：我的其他电脑、手机签批与远程 MCP。都经已登录的团队 Hub 中转密文，不需要选择。 */
 export function RemoteAccess({ accountBots, onAuthorize }: { accountBots: AccountBot[]; onAuthorize: (bot: AccountBot) => void }) {
   const space = useStore(botTeamOf);
+  const admin = useStore(s => s.hubSpaces?.some(h => h.space_id === space && h.user?.role === "admin"));
   if (!space) {
     return (
       <Group title="远程使用">
@@ -34,7 +35,7 @@ export function RemoteAccess({ accountBots, onAuthorize }: { accountBots: Accoun
     <div data-testid="remote-access">
       <Devices key={`d${space}`} space={space} accountBots={accountBots.filter((b) => b.space === space)} />
       <Phones key={`p${space}`} space={space} />
-      <Connectors key={`m${space}`} space={space} onAuthorize={onAuthorize} />
+      {admin && <Connectors key={`m${space}`} space={space} onAuthorize={onAuthorize} />}
     </div>
   );
 }

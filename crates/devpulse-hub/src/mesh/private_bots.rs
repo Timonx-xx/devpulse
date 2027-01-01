@@ -118,7 +118,6 @@ pub async fn route(
     let mut notify = None;
     let result = if let Some(uid) = owner {
         if action == "bridge/register" {
-            require_bot_admin(&tx, &uid)?;
             let key = field(&v, "owner_key")?;
             let ticket = field(&v, "ticket_hash")?;
             check(valid(key, 128) && valid(ticket, 64))?;
@@ -254,7 +253,7 @@ async fn private_mailbox() {
         .unwrap();
         h.issue_token(&db, id, None).unwrap()
     };
-    let own = auth("owner", "admin");
+    let own = auth("owner", "member");
     let admin = auth("admin", "admin");
     let other = auth("other", "member");
     let headers = |t: &str| {
@@ -1176,11 +1175,11 @@ fn pull_mailbox_rows(
     Ok(rows_out)
 }
 
-/// 团队 Bot 只能由管理员添加；成员已有的 Bot 不受影响，仍可授权、吊销与收发。
+/// 仅远程 MCP 连接器需要管理员权限，私人 Bot 按账号管理。
 pub(crate) fn require_bot_admin(db: &Connection, uid: &str) -> Result<(), ApiError> {
     let role: String = db.query_row("SELECT role FROM users WHERE id=?1", [uid], |r| r.get(0)).map_err(|_| hidden())?;
     if role != "admin" {
-        return Err(ApiError(StatusCode::FORBIDDEN, "仅团队管理员可以添加 Bot".into()));
+        return Err(ApiError(StatusCode::FORBIDDEN, "仅团队管理员可以添加远程 MCP 连接器".into()));
     }
     Ok(())
 }
@@ -1313,8 +1312,7 @@ pub async fn route_v2(
                     json!({"ok": true, "device_slug": slug})
                 }
                 "bridge/bot/register" => {
-                    require_bot_admin(&tx, &uid)?;
-                    let bot = field(&v, "bot")?;
+                            let bot = field(&v, "bot")?;
                     let device_id = field(&v, "device_id")?;
                     let device_pub = field(&v, "device_pub_key")?;
                     let ticket_hash = field(&v, "ticket_hash")?;
@@ -2283,7 +2281,7 @@ async fn v2_multi_device_one_bot_bidirectional_e2ee_mailbox_and_offline_outbox()
         .unwrap();
         h.issue_token(&db, id, None).unwrap()
     };
-    let own = auth("owner", "admin");
+    let own = auth("owner", "member");
     let admin = auth("admin", "admin");
     let other = auth("other", "member");
     let headers = |t: &str| {
@@ -2504,7 +2502,7 @@ async fn v2_one_time_wake_link_owner_and_bot_flow() {
         .unwrap();
         h.issue_token(&db, id, None).unwrap()
     };
-    let own = auth("owner", "admin");
+    let own = auth("owner", "member");
     let admin = auth("admin", "admin");
     let headers = |t: &str| {
         let mut hd = HeaderMap::new();

@@ -37,11 +37,11 @@ vi.mock("@tauri-apps/plugin-opener", () => ({
 vi.mock("../src/store", () => {
   const state = {
     projects: [
-      { id: "p-1", name: "miaomo-demo", local_path: "/Users/dev/code/miaomo-demo" },
+      { id: "p-1", space_id: "sp-team", name: "miaomo-demo", local_path: "/Users/dev/code/miaomo-demo" },
       { id: "p-2", name: "billing-api", local_path: "/Users/dev/code/billing-api" },
     ],
     spaces: [{ id: "sp-team", kind: "team", name: "研发团队" }],
-    hubSpaces: [{ space_id: "sp-team", user: { role: "admin" } }],
+    hubSpaces: [{ space_id: "sp-team", user: { role: "member" } }],
     discoveredAgents: [],
     agentProbes: {},
     agentVersions: {},
@@ -91,6 +91,7 @@ beforeEach(() => {
   document.body.append(container);
   root = createRoot(container);
   mocks.invoke.mockImplementation(async (cmd: string, payload?: { action?: string; data?: Record<string, unknown> }) => {
+    if (cmd === "hub_request") return { projects: [{ id: "p-1" }] };
     if (cmd === "private_bot") {
       if (payload?.action === "list") {
         return [
@@ -211,7 +212,8 @@ test("Hermesh 三步连接向导：设权限隔离 → 一键复制给 Bot 指�
   expect(projItems).toHaveLength(2);
   expect(projItems[0].textContent).toContain("miaomo-demo");
   expect(projItems[0].textContent).toContain("/Users/dev/code/miaomo-demo");
-  await act(async () => projItems[0].querySelector<HTMLInputElement>('input[type="checkbox"]')!.click());
+  expect(projItems[0].querySelector<HTMLInputElement>("input")!.checked).toBe(true);
+  expect(projItems[1].querySelector<HTMLInputElement>("input")!.checked).toBe(false);
 
   const localSwitch = wizard.querySelector<HTMLInputElement>('input[aria-label="允许 Bot 在本机开任务"]')!;
   await act(async () => localSwitch.click());
@@ -299,6 +301,7 @@ test("Hermesh 三步连接向导：设权限隔离 → 一键复制给 Bot 指�
 
 test("假绑定修复：未确认配对不混入已绑定列表；未握手显示「待首次连通」、失效显示「连接异常」且支持一键真校验", async () => {
   mocks.invoke.mockImplementation(async (cmd: string, payload?: { action?: string }) => {
+    if (cmd === "hub_request") return { projects: [{ id: "p-1" }] };
     if (cmd === "private_bot") {
       if (payload?.action === "list") {
         return [
@@ -439,6 +442,7 @@ test("独立权限隔离弹窗支持修改白名单、开启本机开任务与�
 
 test("第 2 台设备发现同账号已绑定 Bot 后须明确勾选本机项目白名单接入，并支持单机停用与 Wake 2.0 图形配置", async () => {
   mocks.invoke.mockImplementation(async (cmd: string, payload?: { action?: string }) => {
+    if (cmd === "hub_request") return { projects: [{ id: "p-1" }] };
     if (cmd === "private_bot") {
       if (payload?.action === "list") {
         return [
@@ -498,12 +502,11 @@ test("第 2 台设备发现同账号已绑定 Bot 后须明确勾选本机项目
 
   const authDialog = document.body.querySelector('[data-testid="bot-auth-local-dialog"]')!;
   expect(authDialog).not.toBeNull();
-  // 默认不偷偷全选，先勾选 p-1 再确认授权
+  // 默认仅勾选当前可访问的团队项目
   const confirmAuthBtn = [...document.body.querySelectorAll<HTMLButtonElement>(".dialog-f button")].find(
     (b) => b.textContent === "确认授权本机",
   )!;
-  expect(confirmAuthBtn.disabled).toBe(true);
-  await act(async () => authDialog.querySelector<HTMLInputElement>('.bot-proj-item input[type="checkbox"]')!.click());
+  expect(authDialog.querySelector<HTMLInputElement>(".bot-proj-item input")!.checked).toBe(true);
   expect(confirmAuthBtn.disabled).toBe(false);
   await act(async () => confirmAuthBtn.click());
 
@@ -682,6 +685,7 @@ test("Bot 唤醒配置简化：默认只填 Webhook 地址、高级项与一次�
 
 test("Bot 配对时自动携带通知配置：确认码步骤展示预览，核验确认后自动启用并回显", async () => {
   mocks.invoke.mockImplementation(async (cmd: string, payload?: { action?: string; data?: Record<string, unknown> }) => {
+    if (cmd === "hub_request") return { projects: [{ id: "p-1" }] };
     if (cmd === "private_bot") {
       if (payload?.action === "list") {
         return [
