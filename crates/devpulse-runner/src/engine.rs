@@ -878,6 +878,7 @@ pub struct Engine {
     claude_sessions: Arc<tokio::sync::Mutex<HashMap<String, Arc<stream_cli::PersistentClaudeSession>>>>,
     claude_idle_timers: Arc<Mutex<HashMap<String, tokio::task::JoinHandle<()>>>>,
     upgrading_agents: Arc<Mutex<HashSet<String>>>,
+    queued_upgrades: Mutex<HashSet<String>>,
     probe_cache: Mutex<HashMap<String, (agents::AgentProbe, std::time::Instant)>>,
     profile_cache: Arc<agents::discovery_cache::AgentProfileCache>,
     jobs: jobs::JobTracker,
@@ -944,9 +945,11 @@ impl Engine {
             claude_sessions: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             claude_idle_timers: Arc::new(Mutex::new(HashMap::new())),
             upgrading_agents: Arc::new(Mutex::new(HashSet::new())),
+            queued_upgrades: Mutex::new(HashSet::new()),
             probe_cache: Mutex::new(HashMap::new()),
             profile_cache: Arc::new(agents::discovery_cache::AgentProfileCache::new()),
         });
+        agents::proxy::load(&lock(&engine.store));
         let weak = Arc::downgrade(&engine);
         kb_mcp.set_expand_callback(Arc::new(move |task_id, path, title, tokens| {
             if let Some(eng) = weak.upgrade() {
@@ -2099,31 +2102,8 @@ impl Engine {
         acp_list.iter().any(|h| lock(&h.active_turn).is_some())
     }
 
-    /// 一键升级指定 Agent CLI：校验并发锁与活跃回合，停止该 Agent 空闲常驻进程后执行升级并重读版本。
-    pub async fn agent_upgrade(&self, id: &str) -> Result<agents::version::AgentUpgradeResult> {
-        let key = id.trim().to_lowercase();
-        let cfg = agents::resolve_config(&lock(&self.store), &key)
-            .ok_or_else(|| EngineError::Invalid(format!("未找到 Agent：{id}")))?;
-
-        {
-            let mut upgrading = lock(&self.upgrading_agents);
-            if !upgrading.insert(key.clone()) {
-                return Err(EngineError::Invalid(format!("{} 正在升级中，请稍候", cfg.name)));
-            }
-        }
-        let _guard = AgentUpgradeGuard {
-            set: self.upgrading_agents.clone(),
-            agent_id: key.clone(),
-        };
-
-        if self.has_active_turns_for_agent(&key).await {
-            return Err(EngineError::Invalid(format!(
-                "{} 当前有正在运行或等待审批的任务，请等待结束或停止后再升级",
-                cfg.name
-            )));
-        }
-
-        // 停止空闲常驻子进程，避免 Windows 可执行文件占用锁并让下次派活直接加载新版本
+    /// 停止该 Agent 的空闲常驻子进程：避免 Windows 占用可执行文件，并让下次派活加载新版本与新代理。
+    async fn stop_idle_agent(&self, cfg: &AgentConfig) {
         if cfg.driver == agents::DriverKind::CodexAppServer {
             if let Some(srv) = self.server.lock().await.take() {
                 srv.shutdown().await;
@@ -2135,7 +2115,7 @@ impl Engine {
                 let mut map = self.acp_sessions.lock().await;
                 let keys: Vec<String> = map
                     .iter()
-                    .filter(|(_, h)| h.agent_id == key)
+                    .filter(|(_, h)| h.agent_id == cfg.id)
                     .map(|(k, _)| k.clone())
                     .collect();
                 keys.into_iter().filter_map(|k| map.remove(&k)).collect()
@@ -2144,6 +2124,111 @@ impl Engine {
                 h.client.shutdown().await;
             }
         }
+    }
+
+    fn lock_agent_setup(&self, key: &str, name: &str) -> Result<AgentUpgradeGuard> {
+        if !lock(&self.upgrading_agents).insert(key.to_string()) {
+            return Err(EngineError::Invalid(format!("{name} 正在安装或升级，请稍候")));
+        }
+        Ok(AgentUpgradeGuard { set: self.upgrading_agents.clone(), agent_id: key.to_string() })
+    }
+
+    /// 应用内安装内置 Agent，并刷新发现结果。
+    pub async fn agent_install(&self, id: &str) -> Result<agents::version::AgentUpgradeResult> {
+        let key = id.trim().to_lowercase();
+        let spec = agents::builtin_spec(&key).ok_or_else(|| EngineError::Invalid(format!("未找到 Agent：{id}")))?;
+        let cfg = agents::resolve_config(&lock(&self.store), &key).unwrap_or_else(|| AgentConfig::from_builtin(spec, false));
+        let _guard = self.lock_agent_setup(&key, &cfg.name)?;
+        let res = agents::version::install_agent(&cfg).await.map_err(EngineError::Invalid)?;
+        lock(&self.models).remove(&key);
+        lock(&self.probe_cache).remove(&key);
+        self.agents_scan_cached(true).await;
+        Ok(res)
+    }
+
+    /// 空闲时升级：无运行回合时立即执行，否则等到空闲后自动升级并通知。返回是否进入等待。
+    pub async fn agent_upgrade_when_idle(self: &Arc<Self>, id: &str) -> Result<bool> {
+        let key = id.trim().to_lowercase();
+        let cfg = agents::resolve_config(&lock(&self.store), &key)
+            .ok_or_else(|| EngineError::Invalid(format!("未找到 Agent：{id}")))?;
+        let waiting = self.has_active_turns_for_agent(&key).await;
+        if !lock(&self.queued_upgrades).insert(key.clone()) {
+            return Ok(true);
+        }
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                let Some(eng) = weak.upgrade() else { return };
+                if !lock(&eng.queued_upgrades).contains(&key) {
+                    return;
+                }
+                if !eng.has_active_turns_for_agent(&key).await {
+                    let result = eng.agent_upgrade(&key).await;
+                    lock(&eng.queued_upgrades).remove(&key);
+                    let (title, body, level) = match result {
+                        Ok(r) if r.ok => (
+                            format!("{} 升级完成", cfg.name),
+                            r.after_version.map(|v| format!("当前版本 {v}")).unwrap_or_default(),
+                            "success",
+                        ),
+                        Ok(r) => (format!("{} 升级失败", cfg.name), r.error.unwrap_or_default(), "warn"),
+                        Err(e) => (format!("{} 升级失败", cfg.name), e.to_string(), "warn"),
+                    };
+                    eng.emit(EngineEvent::notify("", title, body, level));
+                    return;
+                }
+                drop(eng);
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+        Ok(waiting)
+    }
+
+    /// 等待空闲升级的 Agent。
+    pub fn queued_agent_upgrades(&self) -> Vec<String> {
+        lock(&self.queued_upgrades).iter().cloned().collect()
+    }
+
+    pub fn cancel_queued_upgrade(&self, id: &str) -> bool {
+        lock(&self.queued_upgrades).remove(&id.trim().to_lowercase())
+    }
+
+    /// 保存单 Agent 代理；空闲进程立即重启，运行中的回合结束后生效。
+    pub async fn agent_proxy_save(
+        &self,
+        id: &str,
+        proxy: agents::proxy::AgentProxy,
+        password: Option<&str>,
+    ) -> Result<agents::proxy::AgentProxy> {
+        let key = id.trim().to_lowercase();
+        let saved = agents::proxy::save(&mut lock(&self.store), &key, proxy, password).map_err(EngineError::Invalid)?;
+        lock(&self.models).remove(&key);
+        lock(&self.probe_cache).remove(&key);
+        let cfg = agents::resolve_config(&lock(&self.store), &key);
+        if let Some(cfg) = cfg
+            && !self.has_active_turns_for_agent(&key).await
+        {
+            self.stop_idle_agent(&cfg).await;
+        }
+        Ok(saved)
+    }
+
+    /// 一键升级指定 Agent CLI：校验并发锁与活跃回合，停止该 Agent 空闲常驻进程后执行升级并重读版本。
+    pub async fn agent_upgrade(&self, id: &str) -> Result<agents::version::AgentUpgradeResult> {
+        let key = id.trim().to_lowercase();
+        let cfg = agents::resolve_config(&lock(&self.store), &key)
+            .ok_or_else(|| EngineError::Invalid(format!("未找到 Agent：{id}")))?;
+
+        let _guard = self.lock_agent_setup(&key, &cfg.name)?;
+
+        if self.has_active_turns_for_agent(&key).await {
+            return Err(EngineError::Invalid(format!(
+                "{} 当前有正在运行或等待审批的任务，请等待结束或停止后再升级",
+                cfg.name
+            )));
+        }
+
+        self.stop_idle_agent(&cfg).await;
 
         let res = agents::version::upgrade_agent(&cfg).await.map_err(EngineError::Invalid)?;
         lock(&self.models).remove(&key);
@@ -4536,7 +4621,7 @@ impl Engine {
         }
 
         let args = agent_cfg.effective_args();
-        let mut extra_env: Vec<(String, String)> = Vec::new();
+        let mut extra_env: Vec<(String, String)> = agents::proxy::env_for(&agent_cfg.id);
         // Carbon ARC-03：OpenCode 通过 OPENCODE_CONFIG_CONTENT 子进程环境变量无损停用指定原生 MCP/Skill
         if agent_cfg.id == "opencode"
             && let Some(oc_json) = agents::mcp_merge::build_opencode_config_content(&disabled_native_mcps, &active_disabled_skills)
@@ -5479,7 +5564,7 @@ impl Engine {
             mcp_config_json,
             disabled_mcp_servers: disabled_mcp_servers_vec.clone(),
             disabled_skills,
-            extra_env: Vec::new(),
+            extra_env: agents::proxy::env_for(&agent_cfg.id),
         };
         let claude_fp = if agent_cfg.driver == DriverKind::ClaudeStream {
             Some(stream_cli::compute_claude_session_fingerprint(&req, Some(&stable_system_fp_text)))
@@ -7088,6 +7173,21 @@ impl Engine {
             .collect();
         items.sort_by(|a, b| a.0.cmp(&b.0));
         items.into_iter().map(|(_, v)| v).collect()
+    }
+
+    /// 所有任务的待审批请求，附任务编号与标题（手机签批用）。
+    pub fn pending_approvals_all(&self) -> Vec<Value> {
+        let tasks: std::collections::BTreeSet<String> = lock(&self.rt).approvals.values().map(|a| a.task_id.clone()).collect();
+        let mut out = Vec::new();
+        for task in tasks {
+            let title = lock(&self.store).get_task(&task).map(|t| t.title).unwrap_or_default();
+            for mut item in self.pending_approvals_for_task(&task) {
+                item["task_id"] = json!(task);
+                item["task_title"] = json!(title);
+                out.push(item);
+            }
+        }
+        out
     }
 
     /// 读取单任务安全策略覆盖（`read_only` / `supervised` / `auto` / `full_access`；未设置返回 `None`）。

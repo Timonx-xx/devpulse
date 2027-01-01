@@ -648,7 +648,7 @@ async fn side_run_stream(spec: RunSpec, sink: Arc<Sink>, mut stop: oneshot::Rece
         mcp_config_json: None,
         disabled_mcp_servers: spec.native_mcps.clone(),
         disabled_skills: Vec::new(),
-        extra_env: vec![("GIT_OPTIONAL_LOCKS".into(), "0".into())],
+        extra_env: side_env(&spec.cfg.id),
     };
     let grok = spec.cfg.driver == DriverKind::GrokStream;
     let mut on_event = |ev: stream_cli::StreamCliEvent| {
@@ -690,9 +690,15 @@ async fn side_run_stream(spec: RunSpec, sink: Arc<Sink>, mut stop: oneshot::Rece
     Ok(())
 }
 
+fn side_env(agent: &str) -> Vec<(String, String)> {
+    let mut env = agents::proxy::env_for(agent);
+    env.push(("GIT_OPTIONAL_LOCKS".into(), "0".into()));
+    env
+}
+
 async fn side_run_acp(mode: RuntimeMode, spec: RunSpec, sink: Arc<Sink>, mut stop: oneshot::Receiver<()>) -> std::result::Result<(), String> {
     let bin = spec.bin.clone().unwrap_or_default();
-    let mut env = vec![("GIT_OPTIONAL_LOCKS".to_string(), "0".to_string())];
+    let mut env = side_env(&spec.cfg.id);
     if spec.cfg.id == "opencode"
         && let Some(c) = mcp_merge::build_opencode_config_content(&spec.native_mcps, &[])
     {

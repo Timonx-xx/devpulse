@@ -1367,7 +1367,7 @@ where
 
     // 阶段 1：进程启动
     let s1_start = Instant::now();
-    let (client, _rx, proxy_inspection) = match AcpClient::spawn_raw(bin, &probe_args, Some(cwd), &[]).await {
+    let (client, _rx, proxy_inspection) = match AcpClient::spawn_raw(bin, &probe_args, Some(cwd), &super::proxy::env_for(agent_id)).await {
         Ok(triple) => triple,
         Err(e) => {
             if let Some(ref p) = temp_log_path {
@@ -1620,7 +1620,7 @@ pub async fn list_models(
     let total_budget = timeouts.init + timeouts.session_new + Duration::from_secs(5);
     let fut = async {
         let init_started = Instant::now();
-        let (client, _rx) = match AcpClient::spawn_with_timeout(bin, args, Some(cwd), &[], timeouts.init).await {
+        let (client, _rx) = match AcpClient::spawn_with_timeout(bin, args, Some(cwd), &super::proxy::env_for(agent_id), timeouts.init).await {
             Ok(pair) => pair,
             Err(e) => {
                 if matches!(e, AcpError::Timeout(_)) {

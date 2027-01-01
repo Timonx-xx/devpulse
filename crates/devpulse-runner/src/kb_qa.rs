@@ -1083,7 +1083,7 @@ impl KbQaService {
             mcp_config_json: None,
             disabled_mcp_servers: Vec::new(),
             disabled_skills: Vec::new(),
-            extra_env: Vec::new(),
+            extra_env: agents::proxy::env_for(&cfg.id),
         };
         let buf = Arc::new(Mutex::new(String::new()));
         let buf_cb = buf.clone();
@@ -1230,7 +1230,7 @@ impl KbQaService {
         let deadline = started + std::time::Duration::from_millis(timeout_ms);
         let rem = || deadline.saturating_duration_since(std::time::Instant::now());
 
-        let (client, mut inbound_rx) = match acp::AcpClient::spawn_with_timeout(&bin, &args, Some(&cwd), &[], rem()).await {
+        let (client, mut inbound_rx) = match acp::AcpClient::spawn_with_timeout(&bin, &args, Some(&cwd), &agents::proxy::env_for(&cfg.id), rem()).await {
             Ok(pair) => pair,
             Err(acp::AcpError::Timeout(_)) => {
                 return make_fail(
@@ -1513,6 +1513,7 @@ async fn run_cli_qa(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     apply_agent_proxy_env_tokio(&mut cmd);
+    cmd.envs(crate::agents::proxy::env_for(&agent));
     quiet_tokio(&mut cmd);
 
     readonly_args(&mut cmd, &agent, &system_prompt);

@@ -937,6 +937,156 @@ pub async fn check_all_installed(configs: Vec<AgentConfig>) -> Vec<AgentVersionI
     out.into_iter().map(|(_, v)| v).collect()
 }
 
+async fn run_plan(plan: &UpgradePlan, verb: &str) -> Result<(bool, String, Option<String>), String> {
+    let mut cmd = tokio::process::Command::new(&plan.program);
+    cmd.args(&plan.args)
+        .env("PATH", tool_path())
+        .env("HOMEBREW_NO_ENV_HINTS", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    quiet_tokio(&mut cmd);
+    isolate_process_group(&mut cmd);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("无法启动{verb}命令 `{}`：{e}", plan.display))?;
+
+    let wait_res = tokio::time::timeout(Duration::from_secs(UPGRADE_TIMEOUT_SECS), async {
+        // 并发读取 stdout/stderr 避免缓冲区满造成死锁
+        let stdout_handle = child.stdout.take();
+        let stderr_handle = child.stderr.take();
+        let read_out = async move {
+            let mut buf = Vec::new();
+            if let Some(mut s) = stdout_handle {
+                let _ = tokio::io::AsyncReadExt::read_to_end(&mut s, &mut buf).await;
+            }
+            buf
+        };
+        let read_err = async move {
+            let mut buf = Vec::new();
+            if let Some(mut s) = stderr_handle {
+                let _ = tokio::io::AsyncReadExt::read_to_end(&mut s, &mut buf).await;
+            }
+            buf
+        };
+        let (status_res, out_bytes, err_bytes) = tokio::join!(child.wait(), read_out, read_err);
+        (status_res, out_bytes, err_bytes)
+    })
+    .await;
+
+    Ok(match wait_res {
+        Ok((Ok(status), out_bytes, err_bytes)) => {
+            let stdout = String::from_utf8_lossy(&out_bytes);
+            let stderr = String::from_utf8_lossy(&err_bytes);
+            let combined = combine_output(&stdout, &stderr);
+            if status.success() {
+                (true, combined, None)
+            } else {
+                let reason = first_nonempty_line(&stderr)
+                    .or_else(|| first_nonempty_line(&stdout))
+                    .unwrap_or_else(|| format!("命令退出码 {:?}", status.code()));
+                (false, combined, Some(reason))
+            }
+        }
+        Ok((Err(e), _, _)) => (false, String::new(), Some(format!("等待{verb}进程失败：{e}"))),
+        Err(_) => {
+            kill_process_tree(&mut child).await;
+            (false, String::new(), Some(format!("{verb}超时（超过 {UPGRADE_TIMEOUT_SECS} 秒）")))
+        }
+    })
+}
+
+/// 应用内直接安装的命令：只接受内置注册表里的 npm / uv / pip / Homebrew 包，不执行远程脚本。
+fn build_install_plan(id: &str, user_prefix: bool) -> Result<UpgradePlan, String> {
+    let brew = |args: &[&str]| {
+        let program = find_tool("brew").ok_or("未找到 Homebrew，请先安装 Homebrew，或改用终端安装")?;
+        Ok(UpgradePlan {
+            program,
+            args: args.iter().map(|s| s.to_string()).collect(),
+            display: format!("brew {}", args.join(" ")),
+            method_label: "Homebrew",
+        })
+    };
+    if let Some(pkg) = npm_package_for(id) {
+        let program = find_tool("npm").ok_or("未找到 npm，请先安装 Node.js 20 或更高版本")?;
+        let spec = format!("{pkg}@latest");
+        let mut args = vec!["install".to_string(), "-g".into()];
+        let mut display = "npm install -g ".to_string();
+        if user_prefix {
+            let home = crate::env::home_dir().ok_or("未找到用户目录")?;
+            args.extend(["--prefix".into(), home.join(".local").to_string_lossy().into_owned()]);
+            display.push_str("--prefix ~/.local ");
+        }
+        args.push(spec.clone());
+        return Ok(UpgradePlan { program, args, display: display + &spec, method_label: "npm" });
+    }
+    if let Some(pkg) = python_package_for(id) {
+        if let Some(uv) = find_tool("uv") {
+            return Ok(UpgradePlan {
+                program: uv,
+                args: vec!["tool".into(), "install".into(), pkg.into()],
+                display: format!("uv tool install {pkg}"),
+                method_label: "uv",
+            });
+        }
+        let pipx = find_tool("pipx").ok_or("未找到 uv 或 pipx，请先安装其中一个")?;
+        return Ok(UpgradePlan {
+            program: pipx,
+            args: vec!["install".into(), pkg.into()],
+            display: format!("pipx install {pkg}"),
+            method_label: "pipx",
+        });
+    }
+    match id {
+        "grok" if cfg!(target_os = "macos") => brew(&["install", "grok"]),
+        "goose" if cfg!(target_os = "macos") => brew(&["install", "block/tap/goose"]),
+        _ => Err("该 Agent 需按官方说明在终端安装".into()),
+    }
+}
+
+/// 可在应用内安装时返回将执行的命令。
+pub fn install_command(id: &str) -> Option<String> {
+    build_install_plan(id, false).ok().map(|p| p.display)
+}
+
+/// 应用内安装：全局目录不可写时自动改装到 `~/.local`，不请求管理员权限。
+pub async fn install_agent(cfg: &AgentConfig) -> Result<AgentUpgradeResult, String> {
+    let started = Instant::now();
+    let id = cfg.id.clone();
+    let mut plan = tokio::task::spawn_blocking(move || build_install_plan(&id, false)).await.map_err(|e| e.to_string())??;
+    let (mut ok, mut output, mut error) = run_plan(&plan, "安装").await?;
+    if !ok && plan.method_label == "npm" && ["EACCES", "EPERM"].iter().any(|c| output.contains(c)) {
+        plan = build_install_plan(&cfg.id, true)?;
+        (ok, output, error) = run_plan(&plan, "安装").await?;
+    }
+    crate::env::refresh_tool_path();
+    let after = cfg.clone();
+    let after_raw = tokio::task::spawn_blocking(move || {
+        locate_binary(&after).map(|bin| read_cli_version(&bin, Duration::from_secs(10)).unwrap_or_default())
+    })
+    .await
+    .ok()
+    .flatten();
+    if ok && after_raw.is_none() {
+        ok = false;
+        error = Some("命令已完成，但未在常见目录找到该 CLI，请点「重新扫描」或手动指定路径".into());
+    }
+    Ok(AgentUpgradeResult {
+        id: cfg.id.clone(),
+        name: cfg.name.clone(),
+        ok,
+        command: plan.display,
+        before_version: None,
+        after_version: after_raw.as_deref().and_then(extract_semver),
+        after_raw,
+        upgraded: ok,
+        output,
+        error,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
 /// 执行单个 Agent 的一键升级，并在升级后重新探测本机版本。
 pub async fn upgrade_agent(cfg: &AgentConfig) -> Result<AgentUpgradeResult, String> {
     let started = Instant::now();
@@ -966,63 +1116,7 @@ pub async fn upgrade_agent(cfg: &AgentConfig) -> Result<AgentUpgradeResult, Stri
 
     let before_version = before_raw.as_deref().and_then(extract_semver).or(before_raw.clone());
 
-    let mut cmd = tokio::process::Command::new(&plan.program);
-    cmd.args(&plan.args)
-        .env("PATH", tool_path())
-        .env("HOMEBREW_NO_ENV_HINTS", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    quiet_tokio(&mut cmd);
-    isolate_process_group(&mut cmd);
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("无法启动升级命令 `{}`：{e}", plan.display))?;
-
-    let wait_res = tokio::time::timeout(Duration::from_secs(UPGRADE_TIMEOUT_SECS), async {
-        // 并发读取 stdout/stderr 避免缓冲区满造成死锁
-        let stdout_handle = child.stdout.take();
-        let stderr_handle = child.stderr.take();
-        let read_out = async move {
-            let mut buf = Vec::new();
-            if let Some(mut s) = stdout_handle {
-                let _ = tokio::io::AsyncReadExt::read_to_end(&mut s, &mut buf).await;
-            }
-            buf
-        };
-        let read_err = async move {
-            let mut buf = Vec::new();
-            if let Some(mut s) = stderr_handle {
-                let _ = tokio::io::AsyncReadExt::read_to_end(&mut s, &mut buf).await;
-            }
-            buf
-        };
-        let (status_res, out_bytes, err_bytes) = tokio::join!(child.wait(), read_out, read_err);
-        (status_res, out_bytes, err_bytes)
-    })
-    .await;
-
-    let (ok, combined_output, error) = match wait_res {
-        Ok((Ok(status), out_bytes, err_bytes)) => {
-            let stdout = String::from_utf8_lossy(&out_bytes);
-            let stderr = String::from_utf8_lossy(&err_bytes);
-            let combined = combine_output(&stdout, &stderr);
-            if status.success() {
-                (true, combined, None)
-            } else {
-                let reason = first_nonempty_line(&stderr)
-                    .or_else(|| first_nonempty_line(&stdout))
-                    .unwrap_or_else(|| format!("命令退出码 {:?}", status.code()));
-                (false, combined, Some(reason))
-            }
-        }
-        Ok((Err(e), _, _)) => (false, String::new(), Some(format!("等待升级进程失败：{e}"))),
-        Err(_) => {
-            kill_process_tree(&mut child).await;
-            (false, String::new(), Some(format!("升级超时（超过 {UPGRADE_TIMEOUT_SECS} 秒）")))
-        }
-    };
+    let (ok, combined_output, error) = run_plan(&plan, "升级").await?;
 
     // 升级后重新定位并读取版本（覆盖可能变化的可执行文件路径/符号链接）
     let cfg_after = cfg.clone();

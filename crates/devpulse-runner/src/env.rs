@@ -1024,6 +1024,8 @@ pub fn apply_agent_proxy_env_std(cmd: &mut std::process::Command) -> &mut std::p
     for (k, v) in overrides {
         cmd.env(k, v);
     }
+    // 由喵陌启动的会话不触发 `miaomo-bot hook`，避免自己唤醒自己
+    cmd.env("MIAOMO_RUN", "1");
     apply_windows_git_longpaths_env_std(cmd);
     cmd
 }
@@ -1034,6 +1036,8 @@ pub fn apply_agent_proxy_env_tokio(cmd: &mut tokio::process::Command) -> &mut to
     for (k, v) in overrides {
         cmd.env(k, v);
     }
+    // 由喵陌启动的会话不触发 `miaomo-bot hook`，避免自己唤醒自己
+    cmd.env("MIAOMO_RUN", "1");
     apply_windows_git_longpaths_env_tokio(cmd);
     cmd
 }

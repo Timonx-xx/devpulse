@@ -352,7 +352,9 @@ pub async fn process_mailbox_frame(e: &Arc<Engine>, f: &Frame) -> Result<Option<
     let _ = db(e).bot_touch_seen(id, now_ms());
     let receipt = format!("{id}:{}", f.id);
     let cached = db(e).bot_receipt(&receipt, f.sent + 86_400_000)?;
-    let result = if let Some(prev) = cached {
+    let result = if db(e).bot_grant_expired(id)? {
+        json!({"error": "该 Bot 在这台设备上的授权已到期，请主人在「设置 → Bot」续期"})
+    } else if let Some(prev) = cached {
         prev
     } else {
         let out = match execute(e, &binding, f, &req).await {

@@ -95,6 +95,12 @@ fn package_root_of(entry: &Path) -> Option<PathBuf> {
 }
 
 pub fn locate() -> Option<CodexBinary> {
+    let mut bin = find()?;
+    bin.env.extend(crate::agents::proxy::env_for("codex"));
+    Some(bin)
+}
+
+fn find() -> Option<CodexBinary> {
     if let Some(p) = std::env::var_os("DEVPULSE_CODEX_BIN").map(PathBuf::from).filter(|p| p.is_file()) {
         return Some(CodexBinary { path: p, native: true, extra_path: vec![], env: vec![] });
     }

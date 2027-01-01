@@ -13,6 +13,7 @@ pub mod dedup;
 pub mod discovery_cache;
 mod layout;
 pub mod mcp_merge;
+pub mod proxy;
 pub mod setup;
 pub mod store_import;
 pub mod store_install;
@@ -1936,7 +1937,7 @@ where
         DriverKind::ExternalBot => {},
         DriverKind::CodexAppServer => {
             // 自定义路径 codex：补齐 account/read 校验，避免未登录时误报就绪
-            let bin_struct = codex::CodexBinary { path: bin, native: true, extra_path: vec![], env: vec![] };
+            let bin_struct = codex::CodexBinary { path: bin, native: true, extra_path: vec![], env: proxy::env_for(&cfg.id) };
             let fut = async {
                 let (srv, _init, _rx) = crate::appserver::AppServer::spawn(&bin_struct, None).await?;
                 let acct = srv
@@ -2063,7 +2064,8 @@ where
             if has_whoami {
                 probe_cmd_label = "grok whoami";
                 let bin_who = bin.clone();
-                let who = tokio::task::spawn_blocking(move || run_short_cli(&bin_who, &["whoami"], Duration::from_secs(6)))
+                let proxy_env = proxy::env_for(&cfg.id);
+                let who = tokio::task::spawn_blocking(move || run_short_cli_env(&bin_who, &["whoami"], Duration::from_secs(6), &proxy_env))
                     .await
                     .ok()
                     .flatten();
@@ -2081,7 +2083,8 @@ where
             } else if has_about {
                 probe_cmd_label = "grok about";
                 let bin_about = bin.clone();
-                let about = tokio::task::spawn_blocking(move || run_short_cli(&bin_about, &["about"], Duration::from_secs(6)))
+                let proxy_env = proxy::env_for(&cfg.id);
+                let about = tokio::task::spawn_blocking(move || run_short_cli_env(&bin_about, &["about"], Duration::from_secs(6), &proxy_env))
                     .await
                     .ok()
                     .flatten();
@@ -2213,8 +2216,9 @@ pub async fn list_models_for_agent_with_timeouts(
                 // opencode 回退：`opencode models`
                 if models.is_empty() && cfg.id == "opencode" {
                     let b2 = b.clone();
+                    let proxy_env = proxy::env_for(&cfg.id);
                     if let Ok(Some((true, out))) =
-                        tokio::task::spawn_blocking(move || run_short_cli(&b2, &["models"], Duration::from_secs(6))).await
+                        tokio::task::spawn_blocking(move || run_short_cli_env(&b2, &["models"], Duration::from_secs(6), &proxy_env)).await
                     {
                         models = parse_plain_model_lines(&out);
                     }
@@ -2224,8 +2228,9 @@ pub async fn list_models_for_agent_with_timeouts(
         DriverKind::GrokStream => {
             if let Some(ref b) = bin {
                 let b2 = b.clone();
+                let proxy_env = proxy::env_for(&cfg.id);
                 if let Ok(Some((true, out))) =
-                    tokio::task::spawn_blocking(move || run_short_cli(&b2, &["models"], Duration::from_secs(6))).await
+                    tokio::task::spawn_blocking(move || run_short_cli_env(&b2, &["models"], Duration::from_secs(6), &proxy_env)).await
                 {
                     models = parse_grok_models(&out);
                 }
@@ -2404,6 +2409,11 @@ pub(crate) fn read_cli_version(bin: &Path, timeout: Duration) -> Option<String> 
 }
 
 pub(crate) fn run_short_cli(bin: &Path, args: &[&str], timeout: Duration) -> Option<(bool, String)> {
+    run_short_cli_env(bin, args, timeout, &[])
+}
+
+/// 同 [`run_short_cli`]，附加子进程环境变量（单 Agent 代理）。
+pub(crate) fn run_short_cli_env(bin: &Path, args: &[&str], timeout: Duration, env: &[(String, String)]) -> Option<(bool, String)> {
     let mut cmd = std::process::Command::new(bin);
     cmd.args(args)
         .env("PATH", tool_path())
@@ -2411,6 +2421,7 @@ pub(crate) fn run_short_cli(bin: &Path, args: &[&str], timeout: Duration) -> Opt
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     apply_agent_proxy_env_std(&mut cmd);
+    cmd.envs(env.iter().map(|(k, v)| (k, v)));
     quiet_std(&mut cmd);
     let mut child = cmd.spawn().ok()?;
     let deadline = Instant::now() + timeout;
