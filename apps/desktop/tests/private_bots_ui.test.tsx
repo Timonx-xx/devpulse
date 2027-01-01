@@ -237,7 +237,8 @@ test("Hermesh 三步连接向导：设权限隔离 → 一键复制给 Bot 指�
         allowed_agents: ["codex"],
         max_runtime_mode: "auto",
         host: "127.0.0.1",
-        space: null,
+        // 已登录团队：默认经 Hub 连接
+        space: "sp-team",
       }),
     }),
   );

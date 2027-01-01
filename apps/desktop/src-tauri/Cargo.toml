@@ -19,6 +19,7 @@ keyring = { version = "3.6.3", features = ["windows-native", "apple-native", "sy
 devpulse-core = { path = "../../../crates/devpulse-core" }
 devpulse-feishu = { path = "../../../crates/devpulse-feishu" }
 devpulse-runner = { path = "../../../crates/devpulse-runner" }
+miaomo-bot = { path = "../../../crates/miaomo-bot" }
 # macos-private-api 仅影响 macOS（透明窗口承载侧栏材质），其他平台为空特性
 tauri = { version = "2", features = ["tray-icon", "macos-private-api", "image-png"] }
 tauri-plugin-clipboard-manager = "2"

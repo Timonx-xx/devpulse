@@ -196,7 +196,7 @@ It does not provide models or resell quota. Solo use needs no server. Teams can 
 | `crates/devpulse-core` | Domain model, SQLite storage, plugin manifest/signing, sync and redaction |
 | `crates/devpulse-runner` | Agent drivers, out-of-process plugin supervisor, `miaomo-plugin` CLI, Git, knowledge base, drift detection and connectors |
 | `crates/devpulse-feishu` | Feishu protocol, interactive cards and long connection |
-| `crates/devpulse-bot` | Standalone CLI for private bound bots |
+| `crates/miaomo-bot` | Standalone CLI for private bound bots |
 | `crates/devpulse-hub` | Self-hosted Team Hub server |
 | `crates/miaomo-telemetry` | Minimal anonymous telemetry service (HTTPS rate-limited, no IP logs/storage, built-in admin dashboard) |
 | `crates/miaomo-plugin-sdk` | Thin Rust SDK for out-of-process standard plugins |

@@ -568,6 +568,8 @@ export function PrivateBots() {
   const spaces = useStore((s) => s.spaces) ?? [];
   const agents = useStore((s) => s.agents) ?? [];
   const teamSpaces = spaces.filter((s) => s.kind === "team");
+  // 登录团队后默认经 Hub 连接，Bot 换电脑或远程运行都能用；未登录时只能直连本机
+  const defaultChannel: ChannelMode = teamSpaces.length > 0 ? `relay:${teamSpaces[0].id}` : "local";
   const builtinAgents = useMemo(
     () =>
       agents
@@ -745,7 +747,7 @@ export function PrivateBots() {
     setWizAllowedAgents([]);
     setWizMaxMode("auto");
     setWizTtl("30");
-    setWizChannel("local");
+    setWizChannel(defaultChannel);
     setWizLanHost("");
     setWizShowConn(false);
     setWizBotId(null);
@@ -827,6 +829,8 @@ export function PrivateBots() {
       setWizardStep("command");
       setWizCopied(null);
     } catch (e) {
+      // Hub 连不上或版本过旧时，展开连接方式方便改用直连
+      setWizShowConn(true);
       toastError(e);
     } finally {
       setBusy(false);
@@ -1267,9 +1271,9 @@ export function PrivateBots() {
   }
 
   const connOptions = [
-    { value: "local", label: "本机直连（默认，零配置）" },
+    ...teamSpaces.map((s) => ({ value: `relay:${s.id}`, label: `团队 Hub · ${s.name}` })),
+    { value: "local", label: "本机直连" },
     { value: "lan", label: "局域网或 Tailscale" },
-    ...teamSpaces.map((s) => ({ value: `relay:${s.id}`, label: `${s.name} · 双向加密邮局 v2` })),
   ];
 
   const wizardPromptText = wizCommand ? buildBotPrompt(wizCommand, wizBrand, deviceSlug || undefined) : "";
@@ -1772,17 +1776,17 @@ export function PrivateBots() {
                     <span>连接方式</span>
                     <span className="bot-adv-summary">
                       {wizChannel === "local"
-                        ? "本机直连（默认）"
+                        ? "本机直连"
                         : wizChannel === "lan"
                           ? "局域网 / Tailscale"
-                          : "双向加密邮局 v2"}
+                          : "团队 Hub"}
                     </span>
                   </button>
                   {wizShowConn && (
                     <div className="bot-adv-body">
                       <Row
                         label="连接通道"
-                        desc="同一台电脑保持本机直连即可；跨设备可选局域网地址或团队双向加密邮局 v2（1 次配对全设备一键授权）。"
+                        desc="Bot 在其他电脑或服务器上时用团队 Hub，内容端到端加密；Bot 就在这台电脑上时也可以选本机直连。"
                       >
                         <Select
                           label="连接方式"

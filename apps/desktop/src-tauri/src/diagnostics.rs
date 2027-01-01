@@ -24,6 +24,8 @@ use crate::{AppState, feishu, hub::HubStreamStatus, updater};
 
 const MAX_LOG_ENTRIES: usize = 200;
 const MAX_TRANSITIONS: usize = 80;
+/// 同一条告警在此时间内只记一次，之后再出现时补上省略次数。
+const REPEAT_WINDOW_MS: i64 = 10 * 60_000;
 const MAX_LOG_FILE_BYTES: u64 = 512 * 1024;
 const REMOTE_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 
@@ -877,6 +879,8 @@ struct RecorderInner {
     logs: VecDeque<DiagnosticLogEntry>,
     transitions: VecDeque<StatusTransition>,
     last_states: HashMap<String, String>,
+    /// 告警去重：内容 → (首次时间, 已省略次数)
+    repeats: HashMap<String, (i64, u32)>,
 }
 
 pub struct DiagnosticsRecorder {
@@ -921,6 +925,7 @@ impl DiagnosticsRecorder {
                 logs: VecDeque::with_capacity(MAX_LOG_ENTRIES),
                 transitions: VecDeque::with_capacity(MAX_TRANSITIONS),
                 last_states: HashMap::new(),
+                repeats: HashMap::new(),
             }),
         })
     }
@@ -973,7 +978,7 @@ impl DiagnosticsRecorder {
             "warn" | "warning" => "warn",
             _ => "info",
         };
-        let entry = DiagnosticLogEntry {
+        let mut entry = DiagnosticLogEntry {
             ts_ms: now_ms(),
             level: level_norm.to_string(),
             source: truncate_chars(source.trim(), 32),
@@ -981,6 +986,22 @@ impl DiagnosticsRecorder {
         };
         let log_dir = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if level_norm != "info" {
+                let now = entry.ts_ms;
+                let key = format!("{level_norm}|{}|{}", entry.source, entry.message);
+                if let Some((first, skipped)) = g.repeats.get_mut(&key)
+                    && now - *first < REPEAT_WINDOW_MS
+                {
+                    *skipped += 1;
+                    return;
+                }
+                if let Some((_, n @ 1..)) = g.repeats.insert(key, (now, 0)) {
+                    entry.message.push_str(&format!("（此前重复 {n} 次已省略）"));
+                }
+                if g.repeats.len() > MAX_LOG_ENTRIES {
+                    g.repeats.retain(|_, (first, _)| now - *first < REPEAT_WINDOW_MS);
+                }
+            }
             if g.logs.len() >= MAX_LOG_ENTRIES {
                 g.logs.pop_front();
             }

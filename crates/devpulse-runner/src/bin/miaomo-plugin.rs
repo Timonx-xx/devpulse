@@ -84,13 +84,8 @@ fn cmd_keygen(args: &[String]) -> Result<(), String> {
         ));
     }
     let key = Ed25519Key::generate().map_err(|e| e.to_string())?;
-    std::fs::write(&key_path, format!("{}\n", key.seed_b64()))
+    devpulse_core::private_file::write(&key_path, format!("{}\n", key.seed_b64()).as_bytes())
         .map_err(|e| format!("写入私钥失败：{e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
-    }
     let pubkey = key.pubkey_b64();
     std::fs::write(&pub_path, format!("{pubkey}\n"))
         .map_err(|e| format!("写入公钥失败：{e}"))?;

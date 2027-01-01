@@ -1,4 +1,6 @@
+mod help;
 mod hook;
+pub mod update;
 
 use devpulse_core::bot::{
     Frame, Identity, device_tag, fingerprint, hash, normalize_device_slug, open_bytes_with_key,
@@ -410,28 +412,7 @@ fn ensure_private_dir(dir: &Path) -> std::result::Result<(), String> {
 }
 
 fn write_private_file(path: &Path, bytes: &[u8]) -> std::result::Result<(), String> {
-    let tmp = path.with_extension(format!("tmp-{}", new_id()));
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&tmp)
-            .map_err(|e| format!("创建临时凭据文件失败：{e}"))?;
-        f.write_all(bytes)
-            .map_err(|e| format!("写入凭据文件失败：{e}"))?;
-        let _ = f.sync_all();
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(&tmp, bytes).map_err(|e| format!("写入凭据文件失败：{e}"))?;
-    }
-    std::fs::rename(&tmp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("原子落盘凭据文件失败：{e}")
-    })
+    devpulse_core::private_file::write(path, bytes).map_err(|e| format!("写入凭据文件失败：{e}"))
 }
 
 fn check_private_file_mode(path: &Path) -> std::result::Result<(), String> {
@@ -448,8 +429,9 @@ fn check_private_file_mode(path: &Path) -> std::result::Result<(), String> {
             ));
         }
     }
-    #[cfg(not(unix))]
-    let _ = path;
+    // 旧版本在 Windows 上写出的文件会继承父目录权限，读取时顺带收紧
+    #[cfg(windows)]
+    let _ = devpulse_core::private_file::restrict(path);
     Ok(())
 }
 
@@ -472,6 +454,54 @@ fn need(name: &str) -> Result<String> {
     arg(name).ok_or_else(|| format!("缺少 {name}").into())
 }
 
+/// 后面跟一个值的选项。
+const VALUE_FLAGS: &[&str] = &[
+    "--profile",
+    "--store",
+    "--as",
+    "--after",
+    "--limit",
+    "--wait",
+    "--seq",
+    "--reason",
+    "--note",
+    "--turn",
+    "--kind",
+    "--event-id",
+    "--device",
+    "--project",
+    "--agent",
+    "--task",
+    "--text",
+    "--approval-id",
+    "--decision",
+    "--policy",
+    "--ttl",
+    "--idempotency-key",
+    "--json",
+    "--handler",
+    "--url",
+    "--secret",
+    "--auth",
+    "--wake-url",
+    "--wake-secret",
+    "--wake-auth",
+    "--wake-as",
+    "--ticket",
+    "--bot",
+    "--peer-key",
+    "--name",
+    "--roles",
+    "--dir",
+];
+
+/// 是否在请求帮助；作为其他选项的值出现时不算（如 `--text -h`）。
+fn wants_help(args: &[String]) -> bool {
+    args.iter().enumerate().any(|(i, a)| {
+        matches!(a.as_str(), "-h" | "--help") && (i == 0 || !VALUE_FLAGS.contains(&args[i - 1].as_str()))
+    })
+}
+
 fn positional_after(index: usize) -> Vec<String> {
     let args: Vec<_> = env::args().collect();
     let mut out = Vec::new();
@@ -483,45 +513,7 @@ fn positional_after(index: usize) -> Vec<String> {
         }
         if a.starts_with("--") {
             if !a.contains('=')
-                && matches!(
-                    a.as_str(),
-                    "--profile"
-                        | "--store"
-                        | "--as"
-                        | "--after"
-                        | "--limit"
-                        | "--wait"
-                        | "--seq"
-                        | "--reason"
-                        | "--note"
-                        | "--turn"
-                        | "--kind"
-                        | "--event-id"
-                        | "--device"
-                        | "--project"
-                        | "--agent"
-                        | "--task"
-                        | "--text"
-                        | "--approval-id"
-                        | "--decision"
-                        | "--policy"
-                        | "--ttl"
-                        | "--idempotency-key"
-                        | "--json"
-                        | "--handler"
-                        | "--url"
-                        | "--secret"
-                        | "--auth"
-                        | "--wake-url"
-                        | "--wake-secret"
-                        | "--wake-auth"
-                        | "--wake-as"
-                        | "--ticket"
-                        | "--bot"
-                        | "--peer-key"
-                        | "--name"
-                        | "--roles"
-                )
+                && VALUE_FLAGS.contains(&a.as_str())
             {
                 skip = true;
             }
@@ -1100,15 +1092,31 @@ impl Profile {
     /// 崩溃安全常驻守护：先 take 租约 -> 执行 handler 并等待退出码 -> 成功才 ack，拒单 ack --refused，失败则 nack 重投。
     async fn daemon(&mut self) -> Result<Value> {
         let handler = need("--handler")?;
+        let mut log = QuietLog::default();
+        let (mut net_fails, mut handler_fails) = (0u32, 0u32);
+        let mut next_update = std::time::Instant::now();
         loop {
+            if update::auto_enabled() && std::time::Instant::now() >= next_update {
+                next_update += update::CHECK_EVERY;
+                // 检查失败不影响收信，明天再试
+                if let Ok(Some(path)) = update::for_daemon().await {
+                    restart(&path);
+                }
+            }
             let list = match self.pull(25_000, false, true).await {
                 Ok(l) => l,
                 Err(err) => {
-                    eprintln!("{err}");
-                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    log.warn(&format!("收取消息失败，将自动重试：{err}"));
+                    tokio::time::sleep(backoff(net_fails)).await;
+                    net_fails += 1;
                     continue;
                 }
             };
+            if net_fails > 0 {
+                net_fails = 0;
+                log.recovered("连接已恢复");
+            }
+            let mut failed = false;
             let items = list.as_array().cloned().unwrap_or_default();
             for item in items {
                 let seq = item["mail_seq"]
@@ -1126,15 +1134,76 @@ impl Profile {
                         let _ = self.ack_seqs(&[seq], "refused", Some(&reason)).await;
                     }
                     HandlerOutcome::Retryable(err) => {
-                        eprintln!("handler failed for seq {seq}, releasing back to queue: {err}");
+                        failed = true;
+                        log.warn(&format!("处理程序执行失败，消息 {seq} 已放回队列：{err}"));
                         let _ = self.nack_seqs(&[seq]).await;
                     }
                 }
+            }
+            // 放回的消息会立刻重新投递，逐步拉长间隔，避免空转刷屏
+            if failed {
+                tokio::time::sleep(backoff(handler_fails)).await;
+                handler_fails += 1;
+            } else {
+                handler_fails = 0;
             }
             if !self.is_hub_v2() && self.relay {
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
         }
+    }
+}
+
+/// 5、10、20、40 秒，之后每分钟一次。
+fn backoff(fails: u32) -> Duration {
+    Duration::from_secs((5u64 << fails.min(4)).min(60))
+}
+
+/// 守护进程日志：相同错误 10 分钟内只输出一次，再次输出时附上省略次数。
+#[derive(Default)]
+struct QuietLog {
+    last: Option<(String, std::time::Instant, u32)>,
+}
+
+impl QuietLog {
+    fn line(&mut self, msg: &str) -> Option<String> {
+        let mut note = String::new();
+        if let Some((last, at, skipped)) = &mut self.last
+            && last == msg
+        {
+            if at.elapsed() < Duration::from_secs(600) {
+                *skipped += 1;
+                return None;
+            }
+            note = format!("（此前重复 {skipped} 次已省略）");
+        }
+        self.last = Some((msg.to_owned(), std::time::Instant::now(), 0));
+        Some(format!("{msg}{note}"))
+    }
+    fn warn(&mut self, msg: &str) {
+        if let Some(l) = self.line(msg) {
+            eprintln!("{l}");
+        }
+    }
+    fn recovered(&mut self, msg: &str) {
+        self.last = None;
+        eprintln!("{msg}");
+    }
+}
+
+/// 用升级后的程序原地替换当前进程，进程号不变，不影响 systemd / launchd 托管。
+fn restart(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        eprintln!("miaomo-bot 已升级，正在重启");
+        let err = Command::new(path).args(env::args_os().skip(1)).exec();
+        eprintln!("重启失败，继续使用当前版本：{err}");
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        eprintln!("miaomo-bot 已升级，下次启动时生效");
     }
 }
 
@@ -1203,37 +1272,23 @@ fn collect_seqs() -> Result<Vec<i64>> {
 }
 
 pub async fn run() -> Result<()> {
-    let cmd = env::args().nth(1).unwrap_or_default();
-    if cmd.is_empty() || cmd == "--help" || cmd == "-h" {
-        println!(
-            "miaomo-bot (兼容别名 devpulse-bot) — 单 Bot 控多设备 / 双向 E2EE 邮局 v2\n\
-             配对、自检与凭据迁移（默认 0600 文件存储，SSH/无头稳定可读）:\n\
-               pair ENDPOINT --bot ID --peer-key KEY --ticket T [--name Muse] [--roles a,b] [--relay] [--v2] [--join] [--store file|keyring]\n\
-                    [--wake-url URL [--wake-secret KEY] [--wake-auth 'Bearer ...'] [--wake-as ROLE] [--wake-allow-private] | --no-wake]\n\
-               auth status\n\
-               auth migrate [--remove-keyring]     将已有系统钥匙串凭据迁入 ~/.miaomo-bot/profiles/ (0600)\n\
-             收发与确认:\n\
-               pull [--wait 25s] [--as ROLE] [--limit 20] [--peek]\n\
-               ack <SEQ...> [--seq N] [--held | --refused --reason TEXT]\n\
-               nack <SEQ...> [--seq N]\n\
-               status <ID...>\n\
-               outbox list | outbox cancel <MSG_ID>\n\
-               emit --turn ID [--seq N] [--event-id ID] [--device DEV] --kind KIND --text TEXT\n\
-               daemon --handler FILE\n\
-             多设备反向派活与代审批:\n\
-               remote devices\n\
-               remote start --project <DEVICE/PROJECT|PROJECT> [--agent AGENT] --text TEXT [--policy read_only|supervised|auto|full_access] [--ttl 30m] [--idempotency-key K] [--json JSON]\n\
-               remote watch|events|diff|approvals|steer|answer|stop|archive --task <DTAG:TASK_ID|TASK_ID> [--text TEXT] [--decision accept|acceptForSession|decline|cancel] [--approval-id ID] [--json JSON]\n\
-               remote approve --task <DTAG:TASK_ID|TASK_ID> [--approval-id ID] [--decision accept|acceptForSession|decline|cancel | --allow | --allow-session | --decline | --cancel]\n\
-             在 Claude Code / Codex 里自动收信:\n\
-               hook claude|codex --install [--dir 目录] [--profile P]   在该目录的会话里自动带入新消息\n\
-               hook claude|codex --uninstall [--dir 目录]\n\
-             运维与唤醒:\n\
-               wake [--link]                                       生成 30 分钟一次性唤醒配置链接转交主人\n\
-               wake --url URL [--secret KEY] [--auth 'Bearer ...'] [--as ROLE] [--allow-private] [--ticket T]\n\
-               rotate | endpoint URL\n\
-             环境变量：MIAOMO_AS / DEVPULSE_AS、MIAOMO_BOT_STORE=file|keyring（默认 file）、MIAOMO_BOT_CONFIG_DIR、MIAOMO_BOT_MASTER_KEY、MIAOMO_WAKE_URL / MIAOMO_WAKE_SECRET / MIAOMO_WAKE_AUTH / MIAOMO_WAKE_AS"
-        );
+    let args: Vec<String> = env::args().skip(1).collect();
+    let cmd = args.first().cloned().unwrap_or_default();
+    if matches!(cmd.as_str(), "--version" | "-V" | "version") {
+        println!("miaomo-bot {}", update::VERSION);
+        return Ok(());
+    }
+    if cmd.is_empty() || cmd == "help" || wants_help(&args) {
+        let topic = if cmd == "help" { args.get(1) } else { Some(&cmd) };
+        println!("{}", help::text(topic.map(String::as_str)));
+        return Ok(());
+    }
+    if !help::known(&cmd) {
+        eprintln!("未知命令：{cmd}。运行 miaomo-bot --help 查看全部命令");
+        std::process::exit(2);
+    }
+    if cmd == "update" {
+        println!("{}", update::command(has_flag("--check")).await?);
         return Ok(());
     }
 
@@ -1248,6 +1303,10 @@ pub async fn run() -> Result<()> {
     };
 
     let store = CredentialStore::from_env_and_args(profile_name(), arg("--store"));
+    // 守护进程自行检查更新并重启
+    if cmd != "daemon" {
+        update::spawn_daily(&store.config_dir);
+    }
     if let Some(event) = hook_event {
         if let Ok((raw, _)) = store.load_raw()
             && let Ok(mut p) = serde_json::from_str::<Profile>(&Zeroizing::new(raw))
@@ -1383,9 +1442,10 @@ pub async fn run() -> Result<()> {
             .ok_or("缺少 endpoint")?
             .trim_end_matches('/')
             .to_owned();
-        let relay = has_flag("--relay");
         let join = has_flag("--join");
         let is_v2 = has_flag("--v2") || endpoint.ends_with("/api/bot/v2");
+        // v2 只有团队 Hub 提供，漏写 --relay 时也按 Hub 连接
+        let relay = has_flag("--relay") || is_v2;
         let url = reqwest::Url::parse(&endpoint)?;
         if !matches!(url.scheme(), "http" | "https")
             || (relay && url.scheme() != "https")
@@ -1879,7 +1939,7 @@ pub async fn run() -> Result<()> {
                 res
             }
         }
-        _ => return Err("unknown command".into()),
+        _ => return Err(format!("未知命令：{cmd}").into()),
     };
     println!("{v}");
     Ok(())
@@ -2105,5 +2165,23 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn help_flag_is_not_confused_with_option_values() {
+        let v = |s: &str| s.split(' ').map(str::to_owned).collect::<Vec<_>>();
+        assert!(wants_help(&v("rotate --help")));
+        assert!(wants_help(&v("auth status -h")));
+        assert!(!wants_help(&v("emit --text -h")));
+    }
+
+    #[test]
+    fn daemon_log_collapses_repeats_and_backs_off() {
+        let mut log = QuietLog::default();
+        assert!(log.line("a").is_some());
+        assert!(log.line("a").is_none());
+        assert!(log.line("b").is_some());
+        assert_eq!(backoff(0).as_secs(), 5);
+        assert_eq!(backoff(99).as_secs(), 60);
     }
 }

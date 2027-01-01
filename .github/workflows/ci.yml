@@ -47,7 +47,7 @@ jobs:
           -p devpulse-feishu
           -p devpulse-hub
           -p devpulse-runner
-          -p devpulse-bot
+          -p miaomo-bot
           -p miaomo-plugin-sdk
           -p miaomo-telemetry
           --all-targets
@@ -59,9 +59,31 @@ jobs:
           -p devpulse-feishu
           -p devpulse-hub
           -p devpulse-runner
-          -p devpulse-bot
+          -p miaomo-bot
           -p miaomo-plugin-sdk
           -p miaomo-telemetry
+
+  windows-credentials:
+    name: Windows credential files + miaomo-bot (test)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: miaomo-windows-credentials
+
+      - name: Verify credential file ACLs
+        run: cargo test --locked -p devpulse-core private_file
+
+      - name: Run miaomo-bot tests
+        run: cargo test --locked -p miaomo-bot
 
   e2e-simulation:
     name: Full-Chain E2E Simulation (Fake Feishu + Sandbox Hub + Fake Agent)

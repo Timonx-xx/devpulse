@@ -4,6 +4,16 @@
 
 ## 近期重点版本速览
 
+### [v0.2.172](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.172)（修复唤醒 401，miaomo-bot 自动升级，Windows 凭据权限收紧 · **建议升级 Hub，Schema 仍为 v14**）
+
+- **修复唤醒 401**：再次保存唤醒配置时，不再清空或换掉 Hub 上的 Authorization；只粘贴 token 会自动补 `Bearer`；401 提示会说明请求是否带了鉴权。留空沿用需要同时升级 Hub。
+- **Bot 自动升级**：`miaomo-bot` 每天检查新版，校验通过后替换，可用 `MIAOMO_BOT_AUTO_UPDATE=0` 关闭。本机的旧版由桌面端升级；**其他服务器上的旧版需手动运行一次安装脚本**。
+- **Windows 凭据更安全**：Bot、飞书等凭据文件只允许当前用户与系统访问。
+- **远程默认走团队 Hub**：登录团队后新绑定的 Bot 默认经 Hub 连接，未登录仍为本机直连。
+- **命令行帮助**：每个命令都支持 `--help`，并新增 `version` 与 `update`。
+- **日志更清爽**：相同告警合并，断网重试不再刷屏。
+- **包名统一**：不再生成重复的 `devpulse-bot`，Hub 发布包改名为 `miaomo-hub-*`。
+
 ### [v0.2.171](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.171)（修复唤醒一次性链接无法重新生成，Authorization 可直接配置 · **Schema 仍为 v14**）
 
 - **一次性链接可重新生成**：链接用完后可直接签发新的，不再卡在「已完成」；链接自然过期也不再误显示为已完成。

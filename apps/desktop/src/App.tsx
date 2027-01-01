@@ -97,7 +97,8 @@ export default function App() {
   useEffect(() => {
     const onWinError = (ev: ErrorEvent) => {
       const msg = ev.error instanceof Error ? ev.error.stack || ev.error.message : ev.message;
-      if (msg) recordClientDiagnosticEvent("error", "window", msg);
+      // 布局回调推迟到下一帧的浏览器提醒，不是故障
+      if (msg && !msg.startsWith("ResizeObserver loop")) recordClientDiagnosticEvent("error", "window", msg);
     };
     const onRejection = (ev: PromiseRejectionEvent) => {
       const r = ev.reason;

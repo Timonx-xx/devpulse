@@ -36,4 +36,5 @@ pub use store::{Store, StoreError};
 pub const SCHEMA_VERSION: i64 = store::migrations::MIGRATIONS.len() as i64;
 pub mod bot;
 pub mod phone;
+pub mod private_file;
 pub mod wake_page;

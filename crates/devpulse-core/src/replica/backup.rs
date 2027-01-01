@@ -43,6 +43,8 @@ pub fn save_kit(path: &Path, team: &str, password: &str) -> Result<RecoveryRootK
         opts.mode(0o600);
     }
     let mut f = opts.open(path)?;
+    #[cfg(windows)]
+    crate::private_file::restrict(path)?;
     f.write_all(MAGIC)?;
     f.write_all(&salt)?;
     f.write_all(&ct)?;

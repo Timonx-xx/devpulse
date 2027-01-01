@@ -11,10 +11,11 @@ export const BOT_BRANDS: { value: BotBrand; label: string; hint?: string }[] = [
 ];
 
 const RAW = "https://raw.githubusercontent.com/Timonx-xx/miaomo/main/scripts";
-export const INSTALL_SH = `command -v miaomo-bot >/dev/null 2>&1 || curl -fsSL ${RAW}/install-bot.sh | sh; export PATH="$HOME/.local/bin:$PATH"`;
-export const INSTALL_PS = `if (-not (Get-Command miaomo-bot -ErrorAction SilentlyContinue)) { irm ${RAW}/install-bot.ps1 | iex }`;
+// 旧版没有 update 命令，会直接报错退出，从而走安装脚本升级；用不存在的 profile 避免旧版读取真实凭据
+export const INSTALL_SH = `miaomo-bot update --profile __update >/dev/null 2>&1 || curl -fsSL ${RAW}/install-bot.sh | sh; export PATH="$HOME/.local/bin:$PATH"`;
+export const INSTALL_PS = `$ok = $false; try { miaomo-bot update --profile __update 2>&1 | Out-Null; $ok = $LASTEXITCODE -eq 0 } catch {}; if (-not $ok) { irm ${RAW}/install-bot.ps1 | iex }`;
 
-/** 安装与配对合成一条命令，已安装时跳过下载。 */
+/** 安装与配对合成一条命令；已是最新版时跳过下载，旧版先升级。 */
 export function pairCommand(command: string, brand: BotBrand, windows = false): string {
   const name = BOT_BRANDS.find((b) => b.value === brand)?.label;
   const named = brand === "custom" || command.includes("--name") ? command : `${command} --name '${name}'`;
@@ -24,7 +25,7 @@ export function pairCommand(command: string, brand: BotBrand, windows = false): 
 export function buildBotPrompt(command: string, brand: BotBrand, deviceSlug?: string): string {
   const lines = [
     `请接入我的 Miaomo 桌面端${deviceSlug ? `（设备标识：${deviceSlug}）` : ""}：`,
-    "1. 在终端运行下面的命令。它会在缺少 miaomo-bot 时先安装（校验 SHA-256，装到用户目录），再完成配对，15 分钟内有效：",
+    "1. 在终端运行下面的命令。它会先安装 miaomo-bot 或把旧版升级到最新（校验 SHA-256，装到用户目录），再完成配对，15 分钟内有效：",
     pairCommand(command, brand),
     "   Windows 请改用 PowerShell：",
     pairCommand(command, brand, true),

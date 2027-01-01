@@ -258,7 +258,7 @@ Miaomo（原 DevPulse）调用你电脑上已安装并登录的编码 Agent 命�
 | `crates/devpulse-core` | 领域模型、存储、插件清单/验签、同步与脱敏 |
 | `crates/devpulse-runner` | Agent 驱动、进程外插件监督器、`miaomo-plugin` CLI、Git、知识库、偏离检测与连接器 |
 | `crates/devpulse-feishu` | 飞书协议、卡片与长连接 |
-| `crates/devpulse-bot` | 私人绑定 Bot 独立 CLI |
+| `crates/miaomo-bot` | 私人绑定 Bot 独立 CLI |
 | `crates/devpulse-hub` | 团队中心服务端 |
 | `crates/miaomo-telemetry` | 最小匿名统计服务（HTTPS 限流、不存 IP 明细、内置管理后台） |
 | `crates/miaomo-plugin-sdk` | Rust 标准插件薄 SDK |

@@ -1,6 +1,6 @@
 # 私人绑定 Bot（三步绑定、配对自动带通知、真实连通校验、0600 默认凭据与权限隔离）
 
-在「设置 → Bot」点击 **「连接 Bot」**，按三步闭环把外部执行器（如 Muse、Claude Code、Codex、Grok Bot 或自定义脚本）接入自己的项目白名单。单人使用默认本机直连、无需登录团队；多设备场景既支持零 Hub 的局域网/Tailscale `--join` 聚合，也支持登录自托管 Hub 启用 **双向加密邮局 v2**（**首台配对 1 次，其余电脑核对指纹后按本机白名单一键授权接入**）。
+在「设置 → Bot」点击 **「连接 Bot」**，按三步闭环把外部执行器（如 Muse、Claude Code、Codex、Grok Bot 或自定义脚本）接入自己的项目白名单。单人使用默认本机直连、无需登录团队；登录团队后默认经团队 Hub 连接；多设备场景既支持零 Hub 的局域网/Tailscale `--join` 聚合，也支持登录自托管 Hub 启用 **双向加密邮局 v2**（**首台配对 1 次，其余电脑核对指纹后按本机白名单一键授权接入**）。
 
 > **v0.2.170**：「管理其他电脑、手机签批、远程 MCP」需要 Hub 升级至 v0.2.170+（Schema v14），其余 Bot 功能沿用下述要求。
 >
@@ -14,7 +14,7 @@
    - 勾选 **可见项目白名单**（展示项目名与本地路径，未勾选项目对 Bot 完全不可见），或打开 **「授权所有项目」**（含以后新增的项目，默认关闭）；
    - 按需开启 **允许 Bot 在本机开任务**（默认关闭），开启后可进一步限定 **允许调用的本机 Agent 白名单**（如仅允许 Codex / Claude Code）与 **桌面审批严格度**（危险操作需桌面确认 `auto` / 每一步均需桌面确认 `supervised`，绝不继承全局「全部允许」）；
    - 选择 **授权有效期**（7 / 30 / 90 天或长期，默认 30 天）。到期后 Bot 立即不能访问本机，剩余 7 天内或到期后可在卡片点 **「续期」**；在「权限隔离」中改有效期会从当时重新计时。升级前已有的授权保持长期有效；
-   - 连接方式默认「本机直连」（不暴露 `127.0.0.1`），按需展开切换「局域网 / Tailscale」或「团队双向加密邮局 v2」。
+   - 登录团队后默认选「团队 Hub」（内容端到端加密，Bot 在其他电脑或服务器上也能用）；未登录时默认「本机直连」。可展开切换为「本机直连」或「局域网 / Tailscale」。
 2. **② 一键复制命令给 Bot（支持配对自动带通知配置）**：
    - 先选品牌（Claude Code / Codex / Grok / OpenClaw / Muse / 其他）。指令会在缺少 `miaomo-bot` 时先运行安装脚本：从 GitHub Release 下载、校验 SHA-256、装到用户目录（macOS / Linux 用 `install-bot.sh`，Windows 用 `install-bot.ps1`）；
    - 提供双模式复制：**「发给 Bot 的接入指令（推荐）」**（整段可直接贴给 Muse / Claude / Codex / Grok Bot 对话框）与 **「仅终端命令」**（单行 `miaomo-bot pair ...`）；
@@ -110,6 +110,15 @@ miaomo-bot status <MSG_ID_1> <MSG_ID_2>
 miaomo-bot emit --turn <TURN_ID> --kind progress --text '正在梳理测试范围'
 miaomo-bot emit --turn <TURN_ID> --kind completed --text '已完成测试计划'
 ```
+
+## 升级 miaomo-bot
+
+- **自动升级（v0.2.172 起）**：`miaomo-bot` 每天最多检查一次新版，校验 SHA-256 并试运行通过后才替换，失败时保留当前版本。`daemon` 在 macOS / Linux 上升级后自动重启，Windows 在下次启动时生效。设置 `MIAOMO_BOT_AUTO_UPDATE=0` 可关闭；手动升级用 `miaomo-bot update`。
+- **v0.2.171 及更早的版本**没有自升级能力：
+  - 装在本机默认位置（macOS / Linux `~/.local/bin`，Windows `%LOCALAPPDATA%\miaomo-bot`）的，由桌面端启动后自动升级；
+  - 桌面端生成的配对命令会先把旧版升级再配对；
+  - 其他服务器上的旧版需手动运行一次安装脚本：`curl -fsSL https://raw.githubusercontent.com/Timonx-xx/miaomo/main/scripts/install-bot.sh | sh`。已在运行的 `daemon` 需重启一次。
+- **凭据文件权限**：macOS / Linux 为 `0600`；Windows 关闭权限继承，只允许当前用户与 SYSTEM 访问，旧文件在下次读取时自动收紧。
 
 ## 6. 崩溃安全守护（`daemon`）与极简唤醒配置（Wake 2.0）
 

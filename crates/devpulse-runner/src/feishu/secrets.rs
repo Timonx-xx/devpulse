@@ -245,6 +245,8 @@ impl SecretVault {
         if !path.exists() {
             return Ok(FeishuSecrets::default());
         }
+        #[cfg(windows)]
+        let _ = devpulse_core::private_file::restrict(&path);
         let raw = std::fs::read_to_string(&path).map_err(|e| format!("读取飞书凭据库失败：{e}"))?;
         let env: VaultEnvelope =
             serde_json::from_str(&raw).map_err(|_| "飞书凭据库格式已损坏，请重新保存 App Secret".to_string())?;
@@ -320,6 +322,8 @@ impl SecretVault {
     fn read_or_create_key(&self, create: bool) -> Result<[u8; 32], String> {
         let kp = self.key_path();
         if kp.exists() {
+            #[cfg(windows)]
+            let _ = devpulse_core::private_file::restrict(&kp);
             let mut raw = std::fs::read_to_string(&kp).map_err(|e| format!("读取主密钥失败：{e}"))?;
             let decoded = base64::engine::general_purpose::STANDARD
                 .decode(raw.trim())
@@ -407,26 +411,7 @@ fn compute_mac(mac_key: &[u8; 32], version: u8, nonce: &[u8], ct: &[u8]) -> [u8;
 }
 
 fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let tmp = path.with_extension("tmp");
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .mode(0o600)
-            .open(&tmp)
-            .map_err(|e| format!("写入凭据文件失败：{e}"))?;
-        f.write_all(bytes).map_err(|e| format!("写入凭据文件失败：{e}"))?;
-        f.sync_all().map_err(|e| format!("落盘凭据文件失败：{e}"))?;
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(&tmp, bytes).map_err(|e| format!("写入凭据文件失败：{e}"))?;
-    }
-    std::fs::rename(&tmp, path).map_err(|e| format!("替换凭据文件失败：{e}"))
+    devpulse_core::private_file::write(path, bytes).map_err(|e| format!("写入凭据文件失败：{e}"))
 }
 
 static TOKEN_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {

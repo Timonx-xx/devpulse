@@ -17,7 +17,7 @@ try {
     New-Item -ItemType Directory -Force -Path $dest | Out-Null
     Move-Item -Force "$tmp\$asset" (Join-Path $dest 'miaomo-bot.exe')
     $user = [Environment]::GetEnvironmentVariable('Path', 'User')
-    if (($user -split ';') -notcontains $dest) { [Environment]::SetEnvironmentVariable('Path', (@($user, $dest) | Where-Object { $_ }) -join ';', 'User') }
-    if (($env:Path -split ';') -notcontains $dest) { $env:Path = "$env:Path;$dest" }
+    if (($user -split ';') -notcontains $dest) { [Environment]::SetEnvironmentVariable('Path', (@($dest, $user) | Where-Object { $_ }) -join ';', 'User') }
+    if (($env:Path -split ';') -notcontains $dest) { $env:Path = "$dest;$env:Path" }
     Write-Host "已安装 $dest\miaomo-bot.exe"
 } finally { Remove-Item -Recurse -Force $tmp }

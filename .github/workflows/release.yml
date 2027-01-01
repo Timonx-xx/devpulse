@@ -267,7 +267,8 @@ jobs:
             export "CFLAGS_${TARGET_ENV}=-mno-outline-atomics"
           fi
           export RUSTFLAGS="-C target-feature=+crt-static"
-          cargo build --release --locked --target "${TARGET}" -p devpulse-hub -p devpulse-bot
+          cargo build --release --locked --target "${TARGET}" -p devpulse-hub
+          cargo build --release --locked --target "${TARGET}" --bin miaomo-bot
           cargo build --release --locked --target "${TARGET}" -p devpulse-runner --bin miaomo-plugin
 
       - name: Verify static linkage and live /api/health smoke test
@@ -485,8 +486,10 @@ jobs:
 
       - name: Stage Windows Bot & Plugin CLI
         shell: pwsh
+        env:
+          MIAOMO_RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
         run: |
-          cargo build --locked --release -p devpulse-bot --bin miaomo-bot
+          cargo build --locked --release --bin miaomo-bot
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --locked --release -p devpulse-runner --bin miaomo-plugin
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -661,8 +664,10 @@ jobs:
           lipo -archs "$UPD_BIN" | tr ' ' '\n' | grep -qx "$LIPO_ARCH"
 
       - name: Stage macOS Bot & Plugin CLI
+        env:
+          MIAOMO_RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
         run: |
-          cargo build --locked --release --target "${{ matrix.target }}" -p devpulse-bot --bin miaomo-bot
+          cargo build --locked --release --target "${{ matrix.target }}" --bin miaomo-bot
           cargo build --locked --release --target "${{ matrix.target }}" -p devpulse-runner --bin miaomo-plugin
           for bin_name in miaomo-bot miaomo-plugin; do
             BIN="target/${{ matrix.target }}/release/${bin_name}"

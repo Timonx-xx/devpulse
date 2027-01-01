@@ -1,12 +1,18 @@
 # 变更记录
 
-## devpulse：修复唤醒请求丢失 Authorization 导致 401（未发布）（Hub 同步：建议升级，Schema 仍为 v14）
+## devpulse：修复唤醒丢失 Authorization，miaomo-bot 自动升级，Windows 凭据权限收紧（v0.2.172）（Hub 同步：建议升级，Schema 仍为 v14）
 
 - **Hub 同步说明（Schema 仍为 v14）**：Hub 新增 `bridge/wake/update`，用于在不经过桌面端的情况下沿用已保存的密钥与 Authorization。桌面端连接旧版 Hub 时，留空沿用会提示重新填写，不再清空 Hub 上的 token。
 - **1. 根因（`src-tauri/private_bots.rs`）**：在一次性网页或 Bot 命令行填写的 token 只存在 Hub；桌面端再次保存且 Authorization 留空时，只读本机副本，把空值或旧 token 写回 Hub。现以 Hub 配置为准，保存成功后删除本机旧副本；修改角色时同步移走旧记录。
 - **2. 重复唤醒（`bot_gateway/wake.rs`）**：Hub v2 的 Bot 只由 Hub 唤醒，本机不再用旧副本重复发送；测试唤醒也只走 Hub，并测试当前角色的配置。Hub 上只有一条带角色的配置时，无角色的消息也会用它唤醒；连接旧版 Hub 时，带角色的本机配置仍由本机代发。
 - **3. 填写容错（`wake_page.rs`）**：裸 token 自动补 `Bearer `；整行 `Authorization: …` 自动去掉头名。已保存的值不改动。
 - **4. 错误提示**：401 / 403 会说明请求是否携带了 Authorization；Hub 解密 Authorization 失败时直接报错，不再发送无鉴权请求。
+- **5. Bot 自动升级（`miaomo-bot/src/update.rs`、`botConnect.ts`、`src-tauri/lib.rs`）**：旧版一直不升级，是因为安装命令发现已安装就跳过。现在 `miaomo-bot` 每天自查并升级；桌面端自动升级本机默认位置的旧版；配对命令遇到旧版先升级。
+- **6. Windows 凭据权限（`devpulse-core/private_file.rs`）**：Bot 凭据、设备身份、唤醒密钥、代理密码、飞书凭据库、插件签名私钥、恢复文件与迁移包改为只允许当前用户与 SYSTEM 访问；此前继承父目录权限。Bot 与飞书的旧文件在读取时自动收紧。CI 新增 Windows 实测。
+- **7. 远程默认走 Hub（`PrivateBots.tsx`）**：登录团队后新绑定 Bot 默认选团队 Hub；未登录仍为本机直连。`pair` 的 v2 地址漏写 `--relay` 时自动按 Hub 连接。
+- **8. 命令行帮助（`miaomo-bot/src/help.rs`）**：每个命令支持 `--help`，不再误执行命令（以前 `rotate --help` 会真的更换令牌）；新增 `version`、`update`；错误命令给出提示。
+- **9. 日志降噪（`diagnostics.rs`、`App.tsx`、`miaomo-bot`）**：相同告警 10 分钟内只记一次并附省略次数；忽略浏览器的 ResizeObserver 提醒；`daemon` 断网时逐步拉长重试间隔，恢复时提示一次。
+- **10. 包名根因**：crate 由 `devpulse-bot` 改名为 `miaomo-bot`，并删除同名的第二个二进制目标，重复包不会再产生。Hub 发布包名为 `miaomo-hub-*`，仍附旧清单供已部署的更新脚本使用。
 
 ## devpulse：修复唤醒一次性链接无法重新生成，Authorization 可直接配置（v0.2.171）（Hub 同步：可选，Schema 仍为 v14）
 

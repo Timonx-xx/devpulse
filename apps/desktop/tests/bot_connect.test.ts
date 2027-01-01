@@ -3,8 +3,8 @@ import { buildBotPrompt, grantText, pairCommand, parseWakePaste, ttlOf } from ".
 
 const CMD = "miaomo-bot pair 'ticket'";
 
-test("接入命令先安装再配对；Claude / Codex 附带消息钩子，其他品牌改用拉取", () => {
-  expect(pairCommand(CMD, "claude")).toMatch(/command -v miaomo-bot.*install-bot\.sh.*miaomo-bot pair 'ticket' --name 'Claude Code'$/);
+test("接入命令先安装或升级再配对；Claude / Codex 附带消息钩子，其他品牌改用拉取", () => {
+  expect(pairCommand(CMD, "claude")).toMatch(/^miaomo-bot update .*\|\| curl.*install-bot\.sh.*miaomo-bot pair 'ticket' --name 'Claude Code'$/);
   expect(pairCommand(CMD, "custom", true)).toMatch(/install-bot\.ps1.*miaomo-bot pair 'ticket'$/);
   expect(pairCommand(`${CMD} --name 'X'`, "grok")).not.toContain("Grok");
   expect(buildBotPrompt(CMD, "codex")).toContain("miaomo-bot hook codex --install");

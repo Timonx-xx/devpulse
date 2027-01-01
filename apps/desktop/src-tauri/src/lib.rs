@@ -4133,6 +4133,26 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<CheckMenuItem<tauri::Wry>> {
     Ok(autostart_item)
 }
 
+/// 每天把安装在本机默认位置的 `miaomo-bot` 升级到最新正式版；旧版不会自己升级。
+fn spawn_bot_cli_upgrade() {
+    let off = std::env::var("MIAOMO_BOT_AUTO_UPDATE").is_ok_and(|v| matches!(v.trim(), "0" | "false" | "no" | "off"));
+    if cfg!(debug_assertions) || off {
+        return;
+    }
+    tauri::async_runtime::spawn(async {
+        loop {
+            // 避开启动高峰
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            match miaomo_bot::update::upgrade_installed().await {
+                Ok(Some(v)) => diagnostics::log_global("info", "bot", &format!("本机 miaomo-bot 已升级到 {v}")),
+                Ok(None) => {}
+                Err(e) => devpulse_runner::oplog::warn("bot", &format!("本机 miaomo-bot 升级失败，明天重试：{e}")),
+            }
+            tokio::time::sleep(miaomo_bot::update::CHECK_EVERY).await;
+        }
+    });
+}
+
 /// 启动无法继续时用系统原生对话框说明原因再退出；此时界面还没就绪，Windows 正式版也没有控制台。
 fn startup_abort(title: &str, message: &str) -> ! {
     eprintln!("[startup] {title}：{message}");
@@ -4297,6 +4317,7 @@ pub fn run() {
                 }
             }
             engine.set_exec_dirs(storage::resolve_exec_dirs(&config_dir, resolved.from_env));
+            spawn_bot_cli_upgrade();
             let feishu_svc: feishu::Handle =
                 Arc::new(devpulse_runner::feishu::FeishuService::new(engine.store().clone(), &data_dir));
             // 存量用户：同一应用补齐两侧配置；不同应用保持原样，由用户决定是否合并

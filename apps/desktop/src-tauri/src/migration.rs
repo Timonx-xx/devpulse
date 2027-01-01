@@ -53,21 +53,7 @@ fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> Result<(), String
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("创建迁移包目录失败：{e}"))?;
     }
-    let tmp = path.with_extension(format!("dpmig.tmp.{}", now_ms()));
-    let mut opts = std::fs::OpenOptions::new();
-    opts.create_new(true).write(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-    {
-        use std::io::Write as _;
-        let mut f = opts.open(&tmp).map_err(|e| format!("创建临时迁移包文件失败：{e}"))?;
-        f.write_all(bytes).map_err(|e| format!("写入迁移包失败：{e}"))?;
-        f.sync_all().map_err(|e| format!("刷盘迁移包失败：{e}"))?;
-    }
-    std::fs::rename(&tmp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("保存迁移包文件失败：{e}")
-    })
+    devpulse_core::private_file::write(path, bytes).map_err(|e| format!("保存迁移包文件失败：{e}"))
 }
 
 /// 探测指定 Hub 地址，并可选与预期 `team_id` 做一致性校验。

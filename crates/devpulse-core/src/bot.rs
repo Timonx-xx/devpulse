@@ -40,7 +40,10 @@ pub fn random<const N: usize>() -> Result<[u8; N]> {
     Ok(b)
 }
 pub fn hash(s: &str) -> String {
-    hex::encode(Sha256::digest(s.as_bytes()))
+    sha256_hex(s.as_bytes())
+}
+pub fn sha256_hex(b: &[u8]) -> String {
+    hex::encode(Sha256::digest(b))
 }
 pub fn hmac_sha256_hex(secret: &str, payload: &[u8]) -> String {
     let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(secret.as_bytes()).expect("hmac key");

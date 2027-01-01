@@ -1042,21 +1042,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "devpulse-bot"
-version = "0.1.0"
-dependencies = [
- "devpulse-core",
- "hex",
- "keyring",
- "reqwest 0.12.28",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "zeroize",
-]
-
-[[package]]
 name = "devpulse-core"
 version = "0.1.0"
 dependencies = [
@@ -1078,9 +1063,11 @@ dependencies = [
  "sha2 0.10.9",
  "subtle",
  "tar",
+ "tempfile",
  "thiserror 2.0.21",
  "toml",
  "uuid",
+ "windows-sys 0.61.2",
  "x25519-dalek",
  "zeroize",
 ]
@@ -1093,6 +1080,7 @@ dependencies = [
  "devpulse-feishu",
  "devpulse-runner",
  "keyring",
+ "miaomo-bot",
  "reqwest 0.12.28",
  "rfd",
  "semver",
@@ -2806,6 +2794,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
 dependencies = [
  "autocfg",
+]
+
+[[package]]
+name = "miaomo-bot"
+version = "0.1.0"
+dependencies = [
+ "devpulse-core",
+ "hex",
+ "keyring",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "zeroize",
 ]
 
 [[package]]

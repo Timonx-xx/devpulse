@@ -114,30 +114,8 @@ fn write_file_0600(path: &std::path::Path, content: &str) -> std::result::Result
             let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
         }
     }
-    let tmp = path.with_extension(format!("key.tmp-{}", devpulse_core::ids::new_id()));
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&tmp)
-            .map_err(|err| format!("创建 0600 凭据文件失败：{err}"))?;
-        f.write_all(content.as_bytes())
-            .map_err(|err| format!("写入 0600 凭据文件失败：{err}"))?;
-        let _ = f.sync_all();
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(&tmp, content.as_bytes())
-            .map_err(|err| format!("写入凭据文件失败：{err}"))?;
-    }
-    std::fs::rename(&tmp, path).map_err(|err| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("落盘 0600 凭据文件失败：{err}")
-    })
+    devpulse_core::private_file::write(path, content.as_bytes())
+        .map_err(|err| format!("写入 0600 凭据文件失败：{err}"))
 }
 
 fn read_file_0600(path: &std::path::Path) -> Option<String> {
@@ -153,6 +131,9 @@ fn read_file_0600(path: &std::path::Path) -> Option<String> {
             let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
         }
     }
+    // 旧版本在 Windows 上写出的文件会继承父目录权限，读取时顺带收紧
+    #[cfg(windows)]
+    let _ = devpulse_core::private_file::restrict(path);
     std::fs::read_to_string(path).ok()
 }
 
