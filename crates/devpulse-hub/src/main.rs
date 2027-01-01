@@ -183,6 +183,8 @@ struct Hub {
     next_prune: Arc<std::sync::atomic::AtomicI64>,
     /// 私人 Bot v2 最近真实认证活跃时间（内存态，零 Schema 变更）。
     bot_last_seen: Arc<Mutex<std::collections::HashMap<String, i64>>>,
+    /// 私人 Bot v2 30 分钟一次性唤醒票据（内存态，key 为 ticket SHA-256，零 Schema 变更）。
+    bot_wake_tickets: Arc<Mutex<std::collections::HashMap<String, private_bots::HubWakeTicket>>>,
 }
 
 #[derive(Debug)]
@@ -365,6 +367,7 @@ impl Hub {
             writeback_notify: Arc::new(tokio::sync::Notify::new()),
             collab_cursor: Arc::new(AtomicI64::new(last_seq)),
             bot_last_seen: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            bot_wake_tickets: Arc::new(Mutex::new(std::collections::HashMap::new())),
         })
     }
 
@@ -567,7 +570,7 @@ fn create_user(hub: &Hub, req: &SetupReq, setup: bool) -> Result<Json<Value>, Ap
 }
 
 /// 本程序具备的可选能力，桌面端据此判断功能是否可用；新增能力时追加。
-const FEATURES: &[&str] = &["private_bots", "private_bots_v2", "owner", "audit", "store", "store_mcp", "store_scan", "store_history", "store_layouts", "store_plugins", "replica_backup", "backup_restore", "hub_migration", "feishu_intake_mapping", "dispatch_hold", "agent_readiness_guard", "capsule_subtasks", "password_reset"];
+const FEATURES: &[&str] = &["private_bots", "private_bots_v2", "bot_wake_link", "owner", "audit", "store", "store_mcp", "store_scan", "store_history", "store_layouts", "store_plugins", "replica_backup", "backup_restore", "hub_migration", "feishu_intake_mapping", "dispatch_hold", "agent_readiness_guard", "capsule_subtasks", "password_reset"];
 
 /// 双读环境变量：优先新命名 `MIAOMO_*`，兼容回退旧命名 `DEVPULSE_*`。
 pub(crate) fn env_dual(miaomo_key: &str, legacy_key: &str) -> Option<String> {
@@ -3698,6 +3701,10 @@ fn app(hub: Hub) -> Router {
         .route("/api/events", get(events))
         .route("/api/bot/v1/{*action}", post(private_bots::route))
         .route("/api/bot/v2/{*action}", post(private_bots::route_v2))
+        .route(
+            "/wake/{ticket}",
+            get(private_bots::wake_page).post(private_bots::wake_submit),
+        )
         .route("/api/stream", get(stream::sse_stream))
         .route("/api/feishu/capabilities", get(feishu::capabilities))
         .route(

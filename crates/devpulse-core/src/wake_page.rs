@@ -1,0 +1,523 @@
+//! 一次性唤醒（Wake）配置网页渲染器（对标 Hermesh `message wake`）。
+//!
+//! 同时供本机 `bot_gateway`（`http://<host>:17880/wake/{ticket}`）与团队 Hub
+//! （`https://<hub>/wake/{ticket}`）复用，零外部资源依赖，支持深浅色自适应。
+
+/// HTML 文本转义，防止 Bot 名称或指纹中的特殊字符注入页面。
+pub fn escape_html(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// 渲染有效的 30 分钟一次性唤醒 Webhook 配置页面。
+pub fn render_wake_setup_page(
+    bot_name: &str,
+    fingerprint: Option<&str>,
+    expires_at_ms: i64,
+    remaining_sec: i64,
+    channel_label: &str,
+) -> String {
+    let safe_name = escape_html(if bot_name.trim().is_empty() {
+        "私人 Bot"
+    } else {
+        bot_name.trim()
+    });
+    let safe_channel = escape_html(channel_label);
+    let fp_badge = fingerprint
+        .filter(|s| !s.trim().is_empty())
+        .map(|fp| format!(r#"<span class="pill">指纹 {}</span>"#, escape_html(fp)))
+        .unwrap_or_default();
+    let remain = remaining_sec.max(0);
+    let init_mm = remain / 60;
+    let init_ss = remain % 60;
+
+    format!(
+        r#"<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<meta name="referrer" content="no-referrer" />
+<title>配置唤醒 Webhook · {safe_name} · Miaomo</title>
+<style>
+:root {{
+  color-scheme: light dark;
+  --bg: #f6f7f9;
+  --card: #ffffff;
+  --raised: #f2f4f7;
+  --border: #dfe3ea;
+  --text: #14181f;
+  --muted: #5c6675;
+  --accent: #2563eb;
+  --accent-hover: #1d4ed8;
+  --ok-bg: #ecfdf3;
+  --ok-fg: #067647;
+  --ok-bd: #abefc6;
+  --warn-bg: #fffaeb;
+  --warn-fg: #b54708;
+  --err-bg: #fef3f2;
+  --err-fg: #b42318;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}}
+@media (prefers-color-scheme: dark) {{
+  :root {{
+    --bg: #0f1115;
+    --card: #161920;
+    --raised: #1e222b;
+    --border: #2a303c;
+    --text: #f3f5f8;
+    --muted: #98a2b3;
+    --accent: #3b82f6;
+    --accent-hover: #60a5fa;
+    --ok-bg: #052e1c;
+    --ok-fg: #6ce9a6;
+    --ok-bd: #084c2e;
+    --warn-bg: #2b1d07;
+    --warn-fg: #fec84b;
+    --err-bg: #2c1012;
+    --err-fg: #fda29b;
+  }}
+}}
+* {{ box-sizing: border-box; }}
+body {{
+  margin: 0;
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  padding: 24px 16px;
+  background: var(--bg);
+  color: var(--text);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif;
+  line-height: 1.5;
+}}
+.card {{
+  width: 100%;
+  max-width: 540px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  padding: 24px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, .08);
+}}
+.head {{
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}}
+.brand {{
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--muted);
+  letter-spacing: .02em;
+}}
+h1 {{
+  margin: 0 0 6px;
+  font-size: 20px;
+  font-weight: 650;
+}}
+.sub {{
+  margin: 0 0 16px;
+  font-size: 13px;
+  color: var(--muted);
+}}
+.pills {{
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 16px;
+}}
+.pill {{
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  background: var(--raised);
+  color: var(--muted);
+  border: 1px solid var(--border);
+}}
+.pill.warn {{
+  background: var(--warn-bg);
+  color: var(--warn-fg);
+  border-color: transparent;
+  font-variant-numeric: tabular-nums;
+}}
+.pill.ok {{
+  background: var(--ok-bg);
+  color: var(--ok-fg);
+  border-color: var(--ok-bd);
+}}
+.field {{
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 14px;
+}}
+label.lbl {{
+  font-size: 13px;
+  font-weight: 600;
+}}
+.hint {{
+  font-size: 12px;
+  color: var(--muted);
+}}
+input[type="text"], input[type="url"] {{
+  width: 100%;
+  height: 38px;
+  padding: 0 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--raised);
+  color: var(--text);
+  font-size: 13px;
+  font-family: inherit;
+}}
+input.mono {{ font-family: var(--mono); }}
+input:focus {{
+  outline: none;
+  border-color: var(--accent);
+}}
+.row-inline {{
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}}
+.row-inline input {{ flex: 1; min-width: 0; }}
+.check {{
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 8px 0 16px;
+  font-size: 13px;
+  color: var(--muted);
+  cursor: pointer;
+}}
+.check input {{ margin-top: 3px; accent-color: var(--accent); }}
+.btn {{
+  height: 38px;
+  padding: 0 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--raised);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}}
+.btn:hover:not(:disabled) {{ opacity: .9; }}
+.btn.primary {{
+  width: 100%;
+  background: var(--accent);
+  border-color: transparent;
+  color: #ffffff;
+  font-weight: 600;
+}}
+.btn.primary:hover:not(:disabled) {{ background: var(--accent-hover); }}
+.btn:disabled {{ opacity: .55; cursor: not-allowed; }}
+.alert {{
+  padding: 10px 12px;
+  border-radius: 10px;
+  font-size: 13px;
+  margin-bottom: 14px;
+  display: none;
+}}
+.alert.err {{
+  display: block;
+  background: var(--err-bg);
+  color: var(--err-fg);
+}}
+.alert.ok {{
+  display: block;
+  background: var(--ok-bg);
+  color: var(--ok-fg);
+  border: 1px solid var(--ok-bd);
+}}
+.done-box {{
+  display: none;
+  flex-direction: column;
+  gap: 12px;
+}}
+.done-box.show {{ display: flex; }}
+.kv {{
+  padding: 12px;
+  border-radius: 10px;
+  background: var(--raised);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  word-break: break-all;
+}}
+.kv code {{ font-family: var(--mono); }}
+</style>
+</head>
+<body>
+<main class="card">
+  <div class="head">
+    <span class="brand">Miaomo · 一次性唤醒配置</span>
+    <span class="pill warn" id="countdown">剩余 {init_mm:02}:{init_ss:02}</span>
+  </div>
+  <h1>为「{safe_name}」配置唤醒 Webhook</h1>
+  <p class="sub">
+    此链接仅限本人使用一次，提交后立即失效。收到新任务、消息或待审批提醒时，Miaomo 将向下方地址发送无明文 HMAC-SHA256 签名请求，唤醒外部 Agent 及时拉取。
+  </p>
+  <div class="pills">
+    <span class="pill">{safe_channel}</span>
+    {fp_badge}
+    <span class="pill">单次有效 · 密钥不经 Bot 上下文</span>
+  </div>
+
+  <div id="errBox" class="alert" role="alert"></div>
+
+  <form id="wakeForm" novalidate>
+    <div class="field">
+      <label class="lbl" for="url">Webhook 地址</label>
+      <input id="url" class="mono" type="url" required placeholder="https://example.com/wake 或 http://127.0.0.1:8787/wake" autocomplete="off" />
+      <span class="hint">公网默认要求 HTTPS 域名；本机回环、局域网或 Tailscale 地址请勾选下方开关。</span>
+    </div>
+
+    <div class="field">
+      <label class="lbl" for="secret">签名密钥（HMAC-SHA256 Secret）</label>
+      <div class="row-inline">
+        <input id="secret" class="mono" type="text" required minlength="16" placeholder="至少 16 位随机密钥" autocomplete="off" />
+        <button type="button" class="btn" id="genBtn">随机生成</button>
+        <button type="button" class="btn" id="copySecretBtn">复制</button>
+      </div>
+      <span class="hint">请求头将附带 X-Miaomo-Signature / X-Miaomo-Timestamp / X-Miaomo-Wake-Id 供接收端验签。</span>
+    </div>
+
+    <div class="field">
+      <label class="lbl" for="auth">Authorization 请求头（可选）</label>
+      <input id="auth" class="mono" type="text" placeholder="例如 Bearer &lt;token&gt;" autocomplete="off" />
+    </div>
+
+    <div class="field">
+      <label class="lbl" for="role">角色过滤 as_role（可选）</label>
+      <input id="role" class="mono" type="text" placeholder="留空表示匹配全部角色，例如 ops" autocomplete="off" />
+    </div>
+
+    <label class="check">
+      <input id="allowPrivate" type="checkbox" />
+      <span>允许唤醒本机回环（127.0.0.1 / ::1）或局域网 / Tailscale 地址</span>
+    </label>
+
+    <button type="submit" class="btn primary" id="submitBtn">保存唤醒配置并使链接失效</button>
+  </form>
+
+  <section id="doneBox" class="done-box">
+    <div class="alert ok">唤醒配置已保存，本次一次性链接已自动失效。</div>
+    <div class="kv">
+      <div><strong>Bot：</strong>{safe_name}</div>
+      <div><strong>Webhook：</strong><code id="doneUrl"></code></div>
+      <div><strong>内网唤醒：</strong><span id="donePriv"></span></div>
+    </div>
+    <p class="sub">现在可以关闭此页面，回到 Miaomo 桌面端「设置 → Bot」点击「测试唤醒」验证送达。</p>
+  </section>
+</main>
+<script>
+(function () {{
+  const expiresAt = {expires_at_ms};
+  const countdownEl = document.getElementById('countdown');
+  const form = document.getElementById('wakeForm');
+  const errBox = document.getElementById('errBox');
+  const doneBox = document.getElementById('doneBox');
+  const urlEl = document.getElementById('url');
+  const secretEl = document.getElementById('secret');
+  const authEl = document.getElementById('auth');
+  const roleEl = document.getElementById('role');
+  const allowEl = document.getElementById('allowPrivate');
+  const submitBtn = document.getElementById('submitBtn');
+  const genBtn = document.getElementById('genBtn');
+  const copySecretBtn = document.getElementById('copySecretBtn');
+
+  function genHex(bytesLen) {{
+    const arr = new Uint8Array(bytesLen);
+    if (window.crypto && window.crypto.getRandomValues) {{
+      window.crypto.getRandomValues(arr);
+    }} else {{
+      for (let i = 0; i < arr.length; i++) arr[i] = Math.floor(Math.random() * 256);
+    }}
+    return Array.from(arr, (b) => b.toString(16).padStart(2, '0')).join('');
+  }}
+
+  secretEl.value = genHex(24);
+  genBtn.addEventListener('click', () => {{
+    secretEl.value = genHex(24);
+    copySecretBtn.textContent = '复制';
+  }});
+  copySecretBtn.addEventListener('click', async () => {{
+    try {{
+      await navigator.clipboard.writeText(secretEl.value);
+      copySecretBtn.textContent = '已复制';
+      setTimeout(() => {{ copySecretBtn.textContent = '复制'; }}, 1500);
+    }} catch (_) {{}}
+  }});
+
+  urlEl.addEventListener('input', () => {{
+    const v = urlEl.value.trim().toLowerCase();
+    if (/^https?:\/\/(127\.|localhost\b|\[::1\]|10\.|192\.168\.|100\.|172\.(1[6-9]|2\d|3[01])\.)/.test(v)) {{
+      allowEl.checked = true;
+    }}
+  }});
+
+  function tick() {{
+    const left = Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000));
+    const m = String(Math.floor(left / 60)).padStart(2, '0');
+    const s = String(left % 60).padStart(2, '0');
+    countdownEl.textContent = left > 0 ? ('剩余 ' + m + ':' + s) : '已过期';
+    if (left <= 0) {{
+      submitBtn.disabled = true;
+      showErr('此一次性链接已过期，请回到 Miaomo 桌面端「设置 → Bot」重新生成。');
+    }}
+  }}
+  const timer = setInterval(tick, 1000);
+  tick();
+
+  function showErr(msg) {{
+    errBox.className = 'alert err';
+    errBox.textContent = msg;
+  }}
+  function clearErr() {{
+    errBox.className = 'alert';
+    errBox.textContent = '';
+  }}
+
+  form.addEventListener('submit', async (ev) => {{
+    ev.preventDefault();
+    clearErr();
+    const url = urlEl.value.trim();
+    const secret = secretEl.value.trim();
+    if (!url) {{ showErr('请填写唤醒 Webhook 地址'); return; }}
+    if (secret.length < 16) {{ showErr('签名密钥至少需要 16 个字符'); return; }}
+    submitBtn.disabled = true;
+    submitBtn.textContent = '保存中…';
+    try {{
+      const resp = await fetch(window.location.pathname, {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json' }},
+        body: JSON.stringify({{
+          url,
+          secret,
+          auth_header: authEl.value.trim() || null,
+          as_role: roleEl.value.trim(),
+          allow_private: allowEl.checked,
+        }}),
+      }});
+      const data = await resp.json().catch(() => ({{}}));
+      if (!resp.ok) {{
+        showErr(data.error || ('保存失败（HTTP ' + resp.status + '）'));
+        submitBtn.disabled = false;
+        submitBtn.textContent = '保存唤醒配置并使链接失效';
+        return;
+      }}
+      clearInterval(timer);
+      countdownEl.className = 'pill ok';
+      countdownEl.textContent = '已完成';
+      form.style.display = 'none';
+      document.getElementById('doneUrl').textContent = data.url || url;
+      document.getElementById('donePriv').textContent = (data.allow_private ?? allowEl.checked) ? '允许本机 / 内网 / Tailscale' : '仅公网 HTTPS';
+      doneBox.classList.add('show');
+    }} catch (e) {{
+      showErr('网络异常，无法连接 Miaomo：' + (e && e.message ? e.message : String(e)));
+      submitBtn.disabled = false;
+      submitBtn.textContent = '保存唤醒配置并使链接失效';
+    }}
+  }});
+}})();
+</script>
+</body>
+</html>
+"#
+    )
+}
+
+/// 渲染失效 / 已使用 / 已过期的一次性唤醒链接错误页。
+pub fn render_wake_invalid_page(reason: &str) -> String {
+    let safe_reason = escape_html(reason);
+    format!(
+        r#"<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<meta name="referrer" content="no-referrer" />
+<title>唤醒链接已失效 · Miaomo</title>
+<style>
+:root {{
+  color-scheme: light dark;
+  --bg: #f6f7f9; --card: #ffffff; --border: #dfe3ea; --text: #14181f; --muted: #5c6675; --err-bg: #fef3f2; --err-fg: #b42318;
+}}
+@media (prefers-color-scheme: dark) {{
+  :root {{
+    --bg: #0f1115; --card: #161920; --border: #2a303c; --text: #f3f5f8; --muted: #98a2b3; --err-bg: #2c1012; --err-fg: #fda29b;
+  }}
+}}
+body {{
+  margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px 16px;
+  background: var(--bg); color: var(--text);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif;
+}}
+.card {{
+  width: 100%; max-width: 460px; background: var(--card); border: 1px solid var(--border);
+  border-radius: 16px; padding: 24px;
+}}
+.badge {{
+  display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: 12px;
+  background: var(--err-bg); color: var(--err-fg); margin-bottom: 12px;
+}}
+h1 {{ margin: 0 0 8px; font-size: 18px; }}
+p {{ margin: 0; font-size: 13px; color: var(--muted); line-height: 1.6; }}
+</style>
+</head>
+<body>
+<main class="card">
+  <span class="badge">链接不可用</span>
+  <h1>一次性唤醒链接已失效或已使用</h1>
+  <p>{safe_reason}。请返回 Miaomo 桌面端「设置 → Bot → 唤醒配置」重新生成新的 30 分钟一次性链接。</p>
+</main>
+</body>
+</html>
+"#
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wake_setup_page_escapes_html_and_contains_form() {
+        let html = render_wake_setup_page(
+            "<Muse & Co>",
+            Some("ab12 cd34"),
+            1_800_000_000_000,
+            1800,
+            "团队 Hub · 跨设备 HTTPS",
+        );
+        assert!(html.contains("&lt;Muse &amp; Co&gt;"));
+        assert!(!html.contains("<Muse & Co>"));
+        assert!(html.contains("ab12 cd34"));
+        assert!(html.contains("id=\"wakeForm\""));
+        assert!(html.contains("剩余 30:00"));
+    }
+
+    #[test]
+    fn wake_invalid_page_escapes_reason() {
+        let html = render_wake_invalid_page("票据已过期 <script>");
+        assert!(html.contains("&lt;script&gt;"));
+        assert!(!html.contains("<script>"));
+    }
+}

@@ -1086,6 +1086,7 @@ pub async fn run() -> Result<()> {
                remote watch|events|diff|approvals|steer|answer|stop|archive --task <DTAG:TASK_ID|TASK_ID> [--text TEXT] [--decision accept|acceptForSession|decline|cancel] [--approval-id ID] [--json JSON]\n\
                remote approve --task <DTAG:TASK_ID|TASK_ID> [--approval-id ID] [--decision accept|acceptForSession|decline|cancel | --allow | --allow-session | --decline | --cancel]\n\
              运维与唤醒:\n\
+               wake [--link]                                       生成 30 分钟一次性唤醒配置链接转交主人（对标 Hermesh message wake）\n\
                wake --url URL --secret KEY [--auth 'Bearer ...'] [--as ROLE] [--allow-private] [--ticket T]\n\
                rotate | endpoint URL\n\
              环境变量：MIAOMO_AS / DEVPULSE_AS、MIAOMO_BOT_STORE=file|keyring（默认 file）、MIAOMO_BOT_CONFIG_DIR、MIAOMO_BOT_MASTER_KEY"
@@ -1607,7 +1608,33 @@ pub async fn run() -> Result<()> {
         }
         "daemon" => p.daemon().await?,
         "wake" => {
-            if p.is_hub_v2() {
+            if has_flag("--link") || arg("--url").is_none() {
+                if p.is_hub_v2() {
+                    let res = p
+                        .hub_v2_post("wake/ticket", json!({ "bot": p.bot }))
+                        .await?;
+                    let path = res["path"].as_str().unwrap_or("");
+                    let origin = p
+                        .endpoint
+                        .trim_end_matches('/')
+                        .trim_end_matches("/api/bot/v2");
+                    let full_url = if path.starts_with('/') {
+                        format!("{origin}{path}")
+                    } else {
+                        format!("{origin}/{path}")
+                    };
+                    json!({
+                        "ok": true,
+                        "url": full_url,
+                        "ticket": res["ticket"],
+                        "expires_at": res["expires_at"],
+                        "ttl_sec": res["ttl_sec"],
+                        "note": "请把此一次性链接发给主人，30 分钟内打开即可填写 Webhook 地址与签名密钥（提交后立即失效）"
+                    })
+                } else {
+                    return Err("本机直连模式下请打开 Miaomo 桌面端「设置 → Bot → 唤醒配置」生成 30 分钟一次性链接或票据命令（如需直接配置请传入 --ticket --url --secret）".into());
+                }
+            } else if p.is_hub_v2() {
                 p.hub_v2_post(
                     "wake/configure",
                     json!({

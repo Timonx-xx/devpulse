@@ -7,6 +7,7 @@ import { SettingsPage } from "../src/pages/SettingsPage";
 
 const mocks = vi.hoisted(() => ({
   invoke: vi.fn(),
+  openUrl: vi.fn().mockResolvedValue(undefined),
   toast: vi.fn(),
   toastError: vi.fn(),
   refreshAgents: vi.fn(),
@@ -30,7 +31,7 @@ vi.mock("@tauri-apps/plugin-dialog", () => ({
 }));
 
 vi.mock("@tauri-apps/plugin-opener", () => ({
-  openUrl: vi.fn(),
+  openUrl: mocks.openUrl,
 }));
 
 vi.mock("../src/store", () => {
@@ -129,6 +130,21 @@ beforeEach(() => {
       }
       if (payload?.action === "verify") {
         return { ok: true, binding_state: "connected", gateway_listening: true, seen: Date.now() };
+      }
+      if (payload?.action === "wake_status") {
+        return { wake_configured: false, wake_summary: null, wake_history: [], ticket_active: false };
+      }
+      if (payload?.action === "wake_ticket") {
+        return {
+          bot_id: payload.data?.id ?? "bot-1",
+          ticket: "a".repeat(64),
+          url: `http://127.0.0.1:17880/wake/${"a".repeat(64)}`,
+          cli_command: `miaomo-bot wake --ticket ${"a".repeat(64)} --url https://example.com/wake --secret <32字节密钥>`,
+          expires_at: Date.now() + 1_800_000,
+          ttl_sec: 1800,
+          channel: "local",
+          note: "30 分钟内有效，在本机浏览器打开填写 Webhook 地址与密钥，提交后立即失效。",
+        };
       }
       return true;
     }
@@ -519,17 +535,20 @@ test("第 2 台设备发现同账号已绑定 Bot 后须明确勾选本机项目
 
   const wakeBtn = [...hubCard.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "配置唤醒")!;
   await act(async () => wakeBtn.click());
-  const urlInput = container.querySelector<HTMLInputElement>('input[aria-label="唤醒 Webhook 地址"]')!;
-  const authInput = container.querySelector<HTMLInputElement>('input[aria-label="唤醒 Authorization 头"]')!;
-  const privCheck = container.querySelector<HTMLInputElement>('input[aria-label="允许唤醒本机回环或局域网 / Tailscale 地址"]')!;
+  const wakeDialog = document.body.querySelector('[data-testid="bot-wake-dialog"]')!;
+  expect(wakeDialog).not.toBeNull();
+  const urlInput = wakeDialog.querySelector<HTMLInputElement>('input[aria-label="唤醒 Webhook 地址"]')!;
+  const authInput = wakeDialog.querySelector<HTMLInputElement>('input[aria-label="唤醒 Authorization 头"]')!;
+  const privCheck = wakeDialog.querySelector<HTMLInputElement>('input[aria-label="允许唤醒本机回环或局域网 / Tailscale 地址"]')!;
 
   await act(async () => {
     setInputValue(urlInput, "http://127.0.0.1:8787/wake");
     setInputValue(authInput, "Bearer demo-wake");
-    privCheck.click();
   });
+  // 输入本机地址时自动勾选允许内网，无需二次点击；确保勾选状态为 true
+  expect(privCheck.checked).toBe(true);
 
-  const saveWakeBtn = [...container.querySelectorAll<HTMLButtonElement>("button")].find(
+  const saveWakeBtn = [...wakeDialog.querySelectorAll<HTMLButtonElement>("button")].find(
     (b) => b.textContent === "保存唤醒配置",
   )!;
   await act(async () => saveWakeBtn.click());
@@ -545,4 +564,68 @@ test("第 2 台设备发现同账号已绑定 Bot 后须明确勾选本机项目
       }),
     }),
   );
+});
+
+test("Bot 设置顶层提供唤醒票据入口（对标 Hermesh message wake）：生成 30 分钟一次性链接、复制、浏览器打开、查看 CLI 命令与作废", async () => {
+  await act(async () => {
+    root.render(<PrivateBots />);
+  });
+
+  // 无需展开「高级操作」，卡片顶层直接展示「唤醒配置」入口
+  const wakeEntry = container.querySelector<HTMLButtonElement>('[data-testid="bot-wake-entry-bot-1"]')!;
+  expect(wakeEntry).not.toBeNull();
+  expect(wakeEntry.textContent).toContain("唤醒配置");
+  await act(async () => wakeEntry.click());
+
+  const dialog = document.body.querySelector('[data-testid="bot-wake-dialog"]')!;
+  expect(dialog).not.toBeNull();
+  expect(dialog.querySelector('[data-testid="bot-wake-link-pane"]')).not.toBeNull();
+
+  // 点击「生成一次性唤醒链接（30 分钟有效）」
+  const genLinkBtn = dialog.querySelector<HTMLButtonElement>('[data-testid="bot-gen-wake-link"]')!;
+  await act(async () => genLinkBtn.click());
+
+  expect(mocks.invoke).toHaveBeenCalledWith(
+    "private_bot",
+    expect.objectContaining({ action: "wake_ticket", data: { id: "bot-1" } }),
+  );
+
+  const ticketCard = dialog.querySelector('[data-testid="bot-wake-ticket-card"]')!;
+  expect(ticketCard).not.toBeNull();
+  const linkInput = ticketCard.querySelector<HTMLInputElement>('input[aria-label="一次性唤醒配置链接"]')!;
+  expect(linkInput.value).toBe(`http://127.0.0.1:17880/wake/${"a".repeat(64)}`);
+
+  // 复制链接
+  const copyLinkBtn = [...ticketCard.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+    b.textContent?.includes("复制链接"),
+  )!;
+  await act(async () => copyLinkBtn.click());
+  expect(mocks.clipboardWrite).toHaveBeenCalledWith(linkInput.value);
+
+  // 浏览器打开填写
+  const openBtn = [...ticketCard.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+    b.textContent?.includes("浏览器打开填写"),
+  )!;
+  await act(async () => openBtn.click());
+  expect(mocks.openUrl).toHaveBeenCalledWith(linkInput.value);
+
+  // 展开查看 CLI 票据命令与原始票据
+  const cliToggle = [...ticketCard.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+    b.textContent?.includes("CLI 票据命令与原始票据"),
+  )!;
+  await act(async () => cliToggle.click());
+  const cliBox = ticketCard.querySelector('[data-testid="bot-wake-cli-box"]')!;
+  expect(cliBox).not.toBeNull();
+  expect(cliBox.textContent).toContain("miaomo-bot wake --ticket ");
+
+  // 作废当前链接
+  const revokeLinkBtn = [...ticketCard.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+    b.textContent?.includes("作废当前链接"),
+  )!;
+  await act(async () => revokeLinkBtn.click());
+  expect(mocks.invoke).toHaveBeenCalledWith(
+    "private_bot",
+    expect.objectContaining({ action: "wake_ticket_revoke", data: { id: "bot-1" } }),
+  );
+  expect(dialog.querySelector('[data-testid="bot-wake-ticket-empty"]')).not.toBeNull();
 });

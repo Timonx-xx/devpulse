@@ -1600,22 +1600,125 @@ mod tests {
             .id;
         s.bot_mark_remote(&rtask, &bot, "trace-sup").unwrap();
         assert_eq!(s.bot_remote_max_mode(&rtask).unwrap().as_deref(), Some("supervised"));
+
+        // 30 分钟一次性唤醒票据：查询、单次原子消费、重复消费拒绝与主动清除
+        let raw_ticket = "wake-ticket-demo-0123456789abcdef";
+        let exp = s.bot_wake_ticket(&bot, raw_ticket).unwrap();
+        assert!(exp > now_ms());
+        assert_eq!(s.bot_wake_ticket_status(&bot).unwrap(), Some(exp));
+        let (found_id, found_name, found_fp, found_exp) =
+            s.bot_wake_ticket_lookup(raw_ticket).unwrap().expect("ticket lookup");
+        assert_eq!(found_id, bot);
+        assert_eq!(found_name, "Muse");
+        assert!(found_fp.is_some());
+        assert_eq!(found_exp, exp);
+        assert_eq!(s.bot_wake_ticket_consume(raw_ticket).unwrap(), bot);
+        assert!(s.bot_wake_ticket_lookup(raw_ticket).unwrap().is_none());
+        assert!(s.bot_wake_ticket_status(&bot).unwrap().is_none());
+        assert!(s.bot_wake_ticket_consume(raw_ticket).is_err());
+
+        // 重新签发后主动清除
+        let raw_ticket2 = "wake-ticket-demo-fedcba9876543210";
+        s.bot_wake_ticket(&bot, raw_ticket2).unwrap();
+        assert!(s.bot_wake_ticket_status(&bot).unwrap().is_some());
+        s.bot_wake_ticket_clear(&bot).unwrap();
+        assert!(s.bot_wake_ticket_lookup(raw_ticket2).unwrap().is_none());
+        assert!(s.bot_wake_ticket_status(&bot).unwrap().is_none());
     }
 }
 
 impl Store {
-    pub fn bot_wake_ticket(&self, bot: &str, ticket: &str) -> Result<()> {
+    /// 为已绑定 Bot 签发 30 分钟一次性唤醒票据（覆盖旧票据），返回过期时间戳（ms）。
+    pub fn bot_wake_ticket(&self, bot: &str, ticket: &str) -> Result<i64> {
+        let expires = now_ms() + 1_800_000;
         if self.conn.execute(
-            "UPDATE external_bots SET wake_ticket=?,wake_expires=? WHERE id=? AND enabled",
-            params![hash(ticket), now_ms() + 1800000, bot],
+            "UPDATE external_bots SET wake_ticket=?,wake_expires=? WHERE id=? AND enabled=1",
+            params![hash(ticket), expires, bot],
         )? != 1
         {
             return Err(denied());
         }
+        Ok(expires)
+    }
+    /// 按明文一次性票据查询尚未过期的 Bot 信息（bot_id, bot_name, fingerprint, wake_expires）。
+    pub fn bot_wake_ticket_lookup(
+        &self,
+        ticket: &str,
+    ) -> Result<Option<(String, String, Option<String>, i64)>> {
+        if ticket.trim().is_empty() {
+            return Ok(None);
+        }
+        let row = self
+            .conn
+            .query_row(
+                "SELECT id, profile, peer, wake_expires FROM external_bots
+                 WHERE wake_ticket=?1 AND enabled=1 AND wake_expires>?2",
+                params![hash(ticket), now_ms()],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        Ok(row.map(|(id, profile_raw, peer, expires)| {
+            let name = serde_json::from_str::<Value>(&profile_raw)
+                .ok()
+                .and_then(|v| v["name"].as_str().map(str::to_owned))
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "私人 Bot".into());
+            let fp = peer.as_deref().map(fingerprint);
+            (id, name, fp, expires)
+        }))
+    }
+    /// 原子消费一次性唤醒票据（单次有效）并返回归属 `bot_id`。
+    pub fn bot_wake_ticket_consume(&self, ticket: &str) -> Result<String> {
+        let digest = hash(ticket);
+        let now = now_ms();
+        let tx = self.conn.unchecked_transaction()?;
+        let bot_id: String = tx
+            .query_row(
+                "SELECT id FROM external_bots WHERE wake_ticket=?1 AND enabled=1 AND wake_expires>?2",
+                params![&digest, now],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(denied)?;
+        if tx.execute(
+            "UPDATE external_bots SET wake_ticket=NULL,wake_expires=NULL WHERE id=?1 AND wake_ticket=?2 AND wake_expires>?3",
+            params![&bot_id, &digest, now],
+        )? != 1
+        {
+            return Err(denied());
+        }
+        tx.commit()?;
+        Ok(bot_id)
+    }
+    /// 主动清除/作废某 Bot 当前尚未消费的一次性唤醒票据。
+    pub fn bot_wake_ticket_clear(&self, bot: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE external_bots SET wake_ticket=NULL,wake_expires=NULL WHERE id=?",
+            [bot],
+        )?;
         Ok(())
     }
+    /// 查询某 Bot 当前是否存在未过期的唤醒票据（返回过期毫秒时间戳）。
+    pub fn bot_wake_ticket_status(&self, bot: &str) -> Result<Option<i64>> {
+        let exp: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT wake_expires FROM external_bots WHERE id=?1 AND enabled=1 AND wake_ticket IS NOT NULL AND wake_expires>?2",
+                params![bot, now_ms()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(exp)
+    }
     pub fn bot_use_ticket(&self, bot: &str, ticket: &str) -> Result<()> {
-        if self.conn.execute("UPDATE external_bots SET wake_ticket=NULL WHERE id=? AND wake_ticket=? AND wake_expires>?",params![bot,hash(ticket),now_ms()])?!=1{return Err(denied())}
+        if self.conn.execute("UPDATE external_bots SET wake_ticket=NULL,wake_expires=NULL WHERE id=? AND wake_ticket=? AND wake_expires>?",params![bot,hash(ticket),now_ms()])?!=1{return Err(denied())}
         Ok(())
     }
     pub fn bot_wakes(&self) -> Result<Vec<Value>> {

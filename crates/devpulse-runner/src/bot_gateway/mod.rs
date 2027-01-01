@@ -7,7 +7,7 @@ use axum::{
     Json, Router,
     extract::{ConnectInfo, Path, State},
     http::{HeaderMap, StatusCode},
-    routing::post,
+    routing::{get, post},
 };
 use devpulse_core::{
     Store,
@@ -389,6 +389,10 @@ fn serve(
     let app = Router::new()
         .route("/api/bot/v1/{*op}", post(handle))
         .route("/api/bot/v2/{*op}", post(handle))
+        .route(
+            "/wake/{ticket}",
+            get(wake::page_handler).post(wake::submit_handler),
+        )
         .with_state(Gateway {
             host: addr.ip().to_string(),
             engine: e,

@@ -570,6 +570,287 @@ pub fn restore(db: &Connection, v: &Value) -> Result<(), ApiError> {
 const MAILBOX_MAX_BYTES_PER_BOT: i64 = 64 * 1024 * 1024;
 const DEFAULT_TO_BOT_TTL_MS: i64 = 7 * 86_400_000;
 const DEFAULT_TO_DEVICE_TTL_MS: i64 = 24 * 3_600_000;
+const WAKE_TICKET_TTL_MS: i64 = 30 * 60 * 1000;
+
+/// 内存态 30 分钟一次性唤醒票据（对标 Hermesh `message wake`，无需改表结构）。
+#[derive(Clone, Debug)]
+pub struct HubWakeTicket {
+    pub bot_id: String,
+    pub owner_user_id: String,
+    pub bot_name: String,
+    pub fingerprint: Option<String>,
+    pub expires_at: i64,
+}
+
+fn issue_hub_wake_ticket(
+    h: &Hub,
+    bot_id: &str,
+    owner_user_id: &str,
+    bot_name: &str,
+    fp: Option<String>,
+    now: i64,
+) -> Result<(String, i64), ApiError> {
+    let raw_bytes = devpulse_core::bot::random::<32>()
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "随机源不可用".into()))?;
+    let raw_ticket = hex::encode(raw_bytes);
+    let digest = sha(&raw_ticket);
+    let expires_at = now + WAKE_TICKET_TTL_MS;
+    let mut map = h
+        .bot_wake_tickets
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    map.retain(|_, v| v.expires_at > now && v.bot_id != bot_id);
+    if map.len() >= 2048 {
+        return Err(ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "当前待配置唤醒链接过多，请稍后再试".into(),
+        ));
+    }
+    map.insert(
+        digest,
+        HubWakeTicket {
+            bot_id: bot_id.to_owned(),
+            owner_user_id: owner_user_id.to_owned(),
+            bot_name: if bot_name.trim().is_empty() {
+                "私人 Bot".into()
+            } else {
+                bot_name.trim().chars().take(64).collect()
+            },
+            fingerprint: fp,
+            expires_at,
+        },
+    );
+    Ok((raw_ticket, expires_at))
+}
+
+fn wake_html_response(status: StatusCode, html: String) -> Response {
+    (
+        status,
+        [
+            (axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (axum::http::header::CACHE_CONTROL, "no-store"),
+            (axum::http::header::REFERRER_POLICY, "no-referrer"),
+            (axum::http::header::X_FRAME_OPTIONS, "DENY"),
+            (
+                axum::http::header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; form-action 'self'",
+            ),
+        ],
+        html,
+    )
+        .into_response()
+}
+
+/// `GET /wake/{ticket}`：一次性唤醒配置网页（30 分钟有效、单次消费）。
+pub async fn wake_page(State(h): State<Hub>, Route(ticket): Route<String>) -> Response {
+    let trimmed = ticket.trim();
+    let now = now_ms();
+    let found = if trimmed.is_empty() {
+        None
+    } else {
+        let mut map = h
+            .bot_wake_tickets
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        map.retain(|_, v| v.expires_at > now);
+        map.get(&sha(trimmed)).cloned()
+    };
+    match found {
+        Some(t) => {
+            let remain_sec = ((t.expires_at - now).max(0) + 999) / 1000;
+            wake_html_response(
+                StatusCode::OK,
+                devpulse_core::wake_page::render_wake_setup_page(
+                    &t.bot_name,
+                    t.fingerprint.as_deref(),
+                    t.expires_at,
+                    remain_sec,
+                    "团队 Hub · 跨设备 HTTPS",
+                ),
+            )
+        }
+        None => wake_html_response(
+            StatusCode::GONE,
+            devpulse_core::wake_page::render_wake_invalid_page(
+                "该一次性链接已过期（30 分钟有效）、已被使用或已被作废",
+            ),
+        ),
+    }
+}
+
+/// `POST /wake/{ticket}`：提交 Webhook 配置并原子作废一次性票据。
+pub async fn wake_submit(
+    State(h): State<Hub>,
+    Route(ticket): Route<String>,
+    Json(v): Json<Value>,
+) -> Response {
+    let trimmed = ticket.trim();
+    let now = now_ms();
+    if trimmed.is_empty() {
+        return (
+            StatusCode::GONE,
+            Json(json!({"error": "此一次性唤醒链接已过期、无效或已被使用"})),
+        )
+            .into_response();
+    }
+    let digest = sha(trimmed);
+    let exists = {
+        let mut map = h
+            .bot_wake_tickets
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        map.retain(|_, item| item.expires_at > now);
+        map.contains_key(&digest)
+    };
+    if !exists {
+        return (
+            StatusCode::GONE,
+            Json(json!({"error": "此一次性唤醒链接已过期、无效或已被使用"})),
+        )
+            .into_response();
+    }
+
+    // 先做表单校验，输入有误时不消费一次性票据
+    let Some(url_raw) = v["url"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "请填写唤醒 Webhook 地址"})),
+        )
+            .into_response();
+    };
+    let Some(secret) = v["secret"].as_str().map(str::trim) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "请填写至少 16 位签名密钥"})),
+        )
+            .into_response();
+    };
+    if secret.len() < 16 || secret.len() > 256 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "签名密钥长度需在 16 至 256 个字符之间"})),
+        )
+            .into_response();
+    }
+    let allow_private = v["allow_private"].as_bool().unwrap_or(false);
+    let Ok(url) = validate_wake_url(url_raw, allow_private) else {
+        let msg = if allow_private {
+            "唤醒地址格式无效（支持 http/https 与自定义端口）"
+        } else {
+            "公网唤醒需使用 HTTPS 域名；若目标为本机或局域网/Tailscale，请勾选允许内网唤醒"
+        };
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": msg}))).into_response();
+    };
+    let as_role: String = v["as_role"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(80)
+        .collect();
+    let auth_header = v["auth_header"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    // 原子消费一次性票据（防并发重放）
+    let ticket_info = {
+        let mut map = h
+            .bot_wake_tickets
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        match map.remove(&digest) {
+            Some(t) if t.expires_at > now => t,
+            _ => {
+                return (
+                    StatusCode::GONE,
+                    Json(json!({"error": "此一次性唤醒链接已被使用或已过期"})),
+                )
+                    .into_response();
+            }
+        }
+    };
+
+    let Ok(url_enc) = h.cipher.encrypt("bot_wake_url", url.as_str()) else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "加密唤醒地址失败"})),
+        )
+            .into_response();
+    };
+    let Ok(sec_enc) = h.cipher.encrypt("bot_wake_secret", secret) else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "加密签名密钥失败"})),
+        )
+            .into_response();
+    };
+    let auth_enc = match auth_header
+        .as_deref()
+        .map(|s| h.cipher.encrypt("bot_wake_auth", s))
+        .transpose()
+    {
+        Ok(v) => v,
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": "加密 Authorization 请求头失败"})),
+            )
+                .into_response();
+        }
+    };
+
+    let saved = {
+        let db = h.db();
+        if ensure_open(&db).is_err() {
+            Err((StatusCode::SERVICE_UNAVAILABLE, "服务当前只读".to_string()))
+        } else {
+            let bot_ok: bool = db
+                .prepare("SELECT 1 FROM hub_account_bots WHERE id=?1 AND owner_user_id=?2 AND confirmed=1")
+                .and_then(|mut s| s.exists(params![&ticket_info.bot_id, &ticket_info.owner_user_id]))
+                .unwrap_or(false);
+            if !bot_ok {
+                Err((StatusCode::GONE, "关联的 Bot 已不存在或已被吊销".to_string()))
+            } else {
+                db.execute(
+                    "INSERT INTO hub_bot_wakes(bot_id,as_role,webhook_url_enc,hmac_secret_enc,auth_header_enc,allow_private,state,last_error,updated_at)
+                     VALUES(?1,?2,?3,?4,?5,?6,'active',NULL,?7)
+                     ON CONFLICT(bot_id,as_role) DO UPDATE SET
+                       webhook_url_enc=excluded.webhook_url_enc,hmac_secret_enc=excluded.hmac_secret_enc,
+                       auth_header_enc=excluded.auth_header_enc,allow_private=excluded.allow_private,
+                       state='active',last_error=NULL,updated_at=excluded.updated_at",
+                    params![
+                        &ticket_info.bot_id,
+                        &as_role,
+                        &url_enc,
+                        &sec_enc,
+                        &auth_enc,
+                        allow_private,
+                        now
+                    ],
+                )
+                .map(|_| ())
+                .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "写入唤醒配置失败".to_string()))
+            }
+        }
+    };
+    if let Err((code, msg)) = saved {
+        return (code, Json(json!({"error": msg}))).into_response();
+    }
+    h.stream.notify_private_bot(ticket_info.owner_user_id, 0);
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "bot_id": ticket_info.bot_id,
+            "url": url.as_str(),
+            "allow_private": allow_private,
+            "as_role": as_role,
+        })),
+    )
+        .into_response()
+}
 
 fn is_private_or_tailscale_ip(ip: std::net::IpAddr) -> bool {
     match ip {
@@ -1367,26 +1648,88 @@ pub async fn route_v2(
                     check(exists)?;
                     let mut st = tx
                         .prepare(
-                            "SELECT as_role,allow_private,state,last_status,last_error,last_ring_at,auth_header_enc IS NOT NULL
+                            "SELECT as_role,webhook_url_enc,allow_private,state,last_status,last_error,last_ring_at,auth_header_enc IS NOT NULL
                              FROM hub_bot_wakes WHERE bot_id=?1 ORDER BY as_role ASC",
                         )
                         .map_err(|_| hidden())?;
                     let wakes: Vec<Value> = st
                         .query_map([bot], |r| {
+                            let url_enc: String = r.get(1)?;
+                            let url = h.cipher.decrypt("bot_wake_url", &url_enc).unwrap_or_default();
                             Ok(json!({
                                 "as_role": r.get::<_, String>(0)?,
-                                "allow_private": r.get::<_, bool>(1)?,
-                                "state": r.get::<_, String>(2)?,
-                                "last_status": r.get::<_, Option<i64>>(3)?,
-                                "last_error": r.get::<_, Option<String>>(4)?,
-                                "last_ring_at": r.get::<_, Option<i64>>(5)?,
-                                "has_auth_header": r.get::<_, bool>(6)?,
+                                "url": url,
+                                "allow_private": r.get::<_, bool>(2)?,
+                                "state": r.get::<_, String>(3)?,
+                                "last_status": r.get::<_, Option<i64>>(4)?,
+                                "last_error": r.get::<_, Option<String>>(5)?,
+                                "last_ring_at": r.get::<_, Option<i64>>(6)?,
+                                "has_auth_header": r.get::<_, bool>(7)?,
                             }))
                         })
                         .map_err(|_| hidden())?
                         .collect::<rusqlite::Result<Vec<_>>>()
                         .map_err(|_| hidden())?;
                     json!({"wakes": wakes})
+                }
+                "bridge/wake/ticket" => {
+                    let bot = field(&v, "bot")?;
+                    let (bname, bpub, confirmed): (String, Option<String>, i64) = tx
+                        .query_row(
+                            "SELECT bot_name,bot_pub_key,confirmed FROM hub_account_bots WHERE id=?1 AND owner_user_id=?2",
+                            params![bot, uid],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        )
+                        .map_err(|_| hidden())?;
+                    check(confirmed == 1)?;
+                    let display_name = if !bname.trim().is_empty() {
+                        bname.as_str()
+                    } else {
+                        v["bot_name"].as_str().unwrap_or("私人 Bot")
+                    };
+                    let fp = bpub.as_deref().map(fingerprint);
+                    let (raw_ticket, expires_at) =
+                        issue_hub_wake_ticket(&h, bot, &uid, display_name, fp, now)?;
+                    json!({
+                        "ticket": raw_ticket,
+                        "path": format!("/wake/{raw_ticket}"),
+                        "expires_at": expires_at,
+                        "ttl_sec": WAKE_TICKET_TTL_MS / 1000
+                    })
+                }
+                "bridge/wake/ticket/revoke" => {
+                    let bot = field(&v, "bot")?;
+                    let exists: bool = tx
+                        .prepare("SELECT 1 FROM hub_account_bots WHERE id=?1 AND owner_user_id=?2")
+                        .map_err(|_| hidden())?
+                        .exists(params![bot, uid])
+                        .map_err(|_| hidden())?;
+                    check(exists)?;
+                    let mut map = h
+                        .bot_wake_tickets
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    map.retain(|_, item| item.bot_id != bot);
+                    json!({"ok": true})
+                }
+                "bridge/wake/ticket/status" => {
+                    let bot = field(&v, "bot")?;
+                    let exists: bool = tx
+                        .prepare("SELECT 1 FROM hub_account_bots WHERE id=?1 AND owner_user_id=?2")
+                        .map_err(|_| hidden())?
+                        .exists(params![bot, uid])
+                        .map_err(|_| hidden())?;
+                    check(exists)?;
+                    let mut map = h
+                        .bot_wake_tickets
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    map.retain(|_, item| item.expires_at > now);
+                    let expires_at = map
+                        .values()
+                        .find(|item| item.bot_id == bot)
+                        .map(|item| item.expires_at);
+                    json!({"active": expires_at.is_some(), "expires_at": expires_at})
                 }
                 "bridge/wake/delete" => {
                     let bot = field(&v, "bot")?;
@@ -1397,11 +1740,16 @@ pub async fn route_v2(
                         .exists(params![bot, uid])
                         .map_err(|_| hidden())?;
                     check(exists)?;
-                    tx.execute(
-                        "DELETE FROM hub_bot_wakes WHERE bot_id=?1 AND as_role=?2",
-                        params![bot, as_role],
-                    )
-                    .map_err(|_| hidden())?;
+                    if v["all"].as_bool().unwrap_or(false) {
+                        tx.execute("DELETE FROM hub_bot_wakes WHERE bot_id=?1", [bot])
+                            .map_err(|_| hidden())?;
+                    } else {
+                        tx.execute(
+                            "DELETE FROM hub_bot_wakes WHERE bot_id=?1 AND as_role=?2",
+                            params![bot, as_role],
+                        )
+                        .map_err(|_| hidden())?;
+                    }
                     json!({"ok": true})
                 }
                 _ => return Err(hidden()),
@@ -1729,6 +2077,33 @@ pub async fn route_v2(
                     .map_err(|_| hidden())?;
                     json!({"ok": true})
                 }
+                "wake/ticket" => {
+                    // 对标 Hermesh `message wake`：允许已确认 Bot 申请 30 分钟一次性链接转交主人填写 Webhook，Bot 自身不接触密钥
+                    let (uid, bpub) = auth_bot_v2(&h, &tx, bot, &token)?;
+                    let (bname, confirmed): (String, i64) = tx
+                        .query_row(
+                            "SELECT bot_name,confirmed FROM hub_account_bots WHERE id=?1",
+                            [bot],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .map_err(|_| hidden())?;
+                    check(confirmed == 1)?;
+                    let (raw_ticket, expires_at) = issue_hub_wake_ticket(
+                        &h,
+                        bot,
+                        &uid,
+                        &bname,
+                        Some(fingerprint(&bpub)),
+                        now,
+                    )?;
+                    json!({
+                        "ok": true,
+                        "ticket": raw_ticket,
+                        "path": format!("/wake/{raw_ticket}"),
+                        "expires_at": expires_at,
+                        "ttl_sec": WAKE_TICKET_TTL_MS / 1000
+                    })
+                }
                 "wake/configure" => {
                     let _ = auth_bot_v2(&h, &tx, bot, &token)?;
                     let as_role = v["as_role"].as_str().unwrap_or("").trim().chars().take(80).collect::<String>();
@@ -2011,4 +2386,173 @@ async fn v2_multi_device_one_bot_bidirectional_e2ee_mailbox_and_offline_outbox()
 
     call("bridge/bot/revoke", &own, json!({"bot": bot_id})).await.unwrap();
     assert_eq!(call("catalog", "bot-tok", json!({"bot": bot_id})).await.unwrap_err().0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn v2_one_time_wake_link_owner_and_bot_flow() {
+    use devpulse_core::{bot::Identity, ids::new_id};
+    let h = Hub::open(std::path::Path::new(":memory:")).unwrap();
+    let auth = |id: &str, role: &str| {
+        let db = h.db();
+        db.execute(
+            "INSERT INTO users VALUES (?1,?1,?1,'hash',?2,0,NULL)",
+            params![id, role],
+        )
+        .unwrap();
+        h.issue_token(&db, id, None).unwrap()
+    };
+    let own = auth("owner", "member");
+    let admin = auth("admin", "admin");
+    let headers = |t: &str| {
+        let mut hd = HeaderMap::new();
+        hd.insert("authorization", format!("Bearer {t}").parse().unwrap());
+        hd
+    };
+    let call = |op: &str, t: &str, v: Value| {
+        route_v2(State(h.clone()), Route(op.into()), headers(t), Json(v))
+    };
+
+    let bot_id = new_id();
+    let mac_key = Identity::generate().unwrap();
+    let bot_key = Identity::generate().unwrap();
+    call(
+        "bridge/bot/register",
+        &own,
+        json!({
+            "bot": bot_id,
+            "device_id": "dev-mac",
+            "device_slug": "timonx-mac-mini",
+            "device_pub_key": mac_key.public(),
+            "ticket_hash": sha("pair-ticket")
+        }),
+    )
+    .await
+    .unwrap();
+    let claim = bot_key
+        .seal_v2(
+            &bot_id,
+            "dev-mac",
+            &mac_key.public(),
+            "pair/claim",
+            &json!({"token":"pair-ticket","token_hash":sha("bot-tok"),"profile":{"name":"Muse"}}),
+        )
+        .unwrap();
+    let mut hd = headers("pair-ticket");
+    hd.insert("x-bot-token-hash", sha("bot-tok").parse().unwrap());
+    hd.insert("x-bot-name", "Muse".parse().unwrap());
+    route_v2(State(h.clone()), Route("pair/claim".into()), hd, Json(json!(claim)))
+        .await
+        .unwrap();
+    call("bridge/bot/confirm", &own, json!({"bot": bot_id, "bot_name": "Muse"}))
+        .await
+        .unwrap();
+
+    // 1. 非本人（含管理员）无法生成一次性唤醒链接
+    assert_eq!(
+        call("bridge/wake/ticket", &admin, json!({"bot": bot_id}))
+            .await
+            .unwrap_err()
+            .0,
+        StatusCode::NOT_FOUND
+    );
+
+    // 2. 本人签发 30 分钟一次性链接 -> GET 返回 200 HTML -> 非法 POST 返回 400 不消费 -> 合法 POST 消费并加密落库
+    let t_resp = call("bridge/wake/ticket", &own, json!({"bot": bot_id}))
+        .await
+        .unwrap();
+    let t_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(t_resp.into_body(), 1024 * 1024).await.unwrap(),
+    )
+    .unwrap();
+    let raw_ticket = t_body["ticket"].as_str().unwrap().to_string();
+    assert_eq!(t_body["path"], format!("/wake/{raw_ticket}"));
+    assert_eq!(t_body["ttl_sec"], 1800);
+
+    let page = wake_page(State(h.clone()), Route(raw_ticket.clone())).await;
+    assert_eq!(page.status(), StatusCode::OK);
+    let html = String::from_utf8(
+        axum::body::to_bytes(page.into_body(), 1024 * 1024).await.unwrap().to_vec(),
+    )
+    .unwrap();
+    assert!(html.contains("Muse"));
+    assert!(html.contains("id=\"wakeForm\""));
+
+    // 非法输入（密钥不足 16 位）返回 400 且票据仍然有效
+    let bad = wake_submit(
+        State(h.clone()),
+        Route(raw_ticket.clone()),
+        Json(json!({"url": "https://example.com/wake", "secret": "too-short"})),
+    )
+    .await;
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+    // 合法提交成功并立即作废票据
+    let ok = wake_submit(
+        State(h.clone()),
+        Route(raw_ticket.clone()),
+        Json(json!({
+            "url": "https://example.com/wake",
+            "secret": "0123456789abcdef0123456789abcdef",
+            "auth_header": "Bearer hub-secret-token",
+            "as_role": "ops",
+            "allow_private": false
+        })),
+    )
+    .await;
+    assert_eq!(ok.status(), StatusCode::OK);
+
+    // 重放 GET / POST 均返回 410 Gone
+    assert_eq!(
+        wake_page(State(h.clone()), Route(raw_ticket.clone())).await.status(),
+        StatusCode::GONE
+    );
+    assert_eq!(
+        wake_submit(
+            State(h.clone()),
+            Route(raw_ticket.clone()),
+            Json(json!({"url": "https://example.com/wake", "secret": "0123456789abcdef0123456789abcdef"})),
+        )
+        .await
+        .status(),
+        StatusCode::GONE
+    );
+
+    // bridge/wake/list 返回解密后的 owner URL（不泄露 secret / auth_header）
+    let list_resp = call("bridge/wake/list", &own, json!({"bot": bot_id}))
+        .await
+        .unwrap();
+    let list_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(list_resp.into_body(), 1024 * 1024).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(list_body["wakes"][0]["url"], "https://example.com/wake");
+    assert_eq!(list_body["wakes"][0]["has_auth_header"], true);
+    assert_eq!(list_body["wakes"][0]["as_role"], "ops");
+
+    // 3. Bot 自身申请一次性链接（对标 Hermesh `message wake`），Owner 可查状态并一键作废
+    let bot_t_resp = call("wake/ticket", "bot-tok", json!({"bot": bot_id}))
+        .await
+        .unwrap();
+    let bot_t_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(bot_t_resp.into_body(), 1024 * 1024).await.unwrap(),
+    )
+    .unwrap();
+    let bot_ticket = bot_t_body["ticket"].as_str().unwrap().to_string();
+
+    let st_resp = call("bridge/wake/ticket/status", &own, json!({"bot": bot_id}))
+        .await
+        .unwrap();
+    let st_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(st_resp.into_body(), 1024 * 1024).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(st_body["active"], true);
+
+    call("bridge/wake/ticket/revoke", &own, json!({"bot": bot_id}))
+        .await
+        .unwrap();
+    assert_eq!(
+        wake_page(State(h.clone()), Route(bot_ticket)).await.status(),
+        StatusCode::GONE
+    );
 }

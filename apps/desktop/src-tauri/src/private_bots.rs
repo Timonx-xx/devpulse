@@ -25,6 +25,109 @@ struct HubBotHealth {
 }
 static HUB_HEALTH: std::sync::LazyLock<std::sync::Mutex<HashMap<String, HubBotHealth>>> =
     std::sync::LazyLock::new(Default::default);
+static HUB_WAKE_CACHE: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Option<Value>>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn set_hub_wake_cache(bot_id: &str, summary: Option<Value>) {
+    HUB_WAKE_CACHE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(bot_id.to_owned(), summary);
+}
+
+fn get_hub_wake_cache(bot_id: &str) -> Option<Option<Value>> {
+    HUB_WAKE_CACHE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(bot_id)
+        .cloned()
+}
+
+fn clear_hub_wake_cache(bot_id: &str) {
+    HUB_WAKE_CACHE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(bot_id);
+}
+
+async fn ensure_local_wake_listener(e: &Arc<Engine>, host: &str) -> Result<SocketAddr, String> {
+    let addr = address(host)?;
+    let mut servers = SERVERS.lock().await;
+    let servers = servers.get_or_insert_with(HashMap::new);
+    let alive = servers.get(&addr).is_some_and(|h| !h.is_finished());
+    if !alive {
+        servers.insert(addr, gw::listen(e.clone(), addr).await?);
+    }
+    Ok(addr)
+}
+
+async fn sync_pending_local_wake_to_hub(st: &AppState, bot_id: &str, space: &str) {
+    if !gw::wake::take_pending_hub_sync(bot_id) {
+        return;
+    }
+    let Some(cfg) = gw::wake::read_raw_config(bot_id) else {
+        return;
+    };
+    let Some(url) = cfg["url"].as_str() else {
+        return;
+    };
+    let Some(secret) = cfg["secret"].as_str() else {
+        return;
+    };
+    let res = bridge_v2(
+        &st.engine,
+        &st.hub,
+        space,
+        "wake/set",
+        json!({
+            "bot": bot_id,
+            "as_role": cfg["as_role"].as_str().unwrap_or(""),
+            "url": url,
+            "secret": secret,
+            "auth_header": cfg["auth_header"].as_str(),
+            "allow_private": cfg["allow_private"].as_bool().unwrap_or(false),
+        }),
+    )
+    .await;
+    if res.is_err() {
+        gw::wake::mark_pending_hub_sync(bot_id);
+    } else {
+        set_hub_wake_cache(
+            bot_id,
+            Some(json!({
+                "url": url,
+                "allow_private": cfg["allow_private"].as_bool().unwrap_or(false),
+                "has_auth_header": cfg["auth_header"].as_str().is_some_and(|s| !s.trim().is_empty()),
+                "as_role": cfg["as_role"].as_str().unwrap_or(""),
+                "source": "hub",
+            })),
+        );
+    }
+}
+
+async fn fetch_hub_wake_summary(st: &AppState, bot_id: &str, space: &str) -> Option<Option<Value>> {
+    let res = bridge_v2(&st.engine, &st.hub, space, "wake/list", json!({"bot": bot_id}))
+        .await
+        .ok()?;
+    let first = res["wakes"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|w| w["state"].as_str().unwrap_or("active") == "active").or_else(|| arr.first()))
+        .cloned()
+        .map(|w| {
+            json!({
+                "url": w["url"].as_str().unwrap_or(""),
+                "allow_private": w["allow_private"].as_bool().unwrap_or(false),
+                "has_auth_header": w["has_auth_header"].as_bool().unwrap_or(false),
+                "as_role": w["as_role"].as_str().unwrap_or(""),
+                "last_status": w["last_status"],
+                "last_error": w["last_error"],
+                "last_ring_at": w["last_ring_at"],
+                "source": "hub",
+            })
+        });
+    set_hub_wake_cache(bot_id, first.clone());
+    Some(first)
+}
 
 fn set_hub_health(bot_id: &str, ok: bool, reason: Option<String>) {
     let mut map = HUB_HEALTH.lock().unwrap_or_else(|p| p.into_inner());
@@ -607,10 +710,35 @@ pub async fn private_bot(
                 b["expires_in_ms"] = json!((expires - now).max(0));
                 // 安全约束：不再把 6 位确认码直接下发给前端列表，防止盲点确认；确认码必须由 Bot 端提供、用户在桌面输入核验
                 if !bid.is_empty() {
+                    let is_hub_v2 = b["mode"] == "hub_v2";
+                    let sp_owned = b["space"].as_str().map(str::to_owned);
+                    if is_hub_v2
+                        && hub_logged_in
+                        && let Some(ref sp) = sp_owned
+                    {
+                        sync_pending_local_wake_to_hub(&st, &bid, sp).await;
+                    }
+                    let local_configured = gw::wake::is_configured(&bid);
+                    let local_summary = gw::wake::summary(&bid);
+                    let hub_summary = if is_hub_v2 && hub_logged_in {
+                        if let Some(ref sp) = sp_owned {
+                            match fetch_hub_wake_summary(&st, &bid, sp).await {
+                                Some(v) => v,
+                                None => get_hub_wake_cache(&bid).flatten(),
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let effective_summary = hub_summary.or(local_summary);
+                    let effective_configured = effective_summary.is_some() || local_configured;
                     let s = store(&st);
-                    b["wake_configured"] = json!(gw::wake::is_configured(&bid));
-                    b["wake_summary"] = gw::wake::summary(&bid).unwrap_or(Value::Null);
+                    b["wake_configured"] = json!(effective_configured);
+                    b["wake_summary"] = effective_summary.unwrap_or(Value::Null);
                     b["wake_history"] = json!(s.bot_wake_history(&bid, 10).unwrap_or_default());
+                    b["wake_ticket_expires_at"] = json!(s.bot_wake_ticket_status(&bid).ok().flatten());
                 }
             }
             Ok(json!(bots))
@@ -1188,6 +1316,7 @@ pub async fn private_bot(
             }
             gw::delete_secret_compat(&format!("wake-{id}"));
             clear_hub_health(id);
+            clear_hub_wake_cache(id);
             reconcile(&st.engine).await?;
             if b["mode"] == "hub_v2"
                 && let Some(space) = b["space"].as_str()
@@ -1221,6 +1350,7 @@ pub async fn private_bot(
                 gw::delete_secret_compat(&name);
             }
             clear_hub_health(id);
+            clear_hub_wake_cache(id);
             reconcile(&st.engine).await?;
             if let Some(space) = b["space"].as_str() {
                 if b["mode"] == "hub_v2" {
@@ -1262,20 +1392,127 @@ pub async fn private_bot(
                     }),
                 )
                 .await?;
+                set_hub_wake_cache(
+                    id,
+                    Some(json!({
+                        "url": url,
+                        "allow_private": allow_private,
+                        "has_auth_header": auth_header.is_some_and(|s| !s.trim().is_empty()),
+                        "as_role": as_role.unwrap_or(""),
+                        "source": "hub",
+                    })),
+                );
             }
             Ok(json!(true))
         }
-        "wake" => {
-            let ticket = hash(&format!("{:?}", random::<32>()?));
-            store(&st).bot_wake_ticket(id, &ticket).map_err(err)?;
-            Ok(json!(format!(
-                "miaomo-bot wake --ticket {ticket} --url https://example.com/wake --secret <32字节密钥>"
-            )))
-        }
-        "test" => {
-            if !gw::wake::is_configured(id) {
-                return Err("尚未配置唤醒 Webhook，请先点击「配置唤醒」并完成配置".into());
+        "wake_ticket" => {
+            // 对标 Hermesh `message wake`：生成 30 分钟一次性唤醒配置链接（供 Owner 浏览器填写 Webhook，提交即作废）
+            let b = store(&st)
+                .bots()
+                .map_err(err)?
+                .into_iter()
+                .find(|x| x["id"] == id)
+                .ok_or("未找到该 Bot 绑定记录")?;
+            if b["enabled"].as_i64().unwrap_or(0) != 1 {
+                return Err("请先完成该 Bot 的 6 位确认码绑定，再配置唤醒".into());
             }
+            let bot_name = b["profile"]["name"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("私人 Bot")
+                .to_owned();
+            let is_hub_v2 = b["mode"] == "hub_v2";
+            let space = b["space"].as_str().map(str::to_owned);
+            let endpoint = b["endpoint"].as_str().unwrap_or("127.0.0.1").to_owned();
+
+            if is_hub_v2 && let Some(sp) = space.as_deref() {
+                let hub_url = st
+                    .hub
+                    .token_for(&store(&st), sp)?
+                    .map(|(u, _)| u)
+                    .ok_or("请先登录团队 Hub")?;
+                match bridge_v2(
+                    &st.engine,
+                    &st.hub,
+                    sp,
+                    "wake/ticket",
+                    json!({"bot": id, "bot_name": bot_name}),
+                )
+                .await
+                {
+                    Ok(res) if res["ticket"].as_str().is_some() => {
+                        let ticket = res["ticket"].as_str().unwrap().to_owned();
+                        let path = res["path"]
+                            .as_str()
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| format!("/wake/{ticket}"));
+                        let expires_at = res["expires_at"]
+                            .as_i64()
+                            .unwrap_or_else(|| now_ms() + 1_800_000);
+                        let _ = store(&st).bot_wake_ticket(id, &ticket);
+                        let url = format!("{}{}", hub_url.trim_end_matches('/'), path);
+                        let cli_command = format!(
+                            "miaomo-bot wake --url https://example.com/wake --secret <32字节密钥>"
+                        );
+                        return Ok(json!({
+                            "bot_id": id,
+                            "ticket": ticket,
+                            "url": url,
+                            "cli_command": cli_command,
+                            "expires_at": expires_at,
+                            "ttl_sec": 1800,
+                            "channel": "hub",
+                            "note": "30 分钟内有效，可在本机或手机/其他设备浏览器打开填写 Webhook，提交后立即失效。"
+                        }));
+                    }
+                    _ => {
+                        // Hub 尚未升级至支持 /wake/{ticket} 时，自动降级为本机回环一次性链接，提交后自动同步至 Hub
+                        let addr = ensure_local_wake_listener(&st.engine, "127.0.0.1").await?;
+                        let ticket = hash(&format!("{:?}", random::<32>()?));
+                        let expires_at = store(&st).bot_wake_ticket(id, &ticket).map_err(err)?;
+                        let url = format!("http://{addr}/wake/{ticket}");
+                        let cli_command = format!(
+                            "miaomo-bot wake --url https://example.com/wake --secret <32字节密钥>"
+                        );
+                        return Ok(json!({
+                            "bot_id": id,
+                            "ticket": ticket,
+                            "url": url,
+                            "cli_command": cli_command,
+                            "expires_at": expires_at,
+                            "ttl_sec": 1800,
+                            "channel": "local_fallback",
+                            "note": "当前团队 Hub 尚未升级一次性网页链接，已降级为本机一次性链接（仅本机浏览器打开，保存后自动同步至 Hub）。"
+                        }));
+                    }
+                }
+            }
+
+            let addr = ensure_local_wake_listener(&st.engine, &endpoint).await?;
+            let ticket = hash(&format!("{:?}", random::<32>()?));
+            let expires_at = store(&st).bot_wake_ticket(id, &ticket).map_err(err)?;
+            let url = format!("http://{addr}/wake/{ticket}");
+            let cli_command = format!(
+                "miaomo-bot wake --ticket {ticket} --url https://example.com/wake --secret <32字节密钥>"
+            );
+            let channel = if endpoint == "127.0.0.1" { "local" } else { "lan" };
+            Ok(json!({
+                "bot_id": id,
+                "ticket": ticket,
+                "url": url,
+                "cli_command": cli_command,
+                "expires_at": expires_at,
+                "ttl_sec": 1800,
+                "channel": channel,
+                "note": if channel == "local" {
+                    "30 分钟内有效，在本机浏览器打开填写 Webhook 地址与密钥，提交后立即失效。"
+                } else {
+                    "30 分钟内有效，可在局域网 / Tailscale 浏览器打开填写 Webhook 地址与密钥，提交后立即失效。"
+                }
+            }))
+        }
+        "wake_ticket_revoke" => {
+            store(&st).bot_wake_ticket_clear(id).map_err(err)?;
             let binding = store(&st)
                 .bots()
                 .ok()
@@ -1283,7 +1520,113 @@ pub async fn private_bot(
             if let Some(b) = binding
                 && b["mode"] == "hub_v2"
                 && let Some(space) = b["space"].as_str()
-                && let Ok(res) = bridge_v2(
+            {
+                let _ = bridge_v2(
+                    &st.engine,
+                    &st.hub,
+                    space,
+                    "wake/ticket/revoke",
+                    json!({"bot": id}),
+                )
+                .await;
+            }
+            Ok(json!(true))
+        }
+        "wake_status" => {
+            let b = store(&st)
+                .bots()
+                .map_err(err)?
+                .into_iter()
+                .find(|x| x["id"] == id)
+                .ok_or("未找到该 Bot 绑定记录")?;
+            let is_hub_v2 = b["mode"] == "hub_v2";
+            let space = b["space"].as_str().map(str::to_owned);
+            let mut hub_summary: Option<Value> = None;
+            let mut hub_ticket_exp: Option<i64> = None;
+            if is_hub_v2 && let Some(ref sp) = space {
+                sync_pending_local_wake_to_hub(&st, id, sp).await;
+                if let Some(s) = fetch_hub_wake_summary(&st, id, sp).await {
+                    hub_summary = s;
+                } else {
+                    hub_summary = get_hub_wake_cache(id).flatten();
+                }
+                if let Ok(ts) = bridge_v2(
+                    &st.engine,
+                    &st.hub,
+                    sp,
+                    "wake/ticket/status",
+                    json!({"bot": id}),
+                )
+                .await
+                {
+                    if ts["active"] == true {
+                        hub_ticket_exp = ts["expires_at"].as_i64();
+                    } else {
+                        // Hub 票据已消费或过期，同步清本地镜像票据避免 UI 残留倒计时
+                        let _ = store(&st).bot_wake_ticket_clear(id);
+                    }
+                }
+            }
+            let local_configured = gw::wake::is_configured(id);
+            let local_summary = gw::wake::summary(id);
+            let effective_summary = hub_summary.or(local_summary);
+            let effective_configured = effective_summary.is_some() || local_configured;
+            let (local_ticket_exp, wake_history) = {
+                let s = store(&st);
+                (
+                    s.bot_wake_ticket_status(id).ok().flatten(),
+                    s.bot_wake_history(id, 10).unwrap_or_default(),
+                )
+            };
+            let ticket_expires_at = hub_ticket_exp.or(local_ticket_exp);
+            Ok(json!({
+                "wake_configured": effective_configured,
+                "wake_summary": effective_summary.unwrap_or(Value::Null),
+                "wake_history": wake_history,
+                "ticket_active": ticket_expires_at.is_some(),
+                "ticket_expires_at": ticket_expires_at,
+            }))
+        }
+        "wake_delete" => {
+            gw::delete_secret_compat(&format!("wake-{id}"));
+            clear_hub_wake_cache(id);
+            let binding = store(&st)
+                .bots()
+                .ok()
+                .and_then(|bs| bs.into_iter().find(|b| b["id"] == id));
+            if let Some(b) = binding
+                && b["mode"] == "hub_v2"
+                && let Some(space) = b["space"].as_str()
+            {
+                bridge_v2(
+                    &st.engine,
+                    &st.hub,
+                    space,
+                    "wake/delete",
+                    json!({"bot": id, "all": true}),
+                )
+                .await?;
+            }
+            Ok(json!(true))
+        }
+        "wake" => {
+            let ticket = hash(&format!("{:?}", random::<32>()?));
+            let _ = store(&st).bot_wake_ticket(id, &ticket).map_err(err)?;
+            Ok(json!(format!(
+                "miaomo-bot wake --ticket {ticket} --url https://example.com/wake --secret <32字节密钥>"
+            )))
+        }
+        "test" => {
+            let binding = store(&st)
+                .bots()
+                .ok()
+                .and_then(|bs| bs.into_iter().find(|b| b["id"] == id));
+            if let Some(b) = binding
+                && b["mode"] == "hub_v2"
+                && let Some(space) = b["space"].as_str()
+            {
+                sync_pending_local_wake_to_hub(&st, id, space).await;
+                if let Ok(res) = bridge_v2(
                     &st.engine,
                     &st.hub,
                     space,
@@ -1291,14 +1634,18 @@ pub async fn private_bot(
                     json!({"bot": id}),
                 )
                 .await
-            {
-                if res["ok"] == true {
-                    return Ok(res["latency_ms"].clone());
+                {
+                    if res["ok"] == true {
+                        return Ok(res["latency_ms"].clone());
+                    }
+                    return Err(res["error"]
+                        .as_str()
+                        .unwrap_or("Hub 测试唤醒失败，请检查唤醒地址与密钥配置")
+                        .into());
                 }
-                return Err(res["error"]
-                    .as_str()
-                    .unwrap_or("Hub 测试唤醒失败，请检查唤醒地址与密钥配置")
-                    .into());
+            }
+            if !gw::wake::is_configured(id) {
+                return Err("尚未配置唤醒 Webhook，请先点击「唤醒配置」并完成配置".into());
             }
             gw::wake::send_with_record(Some(&st.engine), &json!({"bot_id": id, "intent": "test"}))
                 .await

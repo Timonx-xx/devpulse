@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, type TaskDetail } from "../api";
 import { actions, toast, toastError, useStore } from "../store";
 import { Dialog } from "./Dialog";
@@ -24,6 +25,29 @@ export type WakeSummary = {
   allow_private?: boolean;
   has_auth_header?: boolean;
   as_role?: string;
+  last_status?: number | null;
+  last_error?: string | null;
+  last_ring_at?: number | null;
+  source?: "hub" | "local" | string;
+};
+
+export type WakeTicketResult = {
+  bot_id: string;
+  ticket: string;
+  url: string;
+  cli_command: string;
+  expires_at: number;
+  ttl_sec?: number;
+  channel?: "hub" | "local" | "lan" | "local_fallback" | string;
+  note?: string;
+};
+
+export type WakeStatusResult = {
+  wake_configured: boolean;
+  wake_summary?: WakeSummary | null;
+  wake_history?: WakeHistoryItem[];
+  ticket_active?: boolean;
+  ticket_expires_at?: number | null;
 };
 
 export type BindingState =
@@ -59,6 +83,7 @@ export type Binding = {
   wake_configured?: boolean;
   wake_summary?: WakeSummary | null;
   wake_history?: WakeHistoryItem[];
+  wake_ticket_expires_at?: number | null;
   profile: { name?: string; sub_roles?: string[] };
   projects: { id: string; remote: number }[];
 };
@@ -512,12 +537,21 @@ export function PrivateBots() {
   const [busy, setBusy] = useState(false);
   const [verifyingId, setVerifyingId] = useState<string | null>(null);
   const [expandedAdv, setExpandedAdv] = useState<Record<string, boolean>>({});
-  const [wakeEditorBot, setWakeEditorBot] = useState<string | null>(null);
+  const [wakeDialogBotId, setWakeDialogBotId] = useState<string | null>(null);
+  const [wakeTab, setWakeTab] = useState<"link" | "direct">("link");
   const [wakeUrl, setWakeUrl] = useState("");
   const [wakeSecret, setWakeSecret] = useState("");
   const [wakeAuth, setWakeAuth] = useState("");
+  const [wakeRole, setWakeRole] = useState("");
   const [wakeAllowPrivate, setWakeAllowPrivate] = useState(false);
-  const [wakeCliGuide, setWakeCliGuide] = useState<{ botId: string; command: string } | null>(null);
+  const [wakeTicket, setWakeTicket] = useState<WakeTicketResult | null>(null);
+  const [wakeTicketDone, setWakeTicketDone] = useState(false);
+  const [wakeTicketExpiresAt, setWakeTicketExpiresAt] = useState<number | null>(null);
+  const [wakeShowCli, setWakeShowCli] = useState(false);
+  const [wakeCopied, setWakeCopied] = useState<"url" | "cli" | "ticket" | "secret" | null>(null);
+  const [wakeLiveSummary, setWakeLiveSummary] = useState<WakeSummary | null>(null);
+  const [wakeLiveConfigured, setWakeLiveConfigured] = useState(false);
+  const [wakeLiveHistory, setWakeLiveHistory] = useState<WakeHistoryItem[]>([]);
 
   // Hermesh 风格「连接 Bot」三步向导弹窗状态
   const [wizardOpen, setWizardOpen] = useState(false);
@@ -876,17 +910,102 @@ export function PrivateBots() {
     }
   }
 
-  const openWakeEditor = (b: Binding) => {
-    if (wakeEditorBot === b.id) {
-      setWakeEditorBot(null);
-      return;
-    }
-    setWakeEditorBot(b.id);
+  const wakeDialogBot = useMemo(
+    () => (wakeDialogBotId ? bindings.find((b) => b.id === wakeDialogBotId) ?? null : null),
+    [bindings, wakeDialogBotId],
+  );
+
+  // 唤醒配置弹窗打开时定时轮询状态，自动感知浏览器提交一次性链接后的即时生效
+  useEffect(() => {
+    if (!wakeDialogBotId) return;
+    let cancelled = false;
+    const pollWake = async () => {
+      try {
+        const res = await request<WakeStatusResult>("wake_status", { id: wakeDialogBotId });
+        if (cancelled || !res) return;
+        setWakeLiveConfigured(Boolean(res.wake_configured));
+        setWakeLiveSummary(res.wake_summary ?? null);
+        if (Array.isArray(res.wake_history)) setWakeLiveHistory(res.wake_history);
+        setWakeTicketExpiresAt(res.ticket_expires_at ?? null);
+        if (
+          wakeTicket &&
+          wakeTicket.bot_id === wakeDialogBotId &&
+          !res.ticket_active &&
+          res.wake_configured
+        ) {
+          setWakeTicketDone(true);
+          void refresh().catch(() => {});
+        }
+      } catch {
+        // 静默重试
+      }
+    };
+    void pollWake();
+    const timer = setInterval(() => {
+      setNowTick(Date.now());
+      void pollWake();
+    }, 2000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [wakeDialogBotId, wakeTicket]);
+
+  const markWakeCopied = (kind: "url" | "cli" | "ticket" | "secret") => {
+    setWakeCopied(kind);
+    setTimeout(() => setWakeCopied((cur) => (cur === kind ? null : cur)), 2000);
+  };
+
+  const openWakeDialog = (b: Binding, initialTab: "link" | "direct" = "link") => {
+    setWakeDialogBotId(b.id);
+    setWakeTab(initialTab);
     setWakeUrl(b.wake_summary?.url ?? "");
     setWakeSecret(genWakeSecret());
     setWakeAuth("");
+    setWakeRole(b.wake_summary?.as_role ?? "");
     setWakeAllowPrivate(Boolean(b.wake_summary?.allow_private));
+    setWakeLiveConfigured(Boolean(b.wake_configured));
+    setWakeLiveSummary(b.wake_summary ?? null);
+    setWakeLiveHistory(b.wake_history ?? []);
+    setWakeTicketExpiresAt(b.wake_ticket_expires_at ?? null);
+    setWakeShowCli(false);
+    if (wakeTicket?.bot_id !== b.id) {
+      setWakeTicket(null);
+      setWakeTicketDone(false);
+    }
   };
+
+  async function generateWakeTicket(b: Binding) {
+    setBusy(true);
+    try {
+      const res = await request<WakeTicketResult>("wake_ticket", { id: b.id });
+      setWakeTicket(res);
+      setWakeTicketDone(false);
+      setWakeTicketExpiresAt(res.expires_at ?? Date.now() + 1_800_000);
+      setNowTick(Date.now());
+      toast("已生成一次性唤醒链接", "30 分钟内有效，提交 Webhook 后立即失效", "success");
+    } catch (e) {
+      toastError(e);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function revokeWakeTicket(b: Binding) {
+    setBusy(true);
+    try {
+      await request("wake_ticket_revoke", { id: b.id });
+      setWakeTicket(null);
+      setWakeTicketDone(false);
+      setWakeTicketExpiresAt(null);
+      toast("已作废一次性链接", "旧链接已立即失效", "success");
+      await refresh();
+    } catch (e) {
+      toastError(e);
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function saveWakeConfig(b: Binding) {
     if (!wakeUrl.trim()) {
@@ -900,10 +1019,17 @@ export function PrivateBots() {
         url: wakeUrl.trim(),
         secret: wakeSecret.trim(),
         auth_header: wakeAuth.trim() || null,
+        as_role: wakeRole.trim(),
         allow_private: wakeAllowPrivate,
       });
-      toast("唤醒配置已保存", "现在可点击「测试」校验送达", "success");
-      setWakeEditorBot(null);
+      setWakeLiveConfigured(true);
+      setWakeLiveSummary({
+        url: wakeUrl.trim(),
+        allow_private: wakeAllowPrivate,
+        has_auth_header: Boolean(wakeAuth.trim()),
+        as_role: wakeRole.trim(),
+      });
+      toast("唤醒配置已保存", "现在可点击「测试唤醒」校验送达", "success");
       await refresh();
     } catch (e) {
       toastError(e);
@@ -912,7 +1038,31 @@ export function PrivateBots() {
     }
   }
 
-  async function runCardAction(action: "revoke" | "ungrant_local" | "test" | "wake" | "reset", b: Binding) {
+  async function deleteWakeConfig(b: Binding) {
+    const ok = await confirmDialog(
+      "清除唤醒配置？",
+      "会移除当前 Bot 的 Webhook 唤醒地址与签名密钥；之后收到新消息时不再主动推送唤醒，可随时重新配置。",
+      { danger: true, okText: "确认清除" },
+    );
+    if (!ok) return;
+    setBusy(true);
+    try {
+      await request("wake_delete", { id: b.id });
+      setWakeLiveConfigured(false);
+      setWakeLiveSummary(null);
+      setWakeUrl("");
+      setWakeAuth("");
+      setWakeRole("");
+      toast("已清除唤醒配置", "", "success");
+      await refresh();
+    } catch (e) {
+      toastError(e);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function runCardAction(action: "revoke" | "ungrant_local" | "test" | "reset", b: Binding) {
     if (action === "revoke") {
       const ok = await confirmDialog(
         b.mode === "hub_v2" ? "全局吊销这个 Bot？" : "吊销这个 Bot？",
@@ -960,8 +1110,6 @@ export function PrivateBots() {
       const res = await request<string>(action, { id: b.id });
       if (action === "test") {
         toast("唤醒测试已送达", `${String(res)} ms`, "success");
-      } else if (action === "wake") {
-        setWakeCliGuide({ botId: b.id, command: String(res) });
       } else if (action === "ungrant_local") {
         toast("已停用本机访问", "其他设备的授权保持不变", "success");
       } else if (action === "revoke") {
@@ -1141,6 +1289,11 @@ export function PrivateBots() {
                     <span className={"pill " + badge.cls} data-testid={`bot-status-${b.id}`}>
                       {badge.label}
                     </span>
+                    {b.wake_configured && (
+                      <span className="pill team-st-ok" data-testid={`bot-wake-pill-${b.id}`}>
+                        已配唤醒
+                      </span>
+                    )}
                     {b.fingerprint && <span className="pill">指纹 {b.fingerprint}</span>}
                     {b.profile.sub_roles?.map((r) => (
                       <span key={r} className="pill">
@@ -1163,6 +1316,16 @@ export function PrivateBots() {
                     >
                       <Icon name="refresh" size={13} />
                       <span>{isVerifying ? "校验中…" : "验证连接"}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn small"
+                      disabled={busy}
+                      data-testid={`bot-wake-entry-${b.id}`}
+                      onClick={() => openWakeDialog(b, "link")}
+                    >
+                      <Icon name="bell" size={13} />
+                      <span>{b.wake_configured ? "唤醒已配置" : "唤醒配置"}</span>
                     </button>
                     <button type="button" className="btn small" disabled={busy} onClick={() => openPermDialog(b)}>
                       <Icon name="shield" size={13} />
@@ -1248,7 +1411,23 @@ export function PrivateBots() {
                   {advOpen && (
                     <>
                       <div className="bot-card-adv-body">
-                        <button type="button" className="btn small" disabled={busy} onClick={() => openWakeEditor(b)}>
+                        <button
+                          type="button"
+                          className="btn small"
+                          disabled={busy}
+                          onClick={() => {
+                            openWakeDialog(b, "link");
+                            void generateWakeTicket(b);
+                          }}
+                        >
+                          生成一次性唤醒链接
+                        </button>
+                        <button
+                          type="button"
+                          className="btn small"
+                          disabled={busy}
+                          onClick={() => openWakeDialog(b, "direct")}
+                        >
                           配置唤醒
                         </button>
                         <button
@@ -1257,20 +1436,12 @@ export function PrivateBots() {
                           disabled={busy || b.wake_configured === false}
                           title={
                             b.wake_configured === false
-                              ? "尚未配置唤醒 Webhook，请先点击「配置唤醒」"
+                              ? "尚未配置唤醒 Webhook，请先点击「唤醒配置」"
                               : "发送一次测试唤醒请求"
                           }
                           onClick={() => void runCardAction("test", b)}
                         >
                           测试
-                        </button>
-                        <button
-                          type="button"
-                          className="btn ghost small"
-                          disabled={busy}
-                          onClick={() => void runCardAction("wake", b)}
-                        >
-                          生成 CLI 唤醒命令
                         </button>
                         {b.space && (
                           <button
@@ -1283,78 +1454,6 @@ export function PrivateBots() {
                           </button>
                         )}
                       </div>
-
-                      {wakeCliGuide?.botId === b.id && (
-                        <div className="bot-cmd-card">
-                          <div className="bot-guide-head">
-                            <span className="small">30 分钟内运行下面命令完成唤醒地址配置</span>
-                            <button
-                              type="button"
-                              className="btn small"
-                              onClick={() =>
-                                void copyText(wakeCliGuide.command).then((ok) => {
-                                  if (ok) toast("已复制", "", "success");
-                                })
-                              }
-                            >
-                              复制命令
-                            </button>
-                          </div>
-                          <pre className="bot-cmd-pre">{wakeCliGuide.command}</pre>
-                        </div>
-                      )}
-
-                      {wakeEditorBot === b.id && (
-                        <div className="bot-wake-panel" data-testid={`bot-wake-panel-${b.id}`}>
-                          <div className="bot-wake-grid">
-                            <span className="bot-wake-lbl">Webhook 地址</span>
-                            <input
-                              className="input"
-                              aria-label="唤醒 Webhook 地址"
-                              placeholder="https://example.com/wake 或 http://127.0.0.1:8787/wake"
-                              value={wakeUrl}
-                              onChange={(e) => setWakeUrl(e.target.value)}
-                            />
-                            <span className="bot-wake-lbl">签名密钥</span>
-                            <input
-                              className="input"
-                              aria-label="唤醒签名密钥"
-                              value={wakeSecret}
-                              onChange={(e) => setWakeSecret(e.target.value)}
-                            />
-                            <span className="bot-wake-lbl">Authorization</span>
-                            <input
-                              className="input"
-                              aria-label="唤醒 Authorization 头"
-                              placeholder="可选，如 Bearer <token>"
-                              value={wakeAuth}
-                              onChange={(e) => setWakeAuth(e.target.value)}
-                            />
-                          </div>
-                          <label className="bot-wake-check">
-                            <input
-                              type="checkbox"
-                              aria-label="允许唤醒本机回环或局域网 / Tailscale 地址"
-                              checked={wakeAllowPrivate}
-                              onChange={(e) => setWakeAllowPrivate(e.target.checked)}
-                            />
-                            <span>允许唤醒本机回环（127.0.0.1 / ::1）或局域网 / Tailscale 地址</span>
-                          </label>
-                          <div className="bot-wake-acts">
-                            <button
-                              type="button"
-                              className="btn primary small"
-                              disabled={busy || !wakeUrl.trim() || wakeSecret.trim().length < 16}
-                              onClick={() => void saveWakeConfig(b)}
-                            >
-                              保存唤醒配置
-                            </button>
-                            <button type="button" className="btn small" onClick={() => setWakeEditorBot(null)}>
-                              取消
-                            </button>
-                          </div>
-                        </div>
-                      )}
 
                       {b.wake_history && b.wake_history.length > 0 && (
                         <div className="bot-wake-hist" data-testid={`bot-wake-hist-${b.id}`}>
@@ -1733,6 +1832,388 @@ export function PrivateBots() {
                     </div>
                   </div>
                 )}
+              </div>
+            )}
+          </div>
+        </Dialog>
+      )}
+
+      {/* Hermesh 对标：Bot 唤醒配置弹窗（30 分钟一次性链接 + 本机直填 Webhook） */}
+      {wakeDialogBot && (
+        <Dialog
+          title={`唤醒配置 · ${wakeDialogBot.profile.name || "私人 Bot"}`}
+          wide
+          onClose={() => setWakeDialogBotId(null)}
+          actions={
+            <>
+              {wakeLiveConfigured && (
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={busy}
+                  onClick={() => void runCardAction("test", wakeDialogBot)}
+                >
+                  发送测试唤醒
+                </button>
+              )}
+              <button type="button" className="btn primary" onClick={() => setWakeDialogBotId(null)}>
+                完成
+              </button>
+            </>
+          }
+        >
+          <div className="bot-wiz-body" data-testid="bot-wake-dialog">
+            <div className="bot-wake-status-bar">
+              <div className="bot-wake-status-main">
+                <span className={"pill " + (wakeLiveConfigured ? "team-st-ok" : "team-st-muted")}>
+                  {wakeLiveConfigured ? "已配置唤醒" : "未配置唤醒"}
+                </span>
+                {wakeLiveSummary?.url ? (
+                  <code className="bot-wake-summary-url" title={wakeLiveSummary.url}>
+                    {wakeLiveSummary.url}
+                  </code>
+                ) : (
+                  <span className="bot-wake-lbl">
+                    收到新任务或待审批提醒时，主动向你的 Webhook 发送无明文 HMAC-SHA256 签名请求。
+                  </span>
+                )}
+                {wakeLiveSummary?.allow_private && <span className="pill">允许内网</span>}
+                {wakeLiveSummary?.has_auth_header && <span className="pill">已配 Auth</span>}
+                {wakeLiveSummary?.as_role && <span className="pill">角色 {wakeLiveSummary.as_role}</span>}
+              </div>
+              {wakeLiveConfigured && (
+                <div className="bot-wake-acts">
+                  <button
+                    type="button"
+                    className="btn ghost small danger"
+                    disabled={busy}
+                    onClick={() => void deleteWakeConfig(wakeDialogBot)}
+                  >
+                    <Icon name="trash" size={13} />
+                    <span>清除唤醒</span>
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <div className="bot-copy-tabs" role="tablist" aria-label="唤醒配置方式">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={wakeTab === "link"}
+                className={"team-chip" + (wakeTab === "link" ? " on" : "")}
+                data-testid="bot-wake-tab-link"
+                onClick={() => setWakeTab("link")}
+              >
+                <Icon name="link" size={13} />
+                <span>一次性配置链接（对标 Hermesh）</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={wakeTab === "direct"}
+                className={"team-chip" + (wakeTab === "direct" ? " on" : "")}
+                data-testid="bot-wake-tab-direct"
+                onClick={() => setWakeTab("direct")}
+              >
+                <Icon name="sliders" size={13} />
+                <span>本机直接填写 Webhook</span>
+              </button>
+            </div>
+
+            {wakeTab === "link" ? (
+              <div className="bot-wake-ticket-sec" data-testid="bot-wake-link-pane">
+                <p className="bot-code-desc">
+                  对标 Hermesh <code>message wake</code>：生成有效期 <strong>30 分钟</strong>的一次性安全链接，由你本人打开填写 Webhook 地址与签名密钥，提交后链接立即失效，密钥不经过 Bot 对话上下文。
+                </p>
+
+                {wakeTicket && wakeTicket.bot_id === wakeDialogBot.id ? (
+                  <>
+                    {wakeTicketDone ? (
+                      <div className="bot-verify-box is-ok" data-testid="bot-wake-ticket-done">
+                        <Icon name="checkCircle" size={18} />
+                        <div>
+                          <strong>已完成唤醒配置，一次性链接已自动失效</strong>
+                          <p>
+                            {wakeLiveSummary?.url
+                              ? `当前生效 Webhook：${wakeLiveSummary.url}。可点击下方「发送测试唤醒」确认送达。`
+                              : "配置已保存，可点击下方「发送测试唤醒」确认送达。"}
+                          </p>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="bot-cmd-card" data-testid="bot-wake-ticket-card">
+                        <div className="bot-wiz-wait">
+                          <span
+                            className={
+                              "pill " +
+                              (wakeTicket.expires_at > nowTick ? "team-st-warn" : "team-st-muted")
+                            }
+                          >
+                            {wakeTicket.expires_at > nowTick ? "等待填写 · 单次有效" : "链接已过期"}
+                          </span>
+                          <span className="small">
+                            {wakeTicket.expires_at > nowTick
+                              ? `剩余 ${formatCountdown(wakeTicket.expires_at - nowTick)}`
+                              : "请重新生成"}
+                          </span>
+                          <span className="pill">
+                            {wakeTicket.channel === "hub"
+                              ? "团队 Hub · 跨设备 HTTPS"
+                              : wakeTicket.channel === "lan"
+                                ? "局域网 / Tailscale 网关"
+                                : wakeTicket.channel === "local_fallback"
+                                  ? "本机回退（保存后同步 Hub）"
+                                  : "本机回环网关"}
+                          </span>
+                        </div>
+
+                        <div className="bot-wake-link-row">
+                          <input
+                            className="input bot-wake-mono"
+                            readOnly
+                            aria-label="一次性唤醒配置链接"
+                            value={wakeTicket.url}
+                            onFocus={(e) => e.target.select()}
+                          />
+                          <button
+                            type="button"
+                            className="btn primary small"
+                            onClick={() =>
+                              void copyText(wakeTicket.url).then((ok) => {
+                                if (ok) {
+                                  markWakeCopied("url");
+                                  toast("已复制一次性链接", "30 分钟内打开即可填写 Webhook", "success");
+                                }
+                              })
+                            }
+                          >
+                            <Icon name={wakeCopied === "url" ? "check" : "copy"} size={13} />
+                            <span>{wakeCopied === "url" ? "已复制" : "复制链接"}</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="btn small"
+                            disabled={wakeTicket.expires_at <= nowTick}
+                            onClick={() => void openUrl(wakeTicket.url).catch(toastError)}
+                          >
+                            <Icon name="external" size={13} />
+                            <span>浏览器打开填写</span>
+                          </button>
+                        </div>
+
+                        {wakeTicket.note && <span className="bot-wake-lbl">{wakeTicket.note}</span>}
+
+                        <div className="bot-wake-acts">
+                          <button
+                            type="button"
+                            className="btn small"
+                            disabled={busy}
+                            onClick={() => void generateWakeTicket(wakeDialogBot)}
+                          >
+                            <Icon name="refresh" size={13} />
+                            <span>重新生成链接</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="btn ghost small danger"
+                            disabled={busy}
+                            onClick={() => void revokeWakeTicket(wakeDialogBot)}
+                          >
+                            <span>作废当前链接</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="bot-adv-toggle"
+                            aria-expanded={wakeShowCli}
+                            onClick={() => setWakeShowCli((v) => !v)}
+                          >
+                            <Icon name={wakeShowCli ? "chevronDown" : "chevron"} size={12} />
+                            <span>CLI 票据命令与原始票据</span>
+                          </button>
+                        </div>
+
+                        {wakeShowCli && (
+                          <div className="bot-wake-cli-box" data-testid="bot-wake-cli-box">
+                            <div className="bot-guide-head">
+                              <span className="small">CLI 唤醒命令（供 Bot 或脚本直接配置）</span>
+                              <button
+                                type="button"
+                                className="btn small"
+                                onClick={() =>
+                                  void copyText(wakeTicket.cli_command).then((ok) => {
+                                    if (ok) {
+                                      markWakeCopied("cli");
+                                      toast("已复制 CLI 命令", "", "success");
+                                    }
+                                  })
+                                }
+                              >
+                                {wakeCopied === "cli" ? "已复制" : "复制命令"}
+                              </button>
+                            </div>
+                            <pre className="bot-cmd-pre">{wakeTicket.cli_command}</pre>
+                            <div className="bot-guide-head">
+                              <span className="small">一次性票据（Ticket）</span>
+                              <button
+                                type="button"
+                                className="btn ghost small"
+                                onClick={() =>
+                                  void copyText(wakeTicket.ticket).then((ok) => {
+                                    if (ok) {
+                                      markWakeCopied("ticket");
+                                      toast("已复制票据", "", "success");
+                                    }
+                                  })
+                                }
+                              >
+                                {wakeCopied === "ticket" ? "已复制" : "复制票据"}
+                              </button>
+                            </div>
+                            <pre className="bot-cmd-pre">{wakeTicket.ticket}</pre>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <div className="bot-cmd-card" data-testid="bot-wake-ticket-empty">
+                    {wakeTicketExpiresAt && wakeTicketExpiresAt > nowTick ? (
+                      <div className="bot-wiz-wait">
+                        <span className="pill team-st-warn">已有待使用票据</span>
+                        <span className="small">
+                          剩余 {formatCountdown(wakeTicketExpiresAt - nowTick)}（一次性票据不保留明文，可重新生成新链接覆盖或直接作废）
+                        </span>
+                      </div>
+                    ) : (
+                      <span className="bot-wake-lbl">
+                        点击下方按钮签发 30 分钟一次性唤醒票据与网页链接；支持在浏览器填写 Webhook URL、HMAC 密钥与可选 Authorization 头。
+                      </span>
+                    )}
+                    <div className="bot-wake-acts">
+                      <button
+                        type="button"
+                        className="btn primary small"
+                        disabled={busy}
+                        data-testid="bot-gen-wake-link"
+                        onClick={() => void generateWakeTicket(wakeDialogBot)}
+                      >
+                        <Icon name="link" size={13} />
+                        <span>生成一次性唤醒链接（30 分钟有效）</span>
+                      </button>
+                      {wakeTicketExpiresAt && wakeTicketExpiresAt > nowTick && (
+                        <button
+                          type="button"
+                          className="btn ghost small danger"
+                          disabled={busy}
+                          onClick={() => void revokeWakeTicket(wakeDialogBot)}
+                        >
+                          作废旧票据
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="bot-wake-panel" data-testid={`bot-wake-panel-${wakeDialogBot.id}`}>
+                <div className="bot-wake-grid">
+                  <span className="bot-wake-lbl">Webhook 地址</span>
+                  <input
+                    className="input bot-wake-mono"
+                    aria-label="唤醒 Webhook 地址"
+                    placeholder="https://example.com/wake 或 http://127.0.0.1:8787/wake"
+                    value={wakeUrl}
+                    onChange={(e) => {
+                      const next = e.target.value;
+                      setWakeUrl(next);
+                      if (
+                        /^https?:\/\/(127\.|localhost\b|\[::1\]|10\.|192\.168\.|100\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(
+                          next.trim(),
+                        )
+                      ) {
+                        setWakeAllowPrivate(true);
+                      }
+                    }}
+                  />
+                  <span className="bot-wake-lbl">签名密钥</span>
+                  <div className="bot-wake-link-row">
+                    <input
+                      className="input bot-wake-mono"
+                      aria-label="唤醒签名密钥"
+                      value={wakeSecret}
+                      onChange={(e) => setWakeSecret(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="btn small"
+                      onClick={() => setWakeSecret(genWakeSecret())}
+                    >
+                      随机生成
+                    </button>
+                    <button
+                      type="button"
+                      className="btn small"
+                      onClick={() =>
+                        void copyText(wakeSecret).then((ok) => {
+                          if (ok) markWakeCopied("secret");
+                        })
+                      }
+                    >
+                      {wakeCopied === "secret" ? "已复制" : "复制"}
+                    </button>
+                  </div>
+                  <span className="bot-wake-lbl">Authorization</span>
+                  <input
+                    className="input bot-wake-mono"
+                    aria-label="唤醒 Authorization 头"
+                    placeholder="可选，如 Bearer <token>"
+                    value={wakeAuth}
+                    onChange={(e) => setWakeAuth(e.target.value)}
+                  />
+                  <span className="bot-wake-lbl">角色过滤</span>
+                  <input
+                    className="input bot-wake-mono"
+                    aria-label="唤醒角色过滤"
+                    placeholder="可选 as_role，留空匹配全部角色（如 ops）"
+                    value={wakeRole}
+                    onChange={(e) => setWakeRole(e.target.value)}
+                  />
+                </div>
+                <label className="bot-wake-check">
+                  <input
+                    type="checkbox"
+                    aria-label="允许唤醒本机回环或局域网 / Tailscale 地址"
+                    checked={wakeAllowPrivate}
+                    onChange={(e) => setWakeAllowPrivate(e.target.checked)}
+                  />
+                  <span>允许唤醒本机回环（127.0.0.1 / ::1）或局域网 / Tailscale 地址</span>
+                </label>
+                <div className="bot-wake-acts">
+                  <button
+                    type="button"
+                    className="btn primary small"
+                    disabled={busy || !wakeUrl.trim() || wakeSecret.trim().length < 16}
+                    onClick={() => void saveWakeConfig(wakeDialogBot)}
+                  >
+                    保存唤醒配置
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {wakeLiveHistory.length > 0 && (
+              <div className="bot-wake-hist" data-testid={`bot-wake-dialog-hist-${wakeDialogBot.id}`}>
+                <span>最近唤醒记录：</span>
+                {wakeLiveHistory.slice(0, 5).map((h) => (
+                  <div key={h.id} className="bot-wake-hist-row">
+                    <span className={"pill " + (h.ok ? "team-st-ok" : "team-st-danger")}>
+                      {h.ok ? `HTTP ${h.status_code ?? 200}` : h.error || "失败"}
+                    </span>
+                    <span>{h.intent}</span>
+                    {h.latency_ms != null && <span>{h.latency_ms} ms</span>}
+                  </div>
+                ))}
               </div>
             )}
           </div>
