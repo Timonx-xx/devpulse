@@ -32,7 +32,7 @@
 | **Windows 桌面安装包** | [前往 Releases 下载最新 x64 安装包](https://github.com/Timonx-xx/miaomo/releases/latest) | 下载 `Miaomo_<版本>_x64-setup.exe`，无需管理员权限 |
 | **macOS 桌面安装包** | [前往 Releases 下载 Apple Silicon / Intel 安装包](https://github.com/Timonx-xx/miaomo/releases/latest) | M 系列芯片下载 `Miaomo_<版本>_aarch64.dmg`，Intel 芯片下载 `Miaomo_<版本>_x64.dmg`（需 macOS 13 以上）；首次打开需[手动放行一次](#在-macos-上安装) |
 | **新手图文入门手册** | [在线阅读图文手册（含真实截图）](https://timonx-xx.github.io/miaomo/) | 面向零门槛同事：安装向导、连 Agent、飞书个人/成员/管理员三路径绑定、胶囊协作、需求拆解与偏离检测；桌面端「设置 → 关于」也可一键打开 |
-| **Bot / 插件开发者 CLI** | [Releases 预编译二进制](https://github.com/Timonx-xx/miaomo/releases/latest) | 随版发布 `miaomo-bot-*`（附 `devpulse-bot-*` 兼容别名）与 `miaomo-plugin-*`（Linux musl / macOS arm64 & x86_64 / Windows x64） |
+| **Bot / 插件开发者 CLI** | [Releases 预编译二进制](https://github.com/Timonx-xx/miaomo/releases/latest) | 随版发布 `miaomo-bot-*`与 `miaomo-plugin-*`（Linux musl / macOS arm64 & x86_64 / Windows x64） |
 | **团队中心（Hub，可选）** | [Releases 原生二进制](https://github.com/Timonx-xx/miaomo/releases/latest) · [部署指南](docs/hub-deploy.md) | 个人使用无需部署；团队支持免 Docker 静态二进制（`x86_64` / `aarch64`，包内含 `devpulse-hub` 与 `miaomo-hub` 软链）与 Docker / GHCR 镜像 |
 | **版本更新记录** | [近期版本速览](CHANGELOG.md) · [完整变更明细](docs/CHANGELOG.md) | 团队升级请留意每版是否标注「先升 Hub 再升桌面端」 |
 

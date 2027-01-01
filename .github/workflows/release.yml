@@ -320,14 +320,12 @@ jobs:
           ASSET="devpulse-hub-linux-${ARCH}-musl.tar.gz"
           mkdir -p "$STAGE"
           BOT="target/${TARGET}/release/miaomo-bot"
-          LEGACY_BOT="target/${TARGET}/release/devpulse-bot"
           PLUGIN_CLI="target/${TARGET}/release/miaomo-plugin"
           file "$BOT" | grep -Eqi 'statically linked|static-pie linked'
           "$BOT" --help
           file "$PLUGIN_CLI" | grep -Eqi 'statically linked|static-pie linked'
           "$PLUGIN_CLI" --help
           cp "$BOT" "$STAGE/miaomo-bot-linux-${ARCH}-musl"
-          cp "$LEGACY_BOT" "$STAGE/devpulse-bot-linux-${ARCH}-musl"
           cp "$PLUGIN_CLI" "$STAGE/miaomo-plugin-linux-${ARCH}-musl"
           chmod 0755 "target/${TARGET}/release/devpulse-hub"
           ln -sf devpulse-hub "target/${TARGET}/release/miaomo-hub"
@@ -488,14 +486,13 @@ jobs:
       - name: Stage Windows Bot & Plugin CLI
         shell: pwsh
         run: |
-          cargo build --locked --release -p devpulse-bot --bins
+          cargo build --locked --release -p devpulse-bot --bin miaomo-bot
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --locked --release -p devpulse-runner --bin miaomo-plugin
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item target/release/miaomo-bot.exe "apps/desktop/dist-release/${{ needs.prepare.outputs.tag }}/miaomo-bot-windows-x86_64.exe"
-          Copy-Item target/release/devpulse-bot.exe "apps/desktop/dist-release/${{ needs.prepare.outputs.tag }}/devpulse-bot-windows-x86_64.exe"
           Copy-Item target/release/miaomo-plugin.exe "apps/desktop/dist-release/${{ needs.prepare.outputs.tag }}/miaomo-plugin-windows-x86_64.exe"
-          foreach ($name in "miaomo-bot-windows-x86_64.exe", "devpulse-bot-windows-x86_64.exe", "miaomo-plugin-windows-x86_64.exe") {
+          foreach ($name in "miaomo-bot-windows-x86_64.exe", "miaomo-plugin-windows-x86_64.exe") {
             $file = "apps/desktop/dist-release/${{ needs.prepare.outputs.tag }}/$name"
             $sum = (Get-FileHash $file -Algorithm SHA256).Hash.ToLower()
             [IO.File]::WriteAllText("$PWD/$file.sha256", "$sum  $name`n")
@@ -665,9 +662,9 @@ jobs:
 
       - name: Stage macOS Bot & Plugin CLI
         run: |
-          cargo build --locked --release --target "${{ matrix.target }}" -p devpulse-bot --bins
+          cargo build --locked --release --target "${{ matrix.target }}" -p devpulse-bot --bin miaomo-bot
           cargo build --locked --release --target "${{ matrix.target }}" -p devpulse-runner --bin miaomo-plugin
-          for bin_name in miaomo-bot devpulse-bot miaomo-plugin; do
+          for bin_name in miaomo-bot miaomo-plugin; do
             BIN="target/${{ matrix.target }}/release/${bin_name}"
             codesign --force --sign - "$BIN"
             cp "$BIN" "apps/desktop/dist-release/$TAG/${bin_name}-macos-${{ matrix.arch }}"
@@ -766,10 +763,8 @@ jobs:
             (cd hub-staged && sha256sum -c "${asset}.sha256")
             cp "hub-staged/${asset}" "release-assets/${asset}"
             cp "hub-staged/miaomo-bot-linux-${arch}-musl" release-assets/
-            cp "hub-staged/devpulse-bot-linux-${arch}-musl" release-assets/
             cp "hub-staged/miaomo-plugin-linux-${arch}-musl" release-assets/
             (cd release-assets && sha256sum "miaomo-bot-linux-${arch}-musl" > "miaomo-bot-linux-${arch}-musl.sha256")
-            (cd release-assets && sha256sum "devpulse-bot-linux-${arch}-musl" > "devpulse-bot-linux-${arch}-musl.sha256")
             (cd release-assets && sha256sum "miaomo-plugin-linux-${arch}-musl" > "miaomo-plugin-linux-${arch}-musl.sha256")
           done
 
