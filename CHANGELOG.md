@@ -4,6 +4,14 @@
 
 ## 近期重点版本速览
 
+### [v0.2.166](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.166)（Bot 设置补齐对标 Hermesh `message wake` 的一次性唤醒链接与票据生成入口 · **Hub 可选同步升级，Schema 仍为 v13**）
+
+- **Bot 设置顶层新增「唤醒配置」入口与一次性配置链接（对标 Hermesh `message wake`）**：
+  - 「设置 → Bot」每张已绑定 Bot 卡片顶层直接展示 **「唤醒配置」** 入口与「已配唤醒」状态徽标，点击呼出独立唤醒弹窗，默认进入 **「一次性配置链接（对标 Hermesh）」** 页签，一键签发 **30 分钟单次有效**的唤醒配置链接（支持复制链接、浏览器打开填写、30 分钟实时倒计时、重新生成、作废链接，以及展开查看 CLI 票据命令与原始票据）。
+  - **独立安全网页填写 Webhook（零外部依赖、单次消费）**：打开 `/wake/{ticket}` 即可在独立页面填写 Webhook 地址、一键随机生成/复制 HMAC-SHA256 签名密钥、可选 `Authorization` 请求头、角色过滤 `as_role` 与「允许本机回环/局域网/Tailscale」开关；参数格式错误不误消费票据，提交成功后原子落盘并立即作废链接，桌面弹窗自动感知生效并支持一键「发送测试唤醒」。
+  - **本机网关与 Hub HTTPS 双通道 + Bot CLI 支持**：本机/局域网模式由桌面网关托管 `/wake/{ticket}`；团队 Hub v2 模式支持在 Hub HTTPS 托管 `/wake/{ticket}`（手机或任意设备可填）并支持 `miaomo-bot wake --link` 由 Bot 申请链接转交主人填写；同一弹窗亦保留「本机直接填写 Webhook」、清除唤醒与最近唤醒记录。
+- **Hub 同步说明**：**可选同步升级 Hub（Schema 仍为 v13，无数据库迁移）**；升级 Hub 可启用跨设备 HTTPS `/wake/{ticket}` 与 `miaomo-bot wake --link`，未升级 Hub 时桌面端自动降级为本机一次性链接并同步加密配置至 Hub。
+
 ### [v0.2.165](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.165)（修复审批卡「本会话全部允许」点击无响应、支持切 `full_access` 回合内即时生效）
 
 - **修复审批卡「本会话全部允许」点击无响应问题**：

@@ -1,5 +1,18 @@
 # 变更记录
 
+## devpulse：Bot 设置补齐对标 Hermesh `message wake` 的一次性唤醒链接与票据生成入口（v0.2.166）（Hub 同步：可选同步升级，Schema 仍为 v13）
+
+- **Hub 同步说明（可选同步升级 · Schema 仍为 v13，无数据库迁移）**：Hub 新增内存态 30 分钟一次性唤醒票据（`bot_wake_tickets`）、`GET/POST /wake/{ticket}` 独立配置网页、`bridge/wake/ticket` / `revoke` / `status` 与 Bot 侧 `wake/ticket` 接口（`FEATURES` 追加 `bot_wake_link`），并在本人鉴权的 `bridge/wake/list` 返回解密后的 Webhook URL 供桌面端回显。无表结构变更；未升级 Hub 时，桌面端自动降级使用本机回环一次性链接并在提交后同步至旧版 Hub `bridge/wake/set`。
+- **1. Core 一次性票据存储与共享安全配置网页（`crates/devpulse-core/src/{store/bots.rs,wake_page.rs,lib.rs}`）**：
+  - `Store` 复用 `external_bots.wake_ticket / wake_expires`（零本地迁移），新增 `bot_wake_ticket_lookup`、`bot_wake_ticket_consume`（单次原子消费）、`bot_wake_ticket_clear` 与 `bot_wake_ticket_status`。
+  - 新增 `wake_page::render_wake_setup_page` / `render_wake_invalid_page`，零外部资源、支持深浅色自适应、严格 HTML 转义、内建 30 分钟倒计时、随机 24 字节密钥生成/复制、内网地址自动勾选提示及单次提交成功反馈。
+- **2. Runner 本机网关 `/wake/{ticket}` 与 Hub v2 / Bot CLI 对标 `message wake`（`crates/devpulse-runner/src/bot_gateway/{mod,wake}.rs`、`crates/devpulse-hub/src/{main,private_bots}.rs`、`crates/devpulse-bot/src/lib.rs`）**：
+  - 本机网关与 Hub 均暴露 `GET/POST /wake/{ticket}`（附 `no-store` / `X-Frame-Options: DENY` / `Referrer-Policy: no-referrer` / CSP 安全响应头）；输入校验先于票据消费，避免填错误废链接，合法提交后原子作废票据，重放一律返回 `410 Gone`。
+  - `miaomo-bot wake` 支持无参或 `--link` 直接向 Hub v2 申请 30 分钟一次性链接转交主人填写，Bot 全程不接触 Webhook 密钥；保留原有 `--url --secret` 参数完全兼容。
+- **3. 桌面端 Tauri 命令与 Hermesh 对标唤醒配置 UI（`apps/desktop/src-tauri/src/private_bots.rs`、`apps/desktop/src/{components/PrivateBots.tsx,styles.css}`、`tests/private_bots_ui.test.tsx`）**：
+  - Tauri `private_bot` 新增 `wake_ticket`、`wake_ticket_revoke`、`wake_status` 与 `wake_delete`，并在 `list` / `test` 中合并 Hub 侧唤醒状态，修复仅通过 Hub 配置唤醒时桌面端误判未配置或拦截「测试唤醒」的问题。
+  - 「设置 → Bot」每张已绑定卡片顶层新增 **「唤醒配置」** 入口与「已配唤醒」状态徽标；点击打开独立唤醒弹窗，提供 **「一次性配置链接（对标 Hermesh）」**（一键生成 30 分钟链接、复制、浏览器打开、倒计时、重新生成、作废、自动轮询感知生效及 CLI 票据命令折叠展开）与 **「本机直接填写 Webhook」**（密钥生成/复制、测试唤醒、清除唤醒与最近唤醒记录）双页签。
+
 ## devpulse：修复审批卡「本会话全部允许」切 `full_access` 无响应并支持回合内热生效（v0.2.165）（Hub 同步：无需升级）
 
 - **Hub 同步说明（无需升级 Hub · Schema 仍为 v13）**：全部改动位于本机 Runner 与桌面端，不涉及 Hub 服务端协议或数据库迁移。
