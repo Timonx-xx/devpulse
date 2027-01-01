@@ -2152,7 +2152,7 @@ export function PrivateBots() {
                     aria-label="唤醒 Authorization 头"
                     placeholder={
                       !wakeLiveSummary?.has_auth_header
-                        ? "平台要求鉴权时填写，如 Bearer <token>"
+                        ? "平台要求鉴权时填写 token"
                         : wakeAuthDirty
                           ? "保存后将清除已配置的 Authorization"
                           : "已配置，留空保持不变，输入新值可替换"
@@ -2187,7 +2187,7 @@ export function PrivateBots() {
                     </button>
                   )}
                 </div>
-                <span className="bot-wake-lbl">内容会原样作为请求头发送，需包含 Bearer 等前缀。修改后点「保存唤醒配置」生效。</span>
+                <span className="bot-wake-lbl">只粘贴 token 会自动补上 Bearer；需要其他格式时填写完整的「Authorization: 内容」。修改后点「保存唤醒配置」生效。</span>
               </div>
 
               <div className="bot-adv-section">

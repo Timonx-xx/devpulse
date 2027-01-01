@@ -1,5 +1,13 @@
 # 变更记录
 
+## devpulse：修复唤醒请求丢失 Authorization 导致 401（未发布）（Hub 同步：建议升级，Schema 仍为 v14）
+
+- **Hub 同步说明（Schema 仍为 v14）**：Hub 新增 `bridge/wake/update`，用于在不经过桌面端的情况下沿用已保存的密钥与 Authorization。桌面端连接旧版 Hub 时，留空沿用会提示重新填写，不再清空 Hub 上的 token。
+- **1. 根因（`src-tauri/private_bots.rs`）**：在一次性网页或 Bot 命令行填写的 token 只存在 Hub；桌面端再次保存且 Authorization 留空时，只读本机副本，把空值或旧 token 写回 Hub。现以 Hub 配置为准，保存成功后删除本机旧副本；修改角色时同步移走旧记录。
+- **2. 重复唤醒（`bot_gateway/wake.rs`）**：Hub v2 的 Bot 只由 Hub 唤醒，本机不再用旧副本重复发送；测试唤醒也只走 Hub，并测试当前角色的配置。Hub 上只有一条带角色的配置时，无角色的消息也会用它唤醒；连接旧版 Hub 时，带角色的本机配置仍由本机代发。
+- **3. 填写容错（`wake_page.rs`）**：裸 token 自动补 `Bearer `；整行 `Authorization: …` 自动去掉头名。已保存的值不改动。
+- **4. 错误提示**：401 / 403 会说明请求是否携带了 Authorization；Hub 解密 Authorization 失败时直接报错，不再发送无鉴权请求。
+
 ## devpulse：修复唤醒一次性链接无法重新生成，Authorization 可直接配置（v0.2.171）（Hub 同步：可选，Schema 仍为 v14）
 
 - **Hub 同步说明（Schema 仍为 v14）**：桌面端修复不依赖 Hub 升级；Hub 托管的一次性网页要显示新版 Authorization 位置，需升级 Hub。

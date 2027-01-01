@@ -333,7 +333,7 @@ details.adv[open] summary::after {{ content: "收起"; }}
     <div class="field">
       <label class="lbl" for="auth">Authorization 请求头（可选）</label>
       <input id="auth" class="mono" type="text" placeholder="例如 Bearer &lt;token&gt;" autocomplete="off" spellcheck="false" />
-      <span class="hint">平台要求鉴权时填写，需包含 Bearer 等前缀。留空则不携带，之前配置的也会清除。</span>
+      <span class="hint">平台要求鉴权时填写，只粘贴 token 会自动补上 Bearer。留空则不携带，之前配置的也会清除。</span>
     </div>
 
     <details class="adv" id="wakeAdv">
@@ -560,9 +560,47 @@ p {{ margin: 0; font-size: 13px; color: var(--muted); line-height: 1.6; }}
     )
 }
 
+/// 整理用户填写的 Authorization：裸 token 自动补 `Bearer `；粘贴整行 `Authorization: …` 时去掉头名并原样保留其后内容。
+/// 只用于用户输入入口，不能对已保存的值重复调用。
+pub fn normalize_auth(raw: &str) -> Result<Option<String>, String> {
+    let v = raw.trim().trim_matches(['"', '\'', '`']).trim();
+    if v.is_empty() {
+        return Ok(None);
+    }
+    if !v.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+        return Err("Authorization 含有换行或非英文字符，请重新复制".into());
+    }
+    const NAME: &str = "authorization:";
+    if v.get(..NAME.len()).is_some_and(|h| h.eq_ignore_ascii_case(NAME)) {
+        let rest = v[NAME.len()..].trim();
+        return Ok((!rest.is_empty()).then(|| rest.to_owned()));
+    }
+    Ok(Some(if v.contains(' ') { v.to_owned() } else { format!("Bearer {v}") }))
+}
+
+/// 唤醒被拒时说明是否带了鉴权，便于区分「没配」与「对方不认」。
+pub fn http_error(code: i64, auth_sent: bool) -> String {
+    match (code, auth_sent) {
+        (401 | 403, true) => format!("HTTP {code}：已携带 Authorization，但对方未接受，请检查 token 是否正确或过期"),
+        (401 | 403, false) => format!("HTTP {code}：未配置 Authorization，请在唤醒配置中填写"),
+        _ => format!("HTTP {code}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auth_input_is_normalized() {
+        let n = |s: &str| normalize_auth(s).unwrap();
+        assert_eq!(n(" tok_123 ").as_deref(), Some("Bearer tok_123"));
+        assert_eq!(n("Bearer tok_123").as_deref(), Some("Bearer tok_123"));
+        assert_eq!(n("authorization: Bearer tok").as_deref(), Some("Bearer tok"));
+        assert_eq!(n("Authorization: raw-key").as_deref(), Some("raw-key"));
+        assert_eq!(n("  "), None);
+        assert!(normalize_auth("Bearer a\nb").is_err());
+    }
 
     #[test]
     fn wake_setup_page_escapes_html_and_contains_form() {

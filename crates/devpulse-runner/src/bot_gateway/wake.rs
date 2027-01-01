@@ -2,6 +2,7 @@ use super::*;
 use axum::http::header;
 use devpulse_core::bot::{hmac_sha256_hex, random};
 use devpulse_core::ids::new_id;
+use devpulse_core::wake_page::{http_error, normalize_auth};
 use std::collections::HashSet;
 
 static PENDING_HUB_SYNC: std::sync::LazyLock<Mutex<HashSet<String>>> =
@@ -58,12 +59,7 @@ pub fn stage_pending(bot_id: &str, wake: &Value) -> std::result::Result<Option<V
         None => generate_secret()?,
     };
     let url = validate_direct_input(url_raw, &secret, allow_private)?;
-    let auth_header = obj
-        .get("auth_header")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+    let auth_header = normalize_auth(obj.get("auth_header").and_then(Value::as_str).unwrap_or(""))?;
     let as_role: String = obj
         .get("as_role")
         .and_then(Value::as_str)
@@ -186,6 +182,11 @@ fn validate_url(raw: &str, allow_private: bool) -> Result<url::Url> {
         return Err("https".into());
     }
     Ok(url)
+}
+
+/// 配置已由 Hub 保管时删除本机旧副本，避免之后误用过期的鉴权或密钥。
+pub fn forget_local(bot_id: &str) {
+    delete_secret_compat(&format!("wake-{bot_id}"));
 }
 
 /// 检查指定私人 Bot 是否已配置唤醒 Webhook（仅探测凭据存在性，不返回密钥内容）。
@@ -345,10 +346,8 @@ pub fn submit_via_ticket(
     let allow_private = payload["allow_private"]
         .as_bool()
         .unwrap_or_else(|| is_likely_private_url(url_raw));
-    let auth_header = payload["auth_header"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let auth_header = normalize_auth(payload["auth_header"].as_str().unwrap_or(""))
+        .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
     let as_role = payload["as_role"]
         .as_str()
         .map(str::trim)
@@ -364,7 +363,7 @@ pub fn submit_via_ticket(
         &bot_id,
         url.as_str(),
         &secret,
-        auth_header,
+        auth_header.as_deref(),
         allow_private,
         Some(as_role),
     )
@@ -476,11 +475,7 @@ pub(super) fn configure(e: &Engine, bot: &str, v: &Value) -> Result<Value> {
     if secret.len() < 16 {
         return Err("secret".into());
     }
-    let auth = v["auth_header"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+    let auth = normalize_auth(v["auth_header"].as_str().unwrap_or(""))?;
     db(e).bot_use_ticket(bot, field(v, "ticket")?)?;
     save_secret_0600(
         &format!("wake-{bot}"),
@@ -540,7 +535,8 @@ pub async fn send_with_record(e: Option<&Engine>, v: &Value) -> Result<u128> {
         .header("x-devpulse-signature", &sig_hex)
         .header("x-miaomo-timestamp", ts.to_string())
         .header("x-miaomo-wake-id", &wake_id);
-    if let Some(auth) = cfg["auth_header"].as_str().filter(|s| !s.trim().is_empty()) {
+    let auth = cfg["auth_header"].as_str().filter(|s| !s.trim().is_empty());
+    if let Some(auth) = auth {
         req = req.header("authorization", auth);
     }
     let start = std::time::Instant::now();
@@ -550,7 +546,7 @@ pub async fn send_with_record(e: Option<&Engine>, v: &Value) -> Result<u128> {
             let code = r.status().as_u16() as i64;
             let ok = r.status().is_success();
             if let Some(eng) = e {
-                let err_msg = (!ok).then(|| format!("HTTP {code}"));
+                let err_msg = (!ok).then(|| http_error(code, auth.is_some()));
                 let _ = db(eng).bot_record_wake_ring(
                     id,
                     as_role,
@@ -562,7 +558,7 @@ pub async fn send_with_record(e: Option<&Engine>, v: &Value) -> Result<u128> {
                 );
             }
             if !ok {
-                return Err(format!("wake HTTP {code}").into());
+                return Err(http_error(code, auth.is_some()).into());
             }
             Ok(ms)
         }
@@ -595,9 +591,22 @@ pub async fn run(e: Arc<Engine>) {
         // 500ms 突发合并窗口，避免连续事件触发响铃风暴
         tokio::time::sleep(Duration::from_millis(500)).await;
         let wakes = db(&e).bot_wakes().unwrap_or_default();
+        if wakes.is_empty() {
+            continue;
+        }
+        // Hub v2 由 Hub 统一唤醒；本机再发会重复，且本机副本可能缺少 Hub 上的鉴权。
+        // 本机副本带角色时仍代发：旧版 Hub 不会为无角色的信件唤醒带角色的配置
+        let via_hub: HashSet<String> = db(&e)
+            .bots()
+            .unwrap_or_default()
+            .iter()
+            .filter(|b| b["mode"] == "hub_v2")
+            .filter_map(|b| b["id"].as_str().map(str::to_owned))
+            .filter(|id| read_raw_config(id).is_none_or(|c| c["as_role"].as_str().unwrap_or("").is_empty()))
+            .collect();
         for w in wakes {
             let id = w["bot_id"].as_str().unwrap_or_default().to_string();
-            if !is_configured(&id) {
+            if via_hub.contains(&id) || !is_configured(&id) {
                 continue;
             }
             let (next, index) = retry.entry(id.clone()).or_insert((0, 0usize));

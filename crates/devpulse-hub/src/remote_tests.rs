@@ -222,3 +222,46 @@ async fn relay_only_serves_own_devices_and_phone_requests_need_valid_signatures(
     t.bridge("phone/revoke", json!({"phone": id})).await;
     assert_eq!(t.post("/api/phone/decide", decide("accept")).await.0, 404);
 }
+
+#[tokio::test]
+async fn wake_update_keeps_hub_authorization_and_actually_sends_it() {
+    let t = start().await;
+    let bot = devpulse_core::ids::new_id();
+    let key = Identity::generate().unwrap().public();
+    t.hub.db().execute(
+        "INSERT INTO hub_account_bots(id,owner_user_id,creator_device_id,creator_device_pub,bot_pub_key,expires,token_hash,confirmed,created_at) VALUES(?1,'u1','d','p',?2,0,'x',1,0)",
+        rusqlite::params![bot, key],
+    ).unwrap();
+    // 接收端：只认正确 token，返回 202
+    let sink = axum::Router::new().route("/wake", axum::routing::post(|h: axum::http::HeaderMap| async move {
+        if h.get("authorization").is_some_and(|v| v == "Bearer good-token") { StatusCode::ACCEPTED } else { StatusCode::UNAUTHORIZED }
+    }));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/wake", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, sink).await.unwrap() });
+    let test = |role: &'static str| { let (t, bot) = (&t, bot.clone()); async move { t.bridge("wake/test", json!({"bot": bot, "as_role": role})).await.1 } };
+
+    // 在 Hub 一次性网页填写裸 token
+    let (_, k) = t.bridge("wake/ticket", json!({"bot": bot})).await;
+    let (code, _) = t.post(&format!("/wake/{}", k["ticket"].as_str().unwrap()), json!({"url": url, "auth_header": "good-token", "allow_private": true})).await;
+    assert_eq!(code, 200);
+    assert_eq!(test("").await["status_code"], 202);
+
+    // 桌面端改角色并沿用鉴权与密钥
+    let (code, r) = t.bridge("wake/update", json!({"bot": bot, "prev_role": "", "as_role": "ops", "url": url, "keep_auth": true, "allow_private": true})).await;
+    assert_eq!((code, &r["has_auth_header"]), (200, &json!(true)));
+    assert_eq!(test("ops").await["status_code"], 202);
+    // 只有一条带角色的配置时，无角色的信件也能唤醒
+    assert_eq!(test("").await["status_code"], 202);
+    assert_eq!(t.bridge("wake/list", json!({"bot": bot})).await.1["wakes"].as_array().unwrap().len(), 1);
+
+    // 明确清除后不再携带，并说明原因
+    t.bridge("wake/update", json!({"bot": bot, "prev_role": "ops", "as_role": "ops", "url": url, "keep_auth": false, "allow_private": true})).await;
+    let r = test("ops").await;
+    assert_eq!(r["status_code"], 401);
+    assert!(r["error"].as_str().unwrap().contains("未配置 Authorization"));
+    // 密文损坏时报错而不是静默发出无鉴权请求
+    t.hub.db().execute("UPDATE hub_bot_wakes SET auth_header_enc='broken'", []).unwrap();
+    let r = test("ops").await;
+    assert!(r["status_code"].is_null() && r["error"].as_str().unwrap().contains("解密失败"), "{r}");
+}

@@ -1336,8 +1336,9 @@ pub async fn private_bot(
                 && apply_pending_wake
                 && let Some(url) = pending["url"].as_str()
                 && let Some(secret) = pending["secret"].as_str()
+                && let Ok(auth) = devpulse_core::wake_page::normalize_auth(pending["auth_header"].as_str().unwrap_or(""))
             {
-                let auth_header = pending["auth_header"].as_str();
+                let auth_header = auth.as_deref();
                 let allow_private = pending["allow_private"].as_bool().unwrap_or(false);
                 let as_role = pending["as_role"].as_str().unwrap_or("");
                 if gw::wake::configure_direct(
@@ -1464,12 +1465,61 @@ pub async fn private_bot(
             // Wake 2.0 桌面端图形直配：签名密钥可选（未填时自动沿用旧密钥或自动生成），私网地址自动识别
             let url = data["url"].as_str().ok_or("请填写唤醒 Webhook 地址")?;
             let secret_opt = data["secret"].as_str();
-            let auth_header = data["auth_header"].as_str();
+            let auth_input = devpulse_core::wake_page::normalize_auth(data["auth_header"].as_str().unwrap_or(""))?;
+            let auth_header = auth_input.as_deref();
             let keep_existing_auth = data["keep_existing_auth"] == true;
             let allow_private = data["allow_private"]
                 .as_bool()
                 .unwrap_or_else(|| gw::wake::is_likely_private_url(url));
             let as_role = data["as_role"].as_str();
+            let hub_space = store(&st)
+                .bots()
+                .map_err(err)?
+                .into_iter()
+                .find(|b| b["id"] == id && b["mode"] == "hub_v2")
+                .and_then(|b| b["space"].as_str().map(str::to_owned));
+            // Hub v2 以 Hub 上的配置为准：本机副本可能没有（网页或命令行填写）或已过期，不能拿来覆盖
+            let mut stale_role = None;
+            if let Some(space) = hub_space.as_deref() {
+                sync_pending_local_wake_to_hub(&st, id, space).await;
+                let current = fetch_hub_wake_summary(&st, id, space)
+                    .await
+                    .ok_or("暂时无法读取团队 Hub 上的唤醒配置，请稍后再试")?;
+                if let Some(cur) = current {
+                    let prev_role = cur["as_role"].as_str().unwrap_or("").to_owned();
+                    let keep_auth = keep_existing_auth && auth_header.is_none() && cur["has_auth_header"] == true;
+                    let role = as_role.unwrap_or("").trim();
+                    match bridge_v2(
+                        &st.engine,
+                        &st.hub,
+                        space,
+                        "wake/update",
+                        json!({
+                            "bot": id, "prev_role": prev_role, "as_role": role, "url": url, "secret": secret_opt,
+                            "auth_header": auth_header, "keep_auth": keep_auth, "allow_private": allow_private,
+                        }),
+                    )
+                    .await
+                    {
+                        Ok(res) => {
+                            gw::wake::forget_local(id);
+                            set_hub_wake_cache(
+                                id,
+                                Some(json!({
+                                    "url": url.trim(), "allow_private": allow_private, "as_role": role,
+                                    "has_auth_header": res["has_auth_header"] == true, "source": "hub",
+                                })),
+                            );
+                            return Ok(json!({"ok": true, "url": url.trim(), "allow_private": allow_private, "secret_generated": false}));
+                        }
+                        // 旧版 Hub 不支持沿用：宁可让用户重填，也不能清空或换成旧 token
+                        Err(e) if keep_auth => {
+                            return Err(format!("未保存：无法沿用 Hub 上的 Authorization（{e}）。请重新填写 Authorization 后保存，或先升级团队 Hub"));
+                        }
+                        Err(_) => stale_role = (prev_role != role).then_some(prev_role),
+                    }
+                }
+            }
             let (effective_secret, effective_auth, secret_generated) = gw::wake::configure_direct_ex(
                 id,
                 url,
@@ -1479,14 +1529,7 @@ pub async fn private_bot(
                 allow_private,
                 as_role,
             )?;
-            let binding = store(&st)
-                .bots()
-                .ok()
-                .and_then(|bs| bs.into_iter().find(|b| b["id"] == id));
-            if let Some(b) = binding
-                && b["mode"] == "hub_v2"
-                && let Some(space) = b["space"].as_str()
-            {
+            if let Some(space) = hub_space.as_deref() {
                 bridge_v2(
                     &st.engine,
                     &st.hub,
@@ -1502,6 +1545,9 @@ pub async fn private_bot(
                     }),
                 )
                 .await?;
+                if let Some(old) = stale_role {
+                    let _ = bridge_v2(&st.engine, &st.hub, space, "wake/delete", json!({"bot": id, "as_role": old})).await;
+                }
                 set_hub_wake_cache(
                     id,
                     Some(json!({
@@ -1741,23 +1787,23 @@ pub async fn private_bot(
                 && let Some(space) = b["space"].as_str()
             {
                 sync_pending_local_wake_to_hub(&st, id, space).await;
-                if let Ok(res) = bridge_v2(
+                // 测试当前显示的那条配置；Hub 不可达时直接报错，不用本机旧副本代发
+                let role = get_hub_wake_cache(id).flatten().and_then(|c| c["as_role"].as_str().map(str::to_owned)).unwrap_or_default();
+                let res = bridge_v2(
                     &st.engine,
                     &st.hub,
                     space,
                     "wake/test",
-                    json!({"bot": id}),
+                    json!({"bot": id, "as_role": role}),
                 )
-                .await
-                {
-                    if res["ok"] == true {
-                        return Ok(res["latency_ms"].clone());
-                    }
-                    return Err(res["error"]
-                        .as_str()
-                        .unwrap_or("Hub 测试唤醒失败，请检查唤醒地址与密钥配置")
-                        .into());
+                .await?;
+                if res["ok"] == true {
+                    return Ok(res["latency_ms"].clone());
                 }
+                return Err(res["error"]
+                    .as_str()
+                    .unwrap_or("Hub 测试唤醒失败，请检查唤醒地址与密钥配置")
+                    .into());
             }
             if !gw::wake::is_configured(id) {
                 return Err("尚未配置唤醒 Webhook，请先点击「唤醒配置」并完成配置".into());

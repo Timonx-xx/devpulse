@@ -756,11 +756,10 @@ pub async fn wake_submit(
         .chars()
         .take(80)
         .collect();
-    let auth_header = v["auth_header"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+    let auth_header = match devpulse_core::wake_page::normalize_auth(v["auth_header"].as_str().unwrap_or("")) {
+        Ok(a) => a,
+        Err(msg) => return (StatusCode::BAD_REQUEST, Json(json!({"error": msg}))).into_response(),
+    };
 
     // 原子消费一次性票据（防并发重放）
     let ticket_info = {
@@ -940,7 +939,8 @@ async fn send_hub_wake(
             .query_row(
                 "SELECT as_role,webhook_url_enc,hmac_secret_enc,auth_header_enc,allow_private
                  FROM hub_bot_wakes
-                 WHERE bot_id=?1 AND state='active' AND as_role IN (?2, '')
+                 WHERE bot_id=?1 AND state='active' AND (as_role IN (?2, '')
+                   OR (SELECT count(*) FROM hub_bot_wakes WHERE bot_id=?1 AND state='active')=1)
                  ORDER BY CASE WHEN as_role=?2 THEN 0 ELSE 1 END LIMIT 1",
                 params![bot_id, ring],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
@@ -959,10 +959,11 @@ async fn send_hub_wake(
     let Ok(secret) = h.cipher.decrypt("bot_wake_secret", &sec_enc) else {
         return (false, None, None, Some("唤醒密钥解密失败".into()));
     };
-    let auth_header = auth_enc
-        .as_deref()
-        .and_then(|e| h.cipher.decrypt("bot_wake_auth", e).ok())
-        .filter(|s| !s.trim().is_empty());
+    // 解密失败必须报错：静默丢弃会发出不带鉴权的请求，只表现为对方 401
+    let Ok(auth_header) = auth_enc.as_deref().map(|e| h.cipher.decrypt("bot_wake_auth", e)).transpose() else {
+        return (false, None, None, Some("Authorization 解密失败，请重新填写".into()));
+    };
+    let auth_header = auth_header.filter(|s| !s.trim().is_empty());
     let Ok(url) = validate_wake_url(&url_str, allow_private) else {
         return (false, None, None, Some("唤醒地址不合法".into()));
     };
@@ -1018,7 +1019,7 @@ async fn send_hub_wake(
         .header("x-devpulse-signature", &sig_hex)
         .header("x-miaomo-timestamp", ts.to_string())
         .header("x-miaomo-wake-id", &wake_id);
-    if let Some(auth) = auth_header {
+    if let Some(auth) = auth_header.as_deref() {
         req = req.header("authorization", auth);
     }
     let start = std::time::Instant::now();
@@ -1028,7 +1029,7 @@ async fn send_hub_wake(
             if resp.status().is_success() {
                 (true, Some(code), None)
             } else {
-                (false, Some(code), Some(format!("HTTP {code}")))
+                (false, Some(code), Some(devpulse_core::wake_page::http_error(code, auth_header.is_some())))
             }
         }
         Err(e) => (false, None, Some(e.to_string())),
@@ -1677,6 +1678,60 @@ pub async fn route_v2(
                     .map_err(|_| hidden())?;
                     json!({"ok": true})
                 }
+                // 修改已有配置：未重新填写的密钥与 Authorization 直接沿用 Hub 上的加密值，不经过桌面端
+                "bridge/wake/update" => {
+                    let bot = field(&v, "bot")?;
+                    let exists: bool = tx
+                        .prepare("SELECT 1 FROM hub_account_bots WHERE id=?1 AND owner_user_id=?2")
+                        .map_err(|_| hidden())?
+                        .exists(params![bot, uid])
+                        .map_err(|_| hidden())?;
+                    check(exists)?;
+                    let bad = |m: &str| ApiError(StatusCode::BAD_REQUEST, m.into());
+                    let role = |k: &str| v[k].as_str().unwrap_or("").trim().chars().take(80).collect::<String>();
+                    let (as_role, prev_role) = (role("as_role"), role("prev_role"));
+                    let (prev_secret, prev_auth): (String, Option<String>) = tx
+                        .query_row(
+                            "SELECT hmac_secret_enc,auth_header_enc FROM hub_bot_wakes WHERE bot_id=?1 AND as_role=?2",
+                            params![bot, prev_role],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .optional()
+                        .map_err(|_| hidden())?
+                        .ok_or_else(|| bad("原唤醒配置已不存在，请重新填写"))?;
+                    let allow_private = v["allow_private"].as_bool().unwrap_or(false);
+                    let url = validate_wake_url(field(&v, "url")?, allow_private)?;
+                    let url_enc = h.cipher.encrypt("bot_wake_url", url.as_str()).map_err(|_| hidden())?;
+                    let text = |k: &str| v[k].as_str().map(str::trim).filter(|s| !s.is_empty());
+                    let sec_enc = match text("secret") {
+                        Some(x) => {
+                            check(x.len() >= 16 && x.len() <= 256)?;
+                            h.cipher.encrypt("bot_wake_secret", x).map_err(|_| hidden())?
+                        }
+                        None => prev_secret,
+                    };
+                    let auth_enc = match text("auth_header") {
+                        Some(x) => Some(h.cipher.encrypt("bot_wake_auth", x).map_err(|_| hidden())?),
+                        None if v["keep_auth"] == true => prev_auth,
+                        None => None,
+                    };
+                    let has_auth = auth_enc.is_some();
+                    if prev_role != as_role {
+                        tx.execute("DELETE FROM hub_bot_wakes WHERE bot_id=?1 AND as_role=?2", params![bot, prev_role])
+                            .map_err(|_| hidden())?;
+                    }
+                    tx.execute(
+                        "INSERT INTO hub_bot_wakes(bot_id,as_role,webhook_url_enc,hmac_secret_enc,auth_header_enc,allow_private,state,last_error,updated_at)
+                         VALUES(?1,?2,?3,?4,?5,?6,'active',NULL,?7)
+                         ON CONFLICT(bot_id,as_role) DO UPDATE SET
+                           webhook_url_enc=excluded.webhook_url_enc,hmac_secret_enc=excluded.hmac_secret_enc,
+                           auth_header_enc=excluded.auth_header_enc,allow_private=excluded.allow_private,
+                           state='active',last_error=NULL,updated_at=excluded.updated_at",
+                        params![bot, as_role, url_enc, sec_enc, auth_enc, allow_private, now],
+                    )
+                    .map_err(|_| hidden())?;
+                    json!({"ok": true, "has_auth_header": has_auth})
+                }
                 "bridge/wake/list" => {
                     let bot = field(&v, "bot")?;
                     let exists: bool = tx
@@ -2161,11 +2216,9 @@ pub async fn route_v2(
                     check(secret.len() >= 16 && secret.len() <= 256)?;
                     let url_enc = h.cipher.encrypt("bot_wake_url", url.as_str()).map_err(|_| hidden())?;
                     let sec_enc = h.cipher.encrypt("bot_wake_secret", &secret).map_err(|_| hidden())?;
-                    let auth_enc = v["auth_header"]
-                        .as_str()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(|s| h.cipher.encrypt("bot_wake_auth", s))
+                    let auth_enc = devpulse_core::wake_page::normalize_auth(v["auth_header"].as_str().unwrap_or(""))
+                        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e))?
+                        .map(|s| h.cipher.encrypt("bot_wake_auth", &s))
                         .transpose()
                         .map_err(|_| hidden())?;
                     tx.execute(
