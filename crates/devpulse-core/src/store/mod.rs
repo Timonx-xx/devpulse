@@ -161,6 +161,7 @@ impl Store {
             let _ = store.set_task_status(&id, TaskStatus::Attention);
         }
         store.settle_finished_read_only()?;
+        usage::settle_runs(&store.conn);
         Ok(store)
     }
 
@@ -1604,7 +1605,10 @@ impl Store {
                  WHERE id=?6 AND status IN ('queued','running','waiting_input')",
                 params![status.as_str(), fk, fm, effective_end, now, id],
             )
-            .inspect(|n| hit = *n > 0)
+            .inspect(|n| {
+                hit = *n > 0;
+                usage::settle_runs(tx);
+            })
         })?;
         Ok(hit.then_some(turn))
     }
@@ -1682,6 +1686,7 @@ impl Store {
                 }
             }
 
+            usage::settle_runs(&tx);
             let sess_rows: Vec<(String, i64)> = {
                 let mut st = tx.prepare(
                     "UPDATE sessions

@@ -115,7 +115,7 @@ export function RaceArenaBar({ raceId }: { raceId: string }) {
     <div className="race-bar" role="group" aria-label={`同题赛马：${group.title}`} data-testid="race-bar">
       <div className="race-main">
       <div className="race-title" title={group.prompt}>
-        <b>赛马：{group.title}</b><small>{group.base_commit ? `基线 ${group.base_ref ? `${group.base_ref}@` : ""}${group.base_commit.slice(0, 8)} · ${entries.length} 路隔离 worktree` : `${entries.length} 路各自作答`}</small>
+        <b>赛马：{group.title}</b><small>{group.status === "all_failed" && <span className="race-failed">全部失败，可在各路点「重试」 · </span>}{group.base_commit ? `基线 ${group.base_ref ? `${group.base_ref}@` : ""}${group.base_commit.slice(0, 8)} · ${entries.length} 路隔离 worktree` : `${entries.length} 路各自作答`}</small>
       </div>
       <div className="race-cards">
         {entries.map((e) => {
@@ -135,7 +135,7 @@ export function RaceArenaBar({ raceId }: { raceId: string }) {
       </div>
       <div className="race-acts">
         {group.base_commit && <button type="button" className="btn small" onClick={() => setDiff(true)}>改动对比</button>}
-        {open && <button ref={pickRef} type="button" className="btn small primary" disabled={acting} aria-haspopup="menu" aria-expanded={menu === "pick"} onClick={() => setMenu("pick")}>选定方案…<Icon name="chevronDown" size={12} /></button>}
+        {open && <button ref={pickRef} type="button" className={"btn small" + (group.status === "all_failed" ? "" : " primary")} disabled={acting} aria-haspopup="menu" aria-expanded={menu === "pick"} onClick={() => setMenu("pick")}>选定方案…<Icon name="chevronDown" size={12} /></button>}
         {!open && losers > 0 && <button type="button" className="btn small" disabled={acting} onClick={() => void run("清理失败", () => cleanupLosers(raceId, losers))}>清理落选方案…</button>}
         {!open && <button type="button" className="btn small" disabled={acting} onClick={() => void undo()}>{group.status === "merged" ? "撤销合并…" : "重新选优…"}</button>}
         {open && <button ref={moreRef} type="button" className="btn icon ghost" title="更多赛马操作" aria-label="更多赛马操作" aria-haspopup="menu" aria-expanded={menu === "more"} onClick={() => setMenu("more")}><Icon name="more" size={15} /></button>}

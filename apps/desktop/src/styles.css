@@ -3097,3 +3097,5 @@ button.kbh-row:hover:not(:disabled), button.kbh-stale:hover:where(:not(:disabled
 .ra-steps { margin: 0; padding-left: 20px; display: flex; flex-direction: column; gap: 12px; }
 .ra-copy { display: flex; align-items: center; gap: 8px; margin-top: 4px; }
 .ra-copy code { flex: 1; min-width: 0; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
+
+.race-failed { color: var(--danger-text); }

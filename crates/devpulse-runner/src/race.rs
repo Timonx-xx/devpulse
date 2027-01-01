@@ -464,9 +464,16 @@ impl Engine {
                 let failed = entries.iter().filter(|e| last_turn_status(&s, &e.task_id).is_some_and(|t| t != TurnStatus::Completed)).count();
                 (entries.len(), failed)
             };
-            let title = format!("同题赛马已完成（{}/{total}），对比选优", total - failed);
-            let body = if failed > 0 { format!("{}：{failed} 路未正常完成", g.title) } else { g.title.clone() };
-            self.emit_public(EngineEvent::notify(task_id.to_string(), title, body, if failed > 0 { "warn" } else { "success" }));
+            let all_failed = g.status == "all_failed";
+            let title = if all_failed {
+                format!("同题赛马 {total} 路全部失败")
+            } else {
+                format!("同题赛马已完成（{}/{total}），对比选优", total - failed)
+            };
+            let body = if all_failed {
+                format!("{}：没有可选的方案，请查看原因后重试或结束赛马", g.title)
+            } else if failed > 0 { format!("{}：{failed} 路未正常完成", g.title) } else { g.title.clone() };
+            self.emit_public(EngineEvent::notify(task_id.to_string(), title, body, if all_failed { "error" } else if failed > 0 { "warn" } else { "success" }));
         }
         true
     }

@@ -810,15 +810,11 @@ jobs:
                 }
               }
             }' > release-assets/miaomo-hub-manifest.json
-          # 已部署的旧更新脚本固定读取 devpulse-hub 清单与校验文件；内容指向同一批 miaomo-hub 程序包
-          cp release-assets/miaomo-hub-manifest.json release-assets/devpulse-hub-manifest.json
 
           (
             cd release-assets
-            for name in miaomo-hub devpulse-hub; do
-              sha256sum "$X86_ASSET" "$ARM_ASSET" "${name}-manifest.json" > "${name}-SHA256SUMS.txt"
-              sha256sum -c "${name}-SHA256SUMS.txt"
-            done
+            sha256sum "$X86_ASSET" "$ARM_ASSET" miaomo-hub-manifest.json > miaomo-hub-SHA256SUMS.txt
+            sha256sum -c miaomo-hub-SHA256SUMS.txt
           )
           cat release-assets/miaomo-hub-SHA256SUMS.txt
           cat release-assets/miaomo-hub-manifest.json

@@ -239,3 +239,28 @@ fn activity_rows_match_the_ledger_total() {
     assert!(rows.iter().all(|r| r.project_key.as_deref() == Some(st.projects[0].key.as_str())));
     assert!(rows.iter().any(|r| r.purpose == "side_chat" && r.task_id.is_empty()));
 }
+
+/// 回合结束、停止任务、重启恢复都要把台账从 running 收口；历史残留在启动时补上。
+#[test]
+fn runs_are_settled_with_their_turns() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("u.db");
+    let mut s = Store::open(&path).unwrap();
+    let d = task(&mut s, None, "grok");
+    let run = |s: &Store, t: &str| -> (String, bool) {
+        s.conn.query_row("SELECT status, ended_at IS NOT NULL FROM usage_runs WHERE turn_id=?1", [t], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+    };
+    let done = turn(&mut s, &d, "grok-4", None, None, EXACT);
+    assert_eq!(run(&s, &done), ("completed".into(), true));
+    let t = s.start_turn(&d.sessions[0].id, TurnIntent::FollowUp, "x").unwrap().id;
+    assert_eq!(run(&s, &t), ("running".into(), false));
+    s.converge_task_stopped(&d.task.id, None, None).unwrap();
+    assert_eq!(run(&s, &t), ("interrupted".into(), true));
+
+    let crashed = s.start_turn(&d.sessions[0].id, TurnIntent::FollowUp, "y").unwrap().id;
+    s.conn.execute("UPDATE usage_runs SET status='running', ended_at=NULL WHERE turn_id=?1", [&done]).unwrap();
+    drop(s);
+    let s = Store::open(&path).unwrap();
+    assert_eq!(run(&s, &done), ("completed".into(), true));
+    assert_eq!(run(&s, &crashed), ("interrupted".into(), true));
+}

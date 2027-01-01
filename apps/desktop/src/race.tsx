@@ -14,7 +14,7 @@ export const newLane = (engine: string, choice: ModelChoice): RaceLane => ({ key
 
 /** 放弃后的赛马等同普通任务，不再展示归属。 */
 export const liveRace = (m: RaceMembership | undefined) => (m && m.status !== "abandoned" ? m : undefined);
-export const raceOpen = (status: string | undefined) => status === "running" || status === "ready_to_pick";
+export const raceOpen = (status: string | undefined) => status === "running" || status === "ready_to_pick" || status === "all_failed";
 
 export function raceWorkspace(raceId: string, ids: string[]): SplitWorkspace {
   const cell = (id: string) => ({ id: newSlotId(), content: { kind: "task" as const, id } });

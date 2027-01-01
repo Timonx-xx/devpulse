@@ -1349,6 +1349,7 @@ fn state(tx: &Transaction, turn: &str, status: &str, now: i64) -> Result<()> {
         return Err(denied());
     }
     tx.execute("UPDATE turns SET status=?1,started_at=CASE WHEN ?1='running' THEN coalesce(started_at,?2) ELSE started_at END,ended_at=CASE WHEN ?3 THEN coalesce((SELECT frozen FROM bot_turn_state WHERE turn=?4),?2) END,updated_at=?2 WHERE id=?4",params![status,now,end,turn])?;
+    super::usage::settle_runs(tx);
     tx.execute("UPDATE sessions SET status=?,updated_at=? WHERE id=(SELECT session_id FROM turns WHERE id=?)",params![session,now,turn])?;
     tx.execute("UPDATE tasks SET status=?,updated_at=?,last_activity_at=? WHERE id=(SELECT task FROM bot_turn_state WHERE turn=?)",params![task,now,now,turn])?;
     if end {

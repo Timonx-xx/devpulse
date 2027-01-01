@@ -52,7 +52,14 @@ CREATE INDEX IF NOT EXISTS idx_race_entries_task ON race_entries(task_id);
 pub const MIN_CONTESTANTS: usize = 2;
 pub const MAX_CONTESTANTS: usize = 4;
 
-const GROUP_SELECT: &str = "SELECT id,space_id,project_id,title,prompt,base_ref,base_commit,scratch,read_only_start,status,winner_task_id,target_branch,undo_ref,losers_cleaned_at,created_at,updated_at FROM race_groups";
+/// `status_view`：全部停下但没有一路完成且至少一路失败时，对外显示 `all_failed`。
+/// 由各路最新结果实时推出、不落库，重试后自动恢复；库内仍为 `ready_to_pick`，选定与结束流程不变。
+const GROUP_SELECT: &str = "SELECT id,space_id,project_id,title,prompt,base_ref,base_commit,scratch,read_only_start,status_view,winner_task_id,target_branch,undo_ref,losers_cleaned_at,created_at,updated_at FROM (SELECT g.*, CASE WHEN status='ready_to_pick' AND (
+      SELECT SUM(last='failed')>0 AND SUM(last IN ('failed','interrupted'))=COUNT(*) FROM (
+        SELECT COALESCE((SELECT t.status FROM turns t JOIN sessions s ON s.id=t.session_id WHERE s.task_id=e.task_id
+                         ORDER BY s.created_at DESC, s.id DESC, t.ordinal DESC LIMIT 1),'') AS last
+        FROM race_entries e WHERE e.race_id=g.id))
+    THEN 'all_failed' ELSE status END AS status_view FROM race_groups g) race_groups";
 const ENTRY_SELECT: &str = "SELECT race_id,ordinal,task_id,engine,model,effort,disposition,created_at,updated_at FROM race_entries";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,7 +73,7 @@ pub struct RaceGroup {
     pub base_commit: Option<String>,
     pub scratch: bool,
     pub read_only_start: bool,
-    /// `running` / `ready_to_pick` / `merged` / `picked` / `abandoned`
+    /// `running` / `ready_to_pick` / `all_failed`（全部失败，仍可重试或选定）/ `merged` / `picked` / `abandoned`
     pub status: String,
     pub winner_task_id: Option<String>,
     pub target_branch: Option<String>,
@@ -79,7 +86,7 @@ pub struct RaceGroup {
 impl RaceGroup {
     /// 尚未选出胜者：参赛任务不得被自动归档或配额清理。
     pub fn is_open(&self) -> bool {
-        matches!(self.status.as_str(), "running" | "ready_to_pick")
+        matches!(self.status.as_str(), "running" | "ready_to_pick" | "all_failed")
     }
 }
 
@@ -290,6 +297,13 @@ impl Store {
                 ))
             })?
             .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+        let mut rows = rows;
+        let waiting: std::collections::HashSet<String> =
+            rows.values().filter(|m| m.status == "ready_to_pick").map(|m| m.race_id.clone()).collect();
+        for id in waiting {
+            let status = self.get_race(&id)?.status;
+            rows.values_mut().filter(|m| m.race_id == id).for_each(|m| m.status.clone_from(&status));
+        }
         Ok(rows)
     }
 
@@ -583,5 +597,34 @@ mod tests {
         let (g, _) = race_of(&mut s, 2);
         assert!(s.pick_race_winner(&g.id, &one, true, None, None).is_err());
         assert_eq!(s.abandon_race(&g.id).unwrap().status, "abandoned");
+    }
+
+    #[test]
+    fn all_failed_is_reported_only_when_no_lane_completed() {
+        let mut s = Store::open_in_memory().unwrap();
+        let (g, tasks) = race_of(&mut s, 2);
+        let finish = |s: &mut Store, task: &str, st: TurnStatus| {
+            let sid = s.current_session(task).unwrap().id;
+            let t = s.start_turn(&sid, crate::model::TurnIntent::FollowUp, "x").unwrap();
+            s.settle_turn_at(&t.id, st, None, None).unwrap();
+        };
+        s.set_race_progress(&g.id, true).unwrap();
+        assert_eq!(s.get_race(&g.id).unwrap().status, "ready_to_pick");
+        finish(&mut s, &tasks[0], TurnStatus::Failed);
+        finish(&mut s, &tasks[1], TurnStatus::Failed);
+        let now = s.get_race(&g.id).unwrap();
+        assert!(now.status == "all_failed" && now.is_open());
+        assert_eq!(s.race_memberships().unwrap()[&tasks[0]].status, "all_failed");
+        assert!(s.is_open_race_task(&tasks[0]).unwrap());
+        // 重试一路成功后恢复待选优
+        finish(&mut s, &tasks[1], TurnStatus::Completed);
+        assert_eq!(s.get_race(&g.id).unwrap().status, "ready_to_pick");
+        // 全部由用户手动停止，不算失败
+        finish(&mut s, &tasks[0], TurnStatus::Interrupted);
+        finish(&mut s, &tasks[1], TurnStatus::Interrupted);
+        assert_eq!(s.get_race(&g.id).unwrap().status, "ready_to_pick");
+        // 失败的方案仍可选定
+        finish(&mut s, &tasks[0], TurnStatus::Failed);
+        assert_eq!(s.pick_race_winner(&g.id, &tasks[0], false, None, None).unwrap().status, "picked");
     }
 }

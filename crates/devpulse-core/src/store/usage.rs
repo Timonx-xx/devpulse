@@ -334,14 +334,25 @@ impl<K: std::hash::Hash + Eq> Groups<K> {
 /// 建立回合对应的运行记录；已存在时不变。任务已删除时不建，避免迟到的用量把标识写回台账。
 pub(super) fn ensure_turn_run(conn: &Connection, turn_id: &str) -> rusqlite::Result<()> {
     conn.execute(
-        "INSERT INTO usage_runs(turn_id,task_id,task_key,purpose,space_id,project_id,engine,status,started_at)
-         SELECT t.id,k.id,k.id,'turn',k.space_id,k.project_id,s.engine,t.status,COALESCE(t.started_at,t.created_at)
+        "INSERT INTO usage_runs(turn_id,task_id,task_key,purpose,space_id,project_id,engine,status,started_at,ended_at)
+         SELECT t.id,k.id,k.id,'turn',k.space_id,k.project_id,s.engine,t.status,COALESCE(t.started_at,t.created_at),t.ended_at
          FROM turns t JOIN sessions s ON s.id=t.session_id JOIN tasks k ON k.id=s.task_id
          WHERE t.id=?1 AND k.deleted_at IS NULL
          ON CONFLICT DO NOTHING",
         [turn_id],
     )?;
     Ok(())
+}
+
+/// 把已结束回合的结果写回台账。幂等；所有结束回合的入口与启动时都调用，避免运行记录停在 `running`。
+pub(super) fn settle_runs(conn: &Connection) {
+    if let Err(e) = conn.execute(
+        "UPDATE usage_runs SET status=t.status, ended_at=t.ended_at
+         FROM turns t WHERE t.id=usage_runs.turn_id AND usage_runs.ended_at IS NULL AND t.ended_at IS NOT NULL",
+        [],
+    ) {
+        eprintln!("用量台账收口失败：{e}");
+    }
 }
 
 pub(super) fn record_turn_tokens(conn: &Connection, u: &TurnUsage, ev: UsageEvidence) -> rusqlite::Result<()> {

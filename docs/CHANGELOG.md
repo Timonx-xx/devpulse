@@ -1,9 +1,12 @@
 # 变更记录
 
-## devpulse：修复飞书卡片正文粘连（v0.2.174）（Hub 同步：需升级，Schema 仍为 v14）
+## devpulse：修复飞书卡片正文粘连，区分赛马全部失败，用量记录收口（v0.2.174）（Hub 同步：需升级，Schema 仍为 v14）
 
 - **Hub 同步说明（Schema 仍为 v14）**：团队飞书卡片由 Hub 生成，升级 Hub 后生效；已发出的旧卡片在下次状态变化时按新格式刷新。个人飞书卡片随桌面端升级生效。
 - **1. 卡片正文（`devpulse-feishu/card.rs`）**：正文以列表或引用结尾时，后面的段落改为独立的卡片元素，不再与最后一行连在一起（例如子卡的「迭代版本」与「主指派」）。适用于所有飞书卡片。
+- **2. 赛马（`store/race.rs`、`runner/race.rs`、`RaceArenaBar.tsx`）**：全部停下且没有一路完成、至少一路失败时，状态为 `all_failed`，侧栏与赛马栏显示「全部失败」，通知也不再写「对比选优」。由各路最新结果实时推出，重试后自动恢复；仍可选定或结束赛马。
+- **3. 用量台账（`store/usage.rs`）**：回合结束、停止任务与重启恢复时同步更新 `usage_runs`；此前所有 Agent（不只 Grok）的记录都停在 `running`。历史残留在升级后首次启动时补齐，用量数字不变。
+- **4. Hub 发布附件**：不再附带旧名 `devpulse-hub-manifest.json`、`devpulse-hub-SHA256SUMS.txt`，并从 v0.2.171–v0.2.173 移除。**v0.2.171 之前安装的裸机更新脚本只认旧文件名，需先换成新版 `deploy/hub/native/devpulse-hub-update.sh`**；Docker 部署不受影响。
 
 ## devpulse：失败可直接重试或换模型，只读任务完成即结束，归档清理提示（v0.2.173）（Hub 同步：无需升级，Schema 仍为 v14）
 

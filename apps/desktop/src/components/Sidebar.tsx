@@ -354,7 +354,7 @@ export function Sidebar() {
             <button type="button" className="race-group-fold" aria-expanded={!folded} aria-label={folded ? "展开参赛方案" : "收起参赛方案"} onClick={() => setRaceFolded((s) => { const n = new Set(s); if (!n.delete(lane.race_id)) n.add(lane.race_id); return n; })}><Icon name="chevron" size={12} className="sec-chev" /></button>
             <button type="button" className="race-group-t" title="并排查看全部方案" onClick={() => { hover.hide(); void openRace(lane.race_id); }}>
               <Icon name="flag" size={12} /><span>赛马：{lane.title}</span>
-              <small>{running > 0 ? `${mates.length - running}/${mates.length}` : raceOpen(lane.status) ? "待选优" : lane.status === "merged" ? "已选定" : `${mates.length} 路`}</small>
+              <small>{running > 0 ? `${mates.length - running}/${mates.length}` : lane.status === "all_failed" ? <span className="race-failed">全部失败</span> : raceOpen(lane.status) ? "待选优" : lane.status === "merged" ? "已选定" : `${mates.length} 路`}</small>
             </button>
           </div>
           {!folded && <div className="race-group-b">{[...mates].sort((a, b) => races[a.id].ordinal - races[b.id].ordinal).map((x) => row(x, { ...opts(x), lane: races[x.id].ordinal }))}</div>}

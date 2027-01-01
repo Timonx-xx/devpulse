@@ -3089,7 +3089,8 @@ export interface RaceGroup {
   base_commit: string | null;
   scratch: boolean;
   read_only_start: boolean;
-  status: "running" | "ready_to_pick" | "merged" | "picked" | "abandoned";
+  /** `all_failed`：全部停下且没有一路完成，可重试或结束 */
+  status: "running" | "ready_to_pick" | "all_failed" | "merged" | "picked" | "abandoned";
   winner_task_id: string | null;
   target_branch: string | null;
   undo_ref: string | null;

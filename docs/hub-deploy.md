@@ -180,7 +180,7 @@ sudo devpulse-hub-update.sh rollback --restore-db /var/lib/devpulse-hub/hub.db.p
 ```
 
 脚本完整执行链路与安全护栏：
-1. **下载与双源 SHA-256 校验**：拉取 `miaomo-hub-SHA256SUMS.txt` 与 `miaomo-hub-manifest.json`，先验清单哈希、交叉核对目标架构压缩包哈希，下载后再验压缩包实际 SHA-256；任一不符立即中止，不碰现有进程与二进制。
+1. **下载与双源 SHA-256 校验**：拉取 `miaomo-hub-SHA256SUMS.txt` 与 `miaomo-hub-manifest.json`，先验清单哈希、交叉核对目标架构压缩包哈希，下载后再验压缩包实际 SHA-256；任一不符立即中止，不碰现有进程与二进制。 v0.2.174 起发布附件只用 `miaomo-hub-*` 文件名；若服务器上的更新脚本早于 v0.2.171，会提示找不到校验文件（现有服务不受影响），请先用最新的 `devpulse-hub-update.sh` 覆盖旧脚本。
 2. **预检与备份旧二进制**：解压后先执行 `devpulse-hub --help` 验证架构与可执行性，再将当前二进制备份到 `/var/lib/devpulse-hub/backups/bin/devpulse-hub.<时间>.<提交前8位>.bak`（维护 `devpulse-hub.prev` 软链并自动按 `KEEP_BACKUPS=5` 滚动清理）。
 3. **原子替换与重启**：先在 `/usr/local/bin/` 同目录写临时文件再 `mv -f` 原子替换（POSIX `rename`，避免正在运行二进制报 `ETXTBSY`），随后执行 `systemctl restart devpulse-hub`。
 4. **严格校验 `/api/health` 提交号**：轮询 `http://127.0.0.1:7878/api/health`，必须同时满足 `ok: true` 且 `commit` 严格等于 `miaomo-hub-manifest.json` 中的 **40 位完整提交号**，且 systemd 未进入 `failed`。
