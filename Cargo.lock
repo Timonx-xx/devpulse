@@ -1076,6 +1076,7 @@ dependencies = [
 name = "devpulse-desktop"
 version = "0.2.0"
 dependencies = [
+ "base64 0.22.1",
  "devpulse-core",
  "devpulse-feishu",
  "devpulse-runner",

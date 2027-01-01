@@ -46,6 +46,7 @@ pub struct HubFeishuOAuthStart {
 #[derive(Clone)]
 pub struct HubClient {
     checked: Arc<Mutex<HashMap<String, Instant>>>,
+    binary_uploads: Arc<Mutex<HashMap<String,bool>>>,
     http: reqwest::Client,
     vault: Arc<SecretVault>,
     credentials: Arc<crate::hub_credentials::HubCredentials>,
@@ -128,6 +129,7 @@ impl HubClient {
         Self {
             vault,
             checked: Default::default(),
+            binary_uploads: Default::default(),
             credentials: Default::default(),
             migration_pending: Default::default(),
             pending_oauth: Arc::new(Mutex::new(None)),
@@ -368,6 +370,8 @@ fn is_valid_hub_service(service: Option<&str>) -> bool {
         let number = |k: &str| v[k].as_u64().and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
         protocol::check(protocol::CURRENT, number("protocol_min"), number("protocol_max"))?;
         if !Self::is_valid_hub_service(v["service"].as_str()) { return Err("请检查团队中心地址".into()); }
+        let binary=v["features"].as_array().is_some_and(|fs|fs.iter().any(|f|f=="attachment_binary_v1"));
+        self.binary_uploads.lock().unwrap().insert(base.into(),binary);
         self.checked.lock().unwrap().insert(base.into(), Instant::now());
         Ok(())
     }
@@ -504,7 +508,16 @@ fn is_valid_hub_service(service: Option<&str>) -> bool {
             .map(str::to_owned);
         if let Some(mut b) = body {
             sanitize_payload(&mut b);
-            req = req.json(&b);
+            if method=="POST" && path.starts_with("/api/capsules/") && path.ends_with("/attachments")
+                && self.binary_uploads.lock().unwrap().get(&base)==Some(&true) {
+                use base64::{Engine as _,engine::general_purpose::STANDARD};
+                let raw=STANDARD.decode(b["data_b64"].as_str().ok_or("缺少附件数据")?).map_err(|_|"附件编码无效")?;
+                b["data_b64"]=json!("");
+                req=self.http.post(format!("{base}{path}/binary"))
+                    .header(protocol::HEADER,protocol::CURRENT).bearer_auth(token)
+                    .header("x-miaomo-attachment",STANDARD.encode(b.to_string()))
+                    .header("content-type","application/octet-stream").body(raw);
+            }else{req = req.json(&b);}
         }
         let response = req.send().await.map_err(net_err)?;
         if response.status() == reqwest::StatusCode::UNAUTHORIZED {

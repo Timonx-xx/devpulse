@@ -576,7 +576,7 @@ fn create_user(hub: &Hub, req: &SetupReq, setup: bool) -> Result<Json<Value>, Ap
 }
 
 /// 本程序具备的可选能力，桌面端据此判断功能是否可用；新增能力时追加。
-const FEATURES: &[&str] = &["mesh_rooms_v1", "private_bots", "private_bots_v2", "bot_wake_link", "owner", "audit", "store", "store_mcp", "store_scan", "store_history", "store_layouts", "store_plugins", "replica_backup", "backup_restore", "hub_migration", "feishu_intake_mapping", "dispatch_hold", "agent_readiness_guard", "capsule_subtasks", "password_reset", "remote_mcp", "device_rpc", "phone_approval"];
+const FEATURES: &[&str] = &["attachment_binary_v1","mesh_rooms_v1", "private_bots", "private_bots_v2", "bot_wake_link", "owner", "audit", "store", "store_mcp", "store_scan", "store_history", "store_layouts", "store_plugins", "replica_backup", "backup_restore", "hub_migration", "feishu_intake_mapping", "dispatch_hold", "agent_readiness_guard", "capsule_subtasks", "password_reset", "remote_mcp", "device_rpc", "phone_approval"];
 
 /// 双读环境变量：优先新命名 `MIAOMO_*`，兼容回退旧命名 `DEVPULSE_*`。
 pub(crate) fn env_dual(miaomo_key: &str, legacy_key: &str) -> Option<String> {
@@ -3638,6 +3638,7 @@ fn app(hub: Hub) -> Router {
             post(attachment_store::upload_attachment)
                 .layer(DefaultBodyLimit::max(attachment_store::UPLOAD_ROUTE_BODY_LIMIT)),
         )
+        .route("/api/capsules/{id}/attachments/binary", post(attachment_store::upload_binary))
         .route(
             "/api/capsules/{id}/attachments/{att_id}",
             get(attachment_store::download_attachment).delete(attachment_store::delete_attachment),

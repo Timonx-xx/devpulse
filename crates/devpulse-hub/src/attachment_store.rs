@@ -376,16 +376,31 @@ pub async fn upload_attachment(
     AxumPath(capsule_id): AxumPath<String>,
     Json(req): Json<UploadAttachmentReq>,
 ) -> ApiResult {
-    let safe_name = sanitize_attachment_filename(&req.filename)
-        .ok_or_else(|| bad("附件文件名无效，请检查后重试"))?;
     let plain_bytes = B64
         .decode(req.data_b64.trim())
         .map_err(|_| bad("附件内容 Base64 编码无效"))?;
 
-    let canonical_mime = scan_capsule_attachment(&safe_name, &req.mime_type, &plain_bytes)
+    store_upload(hub,headers,capsule_id,req,&plain_bytes)
+}
+
+/// Receive octets with bounded buffering. Authentication and quota limit precede body collection.
+pub async fn upload_binary(State(hub):State<Hub>,headers:HeaderMap,AxumPath(id):AxumPath<String>,body:axum::body::Body)->ApiResult{
+    let _=hub.auth(&headers)?;
+    let limit=load_policy(&hub.read_db())?.max_file_bytes.clamp(1,100*1024*1024) as usize;
+    let encoded=headers.get("x-miaomo-attachment").and_then(|s|s.to_str().ok()).filter(|s|s.len()<=8192).ok_or_else(||bad("缺少附件信息"))?;
+    let meta=B64.decode(encoded).map_err(|_|bad("附件信息编码无效"))?;
+    let req:UploadAttachmentReq=serde_json::from_slice(&meta).map_err(|_|bad("附件信息无效"))?;
+    let bytes=axum::body::to_bytes(body,limit).await.map_err(|_|ApiError(StatusCode::PAYLOAD_TOO_LARGE,"附件超出项目限制或传输中断".into()))?;
+    store_upload(hub,headers,id,req,&bytes)
+}
+
+fn store_upload(hub:Hub,headers:HeaderMap,capsule_id:String,req:UploadAttachmentReq,plain_bytes:&[u8])->ApiResult{
+    let safe_name = sanitize_attachment_filename(&req.filename)
+        .ok_or_else(|| bad("附件文件名无效，请检查后重试"))?;
+    let canonical_mime = scan_capsule_attachment(&safe_name, &req.mime_type, plain_bytes)
         .map_err(|msg| ApiError(StatusCode::UNPROCESSABLE_ENTITY, msg))?;
 
-    let actual_sha = hex::encode(Sha256::digest(&plain_bytes));
+    let actual_sha = hex::encode(Sha256::digest(plain_bytes));
     if let Some(expected) = req.sha256.as_deref().map(str::trim).filter(|s| !s.is_empty())
         && !expected.eq_ignore_ascii_case(&actual_sha)
     {
@@ -499,7 +514,7 @@ pub async fn upload_attachment(
             let aad = object_aad(&actual_sha);
             let cipher_bytes_vec = hub
                 .cipher
-                .encrypt_bytes(&aad, &plain_bytes)
+                .encrypt_bytes(&aad, plain_bytes)
                 .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("加密附件失败：{e}")))?;
             let cipher_sha256 = hex::encode(Sha256::digest(&cipher_bytes_vec));
             let cipher_len = cipher_bytes_vec.len() as i64;
@@ -1147,19 +1162,14 @@ mod tests {
         assert_eq!(B64.decode(dl["data_b64"].as_str().unwrap()).unwrap(), small_png);
 
         // 相同内容上传到 c2 -> 命中去重，0 额外磁盘空间
-        let u2 = upload_attachment(
+        let mut binary_headers=hdr.clone();
+        let meta=json!({"filename":"shot-copy.png","mime_type":"image/png","data_b64":"","width":800,"height":600,"compressed":true});
+        binary_headers.insert("x-miaomo-attachment",B64.encode(meta.to_string()).parse().unwrap());
+        let u2 = upload_binary(
             State(hub.clone()),
-            hdr.clone(),
+            binary_headers,
             AxumPath(cid2.clone()),
-            Json(UploadAttachmentReq {
-                filename: "shot-copy.png".into(),
-                mime_type: "image/png".into(),
-                data_b64: B64.encode(&small_png),
-                sha256: None,
-                width: Some(800),
-                height: Some(600),
-                compressed: true,
-            }),
+            axum::body::Body::from(small_png.clone()),
         )
         .await
         .unwrap()
