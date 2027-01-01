@@ -36,14 +36,25 @@ pub async fn run(args: &[String], project: &str) -> Result<Value> {
             json!({"key":key.public(),"digest":hash(&profile.token),"name":arg("--name").ok_or("需要 --name")?,"project":project,"hub":profile.hub}),
         );
     }
+    exchange(args, project, key, &profile.hub, &profile.token, None).await
+}
+pub async fn exchange(
+    args: &[String],
+    project: &str,
+    key: &Identity,
+    hub: &str,
+    token: &str,
+    binding: Option<&str>,
+) -> Result<Value> {
     let call = |mut v: Value| {
+        v["binding"] = json!(binding);
         v["key"] = json!(key.public());
         v["bot"] = json!(true);
         v["project"] = json!(project);
         let req = http_client(30).map(|c| {
-            c.post(format!("{}/api/mesh", profile.hub.trim_end_matches('/')))
+            c.post(format!("{}/api/mesh", hub.trim_end_matches('/')))
                 .header("X-Miaomo-Protocol", "1")
-                .bearer_auth(&profile.token)
+                .bearer_auth(token)
                 .json(&v)
         });
         async move {

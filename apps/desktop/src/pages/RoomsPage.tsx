@@ -53,6 +53,11 @@ function Window({space,team}:{space:string;team:boolean}){
   return <Chat key={project} {...{space,team,project,setProject}} projects={team?choices:projects}/>;
 }
 function Chat({space,team,project,setProject,projects}:{space:string;team:boolean;project:string;setProject:(s:string)=>void;projects:Bot[]}){
+  const hubs=useStore(s=>s.hubSpaces);
+  const cloud=!team && !!project;
+  const remote=team||cloud;
+  const routing={space:cloud?project:space,project:cloud?"personal":project};
+  const [cloudDraft,setCloudDraft]=useState("");
   const [bots,setBots]=useState<Bot[]>([]);
   const [entries,setEntries]=useState<Entry[]>([]);
   const [selected,select]=useState("");
@@ -73,15 +78,16 @@ function Chat({space,team,project,setProject,projects}:{space:string;team:boolea
   const current=entries.find(x=>x.room.id===selected)??entries[0];
   const r=current?.room;
   const label=(id:string)=>bots.find(b=>b.id===id)?.name??"已解绑的 Bot";
+  const proposal=cloud?cloudDraft:r?.proposal;
   const pending=r?.pending.filter(t=>t.expires>Date.now())??[];
   const recent=r?.history.slice(-12)??[];
   const usage=recent.reduce((n,m)=>n+Math.min(450,Array.from(m.text).length),0);
   async function load(){
     const n=++seq.current;
     try{
-      if(team){
+      if(remote){
         if(!project)return;
-        const v=await request<TeamList>("team-room",{space,project,op:"list"});
+        const v=await request<TeamList>("team-room",{...routing,op:"list"});
         if(n!==seq.current)return;
         setEntries(v.rooms);setBots(v.bots);
       }else{
@@ -93,19 +99,23 @@ function Chat({space,team,project,setProject,projects}:{space:string;team:boolea
     }catch(e){setError(String(e))}
   }
   useEffect(()=>{
-    if(!team)void request<{id:string;enabled:number;peer:string;grant_expired:boolean;profile:{name?:string}}[]>("list")
+    if(!remote)void request<{id:string;enabled:number;peer:string;grant_expired:boolean;profile:{name?:string}}[]>("list")
       .then(rows=>setBots(rows.filter(b=>b.enabled&&b.peer&&!b.grant_expired).map(b=>({id:b.id,name:b.profile.name||"Bot"})))).catch(toastError);
-    void load();const timer=setInterval(()=>{if(!document.hidden)void load()},team?5000:1800);
+    void load();const timer=setInterval(()=>{if(!document.hidden)void load()},remote?5000:1800);
     return ()=>clearInterval(timer);
   },[space,project,team]);
   useEffect(()=>{if(scroll.current)scroll.current.scrollTop=scroll.current.scrollHeight},[r?.id,r?.history.at(-1)?.at]);
-  useEffect(()=>{setDraft("");setTarget("");setRound(false)},[r?.id]);
+  useEffect(()=>{setCloudDraft("");setDraft("");setTarget("");setRound(false)},[r?.id]);
   async function act(op:string,body:object={}){
     if(busy)return;
     setBusy(true);
     try{
       const data={id:r?.id,...body};
-      const result=team?await request<string>("team-room",{...data,space,project,op,keys:current?.keys}):await request<string|{prompt:string;project?:string}>("room/"+op,data);
+      if(cloud && cloudDraft && (op==="approve"||op==="stop")){
+        if(op==="approve")actions.go({kind:"new",prompt:cloudDraft});
+        setCloudDraft("");return;
+      }
+      const result=remote?await request<string>("team-room",{...data,...routing,op,keys:current?.keys}):await request<string|{prompt:string;project?:string}>("room/"+op,data);
       if(op==="create"&&typeof result==="string")select(result);
       if(op==="approve"&&!team&&typeof result==="object")actions.go({kind:"new",prompt:result.prompt,projectId:result.project??undefined});
       if(op==="send")setDraft("");
@@ -123,10 +133,13 @@ function Chat({space,team,project,setProject,projects}:{space:string;team:boolea
       toast("已转为待认领胶囊",r.name,"success");show("");
     }catch(e){toastError(e,"创建胶囊失败")}finally{setBusy(false)}
   }
-  const send=()=>{if(draft.trim())void act("send",{text:draft.trim(),target:target||r.lead,roundtable:round})};
+  const send=()=>{
+    if(cloud && draft.trim().startsWith("/派活 ")){setCloudDraft(draft.trim().slice(4).trim());setDraft("");return}
+    if(draft.trim())void act("send",{text:draft.trim(),target:target||r.lead,roundtable:round})};
   return <div className="room-layout">
     <aside>
       <div className="room-line"><strong>群聊</strong><button className="btn small" disabled={team&&!project} onClick={()=>settings(true)}>新建群聊</button></div>
+      {!team&&hubs.some(h=>h.connected)&&<Select block label="群聊位置" value={project} onChange={setProject} options={[{value:"",label:"本机"},...hubs.filter(h=>h.connected).map(h=>({value:h.space_id,label:"跨设备 · "+h.name}))]}/>}
       {team&&<Select block label="团队项目" value={project} onChange={setProject} options={projects.map(p=>({label:p.name,value:p.id}))}/>}
       {entries.map(({room})=><button className="room-row" key={room.id} aria-pressed={room.id===r?.id} onClick={()=>select(room.id)}>
         <strong>{room.name}</strong><small>{room.history.at(-1)?.text||"暂无消息"}</small>
@@ -153,7 +166,7 @@ function Chat({space,team,project,setProject,projects}:{space:string;team:boolea
           })}
           {pending.length>0&&<small>{pending.map(t=>label(t.bot)).join("、")} 正在思考…</small>}
         </div>
-        {!team&&r.proposal&&<div className="room-grant"><strong>派活授权</strong><span>{r.proposal}</span>
+        {!team&&proposal&&<div className="room-grant"><strong>派活授权</strong><span>{proposal}</span>
           <button className="btn small ghost" onClick={()=>act("stop")}>取消</button>
           <button className="btn small primary" disabled={busy} onClick={()=>act("approve",{topic:r.topic})}>授权并填写任务</button></div>}
         <footer>
@@ -175,7 +188,7 @@ function Chat({space,team,project,setProject,projects}:{space:string;team:boolea
       <div className="room-fields">
       {modal==="create"&&<>
         <input className="input" placeholder="群名称" value={name} onChange={e=>setName(e.target.value)} maxLength={48}/>
-        {!team&&<Select block label="关联项目" value={localProject} onChange={setLocalProject} options={[{value:"",label:"不关联项目"},...projects.map(p=>({label:p.name,value:p.id}))]}/>}
+        {!remote&&<Select block label="关联项目" value={localProject} onChange={setLocalProject} options={[{value:"",label:"不关联项目"},...projects.map(p=>({label:p.name,value:p.id}))]}/>}
         <small>{team?"新群仅对已登记的项目成员设备和所选团队 Bot 开放。":"所选 Bot 将共享群消息，不会自动获得项目文件或私人会话。"}</small>
         {!bots.length&&(team?"请管理员先在项目设置绑定团队 Bot。":"请先在设置中绑定 Bot。")}
         {bots.map(b=><label key={b.id}><input type="checkbox" checked={members.includes(b.id)} disabled={members.length>=6&&!members.includes(b.id)} onChange={e=>{

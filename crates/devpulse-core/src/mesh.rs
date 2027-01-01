@@ -305,6 +305,22 @@ pub fn decrypt_events(key: &crate::bot::Identity, entry: &mut Value) -> Result<(
     if let Some(k) = r["conclusion"].as_str() {
         r["conclusion"] = texts.get(k).cloned().unwrap_or(json!(""));
     }
+    let old: Vec<String> = r["history"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .rev()
+        .skip(12)
+        .take(14)
+        .map(|m| {
+            format!(
+                "{}: {}",
+                m["author"],
+                clip(m["text"].as_str().unwrap_or(""), 80)
+            )
+        })
+        .collect();
+    r["digest"] = json!(old.into_iter().rev().collect::<Vec<_>>().join("\n"));
     entry
         .as_object_mut()
         .ok_or("消息格式错误")?

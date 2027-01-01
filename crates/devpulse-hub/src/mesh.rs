@@ -38,6 +38,7 @@ fn keys(db: &Connection, id: &str) -> Result<BTreeMap<String, String>, ApiError>
     })? {
         let (actor, key, user, project) = row?;
         if let Some(uid) = user
+            && project != format!("personal/{uid}")
             && !projects::can_access_project(db, &uid, &project)?
         {
             continue;
@@ -51,17 +52,45 @@ pub async fn route(State(h): State<Hub>, headers: HeaderMap, Json(v): Json<Value
     let op = field(&v, "op")?;
     let mut db = h.db();
     let tx = db.transaction()?;
+    ensure_open(&tx)?;
     let key = field(&v, "key")?;
     check(key.len() == 128 && key.bytes().all(|b| b.is_ascii_hexdigit()))?;
     let bot = v["bot"] == true;
-    let actor = if bot {
+    // Personal namespaces are derived solely from the authenticated owner.
+    let private = project == "personal";
+    check(!project.starts_with("personal/"))?;
+    let private_id;
+    let project = if private {
+        let uid = if bot {
+            let (uid, public) =
+                private_bots::auth_bot_v2(&h, &tx, field(&v, "binding")?, bearer(&headers)?)?;
+            check(public == key)?;
+            uid
+        } else {
+            h.auth_db(&tx, &headers)?.id
+        };
+        private_id = format!("personal/{uid}");
+        tx.execute("DELETE FROM hub_room_actors WHERE project=?1 AND user_id IS NULL AND NOT EXISTS(SELECT 1 FROM hub_account_bots b WHERE b.id=hub_room_actors.id AND b.owner_user_id=?2 AND b.confirmed=1 AND b.bot_pub_key=hub_room_actors.pubkey AND EXISTS(SELECT 1 FROM hub_bot_device_grants WHERE bot_id=b.id))",params![private_id,uid])?;
+        tx.execute("INSERT OR IGNORE INTO hub_room_actors SELECT id,?1,NULL,coalesce(bot_name,'Bot'),bot_pub_key,NULL FROM hub_account_bots b WHERE owner_user_id=?2 AND confirmed=1 AND bot_pub_key IS NOT NULL AND EXISTS(SELECT 1 FROM hub_bot_device_grants WHERE bot_id=b.id)",params![private_id,uid])?;
+        private_id.as_str()
+    } else {
+        project
+    };
+    let actor = if bot && private {
+        check(matches!(op, "reply" | "list"))?;
+        tx.query_row("SELECT id FROM hub_room_actors WHERE project=? AND pubkey=? AND id=? AND user_id IS NULL",params![project,key,field(&v,"binding")?],|r|r.get::<_,String>(0)).optional()?.ok_or_else(hidden)?
+    } else if bot {
         let token = bearer(&headers)?;
         check(matches!(op, "list" | "reply"))?;
         tx.query_row("SELECT id FROM hub_room_actors WHERE project=? AND pubkey=? AND credential=? AND user_id IS NULL AND EXISTS(SELECT 1 FROM hub_projects WHERE id=? AND archived_at IS NULL)",params![project,key,hash(token),project],|r|r.get::<_,String>(0)).optional()?.ok_or_else(hidden)?
     } else {
         let user = h.auth_db(&tx, &headers)?;
         if op == "bind" || op == "unbind" {
-            check(user.role == "admin" && projects::can_manage_project(&tx, &user, project)?)?;
+            check(
+                !private
+                    && user.role == "admin"
+                    && projects::can_manage_project(&tx, &user, project)?,
+            )?;
             if op == "bind" {
                 let digest = field(&v, "digest")?;
                 check(digest.len() == 64 && digest.bytes().all(|c| c.is_ascii_hexdigit()))?;
@@ -85,7 +114,7 @@ pub async fn route(State(h): State<Hub>, headers: HeaderMap, Json(v): Json<Value
             tx.commit()?;
             return Ok(Json(json!(true)));
         }
-        check(projects::can_access_project(&tx, &user.id, project)?)?;
+        check(private || projects::can_access_project(&tx, &user.id, project)?)?;
         tx.execute(
             "INSERT OR IGNORE INTO hub_room_actors VALUES(?,?,?,?,?,NULL)",
             params![new_id(), project, user.id, user.display_name, key],
@@ -120,7 +149,8 @@ pub async fn route(State(h): State<Hub>, headers: HeaderMap, Json(v): Json<Value
         return Ok(Json(json!({"actor":actor,"rooms":rooms,"bots":bots})));
     }
     let mut room: Room = if op == "create" {
-        let room = Room::create(&v).map_err(|_| hidden())?;
+        let mut room = Room::create(&v).map_err(|_| hidden())?;
+        room.project = Some(project.to_owned());
         for b in &room.members {
             check(tx.execute("INSERT INTO hub_room_members SELECT ?,id FROM hub_room_actors WHERE project=? AND id=? AND user_id IS NULL",params![room.id,project,b])?==1)?;
         }
@@ -172,8 +202,18 @@ pub async fn route(State(h): State<Hub>, headers: HeaderMap, Json(v): Json<Value
     if room.history.len() > 100 {
         room.history.remove(0);
     }
+    let old: Vec<String> = tx
+        .prepare("SELECT id FROM hub_room_tickets WHERE room=?")?
+        .query_map([&room.id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
     tx.execute("DELETE FROM hub_room_tickets WHERE room=?", [&room.id])?;
     for t in &room.pending {
+        if private && !old.contains(&t.id) {
+            tx.execute(
+                "INSERT OR REPLACE INTO wake_tickets VALUES(?, 'mesh','',1,?,?)",
+                params![t.bot, now_ms(), t.id],
+            )?;
+        }
         tx.execute(
             "INSERT INTO hub_room_tickets VALUES(?,?,?,?)",
             params![t.id, room.id, t.bot, t.expires],
@@ -246,4 +286,65 @@ async fn admin_only_binding_encrypted_team_roundtrip() {
         .await
         .is_err()
     );
+}
+
+#[tokio::test]
+async fn personal_mail_is_owner_scoped_and_does_not_need_online_desktop() {
+    use devpulse_core::{bot::Identity, mesh::encrypt_event};
+    let h = Hub::open(std::path::Path::new(":memory:")).unwrap();
+    let auth = |uid: &str| {
+        let db = h.db();
+        db.execute(
+            "INSERT INTO users VALUES (?1,?1,?1,'hash','admin',0,NULL)",
+            params![uid],
+        )
+        .unwrap();
+        h.issue_token(&db, uid, None).unwrap()
+    };
+    let user = auth("first");
+    let other = auth("second");
+    let key = Identity::generate().unwrap();
+    let bot = Identity::generate().unwrap();
+    h.db().execute("INSERT INTO hub_account_bots(id,owner_user_id,creator_device_id,creator_device_pub,bot_pub_key,token_hash,confirmed,created_at,expires) VALUES('b','first','d',?,?,?,1,0,0)",params![key.public(),bot.public(),hash("bot")]).unwrap();
+    h.db()
+        .execute(
+            "INSERT INTO hub_bot_device_grants VALUES('b','d',?,1,zeroblob(64),0)",
+            [key.public()],
+        )
+        .unwrap();
+    let call = |token: &str, mut v: Value| {
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+        v["project"] = json!("personal");
+        route(State(h.clone()), headers, Json(v))
+    };
+    let list = json!({"key":key.public(),"op":"list"});
+    let id = call(
+        &user,
+        json!({"key":key.public(),"op":"create","members":["b"],"lead":"b","name":"room"}),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(
+        call(&other, list.clone()).await.unwrap().0["rooms"],
+        json!([])
+    );
+    let entry = call(&user, list).await.unwrap().0["rooms"][0].clone();
+    let mut msg = encrypt_event(&key, id.as_str().unwrap(), &entry["keys"], "hello").unwrap();
+    msg["op"] = json!("send");
+    msg["key"] = json!(key.public());
+    msg["id"] = id.clone();
+    assert!(call(&user, msg).await.is_ok());
+    let bot_list = json!({"op":"list","bot":true,"binding":"b","key":bot.public()});
+    let view = call("bot", bot_list.clone()).await.unwrap().0["rooms"][0].clone();
+    let ticket = &view["room"]["pending"][0]["id"];
+    assert!(ticket.is_string());
+    let pass = json!({"op":"reply","key":bot.public(),"bot":true,"binding":"b","ticket":ticket,"id":id,"pass":true});
+    assert!(call("bot", pass.clone()).await.is_ok());
+    assert!(call("bot", pass).await.is_err());
+    h.db()
+        .execute("DELETE FROM hub_bot_device_grants", [])
+        .unwrap();
+    assert!(call("bot", bot_list).await.is_err());
 }

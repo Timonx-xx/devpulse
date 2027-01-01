@@ -1046,7 +1046,7 @@ pub(crate) async fn send_hub_wake(
     (ok, status_code, Some(latency), err_msg)
 }
 
-fn auth_bot_v2(
+pub(crate) fn auth_bot_v2(
     h: &Hub,
     tx: &rusqlite::Transaction<'_>,
     bot: &str,

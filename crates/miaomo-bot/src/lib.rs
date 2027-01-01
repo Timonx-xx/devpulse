@@ -1682,6 +1682,12 @@ pub async fn run() -> Result<()> {
 
     let v = match cmd.as_str() {
         "room"=>{
+            if has_flag("--hub-room"){
+                let hub=p.endpoint.trim_end_matches('/').strip_suffix("/api/bot/v2").ok_or("需要 Hub v2 绑定")?;
+                let result=team_room::exchange(&args,"personal",&p.key,hub,&p.token,Some(&p.bot)).await?;
+                println!("{result}");
+                return Ok(());
+            }
             let sub=args.get(1).map(String::as_str).unwrap_or("list");
             if !matches!(sub,"list"|"pull"|"send"|"pass"){return Err("room list|pull|send|pass".into())}
             let op=format!("room/{sub}");

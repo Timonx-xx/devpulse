@@ -71,3 +71,36 @@ impl Store {
         Ok(result)
     }
 }
+
+#[test]
+fn only_bound_bot_can_spend_ticket_and_stop_clears_inbox() {
+    let mut s = Store::open_in_memory().unwrap();
+    let p = s.add_project("p", "/tmp/example", None).unwrap().project.id;
+    let bot = new_id();
+    let spec = json!({"name":"demo","members":[bot],"lead":bot});
+    assert!(s.change_room(None, "create", &spec).is_err());
+    s.bot_invite(&bot, "local", None, "owner", "ticket", &[p], false)
+        .unwrap();
+    let code = s
+        .bot_claim(
+            &bot,
+            "ticket",
+            "peer",
+            &crate::bot::hash("token"),
+            &json!({"name":"Claude"}),
+        )
+        .unwrap();
+    s.bot_confirm(&bot, &code).unwrap();
+    let room = s.change_room(None, "create", &spec).unwrap();
+    let msg = json!({"id":room,"text":"hello"});
+    s.change_room(None, "send", &msg).unwrap();
+    let item = s.bot_pull(&bot, None, 0).unwrap().remove(0);
+    assert_eq!(item["kind"], "room.speak");
+    let reply = json!({"id":room,"ticket":item["body"]["ticket"],"text":"world"});
+    assert!(s.change_room(Some("other"), "reply", &reply).is_err());
+    s.change_room(Some(&bot), "reply", &reply).unwrap();
+    assert!(s.change_room(Some(&bot), "reply", &reply).is_err());
+    s.change_room(None, "send", &msg).unwrap();
+    s.change_room(None, "stop", &msg).unwrap();
+    assert!(s.bot_pull(&bot, None, 0).unwrap().is_empty());
+}
