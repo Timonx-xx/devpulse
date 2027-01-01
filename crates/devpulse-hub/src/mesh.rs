@@ -276,6 +276,12 @@ async fn admin_only_binding_encrypted_team_roundtrip() {
     assert!(call(&member, bot_list.clone()).await.is_err());
     let mut view = call("bot-token", bot_list).await.unwrap().0["rooms"][0].clone();
     assert!(!view.to_string().contains("confidential"));
+    let snapshot = snapshots(&h.db()).unwrap().remove(0);
+    assert!(snapshot.1.is_empty());
+    assert!(!snapshot.2.to_string().contains("confidential"));
+    let fresh = Hub::open(std::path::Path::new(":memory:")).unwrap();
+    restore(&fresh.db(), &snapshot.2).unwrap();
+    assert_eq!(snapshots(&fresh.db()).unwrap()[0].2, snapshot.2);
     decrypt_events(&bot, &mut view).unwrap();
     assert_eq!(view["room"]["history"][0]["text"], "confidential");
     assert!(
@@ -347,4 +353,53 @@ async fn personal_mail_is_owner_scoped_and_does_not_need_online_desktop() {
         .execute("DELETE FROM hub_bot_device_grants", [])
         .unwrap();
     assert!(call("bot", bot_list).await.is_err());
+}
+
+// Restore-only L2 stream. No project participant receives another user's device directory.
+// Column names and table names are fixed by the binary, never taken from an imported snapshot.
+const TABLES: &[(&str, &str)] = &[
+    (
+        "hub_room_actors",
+        "id,project,user_id,name,pubkey,credential",
+    ),
+    ("hub_rooms", "id,project,state,updated"),
+    ("hub_room_members", "room,actor"),
+    ("hub_room_tickets", "id,room,actor,expires"),
+    ("hub_room_envelopes", "event,recipient,room,sender,frame"),
+    ("hub_room_key_envelopes", "room,actor,epoch,wrapped"),
+];
+pub fn snapshots(db: &Connection) -> Result<Vec<(String, Vec<String>, Value)>, ApiError> {
+    let mut value = json!({"kind":"l2_rooms"});
+    for &(table, columns) in TABLES {
+        let mut stmt = db.prepare(&format!(
+            "SELECT json_array({columns}) FROM {table} ORDER BY rowid"
+        ))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if !rows.is_empty() {
+            value[table] = json!(rows);
+        }
+    }
+    if value["hub_room_actors"].is_null() {
+        return Ok(vec![]);
+    }
+    Ok(vec![("mesh-rooms".into(), vec![], value)])
+}
+pub fn restore(db: &Connection, v: &Value) -> Result<(), ApiError> {
+    for &(table, columns) in TABLES {
+        let expr = columns
+            .split(',')
+            .enumerate()
+            .map(|(i, _)| format!("json_extract(?1,'$[{i}]')"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut stmt = db.prepare(&format!(
+            "INSERT OR IGNORE INTO {table}({columns}) SELECT {expr}"
+        ))?;
+        for row in v[table].as_array().into_iter().flatten() {
+            stmt.execute([row.as_str().ok_or_else(hidden)?])?;
+        }
+    }
+    Ok(())
 }

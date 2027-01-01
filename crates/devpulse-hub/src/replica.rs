@@ -1191,7 +1191,7 @@ pub(crate) fn content_fingerprint(db: &Connection) -> Result<String, ApiError> {
     for id in &private {
         parts.push(sha256_hex(export_private_project_l2_payload(db, id)?.1.to_string().as_bytes()));
     }
-    for (_, _, v) in export_direct_capsules_l2(db, &set)?.into_iter().chain(crate::private_bots::snapshots(db)?) {
+    for (_, _, v) in export_direct_capsules_l2(db, &set)?.into_iter().chain(crate::private_bots::snapshots(db)?).chain(crate::mesh::snapshots(db)?) {
         parts.push(sha256_hex(v.to_string().as_bytes()));
     }
     Ok(sha256_hex(parts.join("\n").as_bytes()))
@@ -1435,7 +1435,7 @@ pub(crate) fn build_and_persist_snapshot(
     }
 
     // 4. 构建 L2 双人定向私密胶囊流（CEK -> 仅收发双方设备 + recovery_root）
-    for (cap_id, participants, payload) in export_direct_capsules_l2(db, &private_project_ids)?.into_iter().chain(crate::private_bots::snapshots(db)?) {
+    for (cap_id, participants, payload) in export_direct_capsules_l2(db, &private_project_ids)?.into_iter().chain(crate::private_bots::snapshots(db)?).chain(crate::mesh::snapshots(db)?) {
         let blind = blind_stream_id(&meta.team_salt, &format!("capsule:{cap_id}"));
         let bytes = serde_json::to_vec(&payload)
             .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;

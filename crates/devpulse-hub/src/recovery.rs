@@ -819,7 +819,11 @@ pub async fn recovery_import_events(
     }
 
     for l2c in &req.materialized_l2_capsules {
-        if l2c["kind"] == "l2_private_bot" {
+        if l2c["kind"]=="l2_rooms" {
+            crate::mesh::restore(&tx,l2c)?;
+            continue;
+        }
+        if matches!(l2c["kind"].as_str(),Some("l2_private_bot"|"l2_private_bot_v2")) {
             crate::private_bots::restore(&tx, l2c)?;
             continue;
         }

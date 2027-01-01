@@ -258,7 +258,7 @@ pub fn restore_plan(dir: &Path, team: &str, root: &RecoveryRootKeys) -> Result<R
             match v["kind"].as_str() {
                 Some("l1_team_public") => l1 = v,
                 Some("l2_private_project") => projects.push(v),
-                Some("l2_direct_capsule" | "l2_private_bot") => capsules.push(v),
+                Some("l2_direct_capsule" | "l2_private_bot" | "l2_private_bot_v2" | "l2_rooms") => capsules.push(v),
                 other => return Err(format!("快照含未知数据类型 {}，请升级 DevPulse", other.unwrap_or("空")).into()),
             }
         }
