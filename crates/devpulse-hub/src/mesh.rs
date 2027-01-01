@@ -112,6 +112,19 @@ pub async fn route(State(h): State<Hub>, headers: HeaderMap, Json(v): Json<Value
                     params![project, key],
                 )?;
             }
+            let action = if op == "bind" {
+                "project.bot_bind"
+            } else {
+                "project.bot_unbind"
+            };
+            audit::log(
+                &tx,
+                &user,
+                action,
+                ("team_bot", &devpulse_core::bot::fingerprint(key)),
+                Some(project),
+                json!({}),
+            )?;
             tx.commit()?;
             return Ok(Json(json!(true)));
         }

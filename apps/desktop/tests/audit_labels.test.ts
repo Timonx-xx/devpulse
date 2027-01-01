@@ -11,7 +11,7 @@ import { AUDIT_FILTER_OPTIONS, auditText } from "../src/components/TeamOwner";
 function hubActions() {
   const dir = fileURLToPath(new URL("../../../crates/devpulse-hub/src", import.meta.url));
   const found = new Set<string>();
-  for (const f of readdirSync(dir).filter((f) => f.endsWith(".rs"))) {
+  for (const f of readdirSync(dir, { recursive: true }).filter((f) => f.endsWith(".rs"))) {
     const src = readFileSync(join(dir, f), "utf8");
     // 覆盖 audit::log(…) 直接传入与经变量、封装函数传入的动作名
     for (const m of src.matchAll(/"((?:capsule|capsule_storage|member|owner|migration|store|project|team|kb)\.[a-z_]+)"/g)) {
