@@ -7,7 +7,7 @@ import { confirmDialog } from "./Modals";
 
 const MIB = 1024 * 1024;
 
-/** 团队管理员胶囊附件存储治理面板：总用量/去重节省/水位告警/配额可调/按胶囊排行与清理（全部写审计）。 */
+/** 团队管理员胶囊附件存储治理面板：总用量/去重节省/用量告警/配额可调/按胶囊排行与清理（全部写审计）。 */
 export function TeamStoragePanel({ spaceId }: { spaceId: string }) {
   const [data, setData] = useState<CapsuleStorageOverview | null>(null);
   const [loading, setLoading] = useState(true);

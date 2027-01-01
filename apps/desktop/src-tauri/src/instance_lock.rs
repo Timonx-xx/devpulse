@@ -46,11 +46,11 @@ impl InstanceLockError {
         match self {
             Self::AlreadyRunning { holder_pid, data_dir, .. } => match holder_pid {
                 Some(pid) => format!(
-                    "检测到另一个 Miaomo / DevPulse 实例正在使用当前数据目录（PID {pid}），已阻止双开以保护本地数据库。\n\n请切换到已打开的 Miaomo 窗口（如已最小化，请在系统托盘或程序坞中唤醒）。\n数据目录：{}",
+                    "检测到另一个 Miaomo 实例正在使用当前数据目录（PID {pid}），已阻止双开以保护本地数据库。\n\n请切换到已打开的 Miaomo 窗口（如已最小化，请在系统托盘或程序坞中唤醒）。\n数据目录：{}",
                     data_dir.display()
                 ),
                 None => format!(
-                    "检测到另一个 Miaomo / DevPulse 实例正在使用当前数据目录，已阻止双开以保护本地数据库。\n\n请切换到已打开的 Miaomo 窗口（如已最小化，请在系统托盘或程序坞中唤醒）。\n数据目录：{}",
+                    "检测到另一个 Miaomo 实例正在使用当前数据目录，已阻止双开以保护本地数据库。\n\n请切换到已打开的 Miaomo 窗口（如已最小化，请在系统托盘或程序坞中唤醒）。\n数据目录：{}",
                     data_dir.display()
                 ),
             },

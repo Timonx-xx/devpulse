@@ -410,7 +410,7 @@ fn is_valid_hub_service(service: Option<&str>) -> bool {
         }
         let v = parse(resp).await?;
         if !Self::is_valid_hub_service(v["service"].as_str()) {
-            return Err("目标地址不是有效的 Miaomo / DevPulse 团队中心（service 不匹配）".into());
+            return Err("目标地址不是有效的 Miaomo 团队中心（service 不匹配）".into());
         }
         let number = |k: &str| v[k].as_u64().and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
         let pmin = number("protocol_min");

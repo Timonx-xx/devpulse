@@ -2709,7 +2709,7 @@ fn attach_capsule_permissions(db: &Connection, user: &User, cap: &mut Value) {
     };
     obj.insert("can_cancel".into(), json!(can_cancel));
     if let Err(e) = collab::decorate_json(db, user, cap) {
-        eprintln!("[devpulse-hub] 读取协作单信息失败：{e}");
+        eprintln!("[miaomo-hub] 读取协作单信息失败：{e}");
     }
 }
 

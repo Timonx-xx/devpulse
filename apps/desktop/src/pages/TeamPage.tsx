@@ -110,7 +110,7 @@ const TTL_PRESETS: { hours: number; label: string }[] = [
 
 const CMD_DOCKER = "docker compose up -d --build";
 const CMD_BINARY = "miaomo-hub --listen 0.0.0.0:7878 --data ./hub-data";
-const CMD_CARGO = "cargo run --manifest-path Cargo.toml -p devpulse-hub -- --listen 0.0.0.0:7878 --data ./hub-data";
+const CMD_CARGO = "cargo miaomo-hub --listen 0.0.0.0:7878 --data ./hub-data";
 
 function resolveInviteStatus(inv: HubInvite, now: number): InviteStatus {
   if (inv.status === "revoked" || inv.revoked_at) return "revoked";

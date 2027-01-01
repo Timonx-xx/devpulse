@@ -938,7 +938,7 @@ async fn cleanup_duplicate_drive_comment_replies(
                         deleted_orig_indices.insert(orig_idx);
                     } else {
                         eprintln!(
-                            "[devpulse-hub] 清理飞书历史重复评论回复失败，保留同步主流程 (token={}, comment={}, reply={}): {}",
+                            "[miaomo-hub] 清理飞书历史重复评论回复失败，保留同步主流程 (token={}, comment={}, reply={}): {}",
                             file_token, comment_id, reply_id, msg
                         );
                     }
@@ -1242,7 +1242,7 @@ async fn fetch_binding_source_items(
                 Ok(_) => {}
                 Err(e) => {
                     eprintln!(
-                        "[devpulse-hub] 拉取多维表 Drive 评论失败，保留已同步子表记录 (binding={}, token={}): {e}",
+                        "[miaomo-hub] 拉取多维表 Drive 评论失败，保留已同步子表记录 (binding={}, token={}): {e}",
                         binding.id, token
                     );
                 }

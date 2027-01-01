@@ -896,7 +896,7 @@ pub(crate) async fn mark_lost_dispatches(hub: &Hub, now: i64) -> usize {
             n
         }
         Err(e) => {
-            eprintln!("[devpulse-hub] 标记失联派活失败：{e}");
+            eprintln!("[miaomo-hub] 标记失联派活失败：{e}");
             0
         }
     }
@@ -3510,7 +3510,7 @@ async fn dispatch_to_team_member(
         Ok(0) => return, // 同一条消息已经派过
         Ok(_) => {}
         Err(e) => {
-            eprintln!("[devpulse-hub] 保存飞书派活失败：{e}");
+            eprintln!("[miaomo-hub] 保存飞书派活失败：{e}");
             let card = CardOut {
                 title: Some("派活没有保存，请重新发送".into()),
                 template: CardTemplate::Orange,
@@ -4171,7 +4171,7 @@ pub(crate) async fn handle_hub_card_action(hub: &Hub, api: &FeishuBotApi, action
             Ok(v) => v,
             Err(e) => {
                 let msg = format!("查询飞书审批记录失败：{e}");
-                eprintln!("[devpulse-hub] {msg}");
+                eprintln!("[miaomo-hub] {msg}");
                 api.record_callback_error(msg.clone());
                 return Some(card_callback_response("error", &msg, None));
             }
@@ -4226,7 +4226,7 @@ pub(crate) async fn handle_hub_card_action(hub: &Hub, api: &FeishuBotApi, action
             Ok(v) => v,
             Err(e) => {
                 let msg = format!("保存审批决定失败：{e}");
-                eprintln!("[devpulse-hub] {msg}");
+                eprintln!("[miaomo-hub] {msg}");
                 api.record_callback_error(msg.clone());
                 return Some(card_callback_response("error", &msg, None));
             }
@@ -4976,7 +4976,7 @@ async fn handle_capsule_card_action(
             Ok(v) => v,
             Err(e) => {
                 let msg = format!("查询提单卡片按钮令牌失败：{e}");
-                eprintln!("[devpulse-hub] {msg}");
+                eprintln!("[miaomo-hub] {msg}");
                 api.record_callback_error(msg.clone());
                 return Some(card_callback_response("error", &msg, None));
             }
@@ -5954,7 +5954,7 @@ async fn handle_capsule_card_action(
         }
         Err(e) => {
             let msg = format!("处理提单卡片操作失败：{e}");
-            eprintln!("[devpulse-hub] {msg}");
+            eprintln!("[miaomo-hub] {msg}");
             api.record_callback_error(msg.clone());
             Some(card_callback_response("error", &msg, None))
         }
@@ -6024,7 +6024,7 @@ async fn handle_hub_confirm_action(hub: &Hub, api: &FeishuBotApi, action: Inboun
             Ok(v) => v,
             Err(e) => {
                 let msg = format!("查询分析卡片操作失败：{e}");
-                eprintln!("[devpulse-hub] {msg}");
+                eprintln!("[miaomo-hub] {msg}");
                 api.record_callback_error(msg.clone());
                 return Some(card_callback_response("error", &msg, None));
             }
@@ -6054,7 +6054,7 @@ async fn handle_hub_confirm_action(hub: &Hub, api: &FeishuBotApi, action: Inboun
     )) = row
     else {
         let msg = "该卡片操作已过期或已处理，请刷新状态或重新发起".to_string();
-        eprintln!("[devpulse-hub] 卡片回调未命中令牌");
+        eprintln!("[miaomo-hub] 卡片回调未命中令牌");
         return Some(card_callback_response("warning", &msg, None));
     };
 
@@ -6289,7 +6289,7 @@ async fn handle_hub_confirm_action(hub: &Hub, api: &FeishuBotApi, action: Inboun
             Ok(v) => v,
             Err(e) => {
                 let msg = format!("停止/取消任务落盘失败：{e}");
-                eprintln!("[devpulse-hub] {msg}");
+                eprintln!("[miaomo-hub] {msg}");
                 api.record_callback_error(msg.clone());
                 return Some(card_callback_response("error", &msg, None));
             }
@@ -6469,7 +6469,7 @@ async fn handle_hub_confirm_action(hub: &Hub, api: &FeishuBotApi, action: Inboun
         Ok(v) => v,
         Err(e) => {
             let msg = format!("启动执行派活失败：{e}");
-            eprintln!("[devpulse-hub] {msg}");
+            eprintln!("[miaomo-hub] {msg}");
             api.record_callback_error(msg.clone());
             return Some(card_callback_response("error", &msg, None));
         }
