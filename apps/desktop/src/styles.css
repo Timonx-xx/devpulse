@@ -803,6 +803,7 @@ mark.dp-hl.dp-hl-flash { box-shadow: 0 0 0 2px var(--accent), 0 0 0 5px var(--ac
 .approval.active { background: var(--bg-surface); border-color: var(--warning-border); box-shadow: inset 3px 0 0 var(--light-attention); }
 .approval-h { display: flex; align-items: center; gap: 8px; font-weight: var(--fw-strong); margin-bottom: 8px; } .approval.active .approval-h .icon { color: var(--warning-text); }
 .approval-a { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.approval-err { margin-top: 8px; font-size: var(--fs-caption); color: var(--danger-text); line-height: 1.45; }
 .approval-dock { position: relative; pointer-events: auto; max-width: calc(var(--conv-w) + 40px); margin: 0 auto 8px; border-radius: var(--r-lg); background: var(--bg-canvas); box-shadow: var(--shadow-lift); }
 .approval-dock .approval { margin: 0; }
 .approval-dock .approval .out { max-height: 150px; overflow: auto; }

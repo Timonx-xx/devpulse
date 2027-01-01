@@ -371,5 +371,88 @@ describe("审批卡置底吸底与单对话安全策略", () => {
     expect(resolveEffectiveTaskPolicy({ security_policy: null }, true, "auto")).toBe("read_only");
     expect(resolveEffectiveTaskPolicy({ security_policy: null }, false, "supervised")).toBe("supervised");
     expect(resolveEffectiveTaskPolicy(undefined, false, undefined)).toBe("auto");
+    // 私人 Bot 发起的任务未显式覆盖时不继承全局 full_access，显式设为 full_access 后生效
+    expect(
+      resolveEffectiveTaskPolicy(
+        { security_policy: null, source: { kind: "private_bot", name: "Muse" } },
+        false,
+        "full_access",
+      ),
+    ).toBe("auto");
+    expect(
+      resolveEffectiveTaskPolicy(
+        { security_policy: "full_access", source: { kind: "private_bot", name: "Muse" } },
+        false,
+        "auto",
+      ),
+    ).toBe("full_access");
+  });
+
+  test("私人 Bot 任务存在多条并发待审批时，点击「本会话全部允许」切换 full_access 并一次性放行全部待审批", async () => {
+    const base = makeDetail({
+      source: { kind: "private_bot", name: "Muse" },
+      security_policy: null,
+    });
+    const detail = makeDetail({
+      source: { kind: "private_bot", name: "Muse" },
+      security_policy: null,
+      items: [
+        ...base.items,
+        {
+          id: "i-6",
+          session_id: "sess-1",
+          turn_id: "turn-1",
+          seq: 6,
+          kind: "approval_request",
+          payload: {
+            approvalId: "ap-latest",
+            method: "session/request_permission",
+            params: { command: "node capture.mjs", reason: "execute" },
+          },
+          created_at: Date.now(),
+        },
+      ],
+    });
+    seedState(detail, ["ap-mid", "ap-latest"], "full_access");
+
+    await act(async () => {
+      root.render(<TaskPage taskId="task-ap-1" />);
+    });
+
+    // 私人 Bot 任务未手动授权前，底部策略显示 auto 而非继承全局 full_access
+    const trigger = container.querySelector<HTMLButtonElement>(".cmp-dock .policy-select")!;
+    expect(trigger.getAttribute("data-value")).toBe("auto");
+
+    const dock = container.querySelector("[data-testid='approval-dock']")!;
+    const allowAllBtn = Array.from(dock.querySelectorAll("button")).find((b) => b.textContent === "本会话全部允许")!;
+    await act(async () => {
+      allowAllBtn.click();
+    });
+
+    expect(api.taskSecurityPolicySet).toHaveBeenCalledWith("task-ap-1", "full_access");
+    expect(api.respondApproval).toHaveBeenCalledWith("ap-latest", "acceptForSession");
+    expect(api.respondApproval).toHaveBeenCalledWith("ap-mid", "acceptForSession");
+    expect(mockState.details["task-ap-1"].security_policy).toBe("full_access");
+    expect(trigger.getAttribute("data-value")).toBe("full_access");
+  });
+
+  test("切换安全策略失败时在审批卡内联展示错误提示而非静默无反应", async () => {
+    (api.taskSecurityPolicySet as any).mockRejectedValueOnce(new Error("模拟策略保存失败"));
+    seedState(makeDetail(), ["ap-mid"]);
+
+    await act(async () => {
+      root.render(<TaskPage taskId="task-ap-1" />);
+    });
+
+    const dock = container.querySelector("[data-testid='approval-dock']")!;
+    const allowAllBtn = Array.from(dock.querySelectorAll("button")).find((b) => b.textContent === "本会话全部允许")!;
+    await act(async () => {
+      allowAllBtn.click();
+    });
+
+    const alertEl = dock.querySelector("[role='alert']");
+    expect(alertEl).not.toBeNull();
+    expect(alertEl?.textContent).toContain("模拟策略保存失败");
+    expect(api.respondApproval).not.toHaveBeenCalled();
   });
 });

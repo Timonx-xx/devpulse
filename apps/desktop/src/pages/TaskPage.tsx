@@ -845,6 +845,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
             dockedChecklist={dockedChecklist}
             pendingApprovals={pendingApprovalsView.items}
             securityPolicy={detail.security_policy ?? null}
+            taskSource={detail.source ?? null}
             waitingApproval={pendingApprovalsView.items.length > 0}
           />
         )}
@@ -1769,7 +1770,7 @@ function ItemView({
       return <div className="msg agent" {...agentAnchor}><Markdown inThread text={p.text ?? ""} /></div>;
     case "approval_request":
       if (dockedApprovalIds?.has(p.approvalId)) return null;
-      return <ApprovalCard payload={p} active={pending.has(p.approvalId)} decision={resolved[p.approvalId]} />;
+      return <ApprovalCard taskId={taskId} payload={p} active={pending.has(p.approvalId)} decision={resolved[p.approvalId]} />;
     case "error":
       return <div className="err-card"><Icon name="alert" /><span>{p?.error?.message ?? p?.message ?? JSON.stringify(p).slice(0, 400)}</span></div>;
     case "notice":
@@ -2014,6 +2015,7 @@ function ApprovalCard({
   active,
   decision,
   docked = false,
+  otherApprovalIds = [],
   onAllowAllSession,
 }: {
   taskId?: string;
@@ -2021,18 +2023,25 @@ function ApprovalCard({
   active: boolean;
   decision?: string;
   docked?: boolean;
-  onAllowAllSession?: () => Promise<boolean>;
+  otherApprovalIds?: string[];
+  onAllowAllSession?: () => Promise<boolean | { ok: boolean; error?: string }>;
 }) {
   const [busy, setBusy] = useState(false);
+  const [errMsg, setErrMsg] = useState<string | null>(null);
   const params = payload.params ?? {};
   const isPermissions = payload.method === "item/permissions/requestApproval";
   const isAcp = payload.method === "session/request_permission";
   const isCmd = payload.method?.includes("commandExecution") || isAcp;
+  useEffect(() => {
+    setErrMsg(null);
+  }, [payload.approvalId]);
   const respond = async (d: string) => {
     setBusy(true);
+    setErrMsg(null);
     try {
       await api.respondApproval(payload.approvalId, d);
     } catch (e) {
+      setErrMsg(errText(e));
       toastError(e);
     } finally {
       setBusy(false);
@@ -2040,17 +2049,28 @@ function ApprovalCard({
   };
   const allowAllInSession = async () => {
     setBusy(true);
+    setErrMsg(null);
     try {
       if (onAllowAllSession) {
-        const ok = await onAllowAllSession();
-        if (!ok) return;
+        const res = await onAllowAllSession();
+        const ok = typeof res === "boolean" ? res : res.ok;
+        if (!ok) {
+          setErrMsg((typeof res === "object" && res.error) || "切换本会话全部允许失败");
+          return;
+        }
       } else if (taskId && typeof api.taskSecurityPolicySet === "function") {
         const saved = await api.taskSecurityPolicySet(taskId, "full_access");
         actions.setTaskSecurityPolicy?.(taskId, saved);
       }
       await api.respondApproval(payload.approvalId, "acceptForSession");
+      // 同一任务存在多条并发待审批时一并放行，避免切完「全部允许」后又立刻弹出其余旧卡片
+      for (const extraId of otherApprovalIds) {
+        if (!extraId || extraId === payload.approvalId) continue;
+        await api.respondApproval(extraId, "acceptForSession").catch(() => {});
+      }
       toast("本会话已切换为「全部允许」", "后续操作将自动放行，可随时在底部切换安全策略", "info");
     } catch (e) {
+      setErrMsg(errText(e));
       toastError(e, "切换本会话全部允许失败");
     } finally {
       setBusy(false);
@@ -2064,19 +2084,23 @@ function ApprovalCard({
       {params.reason && <div className="muted small">原因：{params.reason}</div>}
       {params.grantRoot && <div className="muted small">申请写入目录：{params.grantRoot}</div>}
       {active ? (
-        <div className="approval-a">
-          <button className="btn primary small" disabled={busy} onClick={() => respond("accept")}>{isPermissions ? "本回合允许" : "允许一次"}</button>
-          <button className="btn small" disabled={busy} onClick={() => respond("acceptForSession")}>本会话允许</button>
-          <button
-            className="btn small"
-            disabled={busy}
-            title="允许本次并将当前对话安全策略切换为「全部允许」（后续操作不再逐次询问）"
-            onClick={() => void allowAllInSession()}
-          >
-            本会话全部允许
-          </button>
-          <button className="btn small ghost danger" disabled={busy} onClick={() => respond("decline")}>拒绝</button>
-        </div>
+        <>
+          <div className="approval-a">
+            <button type="button" className="btn primary small" disabled={busy} onClick={() => void respond("accept")}>{isPermissions ? "本回合允许" : "允许一次"}</button>
+            <button type="button" className="btn small" disabled={busy} onClick={() => void respond("acceptForSession")}>本会话允许</button>
+            <button
+              type="button"
+              className="btn small"
+              disabled={busy}
+              title="允许本次并将当前对话安全策略切换为「全部允许」（后续操作不再逐次询问）"
+              onClick={() => void allowAllInSession()}
+            >
+              本会话全部允许
+            </button>
+            <button type="button" className="btn small ghost danger" disabled={busy} onClick={() => void respond("decline")}>拒绝</button>
+          </div>
+          {errMsg && <div className="approval-err" role="alert">{errMsg}</div>}
+        </>
       ) : (
         <div className="muted small">{isPermissions && decision === "accept" ? "本回合已允许" : decision ? DECISION_LABEL[decision] ?? decision : "已失效"}</div>
       )}
@@ -2092,7 +2116,7 @@ function ApprovalDock({
 }: {
   taskId: string;
   items: PendingApprovalItem[];
-  onAllowAllSession?: () => Promise<boolean>;
+  onAllowAllSession?: () => Promise<boolean | { ok: boolean; error?: string }>;
 }) {
   const latestId = items.at(-1)?.approvalId ?? null;
   const [selectedId, setSelectedId] = useState<string | null>(latestId);
@@ -2114,6 +2138,7 @@ function ApprovalDock({
   );
   const current = items[idx] ?? items[items.length - 1];
   const isLatest = idx === items.length - 1;
+  const otherApprovalIds = items.map((x) => x.approvalId).filter((id) => id !== current.approvalId);
 
   return (
     <section className="approval-dock" data-testid="approval-dock" aria-label="待审批操作">
@@ -2148,6 +2173,7 @@ function ApprovalDock({
         payload={current.payload}
         active
         docked
+        otherApprovalIds={otherApprovalIds}
         onAllowAllSession={onAllowAllSession}
       />
     </section>
@@ -2173,6 +2199,7 @@ function Composer({
   dockedChecklist,
   pendingApprovals = [],
   securityPolicy = null,
+  taskSource = null,
   waitingApproval = false,
   projectId = null,
   relayLeg = null,
@@ -2202,6 +2229,7 @@ function Composer({
   dockedChecklist?: DockedChecklistState | null;
   pendingApprovals?: PendingApprovalItem[];
   securityPolicy?: TaskSecurityPolicy | null;
+  taskSource?: TaskDetail["source"] | null;
   waitingApproval?: boolean;
 }) {
   const [text, setText] = useState("");
@@ -2234,16 +2262,16 @@ function Composer({
   }, [taskId, securityPolicy]);
 
   const effectivePolicy = resolveEffectiveTaskPolicy(
-    { security_policy: localPolicy },
+    { security_policy: localPolicy, source: taskSource ?? undefined },
     inAnalysisPhase,
     globalMode,
   );
 
-  const onChangePolicy = async (next: TaskSecurityPolicy, silent = false): Promise<boolean> => {
+  const onChangePolicy = async (next: TaskSecurityPolicy, silent = false): Promise<{ ok: boolean; error?: string }> => {
     const prev = localPolicy;
     setLocalPolicy(next);
     actions.setTaskSecurityPolicy?.(taskId, next);
-    if (typeof api.taskSecurityPolicySet !== "function") return true;
+    if (typeof api.taskSecurityPolicySet !== "function") return { ok: true };
     setSavingPolicy(true);
     try {
       const saved = await api.taskSecurityPolicySet(taskId, next);
@@ -2252,12 +2280,12 @@ function Composer({
       if (running && !silent) {
         toast(`已切换安全策略：${securityPolicyLabel(next)}`, "将在下个回合生效", "info");
       }
-      return true;
+      return { ok: true };
     } catch (e) {
       setLocalPolicy(prev);
       actions.setTaskSecurityPolicy?.(taskId, prev);
       toastError(e, "切换安全策略失败");
-      return false;
+      return { ok: false, error: errText(e) };
     } finally {
       setSavingPolicy(false);
     }

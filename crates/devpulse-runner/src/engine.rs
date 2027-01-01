@@ -5030,8 +5030,8 @@ impl Engine {
             }
             crate::plugins::protocol::ApprovalTightenDecision::Pass => {}
         }
-        // 完全放开模式下自动批准（仅在通过只读白名单、停用拦截且未被插件要求强制人工确认，且非私人 Bot 反向派活任务时生效）
-        if self.effective_runtime_mode(&h.task_id) == RuntimeMode::FullAccess && !force_human_by_plugin {
+        // 完全放开模式下自动批准（仅在通过只读白名单、停用拦截且未被插件要求强制人工确认时生效）
+        if !is_read_only && self.effective_runtime_mode(&h.task_id) == RuntimeMode::FullAccess && !force_human_by_plugin {
             let _ = h.client.respond(id, acp::permission_response(&params, "acceptForSession")).await;
             return;
         }
@@ -5811,6 +5811,11 @@ impl Engine {
                     input,
                     responder,
                 } => {
+                    // 回合进行中若已在桌面端热切至「全部允许」（非只读阶段），立即放行后续工具调用
+                    if !read_only && engine.effective_runtime_mode(&task_id) == RuntimeMode::FullAccess {
+                        let _ = responder.respond(true, None);
+                        return;
+                    }
                     let approval_id = ids::new_id();
                     let title = if tool_name.eq_ignore_ascii_case("bash") {
                         input
@@ -7090,37 +7095,57 @@ impl Engine {
         lock(&self.store).task_security_policy_get(task_id).ok().flatten()
     }
 
-    /// 设置或清除单任务安全策略覆盖；私人 Bot 反向派活任务仍受 `max_runtime_mode` 权限隔离封顶。
-    pub fn task_security_policy_set(&self, task_id: &str, policy: Option<&str>) -> Result<Option<String>> {
-        let mut db = lock(&self.store);
+    /// 校验私人 Bot 远程 RPC 请求的安全策略是否超出该 Bot 的 `max_runtime_mode` 权限上限：
+    /// - 远程 Bot 绝不允许自行把任务提权至 `full_access`；
+    /// - 若 Bot 被限制为 `supervised`，远程 Bot 亦不可放宽至 `auto`。
+    pub(crate) fn validate_bot_requested_security_policy(
+        &self,
+        task_id: &str,
+        bot_max_mode: Option<&str>,
+        policy: Option<&str>,
+    ) -> Result<()> {
         let normalized = policy.map(str::trim).filter(|s| !s.is_empty());
-        if let Some(cap) = db.bot_remote_max_mode(task_id).ok().flatten() {
+        let cap = bot_max_mode
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| lock(&self.store).bot_remote_max_mode(task_id).ok().flatten());
+        if let Some(cap) = cap {
             if normalized == Some("full_access") {
                 return Err(EngineError::Invalid(
-                    "该任务由私人 Bot 发起，受权限隔离约束不可切换为「全部允许」".into(),
+                    "私人 Bot 远程调用受权限隔离约束，不可自行切换为「全部允许」；如需放行请在桌面端手动确认".into(),
                 ));
             }
             if cap == "supervised" && normalized == Some("auto") {
                 return Err(EngineError::Invalid(
-                    "该私人 Bot 已锁定为每步桌面确认，不可放宽至「工作区自动」".into(),
+                    "该私人 Bot 已锁定为每步桌面确认，远程调用不可放宽至「工作区自动」；如需放行请在桌面端手动确认".into(),
                 ));
             }
         }
+        Ok(())
+    }
+
+    /// 设置或清除单任务安全策略覆盖（本地桌面端操作可直接授权切换至 `full_access` / `auto`；
+    /// 私人 Bot 远程 RPC 请求须先经 `validate_bot_requested_security_policy` 校验上限）。
+    pub fn task_security_policy_set(&self, task_id: &str, policy: Option<&str>) -> Result<Option<String>> {
+        let mut db = lock(&self.store);
+        let normalized = policy.map(str::trim).filter(|s| !s.is_empty());
         Ok(db.task_security_policy_set(task_id, normalized)?)
     }
 
     /// 解析任务实际生效的运行时权限档位：
-    /// 1. 优先采用单任务显式安全策略（`supervised` / `auto` / `full_access`），否则继承全局默认；
-    /// 2. 私人 Bot 反向派活任务权限收紧：绝不继承全局 `FullAccess`，强制保留桌面审批（审批留桌面）；
-    ///    若该 Bot 配置了 `max_runtime_mode = "supervised"`，则进一步收紧为每步均需桌面确认。
+    /// 1. 优先采用单任务显式安全策略（`supervised` / `auto` / `full_access`，含桌面端「本会话全部允许」手动授权）；
+    /// 2. 未显式设置（或仅 `read_only`）则继承全局默认；私人 Bot 反向派活任务默认绝不继承全局 `FullAccess`
+    ///    （强制回落为 `Auto`，若 Bot 配置了 `max_runtime_mode = "supervised"` 则收紧为 `Supervised`）。
     pub(crate) fn effective_runtime_mode(&self, task_id: &str) -> RuntimeMode {
         let policy = lock(&self.store).task_security_policy_get(task_id).ok().flatten();
-        let mut mode = match policy.as_deref() {
-            Some("supervised") => RuntimeMode::Supervised,
-            Some("auto") => RuntimeMode::Auto,
-            Some("full_access") => RuntimeMode::FullAccess,
-            _ => self.settings().mode,
-        };
+        match policy.as_deref() {
+            Some("supervised") => return RuntimeMode::Supervised,
+            Some("auto") => return RuntimeMode::Auto,
+            Some("full_access") => return RuntimeMode::FullAccess,
+            _ => {}
+        }
+        let mut mode = self.settings().mode;
         let cap = lock(&self.store).bot_remote_max_mode(task_id).ok().flatten();
         if let Some(cap) = cap {
             if cap == "supervised" {
@@ -8519,22 +8544,45 @@ impl Engine {
                 self.emit(EngineEvent::ItemAppended { task_id: task_id.clone(), item: it });
             }
         }
-        if let crate::plugins::protocol::ApprovalTightenDecision::Deny { plugin, reason } = hook_decision {
-            if let Some(s) = self.server.lock().await.clone() {
-                let decline = if method == "item/permissions/requestApproval" {
-                    json!({"permissions": {}})
-                } else {
-                    json!({"decision": "decline"})
-                };
-                let _ = s.respond(id, decline).await;
+        let mut force_human_by_plugin = false;
+        match hook_decision {
+            crate::plugins::protocol::ApprovalTightenDecision::Deny { plugin, reason } => {
+                if let Some(s) = self.server.lock().await.clone() {
+                    let decline = if method == "item/permissions/requestApproval" {
+                        json!({"permissions": {}})
+                    } else {
+                        json!({"decision": "decline"})
+                    };
+                    let _ = s.respond(id, decline).await;
+                }
+                if let Ok(Some(it)) = lock(&self.store).append_item(
+                    &turn_id,
+                    ItemKind::Notice,
+                    None,
+                    &json!({"type": "notice", "text": format!("插件「{plugin}」已拦截审批请求：{reason}")}),
+                ) {
+                    self.emit(EngineEvent::ItemAppended { task_id: task_id.clone(), item: it });
+                }
+                return;
             }
-            if let Ok(Some(it)) = lock(&self.store).append_item(
-                &turn_id,
-                ItemKind::Notice,
-                None,
-                &json!({"type": "notice", "text": format!("插件「{plugin}」已拦截审批请求：{reason}")}),
-            ) {
-                self.emit(EngineEvent::ItemAppended { task_id: task_id.clone(), item: it });
+            crate::plugins::protocol::ApprovalTightenDecision::ForceHuman { .. } => {
+                force_human_by_plugin = true;
+            }
+            crate::plugins::protocol::ApprovalTightenDecision::Pass => {}
+        }
+        // 回合进行中若已切换至「全部允许」（非只读且未被插件要求强制人工确认），直接放行后续请求
+        let is_read_only = lock(&self.rt).readonly_turns.contains(&turn_id);
+        if !is_read_only
+            && self.effective_runtime_mode(&task_id) == RuntimeMode::FullAccess
+            && !force_human_by_plugin
+        {
+            if let Some(s) = self.server.lock().await.clone() {
+                let result = if method == "item/permissions/requestApproval" {
+                    permissions_response(&params, "acceptForSession")
+                } else {
+                    json!({"decision": "acceptForSession"})
+                };
+                let _ = s.respond(id, result).await;
             }
             return;
         }

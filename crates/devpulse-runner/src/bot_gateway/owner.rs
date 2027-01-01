@@ -131,6 +131,12 @@ pub(super) async fn execute(
         if prompt.trim().is_empty() {
             return Err("任务内容不能为空".into());
         }
+        let security_policy = v["security_policy"]
+            .as_str()
+            .or_else(|| v["policy"].as_str())
+            .map(str::to_owned);
+        let bot_cap = binding["max_runtime_mode"].as_str().unwrap_or("auto");
+        e.validate_bot_requested_security_policy("", Some(bot_cap), security_policy.as_deref())?;
         let (task, device_id, device_slug) = {
             let mut s = db(e);
             let dev_id = s.device_id().to_string();
@@ -197,10 +203,6 @@ pub(super) async fn execute(
             s.bot_mark_remote_with_as(&t.id, bot, &trace, v["as"].as_str())?;
             (t, dev_id, dev_slug)
         };
-        let security_policy = v["security_policy"]
-            .as_str()
-            .or_else(|| v["policy"].as_str())
-            .map(str::to_owned);
         let read_only = v["read_only"].as_bool().unwrap_or(false)
             || security_policy.as_deref() == Some("read_only");
         let input = DispatchInput {
@@ -434,6 +436,8 @@ pub(super) async fn execute(
                 .as_str()
                 .or_else(|| v["policy"].as_str())
                 .map(str::to_owned);
+            let bot_cap = binding["max_runtime_mode"].as_str().unwrap_or("auto");
+            e.validate_bot_requested_security_policy(id, Some(bot_cap), security_policy.as_deref())?;
             let read_only = v["read_only"].as_bool().unwrap_or(false)
                 || security_policy.as_deref() == Some("read_only");
             let req_agent = v["local_agent"]
@@ -572,7 +576,8 @@ async fn bot_isolation_enforces_whitelist_remote_switch_and_desktop_approval_inn
     assert_eq!(e.effective_runtime_mode(&local_task), RuntimeMode::FullAccess);
     assert_eq!(e.effective_runtime_mode(&remote_task), RuntimeMode::Auto);
 
-    // 3a. 单对话安全策略覆盖：本地任务可自由切换 supervised / auto / full_access / read_only；Bot 反向任务受权限上限约束
+    // 3a. 单对话安全策略覆盖：本地桌面端对普通任务及 Bot 反向任务均可手动切换 full_access，
+    //     但远程 Bot 自身 RPC 仍受权限上限约束，且未显式覆盖时 Bot 反向任务不继承全局 FullAccess
     assert_eq!(e.task_security_policy_set(&local_task, Some("supervised")).unwrap().as_deref(), Some("supervised"));
     assert_eq!(e.effective_runtime_mode(&local_task), RuntimeMode::Supervised);
     assert_eq!(e.task_security_policy_set(&local_task, Some("auto")).unwrap().as_deref(), Some("auto"));
@@ -580,7 +585,24 @@ async fn bot_isolation_enforces_whitelist_remote_switch_and_desktop_approval_inn
     assert_eq!(e.task_security_policy_set(&local_task, Some("read_only")).unwrap().as_deref(), Some("read_only"));
     assert_eq!(e.effective_runtime_mode(&local_task), RuntimeMode::FullAccess);
     assert_eq!(e.task_security_policy_set(&local_task, None).unwrap(), None);
-    assert!(e.task_security_policy_set(&remote_task, Some("full_access")).is_err());
+    // 远程 Bot 请求 full_access 被拒绝
+    assert!(e.validate_bot_requested_security_policy(&remote_task, Some("auto"), Some("full_access")).is_err());
+    let f_start_full = peer.seal(&bot, &owner.public(), "owner/start", &json!({})).unwrap();
+    assert!(
+        execute(
+            &e,
+            &binding_remote,
+            &f_start_full,
+            &json!({"project_id": allowed, "text": "越权切全放行", "security_policy": "full_access"}),
+        )
+        .await
+        .is_err()
+    );
+    // 桌面端手动为 Bot 反向任务切换 full_access（「本会话全部允许」）应生效；清空后恢复 Bot 权限上限
+    assert_eq!(e.task_security_policy_set(&remote_task, Some("full_access")).unwrap().as_deref(), Some("full_access"));
+    assert_eq!(e.effective_runtime_mode(&remote_task), RuntimeMode::FullAccess);
+    assert_eq!(e.task_security_policy_set(&remote_task, None).unwrap(), None);
+    assert_eq!(e.effective_runtime_mode(&remote_task), RuntimeMode::Auto);
 
     // 3b. 配置 max_runtime_mode = "supervised" 与 allowed_agents 白名单时严格收紧到 Supervised 且过滤 Agent
     db(&e)
@@ -594,7 +616,13 @@ async fn bot_isolation_enforces_whitelist_remote_switch_and_desktop_approval_inn
         )
         .unwrap();
     assert_eq!(e.effective_runtime_mode(&remote_task), RuntimeMode::Supervised);
-    assert!(e.task_security_policy_set(&remote_task, Some("auto")).is_err());
+    // 远程 Bot 在 supervised 限制下不可自提为 auto/full_access，但桌面端手动切换仍允许
+    assert!(e.validate_bot_requested_security_policy(&remote_task, Some("supervised"), Some("auto")).is_err());
+    assert!(e.validate_bot_requested_security_policy(&remote_task, Some("supervised"), Some("full_access")).is_err());
+    assert_eq!(e.task_security_policy_set(&remote_task, Some("full_access")).unwrap().as_deref(), Some("full_access"));
+    assert_eq!(e.effective_runtime_mode(&remote_task), RuntimeMode::FullAccess);
+    assert_eq!(e.task_security_policy_set(&remote_task, None).unwrap(), None);
+    assert_eq!(e.effective_runtime_mode(&remote_task), RuntimeMode::Supervised);
     let binding_strict = db(&e).bots().unwrap().remove(0);
     let strict_devices = execute(&e, &binding_strict, &f_dev, &json!({})).await.unwrap();
     let strict_agents: Vec<_> = strict_devices["agents"]
@@ -1161,5 +1189,208 @@ for line in sys.stdin:
     .expect("desktop task steer turn did not finish");
 
     server.abort();
+    e.shutdown().await;
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn desktop_allow_all_session_switches_bot_remote_task_to_full_access_and_auto_approves_subsequent() {
+    tokio::time::timeout(Duration::from_secs(45), async {
+        desktop_allow_all_session_switches_bot_remote_task_to_full_access_inner().await;
+    })
+    .await
+    .expect("desktop_allow_all_session_switches_bot_remote_task_to_full_access timed out");
+}
+
+#[cfg(all(test, unix))]
+async fn desktop_allow_all_session_switches_bot_remote_task_to_full_access_inner() {
+    use crate::{agents::AgentConfig, engine::RuntimeMode, git};
+    use devpulse_core::bot::hash;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let repo = root.join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    for args in [
+        vec!["init", "-q", "-b", "main"],
+        vec![
+            "-c",
+            "user.name=Bot",
+            "-c",
+            "user.email=b@example.org",
+            "commit",
+            "-qm",
+            "init",
+            "--allow-empty",
+        ],
+    ] {
+        git::run(&repo, &args).unwrap();
+    }
+    // 模拟真实 ACP Agent（类似 Antigravity）：同一回合内连续发起两次 session/request_permission，
+    // 并在每次收到批准后继续往下执行，最终输出两条审批的结果摘要。
+    let script = root.join("mock_two_approvals.py");
+    std::fs::write(
+        &script,
+        r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    m = json.loads(line)
+    if "id" not in m:
+        continue
+    method = m.get("method", "")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":m["id"],"result":{"protocolVersion":1,"agentCapabilities":{}}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":m["id"],"result":{"sessionId":"s-full"}}), flush=True)
+    elif method == "session/prompt":
+        outcomes = []
+        for idx, cmd in enumerate(["cmd-1", "cmd-2"], start=1):
+            req_id = f"perm-{idx}"
+            print(json.dumps({
+                "jsonrpc":"2.0",
+                "id":req_id,
+                "method":"session/request_permission",
+                "params":{
+                    "sessionId":"s-full",
+                    "toolCall":{"toolCallId":f"tc-{idx}","title":cmd,"kind":"execute"},
+                    "options":[
+                        {"optionId":"allow_always","name":"Allow always","kind":"allow_always"},
+                        {"optionId":"allow_once","name":"Allow once","kind":"allow_once"}
+                    ]
+                }
+            }), flush=True)
+            for resp_line in sys.stdin:
+                rm = json.loads(resp_line)
+                if rm.get("id") == req_id:
+                    outcomes.append(rm.get("result", {}).get("outcome", {}).get("optionId"))
+                    break
+        print(json.dumps({
+            "jsonrpc":"2.0",
+            "method":"session/update",
+            "params":{
+                "sessionId":"s-full",
+                "update":{
+                    "sessionUpdate":"agent_message_chunk",
+                    "content":{"type":"text","text":"outcomes=" + ",".join(str(x) for x in outcomes)}
+                }
+            }
+        }), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":m["id"],"result":{"stopReason":"end_turn"}}), flush=True)
+    else:
+        print(json.dumps({"jsonrpc":"2.0","id":m["id"],"result":{}}), flush=True)
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let e = Engine::new(
+        Arc::new(Mutex::new(Store::open_in_memory().unwrap())),
+        root.join("data"),
+        Arc::new(|_| {}),
+    );
+    let mut settings = e.settings();
+    settings.mode = RuntimeMode::FullAccess;
+    e.save_settings(&settings).unwrap();
+
+    let cfg: AgentConfig = serde_json::from_value(json!({
+        "id": "custom-acp",
+        "name": "Custom ACP",
+        "driver": "acp",
+        "command": script,
+        "enabled": true,
+        "builtin": false
+    }))
+    .unwrap();
+    e.agents_save(cfg).unwrap();
+
+    let project = db(&e)
+        .add_project("myproj", repo.to_str().unwrap(), None)
+        .unwrap()
+        .project
+        .id;
+    let bot = new_id();
+    let owner = Identity::generate().unwrap();
+    let peer = Identity::generate().unwrap();
+    {
+        let s = db(&e);
+        s.bot_invite(
+            &bot,
+            "127.0.0.1",
+            None,
+            &owner.public(),
+            "ticket-full",
+            std::slice::from_ref(&project),
+            true,
+        )
+        .unwrap();
+        let code = s
+            .bot_claim(&bot, "ticket-full", &peer.public(), &hash("token"), &json!({"name": "Muse"}))
+            .unwrap();
+        s.bot_confirm(&bot, &code).unwrap();
+    }
+    let binding = db(&e).bots().unwrap().remove(0);
+
+    // 1. 私人 Bot 反向发起任务：默认不继承全局 FullAccess，必须走 Auto 并在第 1 条命令停下等待审批
+    let f_start = peer.seal(&bot, &owner.public(), "owner/start", &json!({})).unwrap();
+    let started = execute(
+        &e,
+        &binding,
+        &f_start,
+        &json!({"project_id": project, "agent": "custom-acp", "text": "执行两条命令"}),
+    )
+    .await
+    .unwrap();
+    let task_id = started["task_id"].as_str().unwrap().to_string();
+    assert_eq!(e.effective_runtime_mode(&task_id), RuntimeMode::Auto);
+
+    let first_approval_id = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let list = e.pending_approvals_for_task(&task_id);
+            if let Some(id) = list.first().and_then(|x| x["approval_id"].as_str()) {
+                return id.to_string();
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .expect("first ACP approval did not appear");
+
+    // 2. 模拟用户在桌面端审批卡点击「本会话全部允许」：切 full_access + acceptForSession 放行第 1 条
+    let saved = e.task_security_policy_set(&task_id, Some("full_access")).unwrap();
+    assert_eq!(saved.as_deref(), Some("full_access"));
+    assert_eq!(e.effective_runtime_mode(&task_id), RuntimeMode::FullAccess);
+    assert_eq!(db(&e).task_detail(&task_id).unwrap().security_policy.as_deref(), Some("full_access"));
+    e.respond_approval(&first_approval_id, "acceptForSession").await.unwrap();
+
+    // 3. 同一回合内的第 2 条 session/request_permission 应被引擎自动放行，不再弹第 2 张审批卡，回合顺利完成
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while db(&e).is_task_busy(&task_id).unwrap() {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .expect("turn did not auto-approve second permission and finish after switching to full_access");
+
+    assert!(e.pending_approvals_for_task(&task_id).is_empty());
+    let detail = db(&e).task_detail(&task_id).unwrap();
+    let approval_items: Vec<_> = detail
+        .items
+        .iter()
+        .filter(|i| i.kind == devpulse_core::model::ItemKind::ApprovalRequest)
+        .collect();
+    assert_eq!(approval_items.len(), 1, "切 full_access 后第 2 条命令应自动放行，不应再落库审批卡");
+    let agent_text: String = detail
+        .items
+        .iter()
+        .filter(|i| i.kind == devpulse_core::model::ItemKind::AgentMessage)
+        .filter_map(|i| i.payload.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("");
+    assert!(
+        agent_text.contains("outcomes=allow_always,allow_always"),
+        "expected both commands approved with allow_always, got: {agent_text}"
+    );
+
     e.shutdown().await;
 }
