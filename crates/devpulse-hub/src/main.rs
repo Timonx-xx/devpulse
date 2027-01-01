@@ -25,8 +25,12 @@ mod recovery;
 mod replica;
 mod requirements;
 mod store;
+mod mcp;
+mod relay;
 mod stream;
 mod private_bots;
+#[cfg(test)]
+mod remote_tests;
 #[cfg(test)]
 mod gameday_tests;
 
@@ -185,6 +189,10 @@ struct Hub {
     bot_last_seen: Arc<Mutex<std::collections::HashMap<String, i64>>>,
     /// 私人 Bot v2 30 分钟一次性唤醒票据（内存态，key 为 ticket SHA-256，零 Schema 变更）。
     bot_wake_tickets: Arc<Mutex<std::collections::HashMap<String, private_bots::HubWakeTicket>>>,
+    /// 远程 MCP 的一次性连接码与授权码（内存态）。
+    mcp: Arc<Mutex<mcp::State_>>,
+    /// 设备互管与手机签批的密文中转（内存态）。
+    relay: Arc<relay::Relay>,
 }
 
 #[derive(Debug)]
@@ -318,6 +326,7 @@ pub(crate) fn run_all_migrations(
     conn.execute_batch(SCHEMA).map_err(|e| format!("初始化基础表失败：{e}"))?;
     conn.execute_batch(private_bots::SCHEMA).map_err(|e| e.to_string())?;
     conn.execute_batch(private_bots::SCHEMA_V2).map_err(|e| e.to_string())?;
+    conn.execute_batch(mcp::SCHEMA).map_err(|e| e.to_string())?;
     conn.execute_batch(ACCESS_SCHEMA).map_err(|e| format!("初始化权限表失败：{e}"))?;
     conn.execute_batch(feishu::FEISHU_SCHEMA).map_err(|e| format!("初始化飞书表失败：{e}"))?;
     feishu::ensure_feishu_bot_columns(conn).map_err(|e| format!("升级飞书配置表失败：{e}"))?;
@@ -368,6 +377,8 @@ impl Hub {
             collab_cursor: Arc::new(AtomicI64::new(last_seq)),
             bot_last_seen: Arc::new(Mutex::new(std::collections::HashMap::new())),
             bot_wake_tickets: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            mcp: Arc::default(),
+            relay: Arc::default(),
         })
     }
 
@@ -570,7 +581,7 @@ fn create_user(hub: &Hub, req: &SetupReq, setup: bool) -> Result<Json<Value>, Ap
 }
 
 /// 本程序具备的可选能力，桌面端据此判断功能是否可用；新增能力时追加。
-const FEATURES: &[&str] = &["private_bots", "private_bots_v2", "bot_wake_link", "owner", "audit", "store", "store_mcp", "store_scan", "store_history", "store_layouts", "store_plugins", "replica_backup", "backup_restore", "hub_migration", "feishu_intake_mapping", "dispatch_hold", "agent_readiness_guard", "capsule_subtasks", "password_reset"];
+const FEATURES: &[&str] = &["private_bots", "private_bots_v2", "bot_wake_link", "owner", "audit", "store", "store_mcp", "store_scan", "store_history", "store_layouts", "store_plugins", "replica_backup", "backup_restore", "hub_migration", "feishu_intake_mapping", "dispatch_hold", "agent_readiness_guard", "capsule_subtasks", "password_reset", "remote_mcp", "device_rpc", "phone_approval"];
 
 /// 双读环境变量：优先新命名 `MIAOMO_*`，兼容回退旧命名 `DEVPULSE_*`。
 pub(crate) fn env_dual(miaomo_key: &str, legacy_key: &str) -> Option<String> {
@@ -3705,6 +3716,16 @@ fn app(hub: Hub) -> Router {
             "/wake/{ticket}",
             get(private_bots::wake_page).post(private_bots::wake_submit),
         )
+        .route("/phone", get(relay::phone_page))
+        .route("/api/phone/{action}", post(relay::phone_api))
+        .route("/mcp", post(mcp::endpoint).get(mcp::not_allowed).delete(mcp::not_allowed))
+        .route("/.well-known/oauth-protected-resource", get(mcp::resource_metadata))
+        .route("/.well-known/oauth-protected-resource/mcp", get(mcp::resource_metadata))
+        .route("/.well-known/oauth-authorization-server", get(mcp::server_metadata))
+        .route("/.well-known/oauth-authorization-server/mcp", get(mcp::server_metadata))
+        .route("/oauth/register", post(mcp::register))
+        .route("/oauth/authorize", get(mcp::authorize_page).post(mcp::authorize_submit))
+        .route("/oauth/token", post(mcp::token))
         .route("/api/stream", get(stream::sse_stream))
         .route("/api/feishu/capabilities", get(feishu::capabilities))
         .route(

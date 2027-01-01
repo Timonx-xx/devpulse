@@ -2,6 +2,10 @@ use super::*;
 use crate::DispatchInput;
 use devpulse_core::{ids::new_id, model::NewTask};
 
+/// 标记为「密钥由 Hub 托管」的连接器。
+pub fn is_hosted(e: &Engine, bot: &str) -> bool {
+    db(e).meta_get(&format!("bot_hosted:{bot}")).ok().flatten().is_some()
+}
 fn check_chain(bot: &str, v: &Value, sent: i64) -> Result<()> {
     let chain = v["dispatch_chain"].as_array().cloned().unwrap_or_default();
     let hops = v["hop_count"].as_u64().unwrap_or(chain.len() as u64 + 1);
@@ -316,6 +320,14 @@ pub(super) async fn execute(
             "pending_approvals": remaining
         }))
     };
+    // 密钥由 Hub 托管的远程连接器不能代审批，包括用「同意」之类的回复间接批准
+    let verb = op.rsplit('/').next().unwrap_or("");
+    if is_hosted(e, &f.bot)
+        && !matches!(verb, "watch" | "events" | "stream" | "diff" | "approvals" | "stop")
+        && (matches!(verb, "approve" | "approval" | "respond_approval") || e.has_pending_approval_for_task(id))
+    {
+        return Err("该任务正在等待审批，请主人在电脑或手机上处理".into());
+    }
     match op.rsplit('/').next().unwrap_or("") {
         "watch" | "events" | "stream" => {
             let after = v["after"].as_i64().unwrap_or_default();

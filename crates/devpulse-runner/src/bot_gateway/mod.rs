@@ -1,6 +1,7 @@
 //! Direct requests and opaque Hub requests share the same local authorization boundary.
 mod owner;
 pub mod wake;
+pub use owner::is_hosted;
 use crate::{Engine, EngineEvent};
 use axum::response::{IntoResponse, Response, Sse, sse::Event};
 use axum::{

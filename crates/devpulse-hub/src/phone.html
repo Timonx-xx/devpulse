@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="light dark"><title>喵陌手机签批</title>
+<style>
+:root{--bg:#f6f5f2;--card:#fff;--ink:#1f1e1b;--mute:#6f6b63;--line:#e4e1da;--ok:#1f6f4a;--bad:#a5352a}
+@media(prefers-color-scheme:dark){:root{--bg:#191917;--card:#242421;--ink:#efede7;--mute:#a19d93;--line:#3a3934;--ok:#4fae80;--bad:#e27a6d}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 system-ui,-apple-system,"PingFang SC",sans-serif;padding:max(16px,env(safe-area-inset-top)) 16px 32px}
+main{max-width:560px;margin:0 auto}h1{font-size:20px;margin:8px 0 4px}.mute{color:var(--mute);font-size:14px;margin:4px 0}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;margin:12px 0}
+.card h2{font-size:16px;margin:0 0 6px;overflow-wrap:anywhere}pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:40vh;overflow:auto;background:var(--bg);border-radius:8px;padding:10px;font:13px/1.5 ui-monospace,Menlo,monospace;margin:8px 0}
+.row{display:flex;gap:10px;margin-top:10px}button{flex:1;min-height:46px;border-radius:10px;border:1px solid var(--line);background:transparent;color:var(--ink);font:inherit;font-weight:600}
+button.ok{background:var(--ok);border-color:var(--ok);color:#fff}button.bad{color:var(--bad)}button:disabled{opacity:.5}
+button.link{flex:none;border:0;min-height:44px;padding:0 8px;font-size:14px;color:var(--mute)}:focus-visible{outline:3px solid var(--ok);outline-offset:2px}
+</style></head><body><main>
+<h1>喵陌手机签批</h1><p id="state" class="mute" role="status" aria-live="polite">正在准备…</p>
+<div id="list"></div><div id="devices"></div>
+</main><script>
+"use strict";
+const $=id=>document.getElementById(id),enc=new TextEncoder,dec=new TextDecoder;
+const hex=b=>[...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,"0")).join("");
+const un=s=>new Uint8Array((s.match(/../g)||[]).map(x=>parseInt(x,16)));
+const INFO=enc.encode("miaomo-phone-v1");
+const db=new Promise((ok,no)=>{const r=indexedDB.open("miaomo-phone",1);r.onupgradeneeded=()=>r.result.createObjectStore("d",{keyPath:"phone"});r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error)});
+const tx=async(mode,f)=>{const d=await db;return new Promise((ok,no)=>{const t=d.transaction("d",mode),r=f(t.objectStore("d"));t.oncomplete=()=>ok(r.result);t.onerror=()=>no(t.error)})};
+const api=async(a,b)=>{const r=await fetch("/api/phone/"+a,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(b)});const j=await r.json().catch(()=>({}));if(!r.ok){const e=new Error(j.error||"请求失败");e.status=r.status;throw e}return j};
+const sign=async(d,m)=>hex(await crypto.subtle.sign({name:"ECDSA",hash:"SHA-256"},d.sign,enc.encode(m)));
+async function aes(d){const pub=await crypto.subtle.importKey("raw",un(d.key),{name:"ECDH",namedCurve:"P-256"},false,[]);
+ const bits=await crypto.subtle.deriveBits({name:"ECDH",public:pub},d.seal,256);
+ const k=await crypto.subtle.importKey("raw",bits,"HKDF",false,["deriveKey"]);
+ return crypto.subtle.deriveKey({name:"HKDF",hash:"SHA-256",salt:new Uint8Array,info:INFO},k,{name:"AES-GCM",length:256},false,["decrypt"])}
+async function open(d,s){const b=un(s);return JSON.parse(dec.decode(await crypto.subtle.decrypt({name:"AES-GCM",iv:b.slice(0,12),additionalData:enc.encode(d.device+"/"+d.phone)},await aes(d),b.slice(12))))}
+function say(t){if($("state").textContent!==t)$("state").textContent=t}
+async function pair(){const q=new URLSearchParams(location.hash.slice(1));if(!q.get("p"))return;
+ history.replaceState(null,"",location.pathname);say("正在配对…");
+ const s=await crypto.subtle.generateKey({name:"ECDSA",namedCurve:"P-256"},false,["sign","verify"]);
+ const x=await crypto.subtle.generateKey({name:"ECDH",namedCurve:"P-256"},false,["deriveBits"]);
+ const sk=hex(await crypto.subtle.exportKey("raw",s.publicKey)),xk=hex(await crypto.subtle.exportKey("raw",x.publicKey));
+ const u=navigator.userAgent,name=/iPhone/.test(u)?"iPhone":/iPad/.test(u)?"iPad":/Android/.test(u)?"Android 手机":"浏览器";
+ const mk=await crypto.subtle.importKey("raw",enc.encode(q.get("s")),{name:"HMAC",hash:"SHA-256"},false,["sign"]);
+ const mac=hex(await crypto.subtle.sign("HMAC",mk,enc.encode(`pair\n${sk}\n${xk}\n${name}`)));
+ const phone=hex(await crypto.subtle.digest("SHA-256",enc.encode(sk))).slice(0,32);
+ await api("claim",{pair:q.get("p"),sign_key:sk,seal_key:xk,name,mac});
+ await tx("readwrite",o=>o.put({phone,device:q.get("d"),name:q.get("n")||"我的电脑",key:q.get("k"),sign:s.privateKey,seal:x.privateKey,at:Date.now()}));
+ if(navigator.storage&&navigator.storage.persist)navigator.storage.persist().catch(()=>{})}
+const el=(t,c,x)=>{const e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e};
+const done=new Set;let shown="";
+async function decide(d,it,decision,card){for(const b of card.querySelectorAll("button"))b.disabled=true;
+ try{const sent=Date.now();await api("decide",{phone:d.phone,item:it.id,digest:it.digest,decision,sent,sig:await sign(d,`miaomo-phone-v1\n${d.device}\n${it.id}\n${it.digest}\n${decision}\n${sent}`)});
+  done.add(it.id+it.digest);card.replaceChildren(el("p","mute",decision==="accept"?"已允许，等待电脑执行":"已拒绝"))}
+ catch(e){say(e.message);for(const b of card.querySelectorAll("button"))b.disabled=false}}
+function render(groups){const sig=JSON.stringify(groups.map(g=>[g.d.phone,g.items.map(i=>i.id+i.digest)]));if(sig===shown)return;shown=sig;
+ $("list").replaceChildren(...groups.flatMap(g=>g.items.map(it=>{const c=el("section","card");c.append(el("h2",null,it.title),el("p","mute",g.d.name+" · "+it.kind));
+  if(it.detail)c.append(el("pre",null,it.detail));if(it.reason)c.append(el("p","mute",it.reason));
+  const r=el("div","row"),n=el("button","bad","拒绝"),y=el("button","ok",it.accept||"允许一次");n.onclick=()=>decide(g.d,it,"decline",c);y.onclick=()=>decide(g.d,it,"accept",c);r.append(n,y);c.append(r);return c})))}
+async function devices(list){$("devices").replaceChildren(...list.map(d=>{const r=el("div","row"),b=el("button","link","移除 "+d.name);r.append(b);
+ b.onclick=async()=>{if(confirm("移除后需在电脑上重新扫码。确定移除？")){await tx("readwrite",o=>o.delete(d.phone));shown="";tick()}};return r}))}
+let busy=false;async function tick(){if(busy||document.hidden)return;busy=true;
+ try{const list=await tx("readonly",o=>o.getAll());await devices(list);
+  if(!list.length){render([]);say("还没有配对的电脑。请在电脑端「设置 → Bot → 手机签批」扫码。");return}
+  const groups=[],errs=[];for(const d of list)try{const sent=Date.now();
+   const r=await api("pull",{phone:d.phone,sent,sig:await sign(d,`miaomo-phone-pull-v1\n${d.phone}\n${sent}`)});
+   const v=await open(d,r.sealed);groups.push({d,items:v.items.filter(i=>!done.has(i.id+i.digest))})}
+   catch(e){errs.push(d.name+"："+(e.status===404&&Date.now()-d.at<30000?"等待电脑确认配对…":e.message||"读取失败"))}
+  render(groups);const n=groups.reduce((a,g)=>a+g.items.length,0);say(errs.length?errs.join("；"):n?`${n} 项等待签批`:"没有待签批的请求")}
+ catch(e){say(e.message||"读取失败")}finally{busy=false}}
+(async()=>{if(!window.isSecureContext||!crypto.subtle){say("需要通过 HTTPS 打开本页");return}
+ try{await pair()}catch(e){say(e.message);await new Promise(r=>setTimeout(r,2500))}
+ tick();setInterval(tick,3000);document.addEventListener("visibilitychange",tick)})();
+</script></body></html>

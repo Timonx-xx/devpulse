@@ -1188,6 +1188,15 @@ pub async fn route_v2(
         None
     };
 
+    if let (Some(uid), Some(sub)) = (&owner_uid, action.strip_prefix("bridge/")) {
+        if let Some(op) = sub.strip_prefix("mcp/") {
+            return Ok(Json(mcp::bridge(&h, uid, op, &v)?).into_response());
+        }
+        if sub == "device/list" || ["rpc/", "relay/", "phone/"].iter().any(|p| sub.starts_with(p)) {
+            return Ok(Json(relay::bridge(&h, uid, sub, &v).await?).into_response());
+        }
+    }
+
     // Bot 侧 mail/pull 支持流式长轮询等待（先订阅再查库防竞态，0 SQLite 空忙轮询）
     if !is_bridge && action == "mail/pull" {
         let bot = field(&v, "bot")?.to_string();
@@ -1406,6 +1415,10 @@ pub async fn route_v2(
                             "expires": expires,
                             "created_at": created_at,
                             "bot_last_seen_at": bot_last_seen_at,
+                            // 密钥由 Hub 托管的远程连接器：桌面端据此禁止代审批
+                            "hosted": tx
+                                .query_row("SELECT EXISTS(SELECT 1 FROM hub_mcp_connectors WHERE bot_id=?1)", [&bid], |r| r.get::<_, bool>(0))
+                                .unwrap_or(false),
                             "devices": devices,
                         }));
                     }
