@@ -13,6 +13,7 @@ mod feishu;
 mod hub;
 mod hub_credentials;
 mod private_bots;
+mod remote_access;
 mod instance_lock;
 mod kb_cache;
 mod migration;
@@ -742,6 +743,66 @@ async fn agents_check_versions(
 #[tauri::command]
 async fn agent_upgrade(st: State<'_, AppState>, agent_id: String) -> CmdResult<agents::version::AgentUpgradeResult> {
     st.engine.agent_upgrade(&agent_id).await.map_err(err)
+}
+
+#[tauri::command]
+async fn agent_install(st: State<'_, AppState>, agent_id: String) -> CmdResult<agents::version::AgentUpgradeResult> {
+    st.engine.agent_install(&agent_id).await.map_err(err)
+}
+
+#[tauri::command]
+async fn agent_install_command(agent_id: String) -> CmdResult<Option<String>> {
+    tauri::async_runtime::spawn_blocking(move || agents::version::install_command(&agent_id)).await.map_err(err)
+}
+
+#[tauri::command]
+async fn agent_upgrade_when_idle(st: State<'_, AppState>, agent_id: String) -> CmdResult<bool> {
+    st.engine.agent_upgrade_when_idle(&agent_id).await.map_err(err)
+}
+
+#[tauri::command]
+fn agent_upgrade_cancel(st: State<'_, AppState>, agent_id: String) -> bool {
+    st.engine.cancel_queued_upgrade(&agent_id)
+}
+
+#[tauri::command]
+fn agent_upgrades_queued(st: State<'_, AppState>) -> Vec<String> {
+    st.engine.queued_agent_upgrades()
+}
+
+#[tauri::command]
+fn agent_proxy_get(agent_id: String) -> agents::proxy::AgentProxy {
+    agents::proxy::get(&agent_id)
+}
+
+#[tauri::command]
+async fn agent_proxy_save(
+    st: State<'_, AppState>,
+    agent_id: String,
+    proxy: agents::proxy::AgentProxy,
+    password: Option<String>,
+) -> CmdResult<agents::proxy::AgentProxy> {
+    st.engine.agent_proxy_save(&agent_id, proxy, password.as_deref()).await.map_err(err)
+}
+
+#[tauri::command]
+async fn agent_proxy_test(agent_id: String, proxy: agents::proxy::AgentProxy, password: Option<String>) -> CmdResult<u64> {
+    agents::proxy::test(&agent_id, proxy, password.as_deref()).await
+}
+
+#[tauri::command]
+async fn native_sessions_scan(st: State<'_, AppState>, days: u32) -> CmdResult<Vec<devpulse_runner::history_import::Group>> {
+    let engine = st.engine.clone();
+    tauri::async_runtime::spawn_blocking(move || devpulse_runner::history_import::scan(&engine, days)).await.map_err(err)?
+}
+
+#[tauri::command]
+async fn native_sessions_import(
+    st: State<'_, AppState>,
+    picks: Vec<devpulse_runner::history_import::Pick>,
+) -> CmdResult<devpulse_runner::history_import::Outcome> {
+    let engine = st.engine.clone();
+    tauri::async_runtime::spawn_blocking(move || devpulse_runner::history_import::import(&engine, &picks)).await.map_err(err)?
 }
 
 #[tauri::command]
@@ -4323,6 +4384,7 @@ pub fn run() {
                 tray_ready: Arc::new(AtomicBool::new(tray_ready)),
                 tray_autostart: Mutex::new(tray_autostart),
             });
+            remote_access::spawn(app.handle().clone());
             {
                 let s = engine_for_widget.store().lock().unwrap_or_else(|e| e.into_inner());
                 widget::init_on_startup(app.handle(), &s, onboarding_completed);
@@ -4411,6 +4473,17 @@ pub fn run() {
             codex_config_diagnose,
             codex_config_repair,
             private_bots::private_bot,
+            remote_access::remote_access,
+            agent_install,
+            agent_install_command,
+            agent_upgrade_when_idle,
+            agent_upgrade_cancel,
+            agent_upgrades_queued,
+            agent_proxy_get,
+            agent_proxy_save,
+            agent_proxy_test,
+            native_sessions_scan,
+            native_sessions_import,
             agents_list,
             agent_setup_command,
             agent_setup_run,

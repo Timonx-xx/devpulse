@@ -52,7 +52,7 @@ async function decide(d,it,decision,card){for(const b of card.querySelectorAll("
 function render(groups){const sig=JSON.stringify(groups.map(g=>[g.d.phone,g.items.map(i=>i.id+i.digest)]));if(sig===shown)return;shown=sig;
  $("list").replaceChildren(...groups.flatMap(g=>g.items.map(it=>{const c=el("section","card");c.append(el("h2",null,it.title),el("p","mute",g.d.name+" · "+it.kind));
   if(it.detail)c.append(el("pre",null,it.detail));if(it.reason)c.append(el("p","mute",it.reason));
-  const r=el("div","row"),n=el("button","bad","拒绝"),y=el("button","ok",it.accept||"允许一次");n.onclick=()=>decide(g.d,it,"decline",c);y.onclick=()=>decide(g.d,it,"accept",c);r.append(n,y);c.append(r);return c})))}
+  const r=el("div","row"),n=el("button","bad","拒绝"),y=el("button","ok",it.accept||"允许一次");n.onclick=()=>decide(g.d,it,"decline",c);y.onclick=()=>decide(g.d,it,"accept",c);r.append(n);if(!it.deny_only)r.append(y);c.append(r);return c})))}
 async function devices(list){$("devices").replaceChildren(...list.map(d=>{const r=el("div","row"),b=el("button","link","移除 "+d.name);r.append(b);
  b.onclick=async()=>{if(confirm("移除后需在电脑上重新扫码。确定移除？")){await tx("readwrite",o=>o.delete(d.phone));shown="";tick()}};return r}))}
 let busy=false;async function tick(){if(busy||document.hidden)return;busy=true;

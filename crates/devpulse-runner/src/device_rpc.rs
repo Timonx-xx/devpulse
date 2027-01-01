@@ -29,16 +29,17 @@ pub fn request(e: &Engine, device: &str, key: &str, body: &Value) -> Result<Fram
 }
 
 /// 解开目标设备的答复，返回 `(请求编号, 结果)`。
-pub fn open_reply(e: &Engine, key: &str, f: &Frame) -> Result<(String, Value), String> {
+pub fn open_reply(e: &Engine, key: &str, f: &Frame) -> Result<(String, Result<Value, String>), String> {
     if f.op != OP_REPLY || f.bot != CHANNEL {
         return Err("无效的设备答复".into());
     }
     let v = device_identity(e)?.open_v2(f, &local(e).0, key, REPLY_AGE)?;
     let request = v["request"].as_str().ok_or("无效的设备答复")?.to_string();
-    if let Some(err) = v["error"].as_str() {
-        return Err(err.to_string());
-    }
-    Ok((request, v["result"].clone()))
+    let result = match v["error"].as_str() {
+        Some(err) => Err(err.to_string()),
+        None => Ok(v["result"].clone()),
+    };
+    Ok((request, result))
 }
 
 /// 验签、核对信任并去重。返回发起设备编号与请求内容；未被信任的设备一律拒绝。
@@ -167,6 +168,7 @@ mod tests {
         assert!(out.as_ref().unwrap()["agents"].is_array());
         let r = reply(&b, &f, &from, out).unwrap();
         let (id, v) = open_reply(&a, &bk, &r).unwrap();
+        let v = v.unwrap();
         assert!(id == f.id && v["device"] == bid.as_str() && v.to_string().find("/Users/").is_none());
         assert!(open_reply(&a, &ak, &r).is_err());
 

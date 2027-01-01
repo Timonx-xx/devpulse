@@ -203,6 +203,13 @@ pub fn delete_secret_compat(id: &str) {
     }
 }
 
+/// 本机私有密钥（0600 文件）。
+pub fn read_secret(id: &str) -> std::result::Result<String, String> {
+    read_secret_compat(id).map_err(|_| "未找到本机密钥".into())
+}
+pub fn save_secret(id: &str, value: &str) -> std::result::Result<(), String> {
+    save_secret_0600(id, value)
+}
 pub fn save(id: &str, key: &Identity) -> std::result::Result<(), String> {
     let serialized = Zeroizing::new(serde_json::to_string(key).unwrap());
     save_secret_0600(id, &serialized)

@@ -178,6 +178,10 @@ fn parse_allowed_agents(data: &Value) -> Option<Vec<String>> {
     if list.is_empty() { None } else { Some(list) }
 }
 
+fn parse_ttl(data: &Value) -> Result<Option<i64>, String> {
+    devpulse_core::store::bots::parse_ttl_days(data["ttl_days"].as_i64()).map_err(err)
+}
+
 fn parse_max_runtime_mode(data: &Value) -> String {
     match data["max_runtime_mode"].as_str() {
         Some("supervised") => "supervised".into(),
@@ -243,7 +247,7 @@ async fn bridge(
     .await
 }
 
-async fn bridge_v2(
+pub(crate) async fn bridge_v2(
     e: &Engine,
     hub: &HubClient,
     space: &str,
@@ -513,6 +517,7 @@ pub fn spawn(e: Arc<Engine>, hub: HubClient) {
         let mut last_hb = std::time::Instant::now() - Duration::from_secs(60);
         loop {
             let _ = reconcile(&e).await;
+            super::remote_access::settle_grants(&e).await;
             if last_hb.elapsed() >= Duration::from_secs(30) {
                 heartbeat_device_v2(&e, &hub).await;
                 last_hb = std::time::Instant::now();
@@ -610,6 +615,9 @@ fn evaluate_binding_status(
             active_projects,
         );
     }
+    if b["grant_expired"] == true {
+        return ("grant_expired", Some("授权已到期，Bot 已无法访问这台电脑。续期后立即恢复".into()), active_projects);
+    }
     let is_hub = b["space"].as_str().is_some();
     if is_hub {
         if !hub_logged_in {
@@ -700,6 +708,7 @@ pub async fn private_bot(
                     health.as_ref(),
                     now,
                 );
+                b["hosted"] = json!(gw::is_hosted(&st.engine, &bid));
                 b["binding_state"] = json!(state_label);
                 b["binding_reason"] = json!(reason);
                 b["gateway_listening"] = json!(gateway_ok);
@@ -968,6 +977,7 @@ pub async fn private_bot(
             let remote = data["remote"] == true;
             let allowed_agents = parse_allowed_agents(&data);
             let max_runtime_mode = parse_max_runtime_mode(&data);
+            let ttl = parse_ttl(&data)?;
             let ticket = format!("dpp_{}", hash(&format!("{:?}", random::<32>()?)));
             let space = data["space"].as_str();
             let (device_id, device_slug) = {
@@ -1029,6 +1039,7 @@ pub async fn private_bot(
                             "hub_v2",
                         )
                         .map_err(err)?;
+            store(&st).bot_set_ttl(&bot, ttl).map_err(err)?;
                     SIGNAL.notify_one();
                     let command = format!(
                         "miaomo-bot pair {endpoint}/api/bot/v2 --bot {bot} --ticket {ticket} --peer-key {public} --relay"
@@ -1061,6 +1072,7 @@ pub async fn private_bot(
                         "hub_v1",
                     )
                     .map_err(err)?;
+            store(&st).bot_set_ttl(&bot, ttl).map_err(err)?;
                 if let Err(reason) = bridge(
                     &st.engine,
                     &st.hub,
@@ -1105,6 +1117,7 @@ pub async fn private_bot(
                     "direct",
                 )
                 .map_err(err)?;
+            store(&st).bot_set_ttl(&bot, ttl).map_err(err)?;
             if let Err(reason) = reconcile(&st.engine).await {
                 let _ = store(&st).bot_revoke(&bot);
                 return Err(reason);
@@ -1121,6 +1134,12 @@ pub async fn private_bot(
                 "expires_at": expires_at,
             }))
         }
+        "set_ttl" => {
+            // 修改有效期或续期：从现在起重新计时
+            store(&st).bot_set_ttl(id, parse_ttl(&data)?).map_err(err)?;
+            SIGNAL.notify_one();
+            Ok(json!(true))
+        }
         "authorize_local" => {
             // 第 2..N 台设备一键授权已配对账号级 Bot（0 CLI 操作）
             let space = data["space"].as_str().ok_or("缺少团队空间")?;
@@ -1132,6 +1151,8 @@ pub async fn private_bot(
             let remote = data["remote"] == true;
             let allowed_agents = parse_allowed_agents(&data);
             let max_runtime_mode = parse_max_runtime_mode(&data);
+            let ttl = parse_ttl(&data)?;
+            let hosted = data["hosted"] == true;
             let (url, _) = st
                 .hub
                 .token_for(&store(&st), space)?
@@ -1155,6 +1176,8 @@ pub async fn private_bot(
                         &max_runtime_mode,
                     )
                     .map_err(err)?;
+                s.bot_set_ttl(id, ttl).map_err(err)?;
+                s.meta_set(&format!("bot_hosted:{id}"), hosted.then_some("1")).map_err(err)?;
                 (s.device_id().to_string(), s.device_slug(), ver)
             };
             let catalog = gw::build_sealed_catalog(&st.engine, id).map_err(err)?;
