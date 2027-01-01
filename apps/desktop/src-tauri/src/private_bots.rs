@@ -697,10 +697,10 @@ pub async fn private_bot(
 ) -> Result<Value, String> {
     let id = data["id"].as_str().unwrap_or_default();
     match action.as_str() {
-        "team-room" => {
+        "personal-room" => {
             use devpulse_core::mesh::{field,encrypt_event,decrypt_events};
             let space=field(&data,"space")?;
-            let project=field(&data,"project")?;
+            let project="personal";
             let op=field(&data,"op")?;
             let (url,token)=st.hub.token_for(&store(&st),space)?.ok_or("请登录团队")?;
             let identity=gw::device_identity(&st.engine)?;
@@ -1084,12 +1084,6 @@ pub async fn private_bot(
                     }),
                 )
                 .await;
-                // 没有权限时直接说明，不再回退旧通道
-                if let Err(e) = &reg_v2
-                    && e.contains("仅团队管理员")
-                {
-                    return Err(e.clone());
-                }
                 if reg_v2.is_ok() {
                     store(&st)
                         .bot_invite_v2(

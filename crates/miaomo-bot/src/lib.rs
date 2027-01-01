@@ -1,4 +1,4 @@
-mod team_room;
+mod personal_room;
 mod help;
 mod hook;
 pub mod update;
@@ -1292,12 +1292,7 @@ pub async fn run() -> Result<()> {
         println!("{}", help::text(topic.map(String::as_str)));
         return Ok(());
     }
-    if let Some(scope)=arg("--scope"){
-        let project=scope.strip_prefix("project:").filter(|s|!s.is_empty()).ok_or("需要 project:<项目 ID>")?;
-        if !matches!(cmd.as_str(),"room"|"pair"){return Err("团队 Bot 仅支持群聊".into())}
-        println!("{}",team_room::run(&args,project).await?);
-        return Ok(());
-    }
+    if arg("--scope").is_some(){return Err("Bot 只支持绑定本人账号".into());}
     if !help::known(&cmd) {
         eprintln!("未知命令：{cmd}。运行 miaomo-bot --help 查看全部命令");
         std::process::exit(2);
@@ -1687,7 +1682,7 @@ pub async fn run() -> Result<()> {
         "room"=>{
             if has_flag("--hub-room"){
                 let hub=p.endpoint.trim_end_matches('/').strip_suffix("/api/bot/v2").ok_or("需要 Hub v2 绑定")?;
-                let result=team_room::exchange(&args,"personal",&p.key,hub,&p.token,Some(&p.bot)).await?;
+                let result=personal_room::exchange(&args,&p.key,hub,&p.token,&p.bot).await?;
                 println!("{result}");
                 return Ok(());
             }

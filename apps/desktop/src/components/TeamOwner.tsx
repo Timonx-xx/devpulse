@@ -278,8 +278,6 @@ export function auditText({ action, detail: d }: Pick<AuditLog, "action" | "deta
     "member.feishu_unbind": `解绑 ${who} 的飞书账号${d.feishu_name ? `「${d.feishu_name}」` : ""}`,
     "member.offboard": "吊销一位成员的全部设备",
     "team.close": "关闭团队",
-    "project.bot_bind": `为${project}绑定团队 Bot`,
-    "project.bot_unbind": `解除${project}的团队 Bot 绑定`,
     "project.member_add": `将 ${who} 加入${project}（${ROLE[d.to] ?? d.to}）`,
     "project.member_role": `将${project}的 ${who} 由${ROLE[d.from] ?? d.from}改为${ROLE[d.to] ?? d.to}`,
     "project.member_remove": `将 ${who} 移出${project}`,
@@ -364,8 +362,6 @@ const AUDIT_ACTIONS: [group: string, items: [action: string, label: string][]][]
     ["team.close", "关闭团队"],
   ]],
   ["项目与知识库", [
-    ["project.bot_bind", "绑定团队 Bot"],
-    ["project.bot_unbind", "解除团队 Bot 绑定"],
     ["project.member_add", "加入项目"],
     ["project.member_role", "修改项目角色"],
     ["project.member_remove", "移出项目"],

@@ -1,4 +1,3 @@
-import { TeamBotDialog } from "./RoomsPage";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { memberWorkNotice } from "../memberWork";
 import { notifyProjectBindResult } from "../workspaceMode";
@@ -1036,7 +1035,6 @@ function TeamHome({
 
   // 项目新建、成员、环境分支与飞书源弹窗
   const [showNewProj, setShowNewProj] = useState(false);
-  const [botProject, setBotProject] = useState<HubProject | null>(null);
   const [membersModalProj, setMembersModalProj] = useState<HubProject | null>(null);
   const [envsModalProj, setEnvsModalProj] = useState<{ hub: HubProject; localId: string | null; hasLocal: boolean } | null>(null);
   const [feishuModalProj, setFeishuModalProj] = useState<HubProject | null>(null);
@@ -1654,7 +1652,6 @@ function TeamHome({
                                   label: canManage ? "成员权限" : "查看成员",
                                   onClick: () => setMembersModalProj(hp),
                                 },
-                                isAdmin && { icon: "chat", label: "团队 Bot", onClick: () => setBotProject(hp) },
                                 isAdmin && {
                                   icon: "shield",
                                   label: hp.drift_policy === "block" ? "偏离策略：改为提示确认" : "偏离策略：禁止偏离时提交",
@@ -2242,7 +2239,6 @@ function TeamHome({
         />
       )}
 
-      {botProject && <TeamBotDialog space={spaceId} project={botProject.id} close={() => setBotProject(null)} />}
       {membersModalProj && (
         <ProjectMembersDialog
           spaceId={spaceId}

@@ -55,7 +55,7 @@ impl Store {
         }
         if action != "stop" {
             for b in &r.members {
-                if !tx.query_row("SELECT EXISTS(SELECT 1 FROM external_bots WHERE id=? AND enabled=1 AND peer IS NOT NULL AND (grant_expires IS NULL OR grant_expires>?))",params![b,now_ms()],|row|row.get::<_,bool>(0))?{return Err(invalid("Bot 未绑定或授权已过期".into()))}
+                if !tx.query_row("SELECT EXISTS(SELECT 1 FROM external_bots WHERE id=? AND NOT EXISTS(SELECT 1 FROM meta WHERE key='bot_hosted:'||external_bots.id AND value='1') AND enabled=1 AND peer IS NOT NULL AND (grant_expires IS NULL OR grant_expires>?))",params![b,now_ms()],|row|row.get::<_,bool>(0))?{return Err(invalid("Bot 未绑定或授权已过期".into()))}
             }
         }
         for t in &r.pending {
