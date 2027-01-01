@@ -44,5 +44,5 @@ export function tailPose(ms: number, count: number, status: WidgetTaskStatus) {
 
 export function tailPath(x: number, top: number, curl: number) {
   const h = top + 54;
-  return `M515 776 C694 780 ${x - 200} ${h} ${x} ${h} Q${x + curl * .87} ${h} ${x + curl} ${h - curl * .86}`;
+  return `M604 776 C734 780 ${x - 200} ${h} ${x} ${h} Q${x + curl * .87} ${h} ${x + curl} ${h - curl * .86}`;
 }

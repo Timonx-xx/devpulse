@@ -149,26 +149,6 @@ html.widget-window #root {
   cursor: grabbing;
 }
 
-/* 空闲 Hover 猫轻反馈：微微抬头看你；平时静止 0 FPS */
-.wgt-cat-pose {
-  transform-origin: 512px 830px;
-  transition: transform 0.26s cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-.wgt-cat-pose.is-nudged {
-  transform: translateY(-6px) rotate(-1.2deg);
-}
-
-/* 严格还原 v5 雕塑柔光外护边（32 单位圆润包边，深浅壁纸上皆清晰立体） */
-.cat-halo {
-  fill: none;
-  stroke: var(--cat-halo-stroke);
-  stroke-width: 32;
-  stroke-linejoin: round;
-  stroke-linecap: round;
-  opacity: 0.94;
-}
-
 .cat-floor-shadow {
   fill: var(--cat-shadow);
 }
@@ -177,17 +157,26 @@ html.widget-window #root {
   fill: var(--badge-cut);
 }
 
-.nap { --nap-detail: #fff7ee; }
-.theme-dark .nap { --nap-detail: #252334; }
-.nap-fur { fill: currentColor; stroke: var(--cat-halo-stroke); stroke-width: 1.5; }
-.nap-ink { color: var(--nap-detail); }
-.nap-tail-edge { stroke: var(--nap-detail); }
-.nap-rose { fill: #f29390; }
-.nap-paws { fill: var(--nap-detail); stroke: currentColor; stroke-width: 2; }
-.nap-head { transform-origin: 44px 79px; transition: transform 220ms ease-out; }
-.nap-tail { transform-origin: 77px 82px; transition: transform 320ms ease-out; }
-.nap[data-awake="true"] .nap-head { transform: translateY(-11px) rotate(-5deg); }
-.nap[data-awake="true"] .nap-tail { transform: rotate(-19deg); }
+/* 奶白围脖、袜爪和琥珀眼在两种主题下保持同一毛色。 */
+.wgt-stage { --coat: #303044; --milk: #fff5df; }
+.kitten-coat { fill: var(--coat); stroke: var(--milk); stroke-width: 1.9; }
+.kitten-pink { fill: #ed998b; }
+.kitten-nose { fill: #b96157; }
+.kitten-bib { fill: var(--milk); }
+.kitten-lids, .kitten-edge { stroke: var(--milk); }
+.kitten-iris { fill: #ffcb77; }
+.kitten-ink { fill: #191929; }
+.kitten-mouth, .kitten-dark { stroke: var(--coat); }
+.kitten-whiskers { stroke: #94877f; }
+.kitten-paws { fill: var(--milk); stroke: var(--coat); stroke-width: 1.7; }
+.kitten-head { transform-origin: 44px 79px; transition: transform 220ms ease-out; }
+.kitten-tail { transform-origin: 77px 82px; transition: transform 320ms ease-out; }
+.kitten[data-mood="running"] .kitten-head { transform: translate(4px, -10px) rotate(6deg); }
+.kitten[data-mood="attention"] .kitten-head { transform: translateY(-12px) rotate(-9deg); }
+.kitten[data-mood="failed"] .kitten-head { transform: translateY(2px) rotate(4deg); }
+.kitten[data-mood="unread"] .kitten-head { transform: translateY(-5px) rotate(-3deg); }
+.kitten[data-awake="true"] .kitten-head { transform: translateY(-11px) rotate(-5deg); }
+.kitten[data-awake="true"] .kitten-tail { transform: rotate(-19deg); }
 
 .jball-hit {
   cursor: pointer;
@@ -296,14 +285,6 @@ html.widget-window #root {
 }
 
 /* ========== SVG 渐变停靠点与 21+ 官方 Agent 毛线色系（1:1 严格还原 v5 雕塑渐变色） ========== */
-/* 浅色雕塑黑（与 v5 设计稿完全一致） */
-.wgt-cat-l0 { stop-color: #2b2d36; }
-.wgt-cat-l1 { stop-color: #181920; }
-.wgt-cat-l2 { stop-color: #0f1014; }
-/* 深色雕塑云白（与 v5 设计稿完全一致） */
-.wgt-cat-d0 { stop-color: #ffffff; }
-.wgt-cat-d1 { stop-color: #eef0f6; }
-.wgt-cat-d2 { stop-color: #d7dbe6; }
 /* 毛线球陶瓷光泽（与 v5 设计稿完全一致） */
 .wgt-sph-l0 { stop-color: #ffffff; }
 .wgt-sph-l1 { stop-color: #f7f8fc; }
@@ -618,9 +599,7 @@ html.widget-window #root {
 
 /* One neutral cloth patch keeps brand contrast independent of wallpaper/theme. */
 .wgt-stage { color: #1d1c29; }
-.wgt-stage .cat-halo { stroke-width: 16; }
 .theme-dark .wgt-stage { color: #f8f7fc; }
-.cat-halo [data-tip] { stroke: var(--cat-halo-stroke); stroke-width: 128; }
 .wool-patch { fill: #fffaf1; }
 .wool-symbol { fill: none; stroke: white; }
 .wool-status { stroke: white; stroke-width: 7; }

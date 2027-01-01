@@ -538,6 +538,21 @@ describe("猫尾抛接与品牌毛线球", () => {
     }
   });
 
+  it("任务切换沿用同一只猫，回到空闲清除追球姿态", async () => {
+    let head: Element | null = null;
+    for (const status of ["running", "attention", "failed", "unread", "sleep"] as const) {
+      const tasks = status === "sleep" ? [] : [mkTask({ id: "a", status, ended_at: Date.now() })];
+      await act(async () => root.render(<WidgetApp previewState={mkState()}
+        previewSnapshot={{ theme: "light", tasks, updated_at: Date.now() }} />));
+      const cat = host.querySelector(".kitten")!;
+      expect(cat.getAttribute("data-mood")).toBe(status);
+      head ??= cat.querySelector(".kitten-head");
+      expect(cat.querySelector(".kitten-head")).toBe(head);
+      expect(cat.querySelector(".kitten-paws")).not.toBeNull();
+      if (status === "sleep") expect(cat.querySelector("[data-lean]")?.hasAttribute("transform")).toBe(false);
+    }
+  });
+
   it("共用主界面图标并保留自定义引擎缩写", async () => {
     for (const engine of KNOWN_AGENT_YARN_TONES) expect(agentAsset(engine)).toBeTruthy();
     await act(async () => root.render(<WidgetApp previewState={mkState()}
