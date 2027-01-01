@@ -1,3 +1,4 @@
+mod team_room;
 mod help;
 mod hook;
 pub mod update;
@@ -1286,6 +1287,12 @@ pub async fn run() -> Result<()> {
     if cmd.is_empty() || cmd == "help" || wants_help(&args) {
         let topic = if cmd == "help" { args.get(1) } else { Some(&cmd) };
         println!("{}", help::text(topic.map(String::as_str)));
+        return Ok(());
+    }
+    if let Some(scope)=arg("--scope"){
+        let project=scope.strip_prefix("project:").filter(|s|!s.is_empty()).ok_or("需要 project:<项目 ID>")?;
+        if !matches!(cmd.as_str(),"room"|"pair"){return Err("团队 Bot 仅支持群聊".into())}
+        println!("{}",team_room::run(&args,project).await?);
         return Ok(());
     }
     if !help::known(&cmd) {

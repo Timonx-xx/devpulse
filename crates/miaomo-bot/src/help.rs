@@ -2,6 +2,10 @@
 
 /// (命令, 一句话说明, 详细用法)
 const COMMANDS: &[(&str, &str, &str)] = &[
+    ("room","群聊发言","room list|pull
+room send --id 群ID --ticket 发言票 --text 内容 [--mention 成员ID] [--device 设备]
+room pass --id 群ID --ticket 发言票
+团队 Bot 先用 pair --scope project:项目ID --hub https://地址 --name 名称，在项目设置绑定输出的公钥信息。每次使用 room 加同样的 --scope。"),
     ("pair", "与 Miaomo 桌面端配对", "pair <地址> --bot ID --peer-key KEY --ticket T [选项]
 直接使用桌面端「设置 → Bot → 连接 Bot」给出的整条命令即可。
   --name 名称             在桌面端显示的名字

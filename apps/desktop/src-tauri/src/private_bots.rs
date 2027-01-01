@@ -697,6 +697,30 @@ pub async fn private_bot(
 ) -> Result<Value, String> {
     let id = data["id"].as_str().unwrap_or_default();
     match action.as_str() {
+        "team-room" => {
+            use devpulse_core::mesh::{field,encrypt_event,decrypt_events};
+            let space=field(&data,"space")?;
+            let project=field(&data,"project")?;
+            let op=field(&data,"op")?;
+            let (url,token)=st.hub.token_for(&store(&st),space)?.ok_or("请登录团队")?;
+            let identity=gw::device_identity(&st.engine)?;
+            let mut body=json!({"key":identity.public(),"project":project,"op":op});
+            for k in ["name","members","lead","rounds","id","target","roundtable"] {
+                if let Some(val)=data.get(k){body[k]=val.clone();}
+            }
+            if matches!(op,"send"|"conclude"){
+                let sealed=encrypt_event(&identity,field(&data,"id")?,&data["keys"],field(&data,"text")?)?;
+                body["event"]=sealed["event"].clone();
+                body["frames"]=sealed["frames"].clone();
+            }
+            let mut out=st.hub.request(&url,&token,"POST","/api/mesh",Some(body)).await?;
+            if op=="list" {
+                for entry in out["rooms"].as_array_mut().ok_or("请升级团队中心")?{
+                    decrypt_events(&identity,entry)?;
+                }
+            }
+            Ok(out)
+        }
         "rooms" => store(&st).rooms(None).map_err(err),
         op if op.starts_with("room/") => {
             let value=store(&st).change_room(None,&op[5..],&data).map_err(err)?;
