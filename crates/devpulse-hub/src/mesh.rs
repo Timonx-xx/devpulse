@@ -27,7 +27,7 @@ fn field<'a>(v: &'a Value, k: &str) -> Result<&'a str, ApiError> {
     devpulse_core::mesh::field(v, k).map_err(|_| hidden())
 }
 fn keys(db: &Connection, id: &str) -> Result<BTreeMap<String, String>, ApiError> {
-    let mut s=db.prepare("SELECT a.id,a.pubkey,a.user_id,a.project FROM hub_room_members m JOIN hub_room_actors a ON a.id=m.actor WHERE m.room=? AND NOT EXISTS(SELECT 1 FROM disabled_users WHERE user_id=a.user_id)")?;
+    let mut s=db.prepare("SELECT a.id,a.pubkey,a.user_id,a.project FROM hub_room_members m JOIN hub_room_actors a ON a.id=m.actor WHERE m.room=? AND (a.user_id IS NULL OR EXISTS(SELECT 1 FROM users WHERE id=a.user_id)) AND NOT EXISTS(SELECT 1 FROM disabled_users WHERE user_id=a.user_id)")?;
     let mut out = BTreeMap::new();
     for row in s.query_map([id], |r| {
         Ok((
@@ -153,7 +153,22 @@ pub async fn route(State(h): State<Hub>, headers: HeaderMap, Json(v): Json<Value
             }
             let mut es=tx.prepare("SELECT frame,sender FROM hub_room_envelopes WHERE room=? AND recipient=? ORDER BY rowid DESC LIMIT 100")?;
             let events=es.query_map(params![id,actor],|r|Ok(json!({"frame":serde_json::from_str::<Value>(&r.get::<_,String>(0)?).unwrap_or_default(),"sender":r.get::<_,String>(1)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
-            rooms.push(json!({"room":room,"events":events,"keys":keys(&tx,&id)?}));
+            let roster = keys(&tx, &id)?;
+            let mut names = BTreeMap::new();
+            if !bot {
+                let mut people=tx.prepare("SELECT a.id,u.display_name FROM hub_room_members m JOIN hub_room_actors a ON m.actor=a.id JOIN users u ON u.id=a.user_id WHERE m.room=?")?;
+                for row in people.query_map([&id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })? {
+                    let (person, name) = row?;
+                    if roster.contains_key(&person) {
+                        names.insert(person, name);
+                    }
+                }
+            }
+            rooms.push(
+                json!({"room":room,"events":events,"keys":roster,"names":names,"self":actor}),
+            );
         }
         drop(s);
         let mut s = tx.prepare(
@@ -185,6 +200,9 @@ pub async fn route(State(h): State<Hub>, headers: HeaderMap, Json(v): Json<Value
         let recipients = keys(&tx, id)?;
         check(recipients.contains_key(&actor))?;
         let mut room: Room = serde_json::from_str(&state).map_err(|_| hidden())?;
+        if op != "stop" {
+            check(room.members.iter().all(|id| recipients.contains_key(id)))?;
+        }
         let mut input = json!({"target":v["target"],"roundtable":v["roundtable"],"mention":v["mention"],"ticket":v["ticket"],"pass":v["pass"],"lead":v["lead"],"rounds":v["rounds"]});
         if matches!(op, "send" | "conclude") || (bot && v["pass"] != true) {
             let event = field(&v, "event")?;
@@ -213,6 +231,11 @@ pub async fn route(State(h): State<Hub>, headers: HeaderMap, Json(v): Json<Value
         } else {
             check(matches!(op, "send" | "stop" | "conclude" | "configure"))?;
             room.owner(op, &input).map_err(|_| hidden())?;
+            if matches!(op, "send" | "conclude")
+                && let Some(last) = room.history.last_mut()
+            {
+                last.author = actor.clone();
+            }
         }
         room
     };
