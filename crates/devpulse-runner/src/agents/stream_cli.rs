@@ -195,7 +195,7 @@ pub fn evaluate_claude_tool_permission(
 
         if lower == "exitplanmode" {
             return ClaudePermissionDecision::Deny(
-                "当前处于只读分析阶段，请直接输出问题定位与拟改动方案，等待用户确认并点击「开始执行」。".into(),
+                "当前为只读模式，不能开始修改。请直接输出结论或拟改动方案，并结束本轮。".into(),
             );
         }
 

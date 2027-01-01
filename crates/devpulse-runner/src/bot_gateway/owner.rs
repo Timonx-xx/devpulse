@@ -209,6 +209,8 @@ pub(super) async fn execute(
         };
         let read_only = v["read_only"].as_bool().unwrap_or(false)
             || security_policy.as_deref() == Some("read_only");
+        // 只读是整个任务的约束：记住它，后续回复不会悄悄变成可写
+        let security_policy = if read_only { Some("read_only".into()) } else { security_policy };
         let input = DispatchInput {
             text: prompt,
             model: v["model"].as_str().map(str::to_owned),
@@ -323,7 +325,7 @@ pub(super) async fn execute(
     // 密钥由 Hub 托管的远程连接器不能代审批，包括用「同意」之类的回复间接批准
     let verb = op.rsplit('/').next().unwrap_or("");
     if is_hosted(e, &f.bot)
-        && !matches!(verb, "watch" | "events" | "stream" | "diff" | "approvals" | "stop")
+        && !matches!(verb, "watch" | "events" | "stream" | "status" | "diff" | "approvals" | "stop")
         && (matches!(verb, "approve" | "approval" | "respond_approval") || e.has_pending_approval_for_task(id))
     {
         return Err("该任务正在等待审批，请主人在电脑或手机上处理".into());
@@ -349,7 +351,10 @@ pub(super) async fn execute(
             let stat = e.diff_stat(id).unwrap_or_default();
             let pending_approvals = e.pending_approvals_for_task(id);
             return Ok(json!({
+                "task_id": id,
                 "status": detail.task.status,
+                "archived": detail.task.archived_at.is_some(),
+                "archived_at": detail.task.archived_at,
                 "pending_approval": !pending_approvals.is_empty(),
                 "pending_approvals": pending_approvals,
                 "items": items,
@@ -376,6 +381,16 @@ pub(super) async fn execute(
                 "pending_approvals": pending_approvals
             }));
         }
+        "status" => {
+            return Ok(json!({
+                "task_id": id,
+                "title": clean(&detail.task.title),
+                "status": detail.task.status,
+                "archived": detail.task.archived_at.is_some(),
+                "archived_at": detail.task.archived_at,
+                "pending_approval": e.has_pending_approval_for_task(id)
+            }));
+        }
         "approve" | "approval" | "respond_approval" => {
             let aid = v["approval_id"].as_str().or_else(|| v["id"].as_str());
             let dec = v["decision"].as_str().unwrap_or("accept");
@@ -384,7 +399,8 @@ pub(super) async fn execute(
         "stop" => e.interrupt(id).await?,
         "archive" => {
             db(e).ensure_task_idle(id)?;
-            e.archive_task(id).await?;
+            let done = e.archive_task(id).await?;
+            return Ok(json!({"ok": true, "task_id": id, "archived": true, "archived_at": done.task.archived_at}));
         }
         "answer" | "steer" | "follow_up" | "fresh_context" => {
             let sub_op = op.rsplit('/').next().unwrap_or("");
@@ -687,6 +703,15 @@ async fn bot_isolation_enforces_whitelist_remote_switch_and_desktop_approval_inn
         .unwrap();
     assert_eq!(watch["pending_approval"], json!(false));
     assert_eq!(watch["pending_approvals"], json!([]));
+
+    // 5. 归档后 Bot 仍可查到任务与归档状态
+    assert_eq!(watch["archived"], json!(false));
+    let f_archive = peer.seal(&bot, &owner.public(), "owner/archive", &json!({})).unwrap();
+    let done = execute(&e, &binding_remote, &f_archive, &json!({"task_id": remote_task})).await.unwrap();
+    assert_eq!(done["archived"], json!(true));
+    let f_status = peer.seal(&bot, &owner.public(), "owner/status", &json!({})).unwrap();
+    let st = execute(&e, &binding_remote, &f_status, &json!({"task_id": remote_task})).await.unwrap();
+    assert!(st["archived"] == true && st["archived_at"].is_i64(), "{st}");
 }
 
 #[cfg(all(test, unix))]

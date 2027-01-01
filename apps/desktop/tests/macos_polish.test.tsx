@@ -132,10 +132,15 @@ describe.each(["mac", "windows"] as const)("任务详情布局（%s）", (os) =>
   });
 
   test("等待审批时不重复状态行；久无输出按分钟提示，重试、取消与诊断都在", async () => {
-    const live = { deltas: {}, running: {}, plan: null, diffTick: 0 } as never;
+    const quiet = Date.now() - 905_000;
+    const live = { deltas: {}, running: {}, plan: null, diffTick: 0, progress: { stage: "streaming", label: "", startedAt: quiet, lastActivityAt: quiet, steps: [] } } as never;
     const card = (waiting: boolean) => <LiveStatusCard taskId="t" agentName="Codex" startedAt={Date.now() - 905_000} live={live} waitingInput={waiting} retryPrompt="x" onRetry={() => {}} onCancel={() => {}} />;
     await mount(os, card(true));
     expect(el.textContent).toBe("");
+    // 等待审批的时间不算卡住：审批一结束不应立刻提示
+    await act(async () => root.render(card(false)));
+    expect(q("[role=alert]")).toBeNull();
+    await act(async () => root.render(<div />));
     await act(async () => root.render(card(false)));
     expect(q("[role=alert]")!.textContent).toContain("已 15 分钟无新输出");
     expect([...el.querySelectorAll("button")].map((b) => b.textContent)).toEqual(["重试", "取消", "反馈与诊断"]);

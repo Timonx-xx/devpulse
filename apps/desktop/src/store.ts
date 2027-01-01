@@ -1009,7 +1009,12 @@ export const actions = {
         }
         set((s) => {
           const d = s.details[e.task.id];
-          return { tasks: upsertTask(s.tasks, e.task), details: d ? { ...s.details, [e.task.id]: { ...d, task: e.task } } : s.details };
+          if (e.task.archived_at && s.unread[e.task.id]) {
+            const unread = { ...s.unread };
+            delete unread[e.task.id];
+            s = { ...s, unread };
+          }
+          return { unread: s.unread, toasts: e.task.archived_at ? s.toasts.filter((t) => t.taskId !== e.task.id) : s.toasts, tasks: upsertTask(s.tasks, e.task), details: d ? { ...s.details, [e.task.id]: { ...d, task: e.task } } : s.details };
         });
         break;
       case "task_removed":
@@ -1095,7 +1100,8 @@ export const actions = {
           const eid = e.item.payload?.id;
           const now = Date.now();
           const progress =
-            l.progress && l.progress.stage !== "stopping"
+            // 「长时间无输出」提醒本身不是新进展，不能重置卡住计时
+            l.progress && l.progress.stage !== "stopping" && e.item.payload?.reason !== "silent_warn"
               ? { ...l.progress, lastActivityAt: now }
               : l.progress;
           if (!eid) return progress === l.progress ? l : { ...l, progress };

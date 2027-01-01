@@ -118,7 +118,11 @@ export function buildNotificationItems(input: {
   const coveredTaskIds = new Set<string>();
 
   for (const task of tasks) {
-    if (task.archived_at) continue;
+    if (task.archived_at) {
+      // 归档后连同此前弹出过的提醒一起收起
+      coveredTaskIds.add(task.id);
+      continue;
+    }
     if (task.status === "active") continue;
     const brief = briefs[task.id];
     const at = brief?.ended_at || task.last_activity_at || task.updated_at || task.created_at;

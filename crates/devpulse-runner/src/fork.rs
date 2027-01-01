@@ -155,9 +155,10 @@ impl Engine {
             if running { "（进行中的回合未包含）" } else { "" }
         );
         store.append_item(&last.id, ItemKind::Notice, None, &json!({"type": "notice", "text": text}))?;
+        let awaiting = read_only && store.is_feishu_task(id);
         store.set_task_status(id, match last.status {
             TurnStatus::Failed => TaskStatus::Attention,
-            TurnStatus::Completed if read_only => TaskStatus::Attention,
+            TurnStatus::Completed if awaiting => TaskStatus::Attention,
             TurnStatus::Completed => TaskStatus::Done,
             _ => TaskStatus::Stopped,
         })?;

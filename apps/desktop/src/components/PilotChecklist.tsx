@@ -1,7 +1,7 @@
 import { AgentSetup } from "./AgentSetup";
 import { AgentProbePanel, useStagedAgentProbe } from "./AgentProbeView";
 import { CodexConfigFixer } from "./CodexConfigFixer";
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { type AgentProbe } from "../api";
 import {
   type FeedbackContext,
@@ -25,6 +25,8 @@ export function HumanErrorCard({
   onProbeResult,
   onRetryDispatch,
   onDismiss,
+  actions,
+  details,
 }: {
   agentId?: string;
   agentName?: string;
@@ -35,6 +37,10 @@ export function HumanErrorCard({
   onAction?: (kind: PilotActionKind) => void;
   onProbeResult?: (probe: AgentProbe) => void;
   onRetryDispatch?: () => void;
+  /** 放在最前面的处理按钮 */
+  actions?: ReactNode;
+  /** 「详情」里附加的信息，显示在原始报错上方 */
+  details?: ReactNode;
   onDismiss?: () => void;
 }) {
   const [copiedCmd, setCopiedCmd] = useState(false);
@@ -135,6 +141,7 @@ export function HumanErrorCard({
         />
       )}
       <div className="pilot-err-acts">
+        {actions}
         {hint.action === "enable_git_longpaths" && onAction && (
           <button type="button" className="btn small primary" onClick={() => onAction("enable_git_longpaths")}>
             一键开启 core.longpaths
@@ -178,14 +185,14 @@ export function HumanErrorCard({
         <button type="button" className="btn small" onClick={openFeedback}>
           <Icon name="info" size={13} />反馈与诊断
         </button>
-        {hint.raw && (
+        {(hint.raw || details) && (
           <button
             type="button"
             className="link small"
             aria-expanded={showRaw}
             onClick={() => setShowRaw((v) => !v)}
           >
-            {showRaw ? "隐藏原始报错" : "查看原始报错"}
+            {details ? (showRaw ? "收起详情" : "详情") : showRaw ? "隐藏原始报错" : "查看原始报错"}
           </button>
         )}
       </div>
@@ -207,6 +214,7 @@ export function HumanErrorCard({
           successActionLabel="重试本回合"
         />
       )}
+      {showRaw && details}
       {showRaw && hint.raw && <pre className="out pilot-err-raw">{hint.raw}</pre>}
     </div>
   );

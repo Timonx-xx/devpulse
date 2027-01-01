@@ -160,6 +160,7 @@ impl Store {
             // 停在两棒之间时没有回合可收敛，任务也要回到待处理
             let _ = store.set_task_status(&id, TaskStatus::Attention);
         }
+        store.settle_finished_read_only()?;
         Ok(store)
     }
 
@@ -839,6 +840,38 @@ impl Store {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
+    /// 是否飞书提单任务：只有这类任务的只读分析需要确认后再执行。
+    pub fn is_feishu_task(&self, task_id: &str) -> bool {
+        self.meta_get(&format!("task_source:{task_id}"))
+            .ok()
+            .flatten()
+            .and_then(|v| serde_json::from_str::<TaskSource>(&v).ok())
+            .is_some_and(|s| s.kind == "feishu")
+    }
+
+    /// 旧版把所有只读任务都停在「待处理」等确认；非飞书任务补记为已完成。
+    fn settle_finished_read_only(&mut self) -> Result<()> {
+        let ids: Vec<String> = {
+            let mut st = self.conn.prepare(
+                "SELECT k.id FROM tasks k
+                 JOIN sessions s ON s.id=(SELECT id FROM sessions WHERE task_id=k.id AND deleted_at IS NULL
+                                          ORDER BY created_at DESC, id DESC LIMIT 1)
+                 JOIN turns t ON t.id=(SELECT id FROM turns WHERE session_id=s.id ORDER BY ordinal DESC LIMIT 1)
+                 WHERE k.deleted_at IS NULL AND k.status='attention' AND t.status='completed' AND s.exec_device=?1
+                   AND NOT EXISTS (SELECT 1 FROM relay_chains rc WHERE rc.task_id=k.id AND rc.status IN ('awaiting','running'))
+                   AND EXISTS (SELECT 1 FROM turn_items i WHERE i.turn_id=t.id AND i.kind='notice'
+                               AND json_extract(i.payload,'$.type')='phase' AND json_extract(i.payload,'$.read_only')=1)",
+            )?;
+            st.query_map([&self.device_id], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?
+        };
+        for id in ids {
+            if !self.is_feishu_task(&id) {
+                self.set_task_status(&id, TaskStatus::Done)?;
+            }
+        }
+        Ok(())
+    }
+
     /// 每个任务的最新会话 + 最新回合摘要。
     pub fn task_briefs(&self) -> Result<Vec<TaskBrief>> {
         let mut relays = self.relay_briefs()?;
@@ -849,12 +882,13 @@ impl Store {
                     (SELECT u.model FROM turn_usage u JOIN turns m ON m.id=u.turn_id
                      WHERE m.session_id=s.id AND u.model IS NOT NULL ORDER BY m.ordinal DESC LIMIT 1),
                     (SELECT value FROM meta WHERE key='task_source:' || k.id),
-                    k.status='attention' AND (s.status='waiting_input' OR t.status='waiting_input' OR
+                    k.archived_at IS NULL AND k.status='attention' AND (s.status='waiting_input' OR t.status='waiting_input' OR
                       EXISTS (SELECT 1 FROM relay_chains rc WHERE rc.task_id=k.id AND rc.status='awaiting') OR
                       (t.status IN ('completed','interrupted') AND EXISTS (
                         SELECT 1 FROM turn_items i WHERE i.session_id=s.id AND i.turn_id=t.id AND i.kind='notice'
                           AND ((t.status='completed' AND json_extract(i.payload,'$.type')='phase'
-                               AND json_extract(i.payload,'$.read_only')=1)
+                               AND json_extract(i.payload,'$.read_only')=1
+                               AND (SELECT json_extract(value,'$.kind') FROM meta WHERE key='task_source:' || k.id)='feishu')
                             OR (t.status='interrupted' AND json_extract(i.payload,'$.type')='guardrail_paused'))))),
                     (SELECT value FROM meta WHERE key='task_diff_totals:' || k.id)
              FROM tasks k

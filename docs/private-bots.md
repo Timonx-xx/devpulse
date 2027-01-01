@@ -111,6 +111,11 @@ miaomo-bot emit --turn <TURN_ID> --kind progress --text '正在梳理测试范�
 miaomo-bot emit --turn <TURN_ID> --kind completed --text '已完成测试计划'
 ```
 
+## 只读任务与归档状态
+
+- `remote start --policy read_only` 开的任务禁止修改文件，完成后直接结束，不需要确认；后续回复仍为只读，需要改代码时显式指定其他 `--policy`。
+- `remote status --task <任务>` 返回任务状态与 `archived`、`archived_at`；归档后的任务仍可查询。需要桌面端 v0.2.173 及以上。
+
 ## 升级 miaomo-bot
 
 - **自动升级（v0.2.172 起）**：`miaomo-bot` 每天最多检查一次新版，校验 SHA-256 并试运行通过后才替换，失败时保留当前版本。`daemon` 在 macOS / Linux 上升级后自动重启，Windows 在下次启动时生效。设置 `MIAOMO_BOT_AUTO_UPDATE=0` 可关闭；手动升级用 `miaomo-bot update`。

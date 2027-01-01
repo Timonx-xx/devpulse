@@ -1533,7 +1533,7 @@ async fn kb_plan(
         mcp_mounted.push(devpulse_runner::grafana::GRAFANA_MCP_SERVER_NAME.to_string());
     }
     let phase_tok = if ro {
-        knowledge::estimate_tokens(&devpulse_runner::guardrail::format_read_only_phase_prompt())
+        knowledge::estimate_tokens(&devpulse_runner::guardrail::format_read_only_phase_prompt(false))
     } else {
         0
     };

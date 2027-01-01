@@ -1,5 +1,14 @@
 # 变更记录
 
+## devpulse：失败可直接重试或换模型，只读任务完成即结束，归档清理提示（v0.2.173）（Hub 同步：无需升级，Schema 仍为 v14）
+
+- **Hub 同步说明（Schema 仍为 v14）**：全部改动在桌面端与 `miaomo-bot`，不涉及 Hub 协议或数据库迁移。
+- **1. 失败卡（`FailedTurnActions.tsx`、`retryTurn.ts`）**：新增「重试」「换模型重试」「归档」「详情」。重试保留附件与只读约束；以前重试会丢掉附件，只读回合重试后会变成可写。换模型可选当前 Agent 的其他模型或其他已启用的 Agent。没有返回原因的失败也会显示卡片。
+- **2. 卡住计时（`TaskPage.tsx`、`store.ts`、`engine.rs`）**：等待审批的时间不再算作卡住，也不计入任务运行时长；刚打开页面不再误报；「长时间无输出」提醒不再把计时清零，恢复输出后再次卡住会重新提醒；命令执行中放宽到 3 分钟再提示。卡住时点「重试」会等上一轮真正结束再发送。
+- **3. 只读任务（`engine.rs`、`guardrail.rs`、`store/mod.rs`）**：只读仍禁止修改文件；普通只读任务完成后直接记为「已完成」，不再停在「开始执行」。只有飞书提单保留确认执行。升级后首次启动，会把此前停在「待处理」的普通只读任务补记为已完成。
+- **4. 归档（`store.ts`、`notifications.ts`）**：归档后收起该任务的未读、弹出提醒、通知记录与确认提示。
+- **5. Bot（`bot_gateway/owner.rs`）**：新增 `miaomo-bot remote status --task <任务>`，`watch` 与 `archive` 的结果也带 `archived`、`archived_at`。Bot 发起的只读任务，后续回复仍保持只读，除非显式指定其他权限。
+
 ## devpulse：修复唤醒丢失 Authorization，miaomo-bot 自动升级，Windows 凭据权限收紧（v0.2.172）（Hub 同步：建议升级，Schema 仍为 v14）
 
 - **Hub 同步说明（Schema 仍为 v14）**：Hub 新增 `bridge/wake/update`，用于在不经过桌面端的情况下沿用已保存的密钥与 Authorization。桌面端连接旧版 Hub 时，留空沿用会提示重新填写，不再清空 Hub 上的 token。

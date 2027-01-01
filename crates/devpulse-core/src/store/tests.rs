@@ -1155,3 +1155,28 @@ fn imports_native_session_once_and_keeps_history_out_of_sync() {
     // 只登记任务与会话元数据，历史正文不进同步日志
     assert_eq!(s.changes_since(0, 1000).unwrap().len(), before + 2);
 }
+
+/// 旧版停在「待处理」的只读任务，升级后自动补记为已完成；飞书提单仍等待确认。
+#[test]
+fn reopen_settles_finished_read_only_tasks_except_feishu() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.db");
+    let (plain, feishu) = {
+        let mut s = Store::open(&path).unwrap();
+        let mut make = |source: Option<TaskSource>| {
+            let d = s.create_task(&NewTask { title: Some("只读".into()), scratch: true, source, ..Default::default() }).unwrap();
+            let t = s.start_turn(&d.sessions[0].id, TurnIntent::FollowUp, "看看").unwrap();
+            s.append_item(&t.id, ItemKind::Notice, None, &serde_json::json!({"type":"phase","read_only":true})).unwrap();
+            s.settle_turn_at(&t.id, TurnStatus::Completed, None, None).unwrap();
+            s.set_session_status(&d.sessions[0].id, SessionStatus::Idle).unwrap();
+            s.set_task_status(&d.task.id, TaskStatus::Attention).unwrap();
+            d.task.id
+        };
+        (make(None), make(Some(TaskSource::feishu(None, None))))
+    };
+    let s = Store::open(&path).unwrap();
+    assert_eq!(s.get_task(&plain).unwrap().status, TaskStatus::Done);
+    assert_eq!(s.get_task(&feishu).unwrap().status, TaskStatus::Attention);
+    let waiting: Vec<_> = s.task_briefs().unwrap().into_iter().filter(|b| b.awaiting_confirmation).map(|b| b.task_id).collect();
+    assert_eq!(waiting, [feishu]);
+}

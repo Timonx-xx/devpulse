@@ -21,6 +21,8 @@ import { normalizePlanPayload, resolveDockedChecklist, summarizeChecklist, type 
 import { ComposerQuoteStrip, HighlightsPanel, SelectionToolbar } from "../components/ThreadAnnotations";
 import { applyHighlightsToElement, extractSelectionInThread, formatQuoteSource, formatQuotedDispatch, parseSideCommand, type QuoteReply, type SelectionCapture } from "../threadSelection";
 import { HumanErrorCard } from "../components/PilotChecklist";
+import { FailedTurnActions } from "../components/FailedTurnActions";
+import { retryTurn, stopTurn } from "../retryTurn";
 import { openFeedbackDialog } from "../components/FeedbackDialog";
 import { humanizePilotError } from "../pilot";
 import { DiffView } from "../components/DiffView";
@@ -205,6 +207,8 @@ export function TaskPage({ taskId }: { taskId: string }) {
   const [relay, setRelay] = useRelay(taskId, !!detail && !foreignNow, `${live.diffTick}|${session?.status}`);
   // 接力的只读棒由接力卡片确认，不走「开始执行」
   const inAnalysisPhase = lastTurnReadOnly && !(relay && isRelayOpen(relay.chain.status));
+  // 仅飞书提单需要确认后再执行；其他只读任务完成即结束
+  const awaitingExec = inAnalysisPhase && detail?.source?.kind === "feishu" && !detail.task.archived_at;
   const places = useTaskPlaces(taskId, foreignNow, `${session?.id}|${session?.workspace_mode}|${session?.cwd}|${detail?.task.archived_at}|${workspaceReleased}`);
   // 其他设备上的任务，本机有项目目录时也能查代码
   const canSideChat = !!detail && (!foreignNow || !!project?.local_path);
@@ -253,7 +257,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
 
   // 汇总最新回合只读阶段临时挂起的规则与外部写工具数（联动展示在只读分析横幅）
   const suspendedSummary = useMemo(() => {
-    if (!detail || !inAnalysisPhase) return null;
+    if (!detail || !awaitingExec) return null;
     const lastT = detail.turns[detail.turns.length - 1];
     if (!lastT) return null;
     const kbItem = [...detail.items]
@@ -268,7 +272,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
     if (rules > 0) parts.push(`${rules} 条自动改码规则`);
     if (tools > 0) parts.push(`${tools} 个未确认只读外部工具`);
     return parts.length > 0 ? `已临时挂起 ${parts.join("与")}，点击「开始执行」后自动恢复。` : null;
-  }, [detail, inAnalysisPhase, kbPreviewOverride]);
+  }, [detail, awaitingExec, kbPreviewOverride]);
 
   useLayoutEffect(() => {
     const root = threadRef.current;
@@ -686,7 +690,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
             </button>
           </div>
         )}
-        {inAnalysisPhase && !running && !foreign && task.status !== "done" && task.status !== "stopped" && (
+        {awaitingExec && !running && !foreign && task.status !== "done" && task.status !== "stopped" && (
           <div className="banner info phase-banner">
             <Icon name="shield" />
             <span className="banner-t">
@@ -769,6 +773,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
                 taskId={task.id}
                 projectId={task.project_id}
                 isLastTurn={idx === detail.turns.length - 1}
+                canRetry={idx === detail.turns.length - 1 && !running && !foreign && !task.archived_at && !(relay && isRelayOpen(relay.chain.status))}
                 running={running}
                 taskTerminal={taskTerminal}
                 stopping={stopping}
@@ -1009,6 +1014,7 @@ function Bubble({
 }
 
 const STALL_THRESHOLD_MS = 25_000;
+const TOOL_STALL_THRESHOLD_MS = 180_000;
 
 const STAGE_LABEL: Record<string, string> = {
   workspace: "准备工作区",
@@ -1067,10 +1073,17 @@ export function LiveStatusCard({
   const effectiveNow = timing?.frozen ?? (disconnected && timing?.lease ? timing.lease-180000 : isStopping ? (progress?.frozenAt ?? localFrozenRef.current ?? now) : now);
   const effectiveStarted = startedAt ?? progress?.startedAt ?? effectiveNow;
   const elapsedMs = Math.max(0, effectiveNow - effectiveStarted);
-  const lastActivity = progress?.lastActivityAt ?? effectiveStarted;
+  // 刚打开页面时没有实时进度，以打开时刻起算，避免一打开就提示卡住；审批结束后同样重新起算
+  const resumedAt = useRef(Date.now());
+  const sawWaiting = useRef(false);
+  if (waitingInput) sawWaiting.current = true;
+  if (waitingInput) resumedAt.current = now;
+  const lastActivity = Math.max(progress?.lastActivityAt ?? resumedAt.current, effectiveStarted, waitingInput || sawWaiting.current ? resumedAt.current : 0);
   const idleMs = Math.max(0, effectiveNow - lastActivity);
   // 等待人工审批（waiting_input）期间暂停无进展超时提醒，避免 ACP/工具审批等待期误弹「当前步骤长时间无响应」
-  const stalled = !isStopping && !waitingInput && idleMs >= stallThresholdMs;
+  // 命令执行中可以长时间没有输出，放宽到 3 分钟再提示
+  const toolRunning = Object.keys(live.running).length > 0;
+  const stalled = !isStopping && !waitingInput && idleMs >= (toolRunning ? Math.max(stallThresholdMs, TOOL_STALL_THRESHOLD_MS) : stallThresholdMs);
 
   const activeModel = progress?.model || usage?.model || null;
   const activeEffort = progress?.effort || usage?.effort || null;
@@ -1386,6 +1399,7 @@ function TurnView({
   taskId,
   projectId,
   isLastTurn,
+  canRetry = false,
   running,
   taskTerminal = false,
   stopping = false,
@@ -1413,6 +1427,8 @@ function TurnView({
   taskId: string;
   projectId: string | null;
   isLastTurn: boolean;
+  /** 失败后可直接重试或归档：本机最新一轮，且不由接力接管 */
+  canRetry?: boolean;
   running: boolean;
   taskTerminal?: boolean;
   stopping?: boolean;
@@ -1454,6 +1470,7 @@ function TurnView({
   }, [live.plan]);
   const deltas = Object.entries(live.deltas).filter(([, d]) => d.turnId === turn.id);
   const runningItems = Object.values(live.running);
+  const failHint = dispatchFailure(turn.failure_message || "Agent 没有返回失败原因", agentId);
   const dur = turn.ended_at && turn.started_at ? Math.round((turn.ended_at - turn.started_at) / 1000) : null;
 
   return (
@@ -1549,14 +1566,10 @@ function TurnView({
           }
           onCancel={onCancel ?? (() => api.interrupt(taskId).catch(toastError))}
           onRetry={async () => {
+            const to = { model: live.progress?.model ?? usage?.model ?? null, effort: live.progress?.effort ?? usage?.effort ?? null };
             try {
-              actions.markStopping?.(taskId);
-              await api.interrupt(taskId);
-              await new Promise((r) => setTimeout(r, 300));
-              await api.dispatch(taskId, turn.prompt, "follow_up", [], {
-                model: live.progress?.model ?? usage?.model ?? null,
-                effort: live.progress?.effort ?? usage?.effort ?? null,
-              });
+              await stopTurn(taskId, turn.id);
+              await retryTurn(taskId, turn, items, to);
               toast("已重新发送本回合", undefined, "info");
             } catch (e) {
               toastError(e, "重试失败");
@@ -1564,14 +1577,27 @@ function TurnView({
           }}
         />
       )}
-      {turn.status === "failed" && turn.failure_message && (
+      {turn.status === "failed" && (turn.failure_message || canRetry) && (
         <div className="pilot-inline-err">
           <HumanErrorCard
             agentId={agentId}
             agentName={agentName}
-            hint={dispatchFailure(turn.failure_message, agentId)}
+            hint={failHint}
             stage="dispatch"
             compact
+            actions={canRetry && <FailedTurnActions taskId={taskId} turn={turn} items={items} agentId={agentId} usage={usage} primary={!failHint.action || failHint.action === "recheck"} />}
+            details={
+              <div className="small muted">
+                {[
+                  agentName,
+                  usage?.model,
+                  turn.started_at && `开始于 ${new Date(turn.started_at).toLocaleString()}`,
+                  dur !== null && `运行 ${clock(dur * 1000)}`,
+                  turn.failure_kind && `错误类型 ${turn.failure_kind}`,
+                  `回合 ${turn.id}`,
+                ].filter(Boolean).join(" · ")}
+              </div>
+            }
             feedbackContext={{
               taskId,
               sessionId: turn.session_id,
@@ -1584,12 +1610,9 @@ function TurnView({
               if (kind === "open_agents") actions.go({ kind: "settings", pane: "engine", agentId });
               else if (kind === "open_team") actions.go({ kind: "team" });
             }}
-            onRetryDispatch={async () => {
+            onRetryDispatch={!canRetry ? undefined : async () => {
               try {
-                await api.dispatch(taskId, turn.prompt, "follow_up", [], {
-                  model: live.progress?.model ?? usage?.model ?? null,
-                  effort: live.progress?.effort ?? usage?.effort ?? null,
-                });
+                await retryTurn(taskId, turn, items, { model: usage?.model ?? null, effort: usage?.effort ?? null });
                 toast("已重新发送本回合", undefined, "info");
               } catch (e) {
                 toastError(e, "重试失败");

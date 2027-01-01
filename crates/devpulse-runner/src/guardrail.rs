@@ -37,9 +37,16 @@ pub const EXECUTION_RESUME_INSTRUCTIONS: &str = "\n\n## 当前阶段：正式执
 
 pub const READONLY_WRAP_UP_STEER_TEXT: &str = "【系统提示】当前只读分析已调用大量只读工具。请立即停止发散排查，基于目前已掌握的代码与文档线索收尾，直接输出结构化结论：① 问题定位（涉及文件与位置）② 拟改动方案 ③ 影响与验证点（如信息仍不足，列出最多 3 个关键追问问题）。";
 
+/// 普通只读任务：给出结论即结束，不存在后续「开始执行」环节。
+pub const READ_ONLY_INSTRUCTIONS: &str = "\n\n## 当前为只读模式（严禁修改任何文件）\n\
+- 严禁修改、新建、删除任何源码或配置文件，严禁执行写操作命令或 git commit/checkout/reset。\n\
+- 完成用户要求的查阅或分析后，直接给出完整结论并结束；不要请求开始修改，也不要等待确认。\n\
+- 信息不足时，明确指出缺失之处，并列出最多 3 个关键问题。";
+
 /// 生成附带在用户消息上的只读阶段说明（带隐藏标记，不写入系统提示词，避免 Claude 等 CLI 永久残留）。
-pub fn format_read_only_phase_prompt() -> String {
-    format!("{PHASE_PROMPT_TAG}{READ_ONLY_ANALYSIS_INSTRUCTIONS}\n</devpulse-phase>")
+pub fn format_read_only_phase_prompt(needs_confirm: bool) -> String {
+    let text = if needs_confirm { READ_ONLY_ANALYSIS_INSTRUCTIONS } else { READ_ONLY_INSTRUCTIONS };
+    format!("{PHASE_PROMPT_TAG}{text}\n</devpulse-phase>")
 }
 
 /// 生成从只读分析切换至正式执行阶段的用户消息提示（消除历史对话中只读约束的惯性）。

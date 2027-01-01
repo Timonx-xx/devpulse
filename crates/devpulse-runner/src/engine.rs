@@ -2541,12 +2541,26 @@ impl Engine {
         self.relay_turn_settled(task_id, None, TurnStatus::Interrupted, None);
     }
 
+    /// 只读分析完成后是否停下等用户点「开始执行」：仅飞书提单需要，其他只读任务完成即结束。
+    fn needs_exec_confirm(&self, task_id: &str) -> bool {
+        lock(&self.store).is_feishu_task(task_id)
+    }
+
+    fn read_only_notice(&self, task_id: &str) -> Value {
+        let text = if self.needs_exec_confirm(task_id) {
+            "只读分析阶段（禁止修改文件；确认后点击「开始执行」再改代码）"
+        } else {
+            "只读模式（禁止修改文件，完成后自动结束）"
+        };
+        json!({"type": "phase", "phase": "analysis", "read_only": true, "text": text})
+    }
+
     /// 只读阶段说明；接力棒有自己的收尾约定，不提示「开始执行」。
     fn read_only_phase_prompt(&self, task_id: &str) -> String {
         if self.relay_open(task_id) {
             return format!("{}{}\n</devpulse-phase>", guardrail::PHASE_PROMPT_TAG, crate::relay::READ_ONLY_PHASE);
         }
-        guardrail::format_read_only_phase_prompt()
+        guardrail::format_read_only_phase_prompt(self.needs_exec_confirm(task_id))
     }
 
     fn emit_progress(
@@ -3760,11 +3774,13 @@ impl Engine {
         self.emit_pending_workspace_fallback_notice(&task.id, &session.id, &turn.id);
         if read_only {
             lock(&self.rt).readonly_turns.insert(turn.id.clone());
+            // 先取文案再加锁：生成文案也要读库
+            let phase_notice = self.read_only_notice(&task.id);
             if let Ok(Some(it)) = lock(&self.store).append_item(
                 &turn.id,
                 ItemKind::Notice,
                 None,
-                &json!({"type": "phase", "phase": "analysis", "read_only": true, "text": "只读分析阶段（禁止修改文件；确认后点击「开始执行」再改代码）"}),
+                &phase_notice,
             ) {
                 self.emit(EngineEvent::ItemAppended { task_id: task_id.into(), item: it });
             }
@@ -4165,11 +4181,13 @@ impl Engine {
         self.emit_pending_workspace_fallback_notice(&task.id, &session.id, &turn.id);
         if read_only {
             lock(&self.rt).readonly_turns.insert(turn.id.clone());
+            // 先取文案再加锁：生成文案也要读库
+            let phase_notice = self.read_only_notice(&task.id);
             if let Ok(Some(it)) = lock(&self.store).append_item(
                 &turn.id,
                 ItemKind::Notice,
                 None,
-                &json!({"type": "phase", "phase": "analysis", "read_only": true, "text": "只读分析阶段（禁止修改文件；确认后点击「开始执行」再改代码）"}),
+                &phase_notice,
             ) {
                 self.emit(EngineEvent::ItemAppended { task_id: task_id.clone(), item: it });
             }
@@ -5308,11 +5326,13 @@ impl Engine {
         self.emit_pending_workspace_fallback_notice(&task.id, &session.id, &turn.id);
         if read_only {
             lock(&self.rt).readonly_turns.insert(turn.id.clone());
+            // 先取文案再加锁：生成文案也要读库
+            let phase_notice = self.read_only_notice(&task.id);
             if let Ok(Some(it)) = lock(&self.store).append_item(
                 &turn.id,
                 ItemKind::Notice,
                 None,
-                &json!({"type": "phase", "phase": "analysis", "read_only": true, "text": "只读分析阶段（禁止修改文件；确认后点击「开始执行」再改代码）"}),
+                &phase_notice,
             ) {
                 self.emit(EngineEvent::ItemAppended { task_id: task_id.clone(), item: it });
             }
@@ -7711,13 +7731,15 @@ impl Engine {
                         continue;
                     }
                     // 编译、测试等长命令执行中可以长时间没有输出，不算 Agent 卡死
+                    if silent_ms < silent_warn_ms {
+                        warned = false;
+                    }
                     if !tool_running && !warned && silent_ms >= silent_warn_ms {
                         warned = true;
                         let secs = (silent_ms / 1000).max(1);
                         let msg = format!(
                             "Agent 已连续 {secs} 秒无任何输出或工具活动，可能正在等待外部连接或卡住；可随时点击「停止」重试，若仍无响应将自动中止。"
                         );
-                        eng.emit_progress(&tid_task, "streaming", msg.clone(), None, None);
                         if let Ok(Some(item)) = lock(&eng.store).append_item(
                             &tid_turn,
                             ItemKind::Notice,
@@ -7836,10 +7858,18 @@ impl Engine {
         let tid_turn = turn_id.to_string();
         let limit_mins = cfg.task_timeout_mins.max(1);
         let handle = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
-            let still_running = lock(&eng.rt).turn_guards.contains_key(&tid_turn);
-            if !still_running {
-                return;
+            // 等待人工审批的时间不计入运行时长
+            let mut left = Duration::from_millis(wait_ms);
+            while !left.is_zero() {
+                let step = left.min(Duration::from_secs(1));
+                tokio::time::sleep(step).await;
+                let rt = lock(&eng.rt);
+                if !rt.turn_guards.contains_key(&tid_turn) {
+                    return;
+                }
+                if !rt.approvals.values().any(|a| a.task_id == tid_task) {
+                    left -= step;
+                }
             }
             let elapsed_mins = ((prior_ms + wait_ms as i64) / 60_000).max(limit_mins as i64);
             let msg = format!(
@@ -7951,8 +7981,9 @@ impl Engine {
                 }
                 guardrail::GuardrailAction::ReadOnlyHardStop { tool_calls, limit } => {
                     let detail = format!("只读分析已达到 {limit} 次工具调用上限（已调用 {tool_calls} 次）");
+                    let next = if self.needs_exec_confirm(task_id) { "，或直接点击「开始执行」" } else { "再继续" };
                     let text = format!(
-                        "{detail}，已自动停止并保留已有分析线索。请查看上方过程后补充范围，或直接点击「开始执行」。"
+                        "{detail}，已自动停止并保留已有分析线索。请查看上方过程后补充范围{next}。"
                     );
                     if let Ok(Some(item)) = lock(&self.store).append_item(
                         turn_id,
@@ -8499,11 +8530,12 @@ impl Engine {
             return Ok(());
         };
         let session = lock(&self.store).set_session_status(session_id, SessionStatus::Idle)?;
+        let awaiting_exec = was_readonly && self.needs_exec_confirm(task_id);
         let task_status = match effective_status {
             TurnStatus::Failed => TaskStatus::Attention,
             TurnStatus::Interrupted if guardrail_pause.is_some() => TaskStatus::Attention,
             TurnStatus::Interrupted => TaskStatus::Stopped,
-            TurnStatus::Completed if was_readonly || self.relay_open(task_id) => TaskStatus::Attention,
+            TurnStatus::Completed if awaiting_exec || self.relay_open(task_id) => TaskStatus::Attention,
             _ => TaskStatus::Done,
         };
         if matches!(effective_status, TurnStatus::Completed | TurnStatus::Interrupted) {
@@ -8581,7 +8613,7 @@ impl Engine {
         self.emit(EngineEvent::TurnUpdated { task_id: task_id.into(), turn: turn.clone() });
         self.emit(EngineEvent::SessionUpdated { task_id: task_id.into(), session });
         let (title, level) = match effective_status {
-            TurnStatus::Completed if was_readonly => ("分析完成 · 待确认执行", "info"),
+            TurnStatus::Completed if awaiting_exec => ("分析完成 · 待确认执行", "info"),
             TurnStatus::Completed => ("已完成", "success"),
             TurnStatus::Failed if quota_notice.is_some() => ("Agent 额度已耗尽 · 建议切换", "warn"),
             TurnStatus::Failed => ("任务失败", "error"),
@@ -10314,15 +10346,30 @@ for line in sys.stdin:
         engine.finish_turn(&d1.task.id, &sid1, &t1.id, TurnStatus::Interrupted, Some(("user", "用户手动停止"))).unwrap();
         assert_eq!(lock(&store).get_task(&d1.task.id).unwrap().status, TaskStatus::Stopped);
 
-        // 2. 只读分析完成 -> 任务状态应为 TaskStatus::Attention（等待确认执行，而非 Done）
-        let t2 = lock(&store).start_turn(&sid1, TurnIntent::FollowUp, "分析需求").unwrap();
-        lock(&store).set_session_status(&sid1, SessionStatus::Running).unwrap();
-        lock(&store).set_task_status(&d1.task.id, TaskStatus::Active).unwrap();
-        lock(&engine.rt).readonly_turns.insert(t2.id.clone());
-        lock(&store).append_item(&t2.id, ItemKind::Notice, None, &json!({"type":"phase","read_only":true})).unwrap();
-        engine.finish_turn(&d1.task.id, &sid1, &t2.id, TurnStatus::Completed, None).unwrap();
+        // 2a. 普通只读任务完成即结束，不等「开始执行」
+        let run_read_only = |prompt: &str| {
+            let t = lock(&store).start_turn(&sid1, TurnIntent::FollowUp, prompt).unwrap();
+            lock(&store).set_session_status(&sid1, SessionStatus::Running).unwrap();
+            lock(&store).set_task_status(&d1.task.id, TaskStatus::Active).unwrap();
+            lock(&engine.rt).readonly_turns.insert(t.id.clone());
+            lock(&store).append_item(&t.id, ItemKind::Notice, None, &json!({"type":"phase","read_only":true})).unwrap();
+            engine.finish_turn(&d1.task.id, &sid1, &t.id, TurnStatus::Completed, None).unwrap();
+        };
+        run_read_only("查一下登录流程");
+        assert_eq!(lock(&store).get_task(&d1.task.id).unwrap().status, TaskStatus::Done);
+        assert!(!lock(&store).task_briefs().unwrap().iter().any(|b| b.awaiting_confirmation));
+        assert!(!engine.read_only_phase_prompt(&d1.task.id).contains("开始执行"));
+
+        // 2b. 飞书提单只读分析完成 -> TaskStatus::Attention（等待确认执行，而非 Done）；归档后不再提示
+        lock(&store).meta_set(&format!("task_source:{}", d1.task.id), Some(r#"{"kind":"feishu","name":null,"group":null}"#)).unwrap();
+        assert!(engine.read_only_phase_prompt(&d1.task.id).contains("开始执行"));
+        run_read_only("分析需求");
         assert!(lock(&store).task_briefs().unwrap().iter().any(|b| b.task_id == d1.task.id && b.awaiting_confirmation));
         assert_eq!(lock(&store).get_task(&d1.task.id).unwrap().status, TaskStatus::Attention);
+
+        lock(&store).set_task_archived(&d1.task.id, true).unwrap();
+        assert!(!lock(&store).task_briefs().unwrap().iter().any(|b| b.awaiting_confirmation));
+        lock(&store).set_task_archived(&d1.task.id, false).unwrap();
 
         // 3. 正式执行完成 -> TaskStatus::Done
         let t3 = lock(&store).start_turn(&sid1, TurnIntent::FollowUp, "开始执行").unwrap();
@@ -10588,10 +10635,11 @@ for raw in sys.stdin:
             }
         };
 
-        // 第 1 轮：只读分析
+        // 第 1 轮：只读分析（飞书提单：确认后再执行）
         let created = engine
             .create_task(
                 NewTask {
+                    source: Some(devpulse_core::model::TaskSource::feishu(None, None)),
                     project_id: Some(proj.project.id.clone()),
                     in_place: true,
                     engine: Some("claude".into()),
