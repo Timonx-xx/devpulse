@@ -106,6 +106,42 @@ pub fn parse_button_callback_value(raw: &Value) -> Result<ButtonCallbackValue, S
     Ok(ButtonCallbackValue { t: token, p: place_id, dm })
 }
 
+/// 单张卡片最多拆出的正文元素数；超出后余下内容留在最后一个元素里（飞书限制单卡元素总数）。
+const MAX_MARKDOWN_BLOCKS: usize = 20;
+
+fn is_list_or_quote(line: &str) -> bool {
+    let l = line.trim_start();
+    let ordered = l.trim_start_matches(|c: char| c.is_ascii_digit());
+    l.starts_with('>')
+        || ["- ", "* ", "+ "].iter().any(|m| l.starts_with(m))
+        || (ordered.len() < l.len() && (ordered.starts_with(". ") || ordered.starts_with(") ")))
+}
+
+/// 在列表或引用结束处拆开正文：飞书会把空行后的普通段落并进最后一个列表项，
+/// 例如「- 迭代版本：v1.1」与后面的「主指派：…」连成一行。代码块内不拆。
+fn split_after_lists(md: &str) -> Vec<String> {
+    let lines: Vec<&str> = md.lines().collect();
+    let mut out: Vec<String> = Vec::new();
+    let (mut start, mut in_fence, mut last) = (0, false, "");
+    for (i, line) in lines.iter().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let after_blank = i > start && lines[i - 1].trim().is_empty();
+        let own_paragraph = !line.starts_with([' ', '\t']) && !is_list_or_quote(line);
+        if !in_fence && after_blank && own_paragraph && is_list_or_quote(last) && out.len() + 1 < MAX_MARKDOWN_BLOCKS {
+            out.push(lines[start..i].join("\n").trim_end().to_string());
+            start = i;
+        }
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+        }
+        last = line;
+    }
+    out.push(lines[start..].join("\n"));
+    out
+}
+
 /// 构造飞书卡片 JSON 2.0 `Value`（`update_multi: true`，超长正文自动按上限安全截断）。
 pub fn build_card_value(card: &CardOut, place: &ChatPlace) -> Value {
     let mut elements: Vec<Value> = Vec::new();
@@ -119,15 +155,14 @@ pub fn build_card_value(card: &CardOut, place: &ChatPlace) -> Value {
     };
     let trimmed = clamped.trim();
     if !trimmed.is_empty() {
-        let content = if card.muted && card.title.as_deref().is_none_or(str::is_empty) {
-            format!("<font color='grey'>{trimmed}</font>")
-        } else {
-            trimmed.to_string()
-        };
-        elements.push(json!({
-            "tag": "markdown",
-            "content": content,
-        }));
+        let grey = card.muted && card.title.as_deref().is_none_or(str::is_empty);
+        for block in split_after_lists(trimmed) {
+            let content = if grey { format!("<font color='grey'>{block}</font>") } else { block };
+            elements.push(json!({
+                "tag": "markdown",
+                "content": content,
+            }));
+        }
     }
 
     if !card.buttons.is_empty() {
@@ -1042,6 +1077,33 @@ fn truncate_preview_markdown(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 子卡正文以「- 迭代版本」结尾时，主指派必须另起一段，不能并进列表项。
+    #[test]
+    fn paragraph_after_list_becomes_its_own_element() {
+        let t = || "tok".to_string();
+        let body = "负责：接口\n\n需求单 H-7《导出》原文：\n- 优先级：P1\n- 迭代版本：v1.1";
+        let card = directed_intake_card(8, "支付", "小博", false, "导出接口", body, "小美", None, t(), t(), t(), t());
+        let place = ChatPlace { id: "oc".into(), kind: ChatKind::Group, name: None };
+        let v = build_card_value(&card, &place);
+        let texts: Vec<&str> = v["body"]["elements"].as_array().unwrap().iter().filter_map(|e| e["content"].as_str()).collect();
+        assert_eq!(texts.len(), 2, "{texts:?}");
+        assert!(texts[0].ends_with("- 迭代版本：v1.1"));
+        assert!(texts[1].starts_with("主指派：**@小博**"));
+    }
+
+    #[test]
+    fn list_split_keeps_lists_fences_and_content_intact() {
+        // 相邻列表项、列表项的缩进续行、代码块内的内容都不拆
+        for md in ["- a\n\n- b", "1. a\n\n   续行", "```\n- a\n\nb\n```", "普通\n\n段落", "**- 不是列表**\n\nx"] {
+            assert_eq!(split_after_lists(md), [md]);
+        }
+        assert_eq!(split_after_lists("> 引用\n\n正文\n\n2) b\n\n尾"), ["> 引用", "正文\n\n2) b", "尾"]);
+        let many = "- a\n\nb\n\n".repeat(60);
+        let parts = split_after_lists(many.trim());
+        assert_eq!(parts.len(), MAX_MARKDOWN_BLOCKS);
+        assert_eq!(parts.join("\n\n"), many.trim());
+    }
 
     #[test]
     fn builds_card_json_v2_with_buttons_and_update_multi() {
