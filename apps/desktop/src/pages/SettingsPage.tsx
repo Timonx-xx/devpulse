@@ -458,7 +458,7 @@ function DesktopExperienceSection({ children }: { children: ReactNode }) {
       <label className="fr">
         <div className="fr-t">
           桌面状态小组件
-          <small>空闲时猫咪趴睡，悬停唤醒。运行时前爪拨动 Agent 毛线球，悬停展开浮云或吊牌</small>
+          <small>空闲时小猫趴着看球，悬停抬头。运行时前爪拨动 Agent 毛线球，悬停展开浮云或吊牌</small>
         </div>
         <input
           type="checkbox"

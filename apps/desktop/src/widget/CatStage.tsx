@@ -229,11 +229,11 @@ export function CatStage({
       }
       pose.current = next;
       const angle = Math.min(0, (next.y - 625) / 32);
-      paw?.setAttribute("transform", `rotate(${angle} 62 80)`);
+      paw?.setAttribute("transform", `rotate(${angle} 517.8 708)`);
       threads.forEach((el, i) => el.setAttribute("d", pawThread(angle, next.balls[i], next.curl)));
-      head?.setAttribute("transform", `rotate(${next.lean} 97 44)`);
+      head?.setAttribute("transform", `rotate(${next.lean} 690 524)`);
       const highest = next.balls.reduce((y, ball) => Math.min(y, ball.y), 612);
-      gaze.forEach(el => el.setAttribute("transform", `translate(0 ${Math.max(-3, (highest - 525) / 160)})`));
+      gaze.forEach(el => el.setAttribute("transform", `translate(0 ${Math.max(-14, (highest - 525) / 33)})`));
       nodes.forEach((el, i) => {
         const { x, y } = next.balls[i];
         el.setAttribute("transform", `translate(${x} ${y})`);
@@ -278,15 +278,6 @@ export function CatStage({
         </defs>
 
         <g transform={mirror ? "translate(1420 0) scale(-1 1)" : undefined}>
-        <ellipse
-          cx={scene.mode === "idle" ? 710 : 512}
-          cy={scene.mode === "idle" ? 811 : 854}
-          rx={scene.mode === "idle" ? 342 : 286}
-          ry="24"
-          transform={relayPose}
-          className="cat-floor-shadow"
-        />
-
         {active && [...scene.juggleBalls, ...resting].slice(0, count).map(task => (
           <path key={task.id} data-tip="" className={`yarn-ball-stroke ${yarnToneClassFor(task.engine)}`}
             fill="none" strokeWidth="12" strokeLinecap="round" pointerEvents="none" />

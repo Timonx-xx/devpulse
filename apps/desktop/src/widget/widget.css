@@ -46,7 +46,6 @@ html.widget-window #root {
   --light-idle: #8b8b96;
 
   --cat-halo-stroke: #ffffff;
-  --cat-shadow: rgba(18, 18, 24, 0.14);
   --yarn-track: rgba(24, 24, 27, 0.10);
   --trail-stroke: rgba(54, 85, 245, 0.22);
   --tether-casing: rgba(255, 255, 255, 0.88);
@@ -94,7 +93,6 @@ html.widget-window #root {
   --light-idle: #787882;
 
   --cat-halo-stroke: #14151a;
-  --cat-shadow: rgba(0, 0, 0, 0.48);
   --yarn-track: rgba(236, 236, 239, 0.14);
   --trail-stroke: rgba(140, 166, 255, 0.24);
   --tether-casing: rgba(15, 17, 24, 0.84);
@@ -149,31 +147,29 @@ html.widget-window #root {
   cursor: grabbing;
 }
 
-.cat-floor-shadow {
-  fill: var(--cat-shadow);
-}
-
 .badge-cutout {
   fill: var(--badge-cut);
 }
 
 /* 毛线猫在深浅壁纸上均保留封闭的纸色轮廓。 */
 .kitten {
-  --paper: #fffaf1;
+  --paper: #fef9f0;
+  color: #393939;
   stroke: currentColor;
-  stroke-width: 2.5;
+  stroke-width: 8.6;
 }
-.theme-dark .kitten { --paper: #272934; }
+.theme-dark .kitten { --paper: #272934; color: #f8f7fc; }
 .kitten-coat { fill: var(--paper); }
-.kitten-toy { stroke: var(--accent); }
-.kitten-head { transform-origin: 97px 44px; transition: transform 220ms ease-out; }
-.kitten-tail { transform-origin: 14px 73px; transition: transform 300ms ease-out; }
+.kitten-toy { stroke: #4986db; }
+.theme-dark .kitten-toy { stroke: #8bb8ff; }
+.kitten-head { transform-origin: 690px 524px; transition: transform 220ms ease-out; }
+.kitten-tail { transform-origin: 284px 664px; transition: transform 300ms ease-out; }
 .kitten[data-awake="true"] .kitten-tail { transform: rotate(10deg); }
 .kitten[data-awake="true"] .kitten-head,
 .kitten[data-mood="attention"] .kitten-head { transform: rotate(-8deg); }
 .kitten[data-mood="failed"] .kitten-tail { transform: rotate(-14deg) scaleY(.76); }
 .kitten[data-mood="unread"] .kitten-tail { transform: rotate(14deg); }
-.kitten[data-mood="sleep"] .kitten-tail { transform: scaleY(.82); }
+
 
 .wgt-stage[data-mode="relay"][data-animate="true"] .kitten-head {
   animation: wgt-relay-watch 2s ease-in-out infinite;

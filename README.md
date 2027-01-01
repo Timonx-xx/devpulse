@@ -43,7 +43,7 @@
   <tr>
     <td colspan="2">
       <img src="docs/assets/widget-idle.png" alt="空闲时的猫咪" />
-      <br /><sub><strong>空闲时的猫咪</strong>　空闲时，线条小猫守着爪边的蓝色毛线球打盹。鼠标移近，它就睁眼、抬头、翘起尾巴。点击「去派活」即可新建任务。</sub>
+      <br /><sub><strong>空闲时的猫咪</strong>　空闲时，线条小猫趴着看爪边的蓝色毛线球。鼠标移近，它就抬头、翘起尾巴。点击「去派活」即可新建任务。</sub>
     </td>
   </tr>
   <tr>

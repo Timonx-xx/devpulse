@@ -41,7 +41,7 @@ export function yarnPose(ms: number, count: number, status: WidgetTaskStatus) {
   return { balls, radius, y, curl, lean };
 }
 
-// 前爪绕 (62,80) 转动，端点与旋转中心相距 88 个局部单位。
+// 前爪绕原稿 (517.8,708) 转动，爪尖距旋转中心 396 个舞台单位。
 export function pawThread(angle: number, ball: { x: number; y: number }, slack: number) {
   const radians = angle * Math.PI / 180;
   const x = 459 + 396 * Math.cos(radians);

@@ -318,6 +318,11 @@ describe("WidgetApp v5 cloud & hangtag UI interactions", () => {
     expect(stage.getAttribute("data-mode")).toBe("idle");
     expect(stage.getAttribute("data-animate")).toBe("false");
     expect(stage.className).toContain("st-quiet");
+    const cat = host.querySelector('[data-testid="widget-idle-cat"]')!;
+    expect(cat.querySelector("circle[data-gaze]")).not.toBeNull();
+    expect(cat.querySelector(".kitten-toy circle")?.getAttribute("r")).toBe("74");
+    expect(cat.querySelector(".kitten-tail")).not.toBeNull();
+    expect(stage.querySelector(".cat-floor-shadow")).toBeNull();
   });
 
   it("freezes juggle on ball hover, shows organic cloud with paw progress, and opens task on click", async () => {

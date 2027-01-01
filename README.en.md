@@ -43,7 +43,7 @@ A local-first desktop workbench for dispatching coding agents, picking up ticket
   <tr>
     <td colspan="2">
       <img src="docs/assets/widget-idle.png" alt="Idle cat" />
-      <br /><sub><strong>Idle cat</strong>　Between tasks, the cat naps beside a blue ball of yarn. Hover to wake it up and lift its tail. Click the action in the bubble to start a task.</sub>
+      <br /><sub><strong>Idle cat</strong>　Between tasks, the cat watches a blue ball of yarn. Hover to see it raise its head and tail. Click the action in the bubble to start a task.</sub>
     </td>
   </tr>
   <tr>
