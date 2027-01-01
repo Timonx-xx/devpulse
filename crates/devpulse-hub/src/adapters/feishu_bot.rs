@@ -352,7 +352,7 @@ impl EventHandler for HubBotHandler {
                     title: Some("飞书机器人已接通".into()),
                     template: CardTemplate::Green,
                     markdown: format!(
-                        "现在只有你能看见它，再做两件事同事就能用了：\n\n1. [打开可见范围设置]({console_url})，选「全部成员」并发布\n2. 把机器人拉进团队群\n\n做完后 DevPulse 会自动变绿，不用回来点确认。"
+                        "现在只有你能看见它，再做两件事同事就能用了：\n\n1. [打开可见范围设置]({console_url})，选「全部成员」并发布\n2. 把机器人拉进团队群\n\n做完后 Miaomo 会自动变绿，不用回来点确认。"
                     ),
                     ..Default::default()
                 };
