@@ -1127,7 +1127,8 @@ function NewCapsuleDialog({
   const [titleTouched, setTitleTouched] = useState(!!draft.title.trim());
   const title = composeCapsuleTitle(category, content);
   const [body, setBody] = useState(draft.body);
-  // 第二层：结构化交接四字段（均可留空）与类别专项
+  // 第二层：结构化交接四字段（默认折叠，均可留空）与类别专项
+  const [layer2Open, setLayer2Open] = useState(false);
   const [goal, setGoal] = useState("");
   const [progress, setProgress] = useState("");
   const [blockerNext, setBlockerNext] = useState("");
@@ -1138,7 +1139,6 @@ function NewCapsuleDialog({
   const [layer3Open, setLayer3Open] = useState(false);
   const [ruledOut, setRuledOut] = useState("");
   const [risks, setRisks] = useState("");
-  const [compressImages, setCompressImages] = useState(true);
   const [pendingAttachments, setPendingAttachments] = useState<PendingCapsuleAttachment[]>([]);
   const [attErr, setAttErr] = useState<string | null>(null);
   const [storagePolicy, setStoragePolicy] = useState<CapsuleStoragePolicy>(DEFAULT_STORAGE_POLICY);
@@ -1264,7 +1264,7 @@ function NewCapsuleDialog({
     const errors: string[] = [];
     for (const file of Array.from(files)) {
       const res = await prepareCapsuleAttachment(file, {
-        compressImages,
+        compressImages: true,
         policy: storagePolicy,
         existingCount: count,
         existingBytes: totalBytes,
@@ -1570,43 +1570,62 @@ function NewCapsuleDialog({
       </div>
       {title && <div className="small muted">标题：{title}</div>}
 
-      {/* 第二层：结构化交接四字段（均可留空，留空在详情页显式标注「发起方未写」）与类别专项 */}
-      <div className="cap-tier-box" data-testid="capsule-create-layer2">
-        <div className="cap-tier-h">
-          <b>交接信息（选填）</b>
-          <span className="muted small">留空项将在详情页显式标注「发起方未写」</span>
-        </div>
-        <div className="cap-tier-grid">
-          <label className="field">
-            目标
-            <textarea className="input" rows={2} value={goal} onChange={(e) => setGoal(e.target.value)} placeholder="要解决什么问题 / 达成什么目标（可留空）" />
-          </label>
-          <label className="field">
-            进展
-            <textarea className="input" rows={2} value={progress} onChange={(e) => setProgress(e.target.value)} placeholder="目前已经做到哪一步（可留空）" />
-          </label>
-          <label className="field">
-            卡点与下一步
-            <textarea className="input" rows={2} value={blockerNext} onChange={(e) => setBlockerNext(e.target.value)} placeholder="卡在哪里、接手人第一步建议做什么（可留空）" />
-          </label>
-          <label className="field">
-            验收标准
-            <textarea className="input" rows={2} value={acceptance} onChange={(e) => setAcceptance(e.target.value)} placeholder="怎么判断已经完成（可留空）" />
-          </label>
-        </div>
-        {category === "bug" && (
-          <label className="field" data-testid="capsule-bug-repro-field">
-            复现步骤（缺陷类别专项）
-            <textarea className="input" rows={2} value={reproSteps} onChange={(e) => setReproSteps(e.target.value)} placeholder="1. 操作步骤 2. 实际现象 3. 期望现象（可留空）" />
-          </label>
-        )}
-        {category === "decision" && (
-          <label className="field" data-testid="capsule-decision-options-field">
-            选项与结论（决策类别专项）
-            <textarea className="input" rows={2} value={decisionOptions} onChange={(e) => setDecisionOptions(e.target.value)} placeholder="列出候选方案、权衡依据与当前结论（可留空）" />
-          </label>
-        )}
-      </div>
+      {/* 第二层：结构化交接四字段（默认折叠，均可留空）与类别专项 */}
+      {(() => {
+        const layer2FilledCount = [goal, progress, blockerNext, acceptance, reproSteps, decisionOptions].filter((x) => x.trim()).length;
+        return (
+          <div className="cap-tier-box" data-testid="capsule-create-layer2">
+            <button
+              type="button"
+              className="cap-tier-toggle"
+              data-testid="capsule-layer2-toggle"
+              aria-expanded={layer2Open}
+              onClick={() => setLayer2Open((v) => !v)}
+            >
+              <Icon name="chevron" size={12} className={"chev" + (layer2Open ? " open" : "")} />
+              <b>交接信息（选填）</b>
+              <span className="muted small">
+                目标 / 进展 / 卡点与下一步 / 验收标准
+                {layer2FilledCount > 0 ? `（已填 ${layer2FilledCount} 项）` : "（留空项将在详情页标注「发起方未写」）"}
+              </span>
+            </button>
+            {layer2Open && (
+              <div className="cap-tier-body">
+                <div className="cap-tier-grid">
+                  <label className="field">
+                    目标
+                    <textarea className="input" rows={2} value={goal} onChange={(e) => setGoal(e.target.value)} placeholder="要解决什么问题 / 达成什么目标（可留空）" />
+                  </label>
+                  <label className="field">
+                    进展
+                    <textarea className="input" rows={2} value={progress} onChange={(e) => setProgress(e.target.value)} placeholder="目前已经做到哪一步（可留空）" />
+                  </label>
+                  <label className="field">
+                    卡点与下一步
+                    <textarea className="input" rows={2} value={blockerNext} onChange={(e) => setBlockerNext(e.target.value)} placeholder="卡在哪里、接手人第一步建议做什么（可留空）" />
+                  </label>
+                  <label className="field">
+                    验收标准
+                    <textarea className="input" rows={2} value={acceptance} onChange={(e) => setAcceptance(e.target.value)} placeholder="怎么判断已经完成（可留空）" />
+                  </label>
+                </div>
+                {category === "bug" && (
+                  <label className="field" data-testid="capsule-bug-repro-field">
+                    复现步骤（缺陷类别专项）
+                    <textarea className="input" rows={2} value={reproSteps} onChange={(e) => setReproSteps(e.target.value)} placeholder="1. 操作步骤 2. 实际现象 3. 期望现象（可留空）" />
+                  </label>
+                )}
+                {category === "decision" && (
+                  <label className="field" data-testid="capsule-decision-options-field">
+                    选项与结论（决策类别专项）
+                    <textarea className="input" rows={2} value={decisionOptions} onChange={(e) => setDecisionOptions(e.target.value)} placeholder="列出候选方案、权衡依据与当前结论（可留空）" />
+                  </label>
+                )}
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       <label className="field">
         自由补充说明（可选）
@@ -1656,17 +1675,8 @@ function NewCapsuleDialog({
                       }}
                     />
                   </label>
-                  <label className="chip small">
-                    <input
-                      type="checkbox"
-                      className="switch"
-                      checked={compressImages}
-                      onChange={(e) => setCompressImages(e.target.checked)}
-                    />{" "}
-                    开启图片压缩（省配额）
-                  </label>
                   <span className="muted small">
-                    Hub 加密对象区存储（去重 · 保留 {storagePolicy.retention_days} 天 · 单文件 ≤ {formatBytesHuman(storagePolicy.max_file_bytes)} · 单胶囊 ≤ {formatBytesHuman(storagePolicy.max_capsule_bytes)} / {storagePolicy.max_capsule_files} 个）
+                    自动压缩超大图 · Hub 加密对象区存储（去重 · 保留 {storagePolicy.retention_days} 天 · 单文件 ≤ {formatBytesHuman(storagePolicy.max_file_bytes)} · 单胶囊 ≤ {formatBytesHuman(storagePolicy.max_capsule_bytes)} / {storagePolicy.max_capsule_files} 个）
                   </span>
                 </div>
                 {attErr && (
@@ -1885,7 +1895,6 @@ export function RestorePanel({
 }) {
   const projects = useStore(scopedProjectsOf);
   const baseline = useMemo(() => capsuleBaselineInfo(context), [context]);
-  const [fetchBeforeRestore, setFetchBeforeRestore] = useState(true);
   const [restoring, setRestoring] = useState<"direct" | "edit" | null>(null);
   const [restoreStepKey, setRestoreStepKey] = useState<"fetch" | "sync" | "launch" | null>(null);
   const [restoreStep, setRestoreStep] = useState<string | null>(null);
@@ -2005,7 +2014,7 @@ export function RestorePanel({
     opts?: { fetch?: boolean; choice?: import("../api").RestoreBaselineChoice },
   ) => {
     if (!targetProject || restoring) return;
-    const shouldFetch = opts?.fetch ?? (fetchBeforeRestore && targetHasRepo && baseline.hasBaseline);
+    const shouldFetch = opts?.fetch ?? (targetHasRepo && baseline.hasBaseline);
     setRestoring(mode);
     setReminderText(null);
     setRestoreFailure(null);
@@ -2142,12 +2151,6 @@ export function RestorePanel({
       <div className="cap-restore-h">
         <Icon name="spark" size={15} />
         <b>{targetHasRepo ? "恢复任务" : "继续分析"}</b>
-        <div className="spacer" />
-        {baseline.hasBaseline && targetProject && targetHasRepo && (
-          <label className="chip small">
-            <input type="checkbox" className="switch" checked={fetchBeforeRestore} onChange={(e) => setFetchBeforeRestore(e.target.checked)} /> 启动前自动 fetch 远端
-          </label>
-        )}
       </div>
       {targetProject ? (
         <>

@@ -370,8 +370,15 @@ test("规范设置区分两类上限，并解释超时提醒", async () => {
   await act(async () => { root.render(<SettingsPage initial="prompt" />); });
   const form = container.querySelector(".set-form")!;
   expect(form.textContent).toContain("自动引用项目资料");
-  expect(form.textContent).toContain("只提醒，不停止任务");
   expect(form.textContent).not.toMatch(/Tier|注入|档位|MCP|L[012]|熔断/);
+  // 高级注入预算与高级保护参数默认折叠
+  expect(form.querySelector('input[aria-label="核心内容 Token 上限"]')).toBeNull();
+  expect(form.textContent).not.toContain("只提醒，不停止任务");
+
+  await act(async () => form.querySelector<HTMLButtonElement>('[data-testid="kb-budget-toggle"]')!.click());
+  await act(async () => form.querySelector<HTMLButtonElement>('[data-testid="guard-advanced-toggle"]')!.click());
+
+  expect(form.textContent).toContain("只提醒，不停止任务");
   for (const [label, value] of [["核心内容", "800"], ["索引", "400"]]) {
     const input = form.querySelector<HTMLInputElement>(`input[aria-label="${label} Token 上限"]`);
     expect(input?.value).toBe(value);

@@ -21,7 +21,6 @@ import {
   type HubProjectEnvsResponse,
   type HubProjectMember,
   type HubSpaceState,
-  type HubState,
   type HubStreamStatus,
   type TeamActivityItem,
 } from "../api";
@@ -56,7 +55,6 @@ import { TeamActivityFeed, type ActivityStatus } from "../components/TeamActivit
 import { PopButton } from "../overview/shared";
 import type { ActivityScope } from "../activityFeed";
 import { FeishuDocProbeField, type ProbeState } from "../components/FeishuDocProbeField";
-import { TeamFeishuSection } from "./TeamFeishuSection";
 
 export { startCapsuleFromTask } from "./CapsulesPage";
 
@@ -931,7 +929,7 @@ function Connect({
   );
 }
 
-type TeamTab = "projects" | "contacts" | "store" | "backup" | "storage" | "invites" | "feishu" | "activity";
+type TeamTab = "projects" | "contacts" | "store" | "backup" | "invites" | "activity";
 
 const STREAM_CONNECTING = { dot: "dot-off", label: "连接中", hint: "正在建立实时推送连接…" };
 const STREAM_VIEW: Record<string, typeof STREAM_CONNECTING | undefined> = {
@@ -1007,14 +1005,6 @@ function TeamHome({
   onLogout: (expired?: boolean, completed?: string, removeSpace?: boolean) => void;
 }) {
   const spaceId = team.space_id;
-  const hub: HubState = {
-    space_id: team.space_id,
-    team_id: team.team_id,
-    name: team.name,
-    url: team.url,
-    connected: team.connected,
-    user: team.user,
-  };
   const spaceProjects = useStore(scopedProjectsOf);
   const isAdmin = team.user?.role === "admin";
   const [tab, setTab] = useState<TeamTab>(storeItem ? "store" : initialTab ?? "projects");
@@ -1471,9 +1461,8 @@ function TeamHome({
     ["projects", "项目", hubProjects.length],
     ["contacts", "通讯录", memberStats.total],
     ["store", "共享中心"],
-    ["backup", "备份"],
-    ...(isAdmin ? ([["storage", "存储治理"], ["invites", "邀请码", inviteView.active]] as [TeamTab, string, number?][]) : []),
-    ["feishu", "飞书"],
+    ["backup", isAdmin ? "备份与存储" : "备份"],
+    ...(isAdmin ? ([["invites", "邀请码", inviteView.active]] as [TeamTab, string, number?][]) : []),
     ["activity", "动态"],
   ];
   const stream = STREAM_VIEW[streamMode] ?? STREAM_CONNECTING;
@@ -1867,7 +1856,7 @@ function TeamHome({
                             <button
                               type="button"
                               className={u.feishu_bound ? "link small" : "btn small"}
-                              onClick={() => setTab("feishu")}
+                              onClick={() => actions.go({ kind: "settings", pane: "feishu", spaceId, at: Date.now() })}
                             >
                               {u.feishu_bound ? "管理飞书绑定" : "绑定本人飞书"}
                             </button>
@@ -2165,21 +2154,17 @@ function TeamHome({
           )}
 
           {tab === "backup" && (
-            <TeamBackup
-              key={spaceId}
-              spaceId={spaceId}
-              isOwner={isOwner}
-              onOpenMigration={isOwner ? () => setShowMigrationWizard(true) : undefined}
-            />
-          )}
-          {tab === "storage" && isAdmin && <TeamStoragePanel key={spaceId} spaceId={spaceId} />}
-          {tab === "store" && <StoreSection spaceId={spaceId} isAdmin={isAdmin} projects={hubProjects} initialItem={storeItem} />}
-
-          {tab === "feishu" && (
-            <div className="team-feishu-wrap">
-              <TeamFeishuSection key={spaceId} hub={hub} spaceId={spaceId} onAuthExpired={() => onLogout(true)} />
+            <div className="team-backup-storage-stack" style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+              <TeamBackup
+                key={spaceId}
+                spaceId={spaceId}
+                isOwner={isOwner}
+                onOpenMigration={isOwner ? () => setShowMigrationWizard(true) : undefined}
+              />
+              {isAdmin && <TeamStoragePanel key={`storage-${spaceId}`} spaceId={spaceId} />}
             </div>
           )}
+          {tab === "store" && <StoreSection spaceId={spaceId} isAdmin={isAdmin} projects={hubProjects} initialItem={storeItem} />}
 
           {tab === "activity" && (
             <TeamActivityFeed

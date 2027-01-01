@@ -79,12 +79,14 @@ export function SettingsPage({
   initial,
   agentId,
   projectId,
+  spaceId,
   agentTab,
   focusAt,
 }: {
   initial?: string;
   agentId?: string;
   projectId?: string;
+  spaceId?: string;
   agentTab?: "rules" | "skills" | "mcp" | "conflicts";
   focusAt?: number;
 }) {
@@ -127,7 +129,7 @@ export function SettingsPage({
     prompt: s && <Prompt s={s} setS={setS} save={save} />,
     projects: <Projects />,
     storage: <Storage s={s} save={save} onOpenAutoArchive={() => setPane("general")} />,
-    feishu: <FeishuSection />,
+    feishu: <FeishuSection initialSpaceId={spaceId} />,
     connectors: <ConnectorsSection />,
     plugins: <PluginsSection />,
     sync: <SyncSection />,
@@ -774,11 +776,15 @@ const L0_PRESETS = [400, 800, 1800];
 const L1_PRESETS = [200, 400, 1000];
 
 function Prompt({ s, setS, save }: Edit) {
+  const expertFlags = useExpertFlags();
   const [text, setText] = useState("");
   const [show, setShow] = useState(false);
+  const [showKbBudget, setShowKbBudget] = useState(false);
+  const [showGuardAdvanced, setShowGuardAdvanced] = useState(false);
   const l0Cap = s.kb_l0_max_tokens || 800;
   const l1Cap = s.kb_l1_max_tokens || 400;
   const isCustomBudget = !!s.kb_budget_customized || l0Cap !== 800 || l1Cap !== 400;
+  const kbBudgetVisible = showKbBudget || expertFlags.tokenBill || expertFlags.injectionDetails || isCustomBudget;
   const [l0Input, setL0Input] = useState(String(l0Cap));
   const [l1Input, setL1Input] = useState(String(l1Cap));
   useEffect(() => { setL0Input(String(s.kb_l0_max_tokens || 800)); }, [s.kb_l0_max_tokens]);
@@ -845,6 +851,22 @@ function Prompt({ s, setS, save }: Edit) {
         </label>
         {!s.knowledge_off && (
           <>
+            <Row
+              label="资料用量上限"
+              desc={isCustomBudget ? `当前自定义：核心 ${l0Cap} / 索引 ${l1Cap} tok` : "默认按任务与 Agent 自动分配，无需手动调整"}
+            >
+              <button
+                type="button"
+                className="btn small"
+                data-testid="kb-budget-toggle"
+                aria-expanded={kbBudgetVisible}
+                onClick={() => setShowKbBudget((v) => !v)}
+              >
+                {kbBudgetVisible ? "收起上限设置" : "自定义上限"}
+              </button>
+            </Row>
+            {kbBudgetVisible && (
+              <>
             <Row label="核心内容上限" desc="优先提供项目规范和操作指南">
               <div className="archive-days">
                 <div className="archive-presets" role="group" aria-label="核心内容上限预设">
@@ -914,6 +936,8 @@ function Prompt({ s, setS, save }: Edit) {
                 )}
               </div>
             </Row>
+              </>
+            )}
           </>
         )}
         <label className="fr">
@@ -948,82 +972,102 @@ function Prompt({ s, setS, save }: Edit) {
             onChange={(e) => save({ ...s, stall_detection_enabled: e.target.checked })}
           />
         </label>
-        <Row label="只读分析调用次数" desc="依次设置开始总结和停止分析的次数，填 0 关闭">
-          <div className="archive-days-input">
-            <input
-              type="number"
-              className="input"
-              aria-label="只读分析收尾调用次数"
-              min={0}
-              max={200}
-              value={s.readonly_wrap_up_calls ?? 25}
-              onChange={(e) => setS({ ...s, readonly_wrap_up_calls: Math.max(0, Number.parseInt(e.target.value || "0", 10) || 0) })}
-              onBlur={() => save(s)}
-            />
-            <span className="muted small">/</span>
-            <input
-              type="number"
-              className="input"
-              aria-label="只读分析停止调用次数"
-              min={0}
-              max={200}
-              value={s.readonly_stop_calls ?? 40}
-              onChange={(e) => setS({ ...s, readonly_stop_calls: Math.max(0, Number.parseInt(e.target.value || "0", 10) || 0) })}
-              onBlur={() => save(s)}
-            />
-            <span className="muted small">次</span>
-          </div>
+        <Row
+          label="高级保护参数"
+          desc={`只读分析 ${s.readonly_wrap_up_calls ?? 25}/${s.readonly_stop_calls ?? 40} 次 · 超时提醒 ${s.task_timeout_mins ?? 20} 分钟 · 命令无输出 ${s.tool_timeout_mins ?? 60} 分钟`}
+        >
+          <button
+            type="button"
+            className="btn small"
+            data-testid="guard-advanced-toggle"
+            aria-expanded={showGuardAdvanced}
+            onClick={() => setShowGuardAdvanced((v) => !v)}
+          >
+            {showGuardAdvanced ? "收起参数" : "调整阈值"}
+          </button>
         </Row>
-        <Row label="任务超时提醒" desc="达到设定时长后只提醒，不停止任务，填 0 关闭">
-          <div className="archive-days-input">
-            <input
-              type="number"
-              className="input"
-              aria-label="任务超时提醒（分钟）"
-              min={0}
-              max={240}
-              value={s.task_timeout_mins ?? 20}
-              onChange={(e) => setS({ ...s, task_timeout_mins: Math.max(0, Number.parseInt(e.target.value || "0", 10) || 0) })}
-              onBlur={() => save(s)}
-            />
-            <span className="muted small">分钟</span>
-          </div>
-        </Row>
-        <Row label="命令无输出上限" desc="编译、测试等命令持续没有输出，超过该时长才中止任务，填 0 不限">
-          <div className="archive-days-input">
-            <input
-              type="number"
-              className="input"
-              aria-label="命令无输出上限（分钟）"
-              min={0}
-              max={720}
-              value={s.tool_timeout_mins ?? 60}
-              onChange={(e) => setS({ ...s, tool_timeout_mins: Math.max(0, Number.parseInt(e.target.value || "0", 10) || 0) })}
-              onBlur={() => save(s)}
-            />
-            <span className="muted small">分钟</span>
-          </div>
-        </Row>
+        {showGuardAdvanced && (
+          <>
+            <Row label="只读分析调用次数" desc="依次设置开始总结和停止分析的次数，填 0 关闭">
+              <div className="archive-days-input">
+                <input
+                  type="number"
+                  className="input"
+                  aria-label="只读分析收尾调用次数"
+                  min={0}
+                  max={200}
+                  value={s.readonly_wrap_up_calls ?? 25}
+                  onChange={(e) => setS({ ...s, readonly_wrap_up_calls: Math.max(0, Number.parseInt(e.target.value || "0", 10) || 0) })}
+                  onBlur={() => save(s)}
+                />
+                <span className="muted small">/</span>
+                <input
+                  type="number"
+                  className="input"
+                  aria-label="只读分析停止调用次数"
+                  min={0}
+                  max={200}
+                  value={s.readonly_stop_calls ?? 40}
+                  onChange={(e) => setS({ ...s, readonly_stop_calls: Math.max(0, Number.parseInt(e.target.value || "0", 10) || 0) })}
+                  onBlur={() => save(s)}
+                />
+                <span className="muted small">次</span>
+              </div>
+            </Row>
+            <Row label="任务超时提醒" desc="达到设定时长后只提醒，不停止任务，填 0 关闭">
+              <div className="archive-days-input">
+                <input
+                  type="number"
+                  className="input"
+                  aria-label="任务超时提醒（分钟）"
+                  min={0}
+                  max={240}
+                  value={s.task_timeout_mins ?? 20}
+                  onChange={(e) => setS({ ...s, task_timeout_mins: Math.max(0, Number.parseInt(e.target.value || "0", 10) || 0) })}
+                  onBlur={() => save(s)}
+                />
+                <span className="muted small">分钟</span>
+              </div>
+            </Row>
+            <Row label="命令无输出上限" desc="编译、测试等命令持续没有输出，超过该时长才中止任务，填 0 不限">
+              <div className="archive-days-input">
+                <input
+                  type="number"
+                  className="input"
+                  aria-label="命令无输出上限（分钟）"
+                  min={0}
+                  max={720}
+                  value={s.tool_timeout_mins ?? 60}
+                  onChange={(e) => setS({ ...s, tool_timeout_mins: Math.max(0, Number.parseInt(e.target.value || "0", 10) || 0) })}
+                  onBlur={() => save(s)}
+                />
+                <span className="muted small">分钟</span>
+              </div>
+            </Row>
+          </>
+        )}
       </Group>
-      <Group title="规范" note="安全红线与只读分析硬约束永不降级；其余规范按下方规则策略处理。">
-        <Row label="规则冲突处理方式" desc="可在「设置 → Agent」按项目单独覆盖">
-          <Select
-            label="规则冲突处理方式"
-            value={s.rule_arbitration_mode ?? "trust_native"}
-            onChange={(v) =>
-              save({
-                ...s,
-                rule_arbitration_mode:
-                  v === "devpulse_first" || v === "granular" ? v : "trust_native",
-              })
-            }
-            options={[
-              { value: "trust_native", label: "信任本机规则（默认）", hint: "项目与本机个人规则优先，工作台默认约定自动让位" },
-              { value: "devpulse_first", label: "Miaomo 优先", hint: "团队规范与工作台受控连接器优先，压制重复扩展" },
-              { value: "granular", label: "逐项自定义", hint: "按项目与槽位精细控制 Skills、外部工具与规则优先级" },
-            ]}
-          />
-        </Row>
+      <Group title="规范" note="安全红线与只读分析硬约束永不降级；其余规范默认以项目与本机个人规则优先。">
+        {(expertFlags.ruleConflicts || (s.rule_arbitration_mode && s.rule_arbitration_mode !== "trust_native")) && (
+          <Row label="规则冲突处理方式" desc="可在「设置 → Agent」按项目单独覆盖">
+            <Select
+              label="规则冲突处理方式"
+              value={s.rule_arbitration_mode ?? "trust_native"}
+              onChange={(v) =>
+                save({
+                  ...s,
+                  rule_arbitration_mode:
+                    v === "devpulse_first" || v === "granular" ? v : "trust_native",
+                })
+              }
+              options={[
+                { value: "trust_native", label: "信任本机规则（默认）", hint: "项目与本机个人规则优先，工作台默认约定自动让位" },
+                { value: "devpulse_first", label: "Miaomo 优先", hint: "团队规范与工作台受控连接器优先，压制重复扩展" },
+                { value: "granular", label: "逐项自定义", hint: "按项目与槽位精细控制 Skills、外部工具与规则优先级" },
+              ]}
+            />
+          </Row>
+        )}
         <Row label="内置规范" desc="每次任务都参考 Git 和文档规范"><button className="btn small" aria-expanded={show} onClick={() => setShow(!show)}>{show ? "收起" : "查看"}</button></Row>
         {show && <pre className="out fr-pre">{text}</pre>}
         <Row stack label="补充规范" desc="适用于所有新任务">
@@ -1315,7 +1359,6 @@ function WorktreeQuotaSection({
 
   const [quotaGbInput, setQuotaGbInput] = useState(curQuotaMb > 0 ? String(Math.round((curQuotaMb / 1024) * 10) / 10) : "0");
   const [maxCountInput, setMaxCountInput] = useState(String(curMaxCount));
-  const [cleanLimitInput, setCleanLimitInput] = useState(String(curCleanLimit));
   const [status, setStatus] = useState<WorktreeQuotaStatus | null>(null);
   const [loading, setLoading] = useState(false);
   const [cleaning, setCleaning] = useState(false);
@@ -1327,9 +1370,6 @@ function WorktreeQuotaSection({
   useEffect(() => {
     setMaxCountInput(String(curMaxCount));
   }, [curMaxCount]);
-  useEffect(() => {
-    setCleanLimitInput(String(curCleanLimit));
-  }, [curCleanLimit]);
 
   const loadQuota = async () => {
     if (!api.worktreeQuotaStatus) return;
@@ -1382,19 +1422,6 @@ function WorktreeQuotaSection({
     setMaxCountInput(String(n));
     if (n !== curMaxCount) {
       await save({ ...s, worktree_max_count: n });
-    }
-  };
-
-  const commitCleanLimit = async () => {
-    const n = Number.parseInt(cleanLimitInput.trim(), 10);
-    if (!Number.isFinite(n) || n < 1 || n > 100) {
-      toast("单次清理上限无效", "请输入 1 到 100 之间的整数", "warn");
-      setCleanLimitInput(String(curCleanLimit));
-      return;
-    }
-    setCleanLimitInput(String(n));
-    if (n !== curCleanLimit) {
-      await save({ ...s, worktree_auto_clean_limit: n });
     }
   };
 
@@ -1516,23 +1543,6 @@ function WorktreeQuotaSection({
             />
             <span className="muted small">个</span>
           </div>
-        </div>
-      </Row>
-
-      <Row label="单次自动清理上限" desc="每次巡检或手动清理最多释放的工作区个数（1～100）">
-        <div className="archive-days-input">
-          <input
-            type="number"
-            className="input"
-            aria-label="单次自动清理上限"
-            min={1}
-            max={100}
-            value={cleanLimitInput}
-            onChange={(e) => setCleanLimitInput(e.target.value)}
-            onBlur={commitCleanLimit}
-            onKeyDown={(e) => { if (e.key === "Enter") commitCleanLimit(); }}
-          />
-          <span className="muted small">个 / 次</span>
         </div>
       </Row>
 

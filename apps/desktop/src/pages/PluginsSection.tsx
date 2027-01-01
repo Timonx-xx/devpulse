@@ -490,6 +490,8 @@ function PluginEditor({
   });
   const [secretInputs, setSecretInputs] = useState<Record<string, string>>({});
   const [clearSecrets, setClearSecrets] = useState<string[]>([]);
+  const [showTechDetails, setShowTechDetails] = useState(false);
+  const [showDiagDetails, setShowDiagDetails] = useState(false);
   const [busy, setBusy] = useState(false);
   const [syncingKb, setSyncingKb] = useState(false);
 
@@ -648,15 +650,10 @@ function PluginEditor({
         </div>
       )}
 
-      <Group title="基本信息与权限边界">
-        <Row label="标识与版本" desc={SOURCE_LABEL[plugin.source_kind] ?? plugin.source_kind}>
+      <Group title="基本信息">
+        <Row label="名称与版本" desc={SOURCE_LABEL[plugin.source_kind] ?? plugin.source_kind}>
           <span className="small">
-            <code>{plugin.slug}</code> · v{plugin.version} · API {plugin.plugin_api_version}
-          </span>
-        </Row>
-        <Row label="作者与签名" desc={`摘要 ${plugin.digest.slice(0, 22)}…`}>
-          <span className="small">
-            {plugin.author || "未署名"} · {shortPubkey(plugin.author_pubkey)}
+            <code>{plugin.slug}</code> · v{plugin.version}
           </span>
         </Row>
         <Row
@@ -669,6 +666,8 @@ function PluginEditor({
         >
           <input
             type="checkbox"
+            className="switch"
+            aria-label={`启用插件 ${plugin.name}`}
             checked={plugin.enabled}
             disabled={busy || plugin.security_flagged || !!plugin.pending_permissions || !plugin.api_compatible}
             onChange={async (e) => {
@@ -684,13 +683,38 @@ function PluginEditor({
             }}
           />
         </Row>
+        <Row label="签名与权限明细" desc={`${plugin.author || "未署名"} · API ${plugin.plugin_api_version}`}>
+          <button
+            type="button"
+            className="btn small"
+            data-testid="plugin-tech-details-toggle"
+            aria-expanded={showTechDetails}
+            onClick={() => setShowTechDetails((v) => !v)}
+          >
+            {showTechDetails ? "收起明细" : "查看签名与权限"}
+          </button>
+        </Row>
       </Group>
 
-      <PermissionSummaryBlock
-        permissions={plugin.granted_permissions}
-        runtimeCheck={plugin.runtime_check}
-        backendLabel={backendLabel}
-      />
+      {showTechDetails && (
+        <>
+          <Group title="作者与签名校验">
+            <Row label="作者与公钥">
+              <span className="small">
+                {plugin.author || "未署名"} · {shortPubkey(plugin.author_pubkey)}
+              </span>
+            </Row>
+            <Row label="包摘要">
+              <code className="small">{plugin.digest}</code>
+            </Row>
+          </Group>
+          <PermissionSummaryBlock
+            permissions={plugin.granted_permissions}
+            runtimeCheck={plugin.runtime_check}
+            backendLabel={backendLabel}
+          />
+        </>
+      )}
 
       <SchemaConfigFields
         properties={schemaProps}
@@ -775,10 +799,23 @@ function PluginEditor({
             </Row>
           )}
           {plugin.stderr_tail && (
-            <div className="field">
-              <span className="muted small">子进程标准错误输出尾部</span>
-              <pre className="small">{plugin.stderr_tail}</pre>
-            </div>
+            <>
+              <Row label="子进程标准错误输出尾部">
+                <button
+                  type="button"
+                  className="btn small"
+                  aria-expanded={showDiagDetails}
+                  onClick={() => setShowDiagDetails((v) => !v)}
+                >
+                  {showDiagDetails ? "收起日志" : "查看日志"}
+                </button>
+              </Row>
+              {showDiagDetails && (
+                <div className="field">
+                  <pre className="small">{plugin.stderr_tail}</pre>
+                </div>
+              )}
+            </>
           )}
         </Group>
       )}
@@ -799,6 +836,7 @@ export function PluginsSection() {
   const [editingSlug, setEditingSlug] = useState<string | null>(null);
   const [busySlug, setBusySlug] = useState<string | null>(null);
   const [urlOpen, setUrlOpen] = useState(false);
+  const [showMoreInstall, setShowMoreInstall] = useState(false);
   const [pendingPreview, setPendingPreview] = useState<{
     title: string;
     preview: PluginPreviewResponse;
@@ -912,25 +950,41 @@ export function PluginsSection() {
         <button className="btn small primary" onClick={pickMpkg}>
           <Icon name="plus" size={14} />导入 .mpkg 插件包
         </button>
-        <button className="btn small" onClick={() => setUrlOpen(true)}>
-          <Icon name="link" size={14} />从 HTTPS 链接安装
-        </button>
         {devMode && (
           <button className="btn small" onClick={pickDevDir}>
             <Icon name="folder" size={14} />挂载本地开发目录
           </button>
         )}
         <div className="spacer" />
-        <label className="plugins-dev-toggle small" title="允许免签挂载本机开发目录并一键热重载（免签目录禁止上架共享中心）">
-          <span>开发者模式</span>
-          <input
-            className="switch"
-            type="checkbox"
-            checked={devMode}
-            onChange={(e) => void toggleDevMode(e.target.checked)}
-          />
-        </label>
+        <button
+          type="button"
+          className="btn small ghost"
+          data-testid="plugins-more-toggle"
+          aria-expanded={showMoreInstall || devMode}
+          onClick={() => setShowMoreInstall((v) => !v)}
+        >
+          <Icon name="sliders" size={13} />
+          <span>{showMoreInstall ? "收起高级选项" : "HTTPS 安装与开发者模式"}</span>
+        </button>
       </div>
+
+      {(showMoreInstall || devMode) && (
+        <div className="team-bar" data-testid="plugins-more-panel">
+          <button className="btn small" onClick={() => setUrlOpen(true)}>
+            <Icon name="link" size={14} />从 HTTPS 链接安装
+          </button>
+          <div className="spacer" />
+          <label className="plugins-dev-toggle small" title="允许免签挂载本机开发目录并一键热重载（免签目录禁止上架共享中心）">
+            <span>开发者模式</span>
+            <input
+              className="switch"
+              type="checkbox"
+              checked={devMode}
+              onChange={(e) => void toggleDevMode(e.target.checked)}
+            />
+          </label>
+        </div>
+      )}
 
       {!plugins.length ? (
         <div className="empty">

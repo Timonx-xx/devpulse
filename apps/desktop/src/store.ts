@@ -35,6 +35,7 @@ export type View =
       pane?: string;
       agentId?: string;
       projectId?: string;
+      spaceId?: string;
       agentTab?: "rules" | "skills" | "mcp" | "conflicts";
       at?: number;
     };

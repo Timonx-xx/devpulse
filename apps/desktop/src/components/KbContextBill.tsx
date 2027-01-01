@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { api, type KbEntry, type KnowledgeManifest, type KnowledgeManifestItem, type RuleResolutionEntry, type TaskProfile, type TurnUsage } from "../api";
-import { resolveExpertFlags, setExpertFlag, useExpertFlags, type ExpertFlags } from "../expertMode";
+import { resolveExpertFlags, useExpertFlags, type ExpertFlags } from "../expertMode";
 import { actions } from "../store";
 import { ATTR_LABEL } from "../kbLabels";
 import { Icon } from "./Icon";
@@ -244,14 +244,12 @@ export function KbContextBill({
         >
           <Icon name="book" size={13} className="kb-bill-ico" />
           <span className="kb-bill-summary">{summaryText}</span>
-          {conflictResolutions.length > 0 && (
+          {showRuleConflicts && conflictResolutions.length > 0 && (
             <span
               className="kb-badge warn"
-              title={showRuleConflicts ? "展开查看生效与让位的规则明细" : "本机与项目有同名设置，已自动选用生效项"}
+              title="展开查看生效与让位的规则明细"
             >
-              {showRuleConflicts
-                ? `${conflictResolutions.length} 项规则冲突已裁决`
-                : `${conflictResolutions.length} 处重复设置`}
+              {`${conflictResolutions.length} 项规则冲突已裁决`}
             </span>
           )}
           {expandedList.length > 0 && (
@@ -389,9 +387,9 @@ export function KbContextBill({
                 <button
                   type="button"
                   className="kb-bill-link-act kb-bill-show-conflicts"
-                  onClick={() => setExpertFlag("ruleConflicts", true)}
+                  onClick={() => actions.go({ kind: "settings", pane: "general" })}
                 >
-                  查看规则冲突明细
+                  前往专家设置查看
                 </button>
               )}
             </div>
@@ -670,22 +668,13 @@ export function KbContextBill({
               )}
               <div className="kb-bill-foot-end">
                 {canToggleGlobal && (
-                  <>
-                    <button
-                      type="button"
-                      className="kb-bill-link-act kb-bill-expert-toggle"
-                      onClick={() => setExpertFlag("tokenBill", !showTokenBill)}
-                    >
-                      {showTokenBill ? "隐藏用量账单" : "查看用量账单"}
-                    </button>
-                    <button
-                      type="button"
-                      className="kb-bill-link-act"
-                      onClick={() => actions.go({ kind: "settings", pane: "general" })}
-                    >
-                      专家设置
-                    </button>
-                  </>
+                  <button
+                    type="button"
+                    className="kb-bill-link-act"
+                    onClick={() => actions.go({ kind: "settings", pane: "general" })}
+                  >
+                    专家设置
+                  </button>
                 )}
                 {showInjectionDetails && onChangeProfile && (
                   <button

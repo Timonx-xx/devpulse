@@ -211,6 +211,7 @@ export function AgentProbePanel({
   onRetry,
   onRetryRelaxed,
   onOpenSettings,
+  openSettingsLabel,
   onSuccessAction,
   successActionLabel,
 }: {
@@ -226,6 +227,7 @@ export function AgentProbePanel({
   onRetry?: () => void;
   onRetryRelaxed?: () => void;
   onOpenSettings?: () => void;
+  openSettingsLabel?: string;
   onSuccessAction?: () => void;
   successActionLabel?: string;
 }) {
@@ -464,7 +466,7 @@ export function AgentProbePanel({
             )}
             <button type="button" className="btn small" onClick={handleOpenSettings}>
               <Icon name="sliders" size={12} />
-              连接与排查设置
+              {openSettingsLabel ?? "连接与排查设置"}
             </button>
             <button type="button" className="btn small" onClick={toggleLogViewer}>
               <Icon name="file" size={12} />

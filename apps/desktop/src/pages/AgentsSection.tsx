@@ -35,10 +35,11 @@ import { Group, Row } from "../components/Form";
 import { Icon } from "../components/Icon";
 import { confirmDialog } from "../components/Modals";
 import { formatTokenBrief } from "../components/KbContextBill";
-import { setExpertFlag, useExpertFlag } from "../expertMode";
+import { setExpertFlag, useExpertFlag, useExpertFlags } from "../expertMode";
 import { invalidateModelsCache } from "../components/ModelPicker";
 import { choiceKey, saveChoice } from "../modelChoice";
 import { Select } from "../components/Select";
+import { SECURITY_POLICY_OPTIONS } from "../approvalDock";
 
 function fmtVer(ver?: string | null): string | null {
   if (!ver) return null;
@@ -117,6 +118,7 @@ export function AgentsSection({
   initialTab?: ResourceTab;
   focusAt?: number;
 }) {
+  const expertFlags = useExpertFlags();
   const discovered = useStore((st) => st.discoveredAgents);
   const storedProbes = useStore((st) => st.agentProbes) ?? EMPTY_PROBES;
   const [localProbes, setLocalProbes] = useState<Record<string, AgentProbe>>({});
@@ -156,7 +158,7 @@ export function AgentsSection({
   useEffect(() => {
     if (initialAgentId) {
       setSelectedId(initialAgentId);
-      setResTab(initialTab ?? "conflicts");
+      setResTab(initialTab ?? "rules");
     }
   }, [initialAgentId, initialTab, focusAt]);
 
@@ -525,7 +527,7 @@ export function AgentsSection({
           <span className="agent-row-main">
             <span className="agent-row-t"><span className="agent-row-name">{item.name}</span>{item.found && localVerText && !isUpgrading && <span className="agent-row-ver">{localVerText}</span>}</span>
             {item.found && ver?.has_update && <span className="agent-row-tag warn">有更新</span>}
-            {item.enabled && item.found && conflictCount > 0 && (
+            {expertFlags.ruleConflicts && item.enabled && item.found && conflictCount > 0 && (
               <span
                 className="agent-row-tag warn"
                 onClick={(e) => {
@@ -545,13 +547,15 @@ export function AgentsSection({
           </span>
           <Icon name="chevron" size={13} className="agent-row-chev" />
         </button>
-        <input
-          type="checkbox"
-          className="switch"
-          aria-label={`启用 ${item.name}`}
-          checked={item.enabled}
-          onChange={(e) => void toggleAgent(item, e.target.checked)}
-        />
+        {item.found && (
+          <input
+            type="checkbox"
+            className="switch"
+            aria-label={`启用 ${item.name}`}
+            checked={item.enabled}
+            onChange={(e) => void toggleAgent(item, e.target.checked)}
+          />
+        )}
       </div>
     );
   };
@@ -618,19 +622,20 @@ export function AgentsSection({
 
       <AcpStartupSettingsGroup s={s} save={save} />
 
-      <Group title="默认权限" note="仅对新会话生效。">
+      <Group title="默认权限" note="仅对新会话生效；单个对话也可在输入框下方切换「只读」或其他安全策略。">
         <div role="radiogroup" aria-label="权限">
-          {([
-            ["supervised", "严格监督", "每条命令和每次改动都先问你"],
-            ["auto", "自动", "工作区内自动执行，联网或写到工作区外时先问你"],
-            ["full_access", "完全放开", "不询问也不隔离，只在可信环境使用"],
-          ] as const).map(([v, label, desc]) => (
-            <label key={v} className="fr pick">
+          {SECURITY_POLICY_OPTIONS.filter((o) => o.value !== "read_only").map((o) => (
+            <label key={o.value} className="fr pick">
               <div className="fr-t">
-                {label}
-                <small>{desc}</small>
+                {o.label}
+                <small>{o.hint}</small>
               </div>
-              <input type="radio" name="mode" checked={s.mode === v} onChange={() => save({ ...s, mode: v })} />
+              <input
+                type="radio"
+                name="mode"
+                checked={s.mode === o.value}
+                onChange={() => save({ ...s, mode: o.value as EngineSettings["mode"] })}
+              />
             </label>
           ))}
         </div>
@@ -704,7 +709,18 @@ function AgentDetailPage({
   onGlobalProfile: (p: AgentNativeProfile) => void;
 }) {
   const [savingModel, setSavingModel] = useState(false);
+  const expertFlags = useExpertFlags();
+  const [showResources, setShowResources] = useState(
+    () => Boolean(expertFlags.ruleConflicts || expertFlags.tokenBill || initialProjectId || focusAt || resTab === "conflicts"),
+  );
   const [showAdvanced, setShowAdvanced] = useState(false);
+  const advGroupRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (expertFlags.ruleConflicts || expertFlags.tokenBill || initialProjectId || focusAt || resTab === "conflicts") {
+      setShowResources(true);
+    }
+  }, [expertFlags.ruleConflicts, expertFlags.tokenBill, initialProjectId, focusAt, resTab]);
   const [showRelogin, setShowRelogin] = useState(false);
 
   const localVerText = fmtVer(ver?.current_version) ?? fmtVer(item.version);
@@ -945,6 +961,11 @@ function AgentDetailPage({
                 error={probeError}
                 onRetry={() => onRecheck(false)}
                 onRetryRelaxed={() => onRecheck(true)}
+                openSettingsLabel="展开驱动与启动参数"
+                onOpenSettings={() => {
+                  setShowAdvanced(true);
+                  advGroupRef.current?.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
+                }}
               />
             )}
             {showCodexFixer && codexErrMsg && (
@@ -1034,22 +1055,39 @@ function AgentDetailPage({
       </Group>
 
       <Group title="规则、Skills 与 MCP">
-        <div className="agent-detail-block">
-          <AgentResourcesInspector
-            agent={item}
-            tab={resTab}
-            onTab={onResTab}
-            initialProjectId={initialProjectId}
-            focusAt={focusAt}
-            onGlobalProfile={onGlobalProfile}
-          />
-        </div>
+        <button
+          type="button"
+          className="agent-adv-toggle"
+          data-testid="agent-resources-toggle"
+          aria-expanded={showResources}
+          onClick={() => setShowResources((v) => !v)}
+        >
+          <span className="agent-adv-toggle-l">
+            <Icon name="chevron" size={13} />
+            <span>本机规则透视、Skills 与 MCP 覆盖</span>
+          </span>
+          <span className="muted small">{showResources ? "收起" : "展开"}</span>
+        </button>
+        {showResources && (
+          <div className="agent-detail-block">
+            <AgentResourcesInspector
+              agent={item}
+              tab={resTab}
+              onTab={onResTab}
+              initialProjectId={initialProjectId}
+              focusAt={focusAt}
+              onGlobalProfile={onGlobalProfile}
+            />
+          </div>
+        )}
       </Group>
 
+      <div ref={advGroupRef}>
       <Group title="高级配置">
         <button
           type="button"
           className="agent-adv-toggle"
+          data-testid="agent-advanced-toggle"
           aria-expanded={showAdvanced}
           onClick={() => setShowAdvanced((v) => !v)}
         >
@@ -1082,6 +1120,7 @@ function AgentDetailPage({
           </div>
         )}
       </Group>
+      </div>
     </div>
   );
 }
@@ -1253,7 +1292,7 @@ function EditAgentInline({
   const [driver, setDriver] = useState<AgentDriver>(item.driver);
   const [command, setCommand] = useState(item.command ?? "");
   const [argsText, setArgsText] = useState(item.args.join(" "));
-  const [explorerTier, setExplorerTier] = useState<ExplorerTier>(item.explorer_tier ?? "guided_explorer");
+  const explorerTier: ExplorerTier = item.explorer_tier ?? "guided_explorer";
   const [customModelsText, setCustomModelsText] = useState(item.custom_models.join(", "));
   const [saving, setSaving] = useState(false);
 
@@ -1335,20 +1374,6 @@ function EditAgentInline({
       </div>
       <div className="agent-edit-grid">
         <label className="field">
-          <span>项目资料读取方式</span>
-          <Select
-            label="项目资料读取方式"
-            block
-            className="form-sel"
-            value={explorerTier}
-            onChange={(v) => setExplorerTier(v as ExplorerTier)}
-            options={[
-              { value: "native_explorer", label: "由 Agent 自行查找" },
-              { value: "guided_explorer", label: "提供项目目录和检索指引" },
-            ]}
-          />
-        </label>
-        <label className="field">
           <span>补充自定义模型 ID（逗号分隔，可选）</span>
           <input
             className="input"
@@ -1371,7 +1396,7 @@ function AddCustomAgentForm({ onSaved, onCancel }: { onSaved: (cfg: AgentConfig)
   const [name, setName] = useState("");
   const [id, setId] = useState("");
   const [driver, setDriver] = useState<AgentDriver>("acp");
-  const [explorerTier, setExplorerTier] = useState<ExplorerTier>("guided_explorer");
+  const explorerTier: ExplorerTier = "guided_explorer";
   const [command, setCommand] = useState("");
   const [argsText, setArgsText] = useState("acp");
   const [modelsText, setModelsText] = useState("");
@@ -1468,20 +1493,6 @@ function AddCustomAgentForm({ onSaved, onCancel }: { onSaved: (cfg: AgentConfig)
             <input className="input" value={modelsText} onChange={(e) => setModelsText(e.target.value)} placeholder="model-a, model-b" />
           </label>
         </div>
-        <label className="field">
-          <span>项目资料读取方式</span>
-          <Select
-            label="项目资料读取方式"
-            block
-            className="form-sel"
-            value={explorerTier}
-            onChange={(v) => setExplorerTier(v as ExplorerTier)}
-            options={[
-              { value: "guided_explorer", label: "提供项目目录和检索指引" },
-              { value: "native_explorer", label: "由 Agent 自行查找" },
-            ]}
-          />
-        </label>
         <div className="agent-edit-foot">
           <button className="btn small" onClick={onCancel}>取消</button>
           <button className="btn small primary" disabled={saving || !name.trim() || !command.trim()} onClick={submit}>
@@ -1560,6 +1571,9 @@ function AgentResourcesInspector({
   focusAt?: number;
   onGlobalProfile: (p: AgentNativeProfile) => void;
 }) {
+  const expertFlags = useExpertFlags();
+  const showConflictControls = expertFlags.ruleConflicts || tab === "conflicts";
+  const showTokenMeta = expertFlags.tokenBill;
   const projects = useStore((st) => st.projects);
   const localProjects = useMemo(() => projects.filter((p) => Boolean(p.local_path)), [projects]);
   const [scopeProjectId, setScopeProjectId] = useState<string>(() => initialProjectId ?? "");
@@ -1810,7 +1824,9 @@ function AgentResourcesInspector({
     <div className="agent-inspector">
       <div className="agent-inspector-bar">
         <div className="agent-inspector-tabs" role="tablist" aria-label={`${agent.name} 原生配置`}>
-          {resourceTabs(profile).map((t) => (
+          {resourceTabs(profile)
+            .filter((t) => t.id !== "conflicts" || showConflictControls)
+            .map((t) => (
             <button key={t.id} type="button" role="tab" aria-selected={tab === t.id} className={tab === t.id ? "on" : ""} onClick={() => setTab(t.id)}>
               {t.label}
               {profile && <b className={"agent-count" + (t.id === "conflicts" && t.count ? " warn" : "")}>{t.count}</b>}
@@ -1828,7 +1844,7 @@ function AgentResourcesInspector({
               ...localProjects.map((p) => ({ value: p.id, label: `项目覆盖：${p.name}` })),
             ]}
           />
-          {scopeProjectId && (
+          {scopeProjectId && showConflictControls && (
             <Select
               label="项目规则冲突策略"
               disabled={saving}
@@ -1935,7 +1951,7 @@ function AgentResourcesInspector({
                     <code>{r.path}</code>
                     {r.overridden && <span className="pill">已在工作台停用</span>}
                     <span className="muted small">
-                      {formatBytes(r.bytes)} · ~{formatTokenBrief(r.estimated_tokens)} tok
+                      {formatBytes(r.bytes)}{showTokenMeta ? ` · ~${formatTokenBrief(r.estimated_tokens)} tok` : ""}
                     </span>
                     <span className="muted small">{r.trigger === "on_demand" ? "按需触发" : "始终加载"}</span>
                     {r.truncation_warning && (
@@ -1974,7 +1990,10 @@ function AgentResourcesInspector({
         <div className="agent-inspector-list">
           {profile && skills.length > 0 && (
             <div className="agent-inspector-note">
-              <span>已启用 {activeSkillCount} 个 Skills · 首轮目录固定开销约 {formatTokenBrief(profile.total_skills_dir_tokens)} tok</span>
+              <span>
+                已启用 {activeSkillCount} 个 Skills
+                {showTokenMeta ? ` · 首轮目录固定开销约 ${formatTokenBrief(profile.total_skills_dir_tokens)} tok` : ""}
+              </span>
             </div>
           )}
           {skills.length === 0 ? (
@@ -1994,8 +2013,8 @@ function AgentResourcesInspector({
                     {sk.description && <div className="muted small">{sk.description}</div>}
                     <div className="agent-inspector-meta">
                       <code>{sk.path}</code>
-                      <span>目录 ~{sk.dir_tokens} tok</span>
-                      {sk.body_tokens > 0 && <span>触发后正文 ~{formatTokenBrief(sk.body_tokens)} tok</span>}
+                      {showTokenMeta && <span>目录 ~{sk.dir_tokens} tok</span>}
+                      {showTokenMeta && sk.body_tokens > 0 && <span>触发后正文 ~{formatTokenBrief(sk.body_tokens)} tok</span>}
                       {sk.shadowed_by && <span>已被 {sk.shadowed_by} 覆盖</span>}
                     </div>
                   </div>
@@ -2050,21 +2069,23 @@ function AgentResourcesInspector({
                     </div>
                     <div className="agent-inspector-meta">
                       {m.sanitized_target && <code>{m.sanitized_target}</code>}
-                      <span>
-                        {m.tools_count != null
-                          ? `${m.tools_count} 个工具 · ~${formatTokenBrief(m.estimated_schema_tokens)} tok`
-                          : `工具数未知 · 估算 ~${formatTokenBrief(m.estimated_schema_tokens)} tok`}
-                      </span>
-                      {m.env_keys.length > 0 && (
+                      {showTokenMeta && (
+                        <span>
+                          {m.tools_count != null
+                            ? `${m.tools_count} 个工具 · ~${formatTokenBrief(m.estimated_schema_tokens)} tok`
+                            : `工具数未知 · 估算 ~${formatTokenBrief(m.estimated_schema_tokens)} tok`}
+                        </span>
+                      )}
+                      {showConflictControls && m.env_keys.length > 0 && (
                         <span>环境变量键：{m.env_keys.join(", ")}（值未读取）</span>
                       )}
-                      {m.header_keys.length > 0 && (
+                      {showConflictControls && m.header_keys.length > 0 && (
                         <span>请求头键：{m.header_keys.join(", ")}（值未读取）</span>
                       )}
                     </div>
                   </div>
                   <div className="agent-inspector-acts">
-                    {m.native_enabled && (
+                    {showConflictControls && m.native_enabled && (
                       <button
                         type="button"
                         className="link small"

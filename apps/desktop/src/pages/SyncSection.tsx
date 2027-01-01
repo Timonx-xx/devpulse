@@ -75,17 +75,6 @@ export function SyncSection() {
     });
   };
 
-  const compactNow = async () => {
-    await run(async () => {
-      const r = await api.syncCompactNow();
-      if (r.squashed_commits > 0) {
-        toast("同步仓历史已压缩", `已合并 ${r.squashed_commits} 条旧提交，保留 ${r.after_commits} 条`, "success");
-      } else {
-        toast("暂无需压缩", `无需压缩，当前有 ${r.before_commits} 条提交`, "info");
-      }
-    });
-  };
-
   const resolveConflict = async (c: SyncConflict, resolution: ConflictResolution) => {
     await run(async () => {
       await api.syncResolveConflict(c.id, resolution);
@@ -130,11 +119,6 @@ export function SyncSection() {
   );
 
   const others = Object.entries(st.devices);
-  const compactDesc = [
-    st.history_commits !== null ? `当前约 ${st.history_commits} 条提交` : "尚未统计提交数",
-    `达到 ${st.compact_trigger_commits} 条后自动压缩，保留最近 ${st.keep_recent_commits} 条`,
-    st.last_compact_at ? `上次压缩 ${timeAgo(st.last_compact_at)}` : null,
-  ].filter(Boolean).join(" · ");
 
   return (
     <>
@@ -143,9 +127,6 @@ export function SyncSection() {
         <Row label="仓库"><code className="clip" title={st.target ?? ""}>{st.target}</code></Row>
         <Row label="本机名称">{st.device_name}</Row>
         {shareRow}
-        <Row label="同步仓历史压缩" desc={compactDesc}>
-          <button className="btn small" disabled={busy} onClick={compactNow}>立即压缩</button>
-        </Row>
         <Row label="停用同步" desc="只影响本机，远端仓库和已同步的状态都保留"><button className="link danger" disabled={busy} onClick={async () => {
           if (await confirmDialog("停用多设备同步", <p>仅停用本机同步；远端仓库和已同步的任务状态都会保留。</p>, { danger: true, okText: "停用" })) run(api.syncDisable);
         }}>停用</button></Row>

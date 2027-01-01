@@ -422,7 +422,12 @@ function ConnectorEditor({
   const [maxLines, setMaxLines] = useState(initial?.grafana?.max_lines ?? 100);
 
   // 辅助状态
+  const [showGrafanaLimits, setShowGrafanaLimits] = useState(false);
+  const [showEnvTools, setShowEnvTools] = useState(false);
   const [showEnvHelper, setShowEnvHelper] = useState(false);
+  const [showStdioEnvName, setShowStdioEnvName] = useState(
+    Boolean(initial?.token_env_var && initial.token_env_var !== "MCP_TOKEN"),
+  );
   const [helperValue, setHelperValue] = useState("");
   const [busy, setBusy] = useState(false);
   const [testing, setTesting] = useState(false);
@@ -475,8 +480,10 @@ function ConnectorEditor({
       req.command = command.trim();
       req.args = parseArgsInput(argsText);
     }
-    if (authMode === "env_var" || (authMode === "keyring" && transport === "mcp_stdio")) {
+    if (authMode === "env_var") {
       req.token_env_var = tokenEnvVar.trim();
+    } else if (authMode === "keyring" && transport === "mcp_stdio") {
+      req.token_env_var = tokenEnvVar.trim() || "MCP_TOKEN";
     }
     if (authMode === "keyring" && tokenInput.trim()) {
       req.token = tokenInput.trim();
@@ -493,9 +500,6 @@ function ConnectorEditor({
     if (transport === "mcp_http" && !url.trim()) return "请输入以 http:// 或 https:// 开头的服务地址";
     if (transport === "mcp_stdio" && !command.trim()) return "请输入本地启动命令";
     if (authMode === "env_var" && !tokenEnvVar.trim()) return "请填写环境变量名";
-    if (authMode === "keyring" && transport === "mcp_stdio" && !tokenEnvVar.trim()) {
-      return "请填写接收令牌的变量名，如 MCP_TOKEN";
-    }
     return null;
   };
 
@@ -767,37 +771,56 @@ function ConnectorEditor({
                 />
               </Row>
             )}
-            <Row label="日志查询范围" desc="分钟 / 分钟 / 条">
-              <div className="pds-btn-row">
-                <input
-                  className="input graf-num"
-                  type="number"
-                  min={5}
-                  max={1440}
-                  aria-label="默认回看时间窗"
-                  value={defaultWindow}
-                  onChange={(e) => setDefaultWindow(Number(e.target.value))}
-                />
-                <input
-                  className="input graf-num"
-                  type="number"
-                  min={5}
-                  max={1440}
-                  aria-label="单次最大时间窗"
-                  value={maxWindow}
-                  onChange={(e) => setMaxWindow(Number(e.target.value))}
-                />
-                <input
-                  className="input graf-num"
-                  type="number"
-                  min={10}
-                  max={200}
-                  aria-label="单次最大条数"
-                  value={maxLines}
-                  onChange={(e) => setMaxLines(Number(e.target.value))}
-                />
-              </div>
+            <Row
+              label="高级查询限制"
+              desc={`默认回看 ${defaultWindow} 分钟 · 最大 ${maxWindow} 分钟 · 最多 ${maxLines} 条`}
+            >
+              <button
+                type="button"
+                className="btn small"
+                aria-expanded={showGrafanaLimits}
+                onClick={() => setShowGrafanaLimits((v) => !v)}
+              >
+                {showGrafanaLimits ? "收起查询限制" : "调整查询限制"}
+              </button>
             </Row>
+            {showGrafanaLimits && (
+              <>
+                <Row label="默认回看时间窗（分钟）">
+                  <input
+                    className="input graf-num"
+                    type="number"
+                    min={5}
+                    max={1440}
+                    aria-label="默认回看时间窗"
+                    value={defaultWindow}
+                    onChange={(e) => setDefaultWindow(Number(e.target.value))}
+                  />
+                </Row>
+                <Row label="单次最大时间窗（分钟）">
+                  <input
+                    className="input graf-num"
+                    type="number"
+                    min={5}
+                    max={1440}
+                    aria-label="单次最大时间窗"
+                    value={maxWindow}
+                    onChange={(e) => setMaxWindow(Number(e.target.value))}
+                  />
+                </Row>
+                <Row label="单次最大条数">
+                  <input
+                    className="input graf-num"
+                    type="number"
+                    min={10}
+                    max={200}
+                    aria-label="单次最大条数"
+                    value={maxLines}
+                    onChange={(e) => setMaxLines(Number(e.target.value))}
+                  />
+                </Row>
+              </>
+            )}
           </Group>
         </>
       ) : (
@@ -834,41 +857,56 @@ function ConnectorEditor({
                   <span>{initial.env_var_present ? "已检测到" : "未检测到"}</span>
                 </Row>
               )}
-              <Row label="系统环境变量" desc="打开系统设置或展开临时命令复制助手（不落盘）">
-                <button className="btn small" onClick={openEnvDialog}>
-                  <Icon name="external" size={13} />打开系统环境变量设置
-                </button>
-                <button className="btn small" aria-expanded={showEnvHelper} onClick={() => setShowEnvHelper(!showEnvHelper)}>
-                  {showEnvHelper ? "收起复制助手" : "复制设置命令"}
+              <Row label="环境变量配置助手" desc="需要配置系统环境变量时可展开辅助入口">
+                <button
+                  type="button"
+                  className="btn small"
+                  data-testid="connector-env-tools-toggle"
+                  aria-expanded={showEnvTools}
+                  onClick={() => setShowEnvTools((v) => !v)}
+                >
+                  {showEnvTools ? "收起配置助手" : "展开配置助手"}
                 </button>
               </Row>
-              {showEnvHelper && (
-                <Row stack label="临时变量值（不保存）">
-                  <div className="feishu-secret-row">
-                    <input
-                      className="input"
-                      type="password"
-                      aria-label="临时变量值"
-                      autoComplete="off"
-                      value={helperValue}
-                      onChange={(e) => setHelperValue(e.target.value)}
-                      placeholder="粘贴令牌用于生成命令（绝不落盘）"
-                    />
-                    {helperValue && <button className="link" onClick={() => setHelperValue("")}>清空</button>}
-                  </div>
-                  <div className="pds-btn-row">
-                    <button
-                      className="btn small"
-                      disabled={!helperValue}
-                      onClick={() => copy(
-                        windowsEnvSupported ? psCmd : shCmd,
-                        windowsEnvSupported ? "PowerShell 设置命令" : "Shell export 命令",
-                      )}
-                    >
-                      <Icon name="terminal" size={13} />{windowsEnvSupported ? "复制 PowerShell 命令" : "复制 export 命令"}
+              {showEnvTools && (
+                <>
+                  <Row label="系统环境变量" desc="打开系统设置或展开临时命令复制助手（不落盘）">
+                    <button className="btn small" onClick={openEnvDialog}>
+                      <Icon name="external" size={13} />打开系统环境变量设置
                     </button>
-                  </div>
-                </Row>
+                    <button className="btn small" aria-expanded={showEnvHelper} onClick={() => setShowEnvHelper(!showEnvHelper)}>
+                      {showEnvHelper ? "收起复制助手" : "复制设置命令"}
+                    </button>
+                  </Row>
+                  {showEnvHelper && (
+                    <Row stack label="临时变量值（不保存）">
+                      <div className="feishu-secret-row">
+                        <input
+                          className="input"
+                          type="password"
+                          aria-label="临时变量值"
+                          autoComplete="off"
+                          value={helperValue}
+                          onChange={(e) => setHelperValue(e.target.value)}
+                          placeholder="粘贴令牌用于生成命令（绝不落盘）"
+                        />
+                        {helperValue && <button className="link" onClick={() => setHelperValue("")}>清空</button>}
+                      </div>
+                      <div className="pds-btn-row">
+                        <button
+                          className="btn small"
+                          disabled={!helperValue}
+                          onClick={() => copy(
+                            windowsEnvSupported ? psCmd : shCmd,
+                            windowsEnvSupported ? "PowerShell 设置命令" : "Shell export 命令",
+                          )}
+                        >
+                          <Icon name="terminal" size={13} />{windowsEnvSupported ? "复制 PowerShell 命令" : "复制 export 命令"}
+                        </button>
+                      </div>
+                    </Row>
+                  )}
+                </>
               )}
             </>
           )}
@@ -876,15 +914,32 @@ function ConnectorEditor({
           {authMode === "keyring" && (
             <>
               {transport === "mcp_stdio" && (
-                <Row label="子进程环境变量名" desc={`仅此连接器可通过该变量读取令牌`}>
-                  <input
-                    className="input pds-env-input"
-                    aria-label="子进程环境变量名"
-                    value={tokenEnvVar}
-                    onChange={(e) => setTokenEnvVar(e.target.value)}
-                    placeholder="MCP_TOKEN"
-                  />
-                </Row>
+                <>
+                  <Row
+                    label="子进程环境变量名"
+                    desc={`默认通过 ${tokenEnvVar.trim() || "MCP_TOKEN"} 注入给当前连接器`}
+                  >
+                    <button
+                      type="button"
+                      className="btn small"
+                      aria-expanded={showStdioEnvName}
+                      onClick={() => setShowStdioEnvName((v) => !v)}
+                    >
+                      {showStdioEnvName ? "收起自定义" : "自定义变量名"}
+                    </button>
+                  </Row>
+                  {showStdioEnvName && (
+                    <Row label="自定义变量名" desc="仅此连接器可通过该变量读取令牌">
+                      <input
+                        className="input pds-env-input"
+                        aria-label="子进程环境变量名"
+                        value={tokenEnvVar}
+                        onChange={(e) => setTokenEnvVar(e.target.value)}
+                        placeholder="MCP_TOKEN"
+                      />
+                    </Row>
+                  )}
+                </>
               )}
               <Row stack label="访问令牌" desc={`加密保存在 ${backendLabel}`}>
                 <div className="feishu-secret-row">

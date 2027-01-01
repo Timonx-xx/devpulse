@@ -86,8 +86,7 @@ test("按住 Shift 点模型加入对比，强制独立副本，同一份需求�
   known.raceDetail = known.raceCreate;
   await mount(<NewTaskPage initialPrompt="修复并发" fromFeishu={{ itemId: "f1", title: "并发 401", sourceUrl: "", bindingTitle: "需求", itemType: "requirement" }} />);
   expect($("[data-testid=race-roster]")).toBeNull();
-  await click($("[data-testid=nt-advanced-toggle]"));
-  await click($("[aria-label^=工作方式]"));
+  await click($("[aria-label^=工作区模式]"));
   await click(btn("直接改当前目录", ".menu") ?? [...document.querySelectorAll<HTMLElement>("[role=option]")].find((o) => o.textContent?.includes("直接改当前目录")));
   expect(el.textContent).toContain("当前工作方式：直接改原项目目录");
 

@@ -401,10 +401,11 @@ export default function App() {
     case "settings":
       page = (
         <SettingsPage
-          key={`${view.pane ?? ""}-${view.agentId ?? ""}-${view.projectId ?? ""}-${view.agentTab ?? ""}-${view.at ?? ""}`}
+          key={`${view.pane ?? ""}-${view.agentId ?? ""}-${view.projectId ?? ""}-${view.spaceId ?? ""}-${view.agentTab ?? ""}-${view.at ?? ""}`}
           initial={view.pane}
           agentId={view.agentId}
           projectId={view.projectId}
+          spaceId={view.spaceId}
           agentTab={view.agentTab}
           focusAt={view.at}
         />

@@ -17,6 +17,7 @@ import { openFeedbackDialog } from "../components/FeedbackDialog";
 import { HumanErrorCard } from "../components/PilotChecklist";
 import { TaskRequirementModal, type DraftRequirementValue } from "../components/DriftWidgets";
 import { KbContextBill } from "../components/KbContextBill";
+import { useExpertFlags } from "../expertMode";
 import { confirmDialog } from "../components/Modals";
 import { Select } from "../components/Select";
 import { AttachStrip, useAttachments } from "../components/Attach";
@@ -923,10 +924,12 @@ export function NewTaskPage({
     [scratch, hasLocalRepo, inTeam],
   );
 
+  const expertFlags = useExpertFlags();
   const kbConflictCount = useMemo(
     () => (kbPlan?.resolutions ?? []).filter((r) => r.kind !== "dedup_skipped").length,
     [kbPlan],
   );
+  const visibleConflictCount = expertFlags.ruleConflicts ? kbConflictCount : 0;
   const hasCustomOptions =
     scratch || readOnly || (!scratch && hasLocalRepo && inPlace) || (!scratch && !!reqDraft) ||
     pinnedKb.length > 0 || excludedKb.length > 0 || !!taskProfileOverride;
@@ -951,8 +954,8 @@ export function NewTaskPage({
   };
 
   const deckProjectOptions = [
-    ...(scratch ? [{ value: "__scratch__", label: "临时会话", hint: "不绑定代码仓库，关闭自动清理" }] : []),
     ...projectOptions(projects),
+    ...(!externalBot ? [{ value: "__scratch__", label: "临时会话", hint: "不绑定代码仓库，适合提问、试跑或草稿" }] : []),
     ...(!inTeam ? [{ value: "+", label: "添加项目…" }, { value: "scan", label: "扫描本机仓库…" }] : []),
   ];
 
@@ -960,8 +963,8 @@ export function NewTaskPage({
     ? "临时会话"
     : kbPlan && kbPlan.injected_count > 0
       ? `参考资料 ${kbPlan.injected_count} 篇`
-      : kbConflictCount > 0
-        ? `${kbConflictCount} 处重复设置`
+      : visibleConflictCount > 0
+        ? `${visibleConflictCount} 处重复设置`
         : null;
 
   return (
@@ -1295,43 +1298,16 @@ export function NewTaskPage({
                     <span className="nt-inline-note">仅对本次新任务生效，随时可在输入框内移除</span>
                     <button type="button" className="link" onClick={() => setAdvancedOpen(false)}>收起</button>
                   </div>
-                  <div className="nt-adv-grid">
-                    {!externalBot && !scratch && hasLocalRepo && !racing && (
-                      <div className="nt-row">
-                        <span>工作方式</span>
-                        <Select
-                          label="工作方式"
-                          value={inPlace ? "in_place" : "worktree"}
-                          onChange={(v) => setInPlace(v === "in_place")}
-                          options={[
-                            { value: "worktree", label: "隔离工作区（自动建分支，推荐）", hint: "在单独目录修改，不影响当前目录" },
-                            { value: "in_place", label: "直接改当前目录", hint: "改动直接写入当前文件夹" },
-                          ]}
-                        />
-                      </div>
-                    )}
-                    {!relay && <label className="nt-row" title="AI 先排查原因并给出计划，你确认后再修改文件">
-                      <span>先看方案，再动手改</span>
-                      <input type="checkbox" className="switch" checked={readOnly} onChange={(e) => {
-                        const checked = e.target.checked;
-                        setReadOnly(checked);
-                        if (checked) setSecurityPolicy("read_only");
-                        else if (securityPolicy === "read_only") setSecurityPolicy(null);
-                      }} />
-                    </label>}
-                    <label className="nt-row" title="不绑定代码仓库，适合提问、试跑或草稿">
-                      <span>随便聊聊（不改项目）</span>
-                      <input type="checkbox" className="switch" checked={scratch} onChange={(e) => setScratch(e.target.checked)} />
-                    </label>
-                    {!scratch && (
+                  {!scratch && (
+                    <div className="nt-adv-grid">
                       <div className="nt-row">
                         <span>关联需求与验收标准</span>
                         <button type="button" className="btn small" title="关联需求和验收标准，提交或合并前检查改动" onClick={() => setReqModalOpen(true)}>
                           {reqDraft ? `需求 ${reqDraft.requirement_id || "已关联"}` : "关联需求…"}
                         </button>
                       </div>
-                    )}
-                  </div>
+                    </div>
+                  )}
                   {kbPlan && !scratch && (
                     <div className="nt-kb-wrap nt-home-kb-sep">
                       <KbContextBill
@@ -1389,8 +1365,8 @@ export function NewTaskPage({
                   {readOnly && !relay && (
                     <span className="nt-flag-chip">
                       <Icon name="shield" size={12} />
-                      <span>先看方案，再动手改</span>
-                      <button type="button" className="nt-flag-x" aria-label="取消只看方案" onClick={() => {
+                      <span>只读</span>
+                      <button type="button" className="nt-flag-x" aria-label="取消只读模式" onClick={() => {
                         setReadOnly(false);
                         if (securityPolicy === "read_only") setSecurityPolicy(null);
                       }}>
@@ -1463,12 +1439,12 @@ export function NewTaskPage({
                     className={"nt-adv-trigger" + (advancedOpen ? " on" : "")}
                     data-testid="nt-advanced-toggle"
                     aria-expanded={advancedOpen}
-                    title={kbConflictCount > 0 ? `有 ${kbConflictCount} 处重复设置可整理，点击展开高级选项` : "展开执行方式与项目参考资料设置"}
+                    title={visibleConflictCount > 0 ? `有 ${visibleConflictCount} 处重复设置可整理，点击展开高级选项` : "展开需求关联与项目参考资料设置"}
                     onClick={() => setAdvancedOpen((v) => !v)}
                   >
                     <Icon name="sliders" size={13} />
                     <span>高级</span>
-                    {kbConflictCount > 0 ? (
+                    {visibleConflictCount > 0 ? (
                       <i className="nt-adv-dot warn" aria-hidden="true" />
                     ) : hasCustomOptions ? (
                       <i className="nt-adv-dot" aria-hidden="true" />

@@ -552,8 +552,15 @@ test("第 2 台设备发现同账号已绑定 Bot 后须明确勾选本机项目
   await act(async () => advToggle.click());
   expect(wakeDialog.querySelector('[data-testid="bot-wake-adv-body"]')).not.toBeNull();
 
+  const secretInput = wakeDialog.querySelector<HTMLInputElement>('input[aria-label="唤醒签名密钥"]')!;
   const authInput = wakeDialog.querySelector<HTMLInputElement>('input[aria-label="唤醒 Authorization 头"]')!;
   const privCheck = wakeDialog.querySelector<HTMLInputElement>('input[aria-label="允许唤醒本机回环或局域网 / Tailscale 地址"]')!;
+  expect(secretInput.type).toBe("password");
+  expect(secretInput.value).toBe("");
+  expect(authInput.type).toBe("password");
+  const toggleVisBtn = wakeDialog.querySelector<HTMLButtonElement>('button[aria-label="显示签名密钥"]')!;
+  await act(async () => toggleVisBtn.click());
+  expect(secretInput.type).toBe("text");
   expect(privCheck.checked).toBe(true);
   await act(async () => {
     setInputValue(authInput, "Bearer demo-wake");

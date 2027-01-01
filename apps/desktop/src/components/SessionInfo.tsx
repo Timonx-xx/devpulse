@@ -222,8 +222,8 @@ export function SessionInfo({ detail, project, glance, remoteUrl, close, act = {
         <Row icon="cpu" title="模型">{displayModel ? <code>{displayModel}</code> : <><span className="ic-suf">模型</span><b>未上报</b></>}</Row>
         <Row icon="gauge"><span className="ic-suf">推理强度</span><b className="strong">{effortLabel(displayEffort) || "未上报"}</b></Row>
         <hr />
-        <Row icon="clock" title="状态 · 累计用时 · Token 用量"><b className={"strong " + (STATE_TONE[status] ?? (active ? "run" : ""))} data-state={status}>{status}</b>
-          <span className="ic-suf" data-testid="info-elapsed">{turns.some(t => t.started_at != null) ? ` · ${clock(elapsed)}` : ""}{tokens > 0 ? ` · ${fmtTok(tokens)} Token` : ""}</span></Row>
+        <Row icon="clock" title={flags.tokenBill ? "状态 · 累计用时 · Token 用量" : "状态 · 累计用时"}><b className={"strong " + (STATE_TONE[status] ?? (active ? "run" : ""))} data-state={status}>{status}</b>
+          <span className="ic-suf" data-testid="info-elapsed">{turns.some(t => t.started_at != null) ? ` · ${clock(elapsed)}` : ""}{flags.tokenBill && tokens > 0 ? ` · ${fmtTok(tokens)} Token` : ""}</span></Row>
         {docs > 0 && <button type="button" className="ic-row ic-link" onClick={act.bill} disabled={!act.bill} title="查看本回合的上下文账单"><span className="ic-lead"><Icon name="file" size={14} /></span>
           <span className="ic-main"><b>已注入 {docs} 篇资料</b><span className="ic-suf">· 账单</span></span><Icon name="chevron" size={12} /></button>}
       </section>

@@ -21,18 +21,17 @@ export function PersonalDocsAdvanced({ onChanged }: { onChanged?: () => void }) 
   const [cfg, setCfg] = useState<FeishuConfigView | null>(null);
   const [appId, setAppId] = useState("");
   const [appSecret, setAppSecret] = useState("");
-  const [oauthPort, setOauthPort] = useState("17879");
   const [busy, setBusy] = useState(false);
   const [oauthFlow, setOauthFlow] = useState<FeishuOAuthStart | null>(null);
   const [manualCode, setManualCode] = useState("");
   const [showGuide, setShowGuide] = useState(false);
+  const [showDedicatedApp, setShowDedicatedApp] = useState(false);
 
   const load = async () => {
     try {
       const c = await api.feishuConfig();
       setCfg(c);
       setAppId(c.app_id);
-      setOauthPort(String(c.oauth_port));
     } catch {
       /* 忽略 */
     }
@@ -70,7 +69,7 @@ export function PersonalDocsAdvanced({ onChanged }: { onChanged?: () => void }) 
         app_id: appId,
         app_secret: clearSecret ? null : (appSecret.trim() || null),
         clear_secret: clearSecret,
-        oauth_port: Number(oauthPort) || 17879,
+        oauth_port: cfg?.oauth_port || 17879,
       });
       setCfg(next);
       setAppSecret("");
@@ -153,7 +152,8 @@ export function PersonalDocsAdvanced({ onChanged }: { onChanged?: () => void }) 
   };
 
   if (!cfg) return null;
-  const redirectPreview = `http://127.0.0.1:${Number(oauthPort) || cfg.oauth_port}/feishu/oauth/callback`;
+  const redirectPreview = `http://127.0.0.1:${cfg.oauth_port || 17879}/feishu/oauth/callback`;
+  const dedicatedVisible = !cfg.shared_with_bot || showDedicatedApp;
 
   return (
     <>
@@ -166,83 +166,96 @@ export function PersonalDocsAdvanced({ onChanged }: { onChanged?: () => void }) 
           <Select label="同步间隔" value={String(cfg.poll_interval_secs)} onChange={(v) => savePoll({ poll_interval_secs: Number(v) || 300 })} options={INTERVALS} />
         </Row>
       </Group>
-      <Group title="读取文档的应用" note={cfg.shared_with_bot ? "默认与聊天机器人共用，不需要单独填写。" : undefined}>
-          <Row stack label="App ID" desc="飞书开放平台自建应用的凭证与基础信息（如 cli_xxxxxxxx）">
-            <input className="input" aria-label="飞书 App ID" value={appId} onChange={(e) => setAppId(e.target.value)} placeholder="cli_xxxxxxxxxxxxxxxx" />
-          </Row>
-          <Row
-            stack
-            label="App Secret"
-            desc={cfg.has_app_secret ? `已加密保存，留空不变` : "保存后加密"}
-          >
-            <div className="feishu-secret-row">
-              <input
-                className="input"
-                type="password"
-                aria-label="飞书 App Secret"
-                autoComplete="off"
-                value={appSecret}
-                onChange={(e) => setAppSecret(e.target.value)}
-                placeholder={cfg.has_app_secret ? "••••••••••••（已安全保存）" : "粘贴 App Secret"}
-              />
-              {cfg.has_app_secret && (
-                <button className="link danger" disabled={busy} onClick={() => saveConfig(true)}>清除密钥</button>
-              )}
-            </div>
-          </Row>
-          <Row label="OAuth 本地回调地址" desc="原样添加到飞书开放平台「安全设置 → 重定向 URL」">
-            <code className="clip feishu-uri" title={redirectPreview}>{redirectPreview}</code>
-            <button className="btn small" onClick={() => copy(redirectPreview, "OAuth 重定向 URL")}><Icon name="copy" size={13} />复制</button>
-          </Row>
-          <Row label="本地回调端口" desc="默认 17879，冲突时可更换（1024–65535）">
-            <input className="input feishu-port" type="number" min={1024} max={65535} value={oauthPort} onChange={(e) => setOauthPort(e.target.value)} />
-          </Row>
-          <Row label="保存与验证">
-            <button className="btn small" disabled={busy || !cfg.app_id || !cfg.has_app_secret} onClick={testConn}>测试连接</button>
-            <button className="btn small primary" disabled={busy || !appId.trim()} onClick={() => saveConfig(false)}>
-              {busy ? "保存中…" : "保存配置"}
+      <Group title="读取文档的应用" note={cfg.shared_with_bot ? "已与聊天机器人共用同一飞书应用，无需单独填写。" : undefined}>
+        {cfg.shared_with_bot && (
+          <Row label="应用来源" desc="当前已复用个人聊天机器人凭据自动读取文档">
+            <button
+              type="button"
+              className="btn small"
+              aria-expanded={showDedicatedApp}
+              onClick={() => setShowDedicatedApp((v) => !v)}
+            >
+              {showDedicatedApp ? "收起独立应用配置" : "改用独立文档应用（高级）"}
             </button>
           </Row>
-
-          {cfg.identity && cfg.user_authorized !== false ? (
-            <Row label="OAuth 身份绑定" desc={`授权于 ${timeAgo(cfg.identity.bound_at)}`}>
-              <span className="dot dot-ok" /><b>{cfg.identity.name}</b>
-              <button className="btn small" disabled={busy} onClick={startOAuth}>重新授权</button>
-              <button className="link danger" disabled={busy} onClick={unbind}>解绑</button>
+        )}
+        {dedicatedVisible && (
+          <>
+            <Row stack label="App ID" desc="飞书开放平台自建应用的凭证与基础信息（如 cli_xxxxxxxx）">
+              <input className="input" aria-label="飞书 App ID" value={appId} onChange={(e) => setAppId(e.target.value)} placeholder="cli_xxxxxxxxxxxxxxxx" />
             </Row>
-          ) : (
-            <Row label="OAuth 身份绑定" desc="按你的权限读取私有文档并识别提及">
-              <button className="btn small primary" disabled={busy || !cfg.app_id || !cfg.has_app_secret} onClick={startOAuth}>
-                <Icon name="external" size={13} />打开飞书授权
+            <Row
+              stack
+              label="App Secret"
+              desc={cfg.has_app_secret ? `已加密保存，留空不变` : "保存后加密"}
+            >
+              <div className="feishu-secret-row">
+                <input
+                  className="input"
+                  type="password"
+                  aria-label="飞书 App Secret"
+                  autoComplete="off"
+                  value={appSecret}
+                  onChange={(e) => setAppSecret(e.target.value)}
+                  placeholder={cfg.has_app_secret ? "••••••••••••（已安全保存）" : "粘贴 App Secret"}
+                />
+                {cfg.has_app_secret && (
+                  <button className="link danger" disabled={busy} onClick={() => saveConfig(true)}>清除密钥</button>
+                )}
+              </div>
+            </Row>
+            <Row label="OAuth 本地回调地址" desc="原样添加到飞书开放平台「安全设置 → 重定向 URL」">
+              <code className="clip feishu-uri" title={redirectPreview}>{redirectPreview}</code>
+              <button className="btn small" onClick={() => copy(redirectPreview, "OAuth 重定向 URL")}><Icon name="copy" size={13} />复制</button>
+            </Row>
+            <Row label="保存与验证">
+              <button className="btn small" disabled={busy || !cfg.app_id || !cfg.has_app_secret} onClick={testConn}>测试连接</button>
+              <button className="btn small primary" disabled={busy || !appId.trim()} onClick={() => saveConfig(false)}>
+                {busy ? "保存中…" : "保存配置"}
               </button>
             </Row>
-          )}
 
-          {oauthFlow && (
-            <Row stack label="等待授权…" desc="未自动返回时，可手动打开授权链接或粘贴回调地址">
-              <div className="feishu-secret-row">
-                <button className="btn small" onClick={() => openUrl(oauthFlow.authorize_url).catch(() => {})}>重新打开浏览器</button>
-                <button className="btn small" onClick={() => copy(oauthFlow.authorize_url, "授权链接")}>复制授权链接</button>
-              </div>
-              <div className="feishu-secret-row">
-                <input className="input" value={manualCode} onChange={(e) => setManualCode(e.target.value)} placeholder="粘贴完整回调 URL 或 code 授权码" />
-                <button className="btn small primary" disabled={busy || !manualCode.trim()} onClick={completeManual}>提交授权码</button>
-              </div>
+            {cfg.identity && cfg.user_authorized !== false ? (
+              <Row label="OAuth 身份绑定" desc={`授权于 ${timeAgo(cfg.identity.bound_at)}`}>
+                <span className="dot dot-ok" /><b>{cfg.identity.name}</b>
+                <button className="btn small" disabled={busy} onClick={startOAuth}>重新授权</button>
+                <button className="link danger" disabled={busy} onClick={unbind}>解绑</button>
+              </Row>
+            ) : (
+              <Row label="OAuth 身份绑定" desc="按你的权限读取私有文档并识别提及">
+                <button className="btn small primary" disabled={busy || !cfg.app_id || !cfg.has_app_secret} onClick={startOAuth}>
+                  <Icon name="external" size={13} />打开飞书授权
+                </button>
+              </Row>
+            )}
+
+            {oauthFlow && (
+              <Row stack label="等待授权…" desc="未自动返回时，可手动打开授权链接或粘贴回调地址">
+                <div className="feishu-secret-row">
+                  <button className="btn small" onClick={() => openUrl(oauthFlow.authorize_url).catch(() => {})}>重新打开浏览器</button>
+                  <button className="btn small" onClick={() => copy(oauthFlow.authorize_url, "授权链接")}>复制授权链接</button>
+                </div>
+                <div className="feishu-secret-row">
+                  <input className="input" value={manualCode} onChange={(e) => setManualCode(e.target.value)} placeholder="粘贴完整回调 URL 或 code 授权码" />
+                  <button className="btn small primary" disabled={busy || !manualCode.trim()} onClick={completeManual}>提交授权码</button>
+                </div>
+              </Row>
+            )}
+
+            <Row label="建应用步骤参考">
+              <button className="btn small" aria-expanded={showGuide} onClick={() => setShowGuide(!showGuide)}>{showGuide ? "收起" : "查看步骤"}</button>
             </Row>
-          )}
-
-          <Row label="建应用步骤参考">
-            <button className="btn small" aria-expanded={showGuide} onClick={() => setShowGuide(!showGuide)}>{showGuide ? "收起" : "查看步骤"}</button>
-          </Row>
-          {showGuide && (
-            <div className="feishu-guide">
-              <ol>
-                <li>登录 <button className="link" onClick={() => openUrl("https://open.feishu.cn/app").catch(() => {})}>飞书开放平台</button> 创建企业自建应用并复制 App ID 与 App Secret。</li>
-                <li>在「安全设置 → 重定向 URL」添加 <code>{redirectPreview}</code>。</li>
-                <li>开通只读权限：<code>docx:document:readonly</code>、<code>bitable:app:readonly</code>、<code>sheets:spreadsheet:readonly</code>、<code>drive:drive:readonly</code>、<code>wiki:wiki:readonly</code>、<code>contact:user.base:readonly</code>，发布后点击上方授权。</li>
-              </ol>
-            </div>
-          )}
+            {showGuide && (
+              <div className="feishu-guide">
+                <ol>
+                  <li>登录 <button className="link" onClick={() => openUrl("https://open.feishu.cn/app").catch(() => {})}>飞书开放平台</button> 创建企业自建应用并复制 App ID 与 App Secret。</li>
+                  <li>在「安全设置 → 重定向 URL」添加 <code>{redirectPreview}</code>。</li>
+                  <li>开通只读权限：<code>docx:document:readonly</code>、<code>bitable:app:readonly</code>、<code>sheets:spreadsheet:readonly</code>、<code>drive:drive:readonly</code>、<code>wiki:wiki:readonly</code>、<code>contact:user.base:readonly</code>，发布后点击上方授权。</li>
+                </ol>
+              </div>
+            )}
+          </>
+        )}
       </Group>
     </>
   );

@@ -14,6 +14,7 @@ export function TeamStoragePanel({ spaceId }: { spaceId: string }) {
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [cleaningId, setCleaningId] = useState<string | null>(null);
+  const [policyOpen, setPolicyOpen] = useState(false);
 
   const [maxFileMb, setMaxFileMb] = useState("10");
   const [maxCapsuleMb, setMaxCapsuleMb] = useState("30");
@@ -188,47 +189,65 @@ export function TeamStoragePanel({ spaceId }: { spaceId: string }) {
       </div>
 
       <div className="card">
-        <div className="row-flex" style={{ margin: "0 0 4px" }}>
-          <b>配额与保留期配置</b>
-          <span className="muted small">默认保守值（10 MiB / 30 MiB / 1 GiB）适配轻型自托管 Hub，按需调大并自动写入审计日志</span>
-        </div>
-        <div className="storage-policy-grid">
-          <label className="field">
-            单文件上限 (MiB)
-            <input className="input" type="number" min={1} max={100} value={maxFileMb} onChange={(e) => setMaxFileMb(e.target.value)} />
-          </label>
-          <label className="field">
-            单胶囊上限 (MiB)
-            <input className="input" type="number" min={1} max={500} value={maxCapsuleMb} onChange={(e) => setMaxCapsuleMb(e.target.value)} />
-          </label>
-          <label className="field">
-            单胶囊最多文件数
-            <input className="input" type="number" min={1} max={16} value={maxCapsuleFiles} onChange={(e) => setMaxCapsuleFiles(e.target.value)} />
-          </label>
-          <label className="field">
-            团队总配额 (MiB)
-            <input className="input" type="number" min={50} max={102400} value={maxTeamMb} onChange={(e) => setMaxTeamMb(e.target.value)} />
-          </label>
-          <label className="field">
-            附件保留期 (天)
-            <input className="input" type="number" min={1} max={365} value={retentionDays} onChange={(e) => setRetentionDays(e.target.value)} />
-          </label>
-          <label className="field">
-            水位告警阈值 (%)
-            <input className="input" type="number" min={50} max={95} value={warnPercent} onChange={(e) => setWarnPercent(e.target.value)} />
-          </label>
-        </div>
-        <div className="row-flex" style={{ marginTop: 12, marginBottom: 0 }}>
+        <div className="row-flex" style={{ margin: 0 }}>
+          <div>
+            <b>配额与保留期配置</b>
+            <div className="muted small">
+              单文件 {maxFileMb} MiB · 单胶囊 {maxCapsuleMb} MiB / {maxCapsuleFiles} 个 · 团队 {maxTeamMb} MiB · 保留 {retentionDays} 天 · 告警 {warnPercent}%
+            </div>
+          </div>
+          <div className="spacer" />
           <button
             type="button"
-            className="btn small primary"
-            data-testid="storage-save-policy-btn"
-            disabled={saving}
-            onClick={savePolicy}
+            className="btn small"
+            data-testid="storage-policy-toggle"
+            aria-expanded={policyOpen}
+            onClick={() => setPolicyOpen((v) => !v)}
           >
-            {saving ? "保存中…" : "保存治理策略"}
+            {policyOpen ? "收起配额设置" : "调整配额与保留期"}
           </button>
         </div>
+        {policyOpen && (
+          <>
+            <div className="storage-policy-grid" style={{ marginTop: 10 }}>
+              <label className="field">
+                单文件上限 (MiB)
+                <input className="input" type="number" min={1} max={100} value={maxFileMb} onChange={(e) => setMaxFileMb(e.target.value)} />
+              </label>
+              <label className="field">
+                单胶囊上限 (MiB)
+                <input className="input" type="number" min={1} max={500} value={maxCapsuleMb} onChange={(e) => setMaxCapsuleMb(e.target.value)} />
+              </label>
+              <label className="field">
+                单胶囊最多文件数
+                <input className="input" type="number" min={1} max={16} value={maxCapsuleFiles} onChange={(e) => setMaxCapsuleFiles(e.target.value)} />
+              </label>
+              <label className="field">
+                团队总配额 (MiB)
+                <input className="input" type="number" min={50} max={102400} value={maxTeamMb} onChange={(e) => setMaxTeamMb(e.target.value)} />
+              </label>
+              <label className="field">
+                附件保留期 (天)
+                <input className="input" type="number" min={1} max={365} value={retentionDays} onChange={(e) => setRetentionDays(e.target.value)} />
+              </label>
+              <label className="field">
+                水位告警阈值 (%)
+                <input className="input" type="number" min={50} max={95} value={warnPercent} onChange={(e) => setWarnPercent(e.target.value)} />
+              </label>
+            </div>
+            <div className="row-flex" style={{ marginTop: 12, marginBottom: 0 }}>
+              <button
+                type="button"
+                className="btn small primary"
+                data-testid="storage-save-policy-btn"
+                disabled={saving}
+                onClick={savePolicy}
+              >
+                {saving ? "保存中…" : "保存治理策略"}
+              </button>
+            </div>
+          </>
+        )}
       </div>
 
       <div className="card">

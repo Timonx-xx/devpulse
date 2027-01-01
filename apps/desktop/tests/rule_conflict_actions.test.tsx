@@ -17,7 +17,7 @@ import {
   type RuleResolutionEntry,
 } from "../src/api";
 import { KbContextBill } from "../src/components/KbContextBill";
-import { setAllExpertFlags } from "../src/expertMode";
+import { setAllExpertFlags, setExpertFlag } from "../src/expertMode";
 import { AgentsSection } from "../src/pages/AgentsSection";
 import { actions, getState } from "../src/store";
 
@@ -109,14 +109,14 @@ test("新任务页冲突卡片提供四个可执行动作，且处理后提示�
     );
   });
 
-  expect(el.textContent).toContain("1 处重复设置");
+  expect(el.textContent).not.toContain("1 处重复设置");
   expect(el.textContent).not.toMatch(FORBIDDEN_JARGON);
 
   await act(async () => el.querySelector<HTMLButtonElement>(".kb-bill-head")!.click());
   expect(el.textContent).not.toMatch(FORBIDDEN_JARGON);
-  // 规则冲突明细默认关闭，仅显示温和提示，点击后展开 4 个动作
+  // 规则冲突明细默认关闭，仅显示温和提示，不静默翻转全局专家模式；开启 ruleConflicts 后展开 4 个动作
   expect(el.querySelector('[data-testid="kb-conflict-brief"]')).not.toBeNull();
-  await act(async () => el.querySelector<HTMLButtonElement>(".kb-bill-show-conflicts")!.click());
+  await act(async () => setExpertFlag("ruleConflicts", true));
   expect(el.textContent).toContain("1 项规则冲突已裁决");
 
   // 1. 保留生效版并停用被遮蔽版

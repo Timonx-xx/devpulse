@@ -43,6 +43,7 @@ import { RelayCard, RelayChip, RelayStartDialog, useRelay } from "../components/
 import { AttachStrip, useAttachments } from "../components/Attach";
 import { DriftPreActionDialog, TaskRequirementBar, VERDICT_META } from "../components/DriftWidgets";
 import { KbContextBill, type L2ExpandedItem } from "../components/KbContextBill";
+import { useExpertFlags } from "../expertMode";
 import { BotFeedback, useBotTimes } from "../components/PrivateBots";
 import { AgentPicker, ModelPicker, useAgentModel } from "../components/ModelPicker";
 import { AgentReadyGuardBanner, checkLocalAgentReadiness } from "../components/AgentReadyGuard";
@@ -1197,6 +1198,7 @@ function MoreMenu({
   const session = detail.sessions[detail.sessions.length - 1];
   const projects = useStore((s) => s.projects);
   const activeTeam = useStore(activeTeamOf);
+  const expertFlags = useExpertFlags();
   const canFork = detail.turns.some((t) => ["completed", "failed", "interrupted"].includes(t.status));
   const act = (f: () => Promise<unknown> | void) => async () => {
     setOpen(false);
@@ -1238,7 +1240,7 @@ function MoreMenu({
               disabled={running}
               onClick={act(() => onCompact())}
             >
-              结构化压缩上下文（重注 L0/L1）
+              {expertFlags.injectionDetails ? "结构化压缩上下文（重注 L0/L1）" : "压缩对话上下文"}
             </MenuItem>
             <MenuItem icon="spark"
               onClick={act(async () => {
@@ -1733,6 +1735,7 @@ function ItemView({
     "data-agent-id": agentId,
     "data-agent-name": agentName,
   };
+  const expertFlags = useExpertFlags();
   const agentAnchor = {
     "data-hl-msg": "1",
     "data-turn-id": turnId,
@@ -1807,19 +1810,29 @@ function ItemView({
       }
       if (p.type === "kb_tool_call") {
         if (hasKbNotice) return null;
+        const showTech = expertFlags.tokenBill || expertFlags.injectionDetails;
         return (
           <div className="notice">
             <Icon name="search" size={13} />
-            <span>L2 知识检索（{p.tool}）：{p.query_or_path}{p.tokens ? `（约 ${p.tokens} tok）` : ""}</span>
+            <span>
+              {showTech
+                ? `L2 知识检索（${p.tool}）：${p.query_or_path}${expertFlags.tokenBill && p.tokens ? `（约 ${p.tokens} tok）` : ""}`
+                : `查阅项目资料：${p.query_or_path}`}
+            </span>
           </div>
         );
       }
       if (p.type === "knowledge_expanded") {
         if (hasKbNotice) return null;
+        const showTech = expertFlags.tokenBill || expertFlags.injectionDetails;
         return (
           <div className="notice">
             <Icon name="book" size={13} />
-            <span>L2 按需展开：{p.title || p.path}{p.tokens ? `（约 ${p.tokens} tok）` : ""}</span>
+            <span>
+              {showTech
+                ? `L2 按需展开：${p.title || p.path}${expertFlags.tokenBill && p.tokens ? `（约 ${p.tokens} tok）` : ""}`
+                : `展开项目资料：${p.title || p.path}`}
+            </span>
           </div>
         );
       }
@@ -1828,7 +1841,7 @@ function ItemView({
           <div className="notice">
             <Icon name="search" size={13} />
             <span>
-              L2 日志检索（{p.datasource || "Loki"}）：{p.query} · 近 {p.window_minutes} 分钟，返回 {p.returned_lines} 条
+              {expertFlags.injectionDetails ? "L2 " : ""}日志检索（{p.datasource || "Loki"}）：{p.query} · 近 {p.window_minutes} 分钟，返回 {p.returned_lines} 条
               {p.truncated ? "（已限额截断）" : ""}
             </span>
           </div>
@@ -1841,7 +1854,7 @@ function ItemView({
             <span className="banner-t">{p.text}</span>
             {isLastTurn && (
               <button className="btn small primary" disabled={running || compacting} onClick={onCompact}>
-                {compacting ? "压缩中…" : "结构化压缩（重注 L0/L1）"}
+                {compacting ? "压缩中…" : expertFlags.injectionDetails ? "结构化压缩（重注 L0/L1）" : "压缩对话上下文"}
               </button>
             )}
           </div>

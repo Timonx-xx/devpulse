@@ -13,10 +13,10 @@ const PERSONAL = "personal";
  * 没有团队时先选「我自己用 / 和团队一起用」；有团队时页顶直接切换团队与个人，不受左下角空间影响。
  * 团队内再由 TeamFeishuSection 按成员 / 管理员分流。
  */
-export function FeishuSection() {
+export function FeishuSection({ initialSpaceId }: { initialSpaceId?: string } = {}) {
   const teams = useStore((s) => s.hubSpaces);
   const activeTeam = useStore(activeTeamOf);
-  const [picked, setPicked] = useState<string | null>(null);
+  const [picked, setPicked] = useState<string | null>(() => initialSpaceId ?? null);
   /** null 表示还在读取本机是否已用过个人飞书。 */
   const [hasPersonal, setHasPersonal] = useState<boolean | null>(null);
 

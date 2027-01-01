@@ -227,8 +227,13 @@ test("空状态与开发者模式切换：开启开发者模式后展示挂载�
   expect(container.textContent).toContain("密钥仅保存在本机 macOS 系统钥匙串。");
   expect(container.textContent).not.toContain("本机macOS");
   expect(container.textContent).not.toContain("挂载本地开发目录");
+  expect(container.querySelector('[data-testid="plugins-more-panel"]')).toBeNull();
 
-  const devCheckbox = container.querySelector<HTMLInputElement>("input[type=checkbox]")!;
+  await act(async () => {
+    container.querySelector<HTMLButtonElement>('[data-testid="plugins-more-toggle"]')!.click();
+  });
+
+  const devCheckbox = container.querySelector<HTMLInputElement>('[data-testid="plugins-more-panel"] input[type=checkbox]')!;
   expect(devCheckbox.classList.contains("switch")).toBe(true);
   await act(async () => {
     devCheckbox.click();
@@ -264,7 +269,13 @@ test("根据 config_schema 自动生成原生控件，支持系统凭据库密�
     cfgBtn.click();
   });
 
-  // 子进程显性提醒横幅
+  // 启用插件开关统一使用 .switch；权限与签名明细默认折叠，点击展开后显示受管子进程横幅
+  const enableSwitch = container.querySelector<HTMLInputElement>('input[aria-label="启用插件 钉钉群机器人"]')!;
+  expect(enableSwitch.classList.contains("switch")).toBe(true);
+  expect(container.querySelector("[data-testid=plugin-process-banner]")).toBeNull();
+  await act(async () => {
+    container.querySelector<HTMLButtonElement>('[data-testid="plugin-tech-details-toggle"]')!.click();
+  });
   expect(container.querySelector("[data-testid=plugin-process-banner]")?.textContent).toContain(
     "将以受管本地子进程运行",
   );

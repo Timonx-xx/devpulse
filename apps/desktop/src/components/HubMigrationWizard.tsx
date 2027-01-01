@@ -182,6 +182,10 @@ export function HubMigrationWizard({
   const [passphrase, setPassphrase] = useState("");
   const [freezeOnExport, setFreezeOnExport] = useState(true);
   const [reconnectFeishu, setReconnectFeishu] = useState(true);
+  const [showStep1Adv, setShowStep1Adv] = useState(false);
+  const [showStep2Details, setShowStep2Details] = useState(false);
+  const [editStep3Params, setEditStep3Params] = useState(false);
+  const [showStep3Adv, setShowStep3Adv] = useState(false);
 
   const [busy, setBusy] = useState(false);
   const [actionErr, setActionErr] = useState<string | null>(null);
@@ -654,15 +658,27 @@ export function HubMigrationWizard({
                 )}
               </div>
 
-              <label className="mig-check">
-                <input
-                  type="checkbox"
-                  checked={freezeOnExport}
-                  onChange={(e) => setFreezeOnExport(e.target.checked)}
-                  disabled={busy}
-                />
-                <span>导出前自动将旧中心设为只读冻结并断开旧中心飞书机器人连接（强烈推荐，彻底防双写与双机器人）</span>
-              </label>
+              <div>
+                <button
+                  type="button"
+                  className="link small"
+                  aria-expanded={showStep1Adv}
+                  onClick={() => setShowStep1Adv((v) => !v)}
+                >
+                  {showStep1Adv ? "收起高级迁移选项" : "高级迁移选项（默认导出前只读冻结旧中心）"}
+                </button>
+                {showStep1Adv && (
+                  <label className="mig-check" style={{ marginTop: 6 }}>
+                    <input
+                      type="checkbox"
+                      checked={freezeOnExport}
+                      onChange={(e) => setFreezeOnExport(e.target.checked)}
+                      disabled={busy}
+                    />
+                    <span>导出前自动将旧中心设为只读冻结并断开旧中心飞书机器人连接（强烈推荐，彻底防双写与双机器人）</span>
+                  </label>
+                )}
+              </div>
 
               <div className="team-panel-acts">
                 <button
@@ -706,31 +722,49 @@ export function HubMigrationWizard({
                   </div>
                   <div className="mig-hash-list small">
                     <div>本地路径：<code>{exported.file_path}</code></div>
-                    <div>迁移包编号：<code>{exported.manifest.bundle_id}</code></div>
-                    <div>密文 SHA-256：<code>{exported.manifest.hashes.ciphertext_sha256}</code></div>
-                    <div>数据库 SHA-256：<code>{exported.manifest.hashes.db_sha256}</code></div>
-                    <div>附件集合哈希：<code>{exported.manifest.hashes.attachments_merkle_sha256}</code></div>
+                    <div>
+                      成员 {exported.manifest.counts.users_total} 人 · 项目 {exported.manifest.counts.projects_total} 个 · 胶囊 {exported.manifest.counts.capsules} 条 · 知识库 {exported.manifest.counts.kb_entries} 篇 · 附件对象 {exported.manifest.counts.capsule_attachment_objects} 个
+                    </div>
                   </div>
+                  <button
+                    type="button"
+                    className="link small"
+                    data-testid="mig-step2-details-toggle"
+                    aria-expanded={showStep2Details}
+                    onClick={() => setShowStep2Details((v) => !v)}
+                  >
+                    {showStep2Details ? "收起详细计数与 SHA-256 哈希" : `查看全部 ${MIGRATION_COUNT_ROWS.length} 项计数与 SHA-256 哈希`}
+                  </button>
                 </div>
 
-                <div className="mig-table-wrap">
-                  <table className="mig-table">
-                    <thead>
-                      <tr>
-                        <th>数据项</th>
-                        <th style={{ textAlign: "right" }}>导出清单计数</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {MIGRATION_COUNT_ROWS.map((spec) => (
-                        <tr key={spec.key}>
-                          <td>{spec.label}</td>
-                          <td style={{ textAlign: "right" }}>{fmtCountVal(spec, exported.manifest.counts)}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
+                {showStep2Details && (
+                  <>
+                    <div className="mig-hash-list small">
+                      <div>迁移包编号：<code>{exported.manifest.bundle_id}</code></div>
+                      <div>密文 SHA-256：<code>{exported.manifest.hashes.ciphertext_sha256}</code></div>
+                      <div>数据库 SHA-256：<code>{exported.manifest.hashes.db_sha256}</code></div>
+                      <div>附件集合哈希：<code>{exported.manifest.hashes.attachments_merkle_sha256}</code></div>
+                    </div>
+                    <div className="mig-table-wrap">
+                      <table className="mig-table">
+                        <thead>
+                          <tr>
+                            <th>数据项</th>
+                            <th style={{ textAlign: "right" }}>导出清单计数</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {MIGRATION_COUNT_ROWS.map((spec) => (
+                            <tr key={spec.key}>
+                              <td>{spec.label}</td>
+                              <td style={{ textAlign: "right" }}>{fmtCountVal(spec, exported.manifest.counts)}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </>
+                )}
 
                 <div className="team-panel-acts">
                   <button type="button" className="btn primary" onClick={() => setStep(3)}>
@@ -746,11 +780,14 @@ export function HubMigrationWizard({
         )}
 
         {/* Step 3: 导入新中心并校验 */}
-        {step === 3 && (
+        {step === 3 && (() => {
+          const step3ReadyFromStep1 = targetReady && passphrase.trim().length >= 8 && !(targetProbe?.setup_token_required === true && !setupToken.trim());
+          const showStep3Inputs = editStep3Params || !step3ReadyFromStep1;
+          return (
           <div className="mig-stack">
             <div className="mig-form-card">
               <h4>向全新空白 Hub 导入迁移包并执行完整性校验</h4>
-              <div className="mig-meta-box small">
+              <div className="mig-meta-box small" data-testid="mig-step3-summary">
                 <div>
                   <span className="muted">本地迁移包：</span>
                   <code>{exported ? exported.file_path : "尚未选择"}</code>
@@ -758,85 +795,120 @@ export function HubMigrationWizard({
                 <div>
                   <span className="muted">目标新中心：</span>
                   <code>{cleanTarget || "尚未填写"}</code>
+                  {targetReady && <span className="pill team-st-ok" style={{ marginLeft: 6 }}>已探测就绪</span>}
                 </div>
-              </div>
-
-              <div className="team-form-grid">
-                <label className="field">
-                  <span>目标新 Hub 地址</span>
-                  <div className="mig-inline">
-                    <input
-                      className="input"
-                      value={targetUrl}
-                      onChange={(e) => changeTarget(e.target.value)}
-                      placeholder="https://new-hub.example.com"
-                      disabled={busy || probingTarget}
-                    />
-                    <button type="button" className="btn small" disabled={probingTarget || busy} onClick={probeTarget}>
-                      {probingTarget ? "探测中…" : "探测"}
+                {step3ReadyFromStep1 && !editStep3Params && (
+                  <div className="row-flex" style={{ margin: "4px 0 0", justifyContent: "space-between" }}>
+                    <span className="muted">已复用第 1 步校验通过的新中心地址与加密口令，无需重复填写。</span>
+                    <button
+                      type="button"
+                      className="link small"
+                      data-testid="mig-step3-edit-toggle"
+                      onClick={() => setEditStep3Params(true)}
+                    >
+                      修改目标或口令
                     </button>
                   </div>
-                </label>
-                <label className="field">
-                  <span>迁移包加密口令</span>
-                  <input
-                    className="input team-mono-input"
-                    type="password"
-                    autoComplete="off"
-                    value={passphrase}
-                    onChange={(e) => setPassphrase(e.target.value)}
-                    placeholder="与导出时相同的口令"
-                    disabled={busy}
-                  />
-                </label>
+                )}
               </div>
 
-              {!targetReady && <p role="status">{targetProbeErr || "请探测并确认目标为空白中心后再导入"}</p>}
-              {targetProbe && !targetProbe.initialized && !targetProbe.closed && targetProbe.setup_token_required === true && (
-                <label className="field">
-                  <span>
-                    新中心初始化口令<em className="team-req" aria-hidden="true">*</em>
-                    <span className="muted small">（必填）</span>
-                  </span>
-                  <input
-                    className="input"
-                    aria-label="新中心初始化口令"
-                    aria-required="true"
-                    required
-                    type="password"
-                    autoComplete="off"
-                    value={setupToken}
-                    onChange={(e) => setSetupToken(e.target.value)}
-                    placeholder="请输入新服务器配置的 DEVPULSE_HUB_SETUP_TOKEN"
-                    disabled={busy}
-                  />
-                </label>
-              )}
-              {targetProbe && !targetProbe.initialized && !targetProbe.closed && targetProbe.setup_token_required == null && (
-                <label className="field">
-                  <span>新中心初始化口令（旧版 Hub 兼容 · 选填）</span>
-                  <input
-                    className="input"
-                    aria-label="新中心初始化口令"
-                    type="password"
-                    autoComplete="off"
-                    value={setupToken}
-                    onChange={(e) => setSetupToken(e.target.value)}
-                    placeholder="若新服务器设置了 DEVPULSE_HUB_SETUP_TOKEN 请填写，未设置可留空"
-                    disabled={busy}
-                  />
-                </label>
+              {showStep3Inputs && (
+                <>
+                  <div className="team-form-grid">
+                    <label className="field">
+                      <span>目标新 Hub 地址</span>
+                      <div className="mig-inline">
+                        <input
+                          className="input"
+                          value={targetUrl}
+                          onChange={(e) => changeTarget(e.target.value)}
+                          placeholder="https://new-hub.example.com"
+                          disabled={busy || probingTarget}
+                        />
+                        <button type="button" className="btn small" disabled={probingTarget || busy} onClick={probeTarget}>
+                          {probingTarget ? "探测中…" : "探测"}
+                        </button>
+                      </div>
+                    </label>
+                    <label className="field">
+                      <span>迁移包加密口令</span>
+                      <input
+                        className="input team-mono-input"
+                        type="password"
+                        autoComplete="off"
+                        value={passphrase}
+                        onChange={(e) => setPassphrase(e.target.value)}
+                        placeholder="与导出时相同的口令"
+                        disabled={busy}
+                      />
+                    </label>
+                  </div>
+
+                  {!targetReady && <p role="status">{targetProbeErr || "请探测并确认目标为空白中心后再导入"}</p>}
+                  {targetProbe && !targetProbe.initialized && !targetProbe.closed && targetProbe.setup_token_required === true && (
+                    <label className="field">
+                      <span>
+                        新中心初始化口令<em className="team-req" aria-hidden="true">*</em>
+                        <span className="muted small">（必填）</span>
+                      </span>
+                      <input
+                        className="input"
+                        aria-label="新中心初始化口令"
+                        aria-required="true"
+                        required
+                        type="password"
+                        autoComplete="off"
+                        value={setupToken}
+                        onChange={(e) => setSetupToken(e.target.value)}
+                        placeholder="请输入新服务器配置的初始化口令"
+                        disabled={busy}
+                      />
+                    </label>
+                  )}
+                  {targetProbe && !targetProbe.initialized && !targetProbe.closed && targetProbe.setup_token_required == null && (
+                    <label className="field">
+                      <span>新中心初始化口令（旧版 Hub 兼容 · 选填）</span>
+                      <input
+                        className="input"
+                        aria-label="新中心初始化口令"
+                        type="password"
+                        autoComplete="off"
+                        value={setupToken}
+                        onChange={(e) => setSetupToken(e.target.value)}
+                        placeholder="若新服务器设置了初始化口令请填写，未设置可留空"
+                        disabled={busy}
+                      />
+                    </label>
+                  )}
+                  {step3ReadyFromStep1 && editStep3Params && (
+                    <button type="button" className="link small" onClick={() => setEditStep3Params(false)}>
+                      完成修改
+                    </button>
+                  )}
+                </>
               )}
 
-              <label className="mig-check">
-                <input
-                  type="checkbox"
-                  checked={reconnectFeishu}
-                  onChange={(e) => setReconnectFeishu(e.target.checked)}
-                  disabled={busy}
-                />
-                <span>导入校验通过后，在新中心自动重连飞书机器人连接（旧中心已断开，确保单机器人在线）</span>
-              </label>
+              <div>
+                <button
+                  type="button"
+                  className="link small"
+                  aria-expanded={showStep3Adv}
+                  onClick={() => setShowStep3Adv((v) => !v)}
+                >
+                  {showStep3Adv ? "收起高级迁移选项" : "高级迁移选项（默认导入后自动重连飞书机器人）"}
+                </button>
+                {showStep3Adv && (
+                  <label className="mig-check" style={{ marginTop: 6 }}>
+                    <input
+                      type="checkbox"
+                      checked={reconnectFeishu}
+                      onChange={(e) => setReconnectFeishu(e.target.checked)}
+                      disabled={busy}
+                    />
+                    <span>导入校验通过后，在新中心自动重连飞书机器人连接（旧中心已断开，确保单机器人在线）</span>
+                  </label>
+                )}
+              </div>
 
               <p className="muted small">
                 新中心会先在隔离暂存库解密并逐项校验全部 SHA-256 哈希、条目计数与飞书/备份密文可解密性；若任何一项失败，新中心保持完全空白，旧中心可随时一键回滚解冻继续服务。
@@ -857,7 +929,8 @@ export function HubMigrationWizard({
               </div>
             </div>
           </div>
-        )}
+          );
+        })()}
 
         {/* Step 4: 校验结果、封存旧中心、切换与迁移报告 */}
         {step === 4 && (

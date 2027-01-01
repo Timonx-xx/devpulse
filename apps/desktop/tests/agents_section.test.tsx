@@ -3,12 +3,15 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { beforeEach, expect, test, vi } from "vitest";
 import { api, type AgentDiscovery, type AgentNativeProfile, type AgentProbe, type EngineSettings } from "../src/api";
+import { setAllExpertFlags, setExpertFlag } from "../src/expertMode";
 import { getState } from "../src/store";
 import { AgentsSection } from "../src/pages/AgentsSection";
 
 vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
 
 beforeEach(() => {
+  localStorage.clear();
+  setAllExpertFlags(false);
   Object.assign(getState(), {
     discoveredAgents: [],
     agentProbes: {},
@@ -336,6 +339,10 @@ test("二级详情页保留规则只读预览、Skills 与 MCP 启停落库覆�
     await act(async () => root.render(<AgentsSection s={{} as EngineSettings} save={vi.fn()} />));
     await act(async () => el.querySelector<HTMLButtonElement>(".agent-row-btn")!.click());
 
+    // 规则、Skills 与 MCP 默认折叠，点击展开后查看；环境变量键与只读标定接入专家模式门控
+    expect(el.textContent).not.toContain("~/.codex/AGENTS.md");
+    await act(async () => el.querySelector<HTMLButtonElement>('[data-testid="agent-resources-toggle"]')!.click());
+
     // 规则页签：只读预览、外部打开，无 textarea 正文编辑框
     expect(el.textContent).toContain("~/.codex/AGENTS.md");
     expect(el.querySelector(".agent-inspector textarea")).toBeNull();
@@ -356,11 +363,13 @@ test("二级详情页保留规则只读预览、Skills 与 MCP 启停落库覆�
       expect.objectContaining({ disabled_skills: ["smart-commit"] }),
     );
 
-    // 切到 MCP 页签：仅显示环境变量键名（值未读取），零凭据值
+    // 切到 MCP 页签：普通模式不暴露环境变量键名与标为只读按钮；开启专家模式后展示环境变量键名（零凭据值）
     const mcpTab = [...el.querySelectorAll<HTMLButtonElement>("button[role='tab']")].find((b) => b.textContent?.includes("MCP"))!;
     await act(async () => mcpTab.click());
     expect(el.textContent).toContain("ext_api");
     expect(el.textContent).toContain("https://mcp.local/endpoint");
+    expect(el.textContent).not.toContain("环境变量键：API_KEY");
+    await act(async () => setExpertFlag("ruleConflicts", true));
     expect(el.textContent).toContain("环境变量键：API_KEY（值未读取）");
     expect(el.textContent).toContain("未确认只读");
   } finally {
@@ -392,6 +401,10 @@ test("列表行展示冲突计数徽标，点击直达详情页冲突分区并�
   try {
     await act(async () => root.render(<AgentsSection s={{} as EngineSettings} save={vi.fn()} />));
     expect(el.querySelector('[data-testid="agent-detail-page"]')).toBeNull();
+    // 默认关闭 ruleConflicts 时列表行不展示冲突徽标
+    expect([...el.querySelectorAll<HTMLElement>(".agent-row-tag.warn")].find((b) => b.textContent === "冲突 1")).toBeUndefined();
+    // 开启 ruleConflicts 专家开关后展示冲突徽标并可直达冲突分区
+    await act(async () => setExpertFlag("ruleConflicts", true));
     const badge = [...el.querySelectorAll<HTMLElement>(".agent-row-tag.warn")].find((b) => b.textContent === "冲突 1")!;
     await act(async () => badge.click());
     expect(el.querySelector('[data-testid="agent-detail-page"]')).not.toBeNull();
@@ -445,9 +458,10 @@ test("二级详情页高级配置支持原生与 ACP 双驱动协议切换", asy
   try {
     await act(async () => root.render(<AgentsSection s={{} as EngineSettings} save={vi.fn()} />));
     await act(async () => el.querySelector<HTMLButtonElement>(".agent-row-btn")!.click());
-    const cfgBtn = el.querySelector<HTMLButtonElement>(".agent-adv-toggle")!;
+    const cfgBtn = el.querySelector<HTMLButtonElement>('[data-testid="agent-advanced-toggle"]')!;
     await act(async () => cfgBtn.click());
     expect(el.textContent).toContain("驱动协议（原生 / ACP）");
+    expect(el.textContent).not.toContain("项目资料读取方式");
   } finally {
     await act(async () => root.unmount());
     el.remove();

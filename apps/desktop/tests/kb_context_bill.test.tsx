@@ -147,11 +147,10 @@ test("普通模式默认仅展示人话参考资料，不暴露 token 细目；�
   expect(expandedPlain).not.toContain("外置工具说明");
   expect(container.querySelector(".kb-bill-adv-btn")).toBeNull();
 
-  // 点击「查看用量账单」只单独开启 tokenBill，不暴露注入细目/任务类型微调
-  const expertToggle = container.querySelector<HTMLButtonElement>(".kb-bill-expert-toggle")!;
-  expect(expertToggle.textContent).toContain("查看用量账单");
+  // 普通模式不提供在任务卡片内静默翻转全局 expertMode 的按钮，需通过专家设置开启 tokenBill
+  expect(container.querySelector(".kb-bill-expert-toggle")).toBeNull();
   await act(async () => {
-    expertToggle.click();
+    setExpertFlag("tokenBill", true);
   });
 
   const tokenOnlyText = container.textContent ?? "";
@@ -389,9 +388,9 @@ test("展示原生税、规则冲突裁决明细与派活前一键改判按钮�
     );
   });
 
-  // 普通模式折叠态：人话提示重复设置，不展示 token 账单与 Skills/外部服务固定前缀账单
+  // 普通模式折叠态：关闭 ruleConflicts 时不展示重复设置徽标，不展示 token 账单与 Skills/外部服务固定前缀账单
   const collapsedPlain = container.textContent ?? "";
-  expect(collapsedPlain).toContain("2 处重复设置");
+  expect(collapsedPlain).not.toContain("2 处重复设置");
   expect(collapsedPlain).not.toMatch(/token/i);
   expect(collapsedPlain).not.toMatch(FORBIDDEN_JARGON);
 
@@ -407,8 +406,8 @@ test("展示原生税、规则冲突裁决明细与派活前一键改判按钮�
 
   // 分别开启 tokenBill 与 ruleConflicts 后，展示完整原生税、精简提示与规则裁决明细
   await act(async () => {
-    container.querySelector<HTMLButtonElement>(".kb-bill-expert-toggle")!.click();
-    container.querySelector<HTMLButtonElement>(".kb-bill-show-conflicts")!.click();
+    setExpertFlag("tokenBill", true);
+    setExpertFlag("ruleConflicts", true);
   });
   const expanded = container.textContent ?? "";
   expect(expanded).toContain("2 项规则冲突已裁决");

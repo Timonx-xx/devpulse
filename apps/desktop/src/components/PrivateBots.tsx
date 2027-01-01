@@ -388,7 +388,7 @@ function PermissionScopeEditor({
         <div className="bot-iso-panel" data-testid="bot-iso-panel">
           <Row
             label="桌面审批严格度"
-            desc="Bot 发起的本机任务绝不继承全局「完全放开」模式，所有危险操作或每一步均可锁定在桌面人工确认。"
+            desc="Bot 发起的本机任务绝不继承全局「全部允许」模式，所有危险操作或每一步均可锁定在桌面人工确认。"
           >
             <Select
               label="桌面审批严格度"
@@ -556,6 +556,7 @@ export function PrivateBots() {
   const [wakeDialogBotId, setWakeDialogBotId] = useState<string | null>(null);
   const [wakeUrl, setWakeUrl] = useState("");
   const [wakeSecret, setWakeSecret] = useState("");
+  const [wakeSecretVisible, setWakeSecretVisible] = useState(false);
   const [wakeAuth, setWakeAuth] = useState("");
   const [wakeAuthDirty, setWakeAuthDirty] = useState(false);
   const [wakeRole, setWakeRole] = useState("");
@@ -962,11 +963,11 @@ export function PrivateBots() {
     const pollWake = async () => {
       try {
         const res = await request<WakeStatusResult>("wake_status", { id: wakeDialogBotId });
-        if (cancelled || !res) return;
-        setWakeLiveConfigured(Boolean(res.wake_configured));
-        setWakeLiveSummary(res.wake_summary ?? null);
+        if (cancelled || !res || typeof res !== "object") return;
+        if (typeof res.wake_configured === "boolean") setWakeLiveConfigured(res.wake_configured);
+        if (res.wake_summary !== undefined) setWakeLiveSummary(res.wake_summary ?? null);
         if (Array.isArray(res.wake_history)) setWakeLiveHistory(res.wake_history);
-        setWakeTicketExpiresAt(res.ticket_expires_at ?? null);
+        if (res.ticket_expires_at !== undefined) setWakeTicketExpiresAt(res.ticket_expires_at ?? null);
         if (
           wakeTicket &&
           wakeTicket.bot_id === wakeDialogBotId &&
@@ -1001,6 +1002,7 @@ export function PrivateBots() {
     setWakeUrl(b.wake_summary?.url ?? "");
     // 已配置时默认留空（保存时自动沿用旧密钥）；未配置时预生成 48 位密钥供展开高级项时随时复制
     setWakeSecret(b.wake_configured ? "" : genWakeSecret());
+    setWakeSecretVisible(false);
     setWakeAuth("");
     setWakeAuthDirty(false);
     setWakeRole(b.wake_summary?.as_role ?? "");
@@ -2041,6 +2043,8 @@ export function PrivateBots() {
                       <div className="bot-wake-link-row">
                         <input
                           className="input bot-wake-mono"
+                          type={wakeSecretVisible ? "text" : "password"}
+                          autoComplete="new-password"
                           aria-label="唤醒签名密钥"
                           placeholder={
                             wakeLiveConfigured
@@ -2050,6 +2054,14 @@ export function PrivateBots() {
                           value={wakeSecret}
                           onChange={(e) => setWakeSecret(e.target.value)}
                         />
+                        <button
+                          type="button"
+                          className="btn small"
+                          aria-label={wakeSecretVisible ? "隐藏签名密钥" : "显示签名密钥"}
+                          onClick={() => setWakeSecretVisible((v) => !v)}
+                        >
+                          {wakeSecretVisible ? "隐藏" : "显示"}
+                        </button>
                         <button
                           type="button"
                           className="btn small"
@@ -2073,6 +2085,8 @@ export function PrivateBots() {
                       <span className="bot-wake-lbl">Authorization</span>
                       <input
                         className="input bot-wake-mono"
+                        type="password"
+                        autoComplete="new-password"
                         aria-label="唤醒 Authorization 头"
                         placeholder={
                           wakeLiveSummary?.has_auth_header && !wakeAuthDirty

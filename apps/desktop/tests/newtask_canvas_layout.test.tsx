@@ -393,15 +393,16 @@ describe("NewTaskPage progressive disclosure & continuable tasks", () => {
     expect(host.querySelector('[data-testid="nt-advanced-panel"]')).toBeNull();
     expect(host.textContent).not.toMatch(/token/i);
 
-    // 展开高级面板后才看到执行方式与人话参考资料，且普通模式仍无 token 细目
+    // 展开高级面板后不重复出现工作方式/先看方案/随便聊聊三处重复开关，只保留需求关联与人话参考资料
     const toggle = host.querySelector<HTMLButtonElement>('[data-testid="nt-advanced-toggle"]')!;
     await act(async () => {
       toggle.click();
     });
     const panel = host.querySelector('[data-testid="nt-advanced-panel"]');
     expect(panel).not.toBeNull();
-    expect(panel!.textContent).toContain("先看方案，再动手改");
-    expect(panel!.textContent).toContain("随便聊聊");
+    expect(panel!.textContent).not.toContain("先看方案，再动手改");
+    expect(panel!.textContent).not.toContain("随便聊聊");
+    expect(panel!.textContent).toContain("关联需求与验收标准");
     expect(panel!.textContent).toContain("已参考 1 篇项目资料");
     expect(panel!.textContent).not.toMatch(/token/i);
 
@@ -460,12 +461,16 @@ describe("NewTaskPage progressive disclosure & continuable tasks", () => {
     expect(host.querySelector('[data-testid="nt-active-flags"]')?.textContent).toContain("直接改当前目录");
     expect(host.querySelector('[data-testid="nt-home-centerpiece"]')?.textContent).toContain("直接改原目录（分支保护）");
 
-    // 切换为临时会话时主视觉文案随之变化，且仍保留清除入口
-    const scratchSwitch = [...host.querySelectorAll<HTMLLabelElement>(".nt-row")]
-      .find((r) => r.textContent?.includes("随便聊聊"))!
-      .querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    // 顶栏项目选择器直接切换为临时会话时主视觉文案随之变化，且仍保留清除入口
+    const projSelect = host.querySelector<HTMLButtonElement>('[aria-label^="项目："]')!;
     await act(async () => {
-      scratchSwitch.click();
+      projSelect.click();
+    });
+    const scratchOpt = [...document.querySelectorAll<HTMLButtonElement>('[role="option"]')].find((b) =>
+      b.textContent?.includes("临时会话"),
+    )!;
+    await act(async () => {
+      scratchOpt.click();
     });
     expect(host.querySelector('[data-testid="nt-home-centerpiece"]')?.textContent).toContain("随手一记，不惊动代码库");
     expect(host.querySelector(".nt-ctx-summary")?.textContent).toBe("临时会话");
