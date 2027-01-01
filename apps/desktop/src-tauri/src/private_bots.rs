@@ -283,6 +283,7 @@ pub async fn on_remote_revoked(e: &Arc<Engine>, bot_id: &str) {
     for name in [bot_id.to_owned(), format!("wake-{bot_id}")] {
         gw::delete_secret_compat(&name);
     }
+    gw::wake::clear_pending(bot_id);
     clear_hub_health(bot_id);
     let _ = reconcile(e).await;
 }
@@ -737,6 +738,7 @@ pub async fn private_bot(
                     let s = store(&st);
                     b["wake_configured"] = json!(effective_configured);
                     b["wake_summary"] = effective_summary.unwrap_or(Value::Null);
+                    b["pending_wake_summary"] = gw::wake::pending_summary(&bid).unwrap_or(Value::Null);
                     b["wake_history"] = json!(s.bot_wake_history(&bid, 10).unwrap_or_default());
                     b["wake_ticket_expires_at"] = json!(s.bot_wake_ticket_status(&bid).ok().flatten());
                 }
@@ -882,6 +884,7 @@ pub async fn private_bot(
                 .ok()
                 .and_then(|bs| bs.into_iter().find(|b| b["id"] == id && b["enabled"] == 0));
             let removed = store(&st).bot_cancel_invite(id).map_err(err)?;
+            gw::wake::clear_pending(id);
             clear_hub_health(id);
             if let Some(b) = pending {
                 gw::delete_secret_compat(id);
@@ -1252,9 +1255,14 @@ pub async fn private_bot(
                 .bots()
                 .ok()
                 .and_then(|bs| bs.into_iter().find(|b| b["id"] == id));
-            if let Some(b) = binding
+            let is_hub_v2 = binding.as_ref().is_some_and(|b| b["mode"] == "hub_v2");
+            let space_owned = binding
+                .as_ref()
+                .and_then(|b| b["space"].as_str())
+                .map(str::to_owned);
+            if let Some(ref b) = binding
                 && b["mode"] == "hub_v2"
-                && let Some(space) = b["space"].as_str()
+                && let Some(ref space) = space_owned
             {
                 let bot_name = b["profile"]["name"].as_str().unwrap_or("");
                 bridge_v2(
@@ -1290,12 +1298,71 @@ pub async fn private_bot(
                 set_hub_health(id, true, None);
             }
             store(&st).bot_confirm(id, &normalized).map_err(err)?;
+            // 配对时若 Bot 自动携带了通知配置，且用户未取消勾选，则随确认一并激活并同步至 Hub
+            let apply_pending_wake = data["apply_pending_wake"].as_bool().unwrap_or(true);
+            let mut wake_auto_configured = false;
+            let mut wake_summary = Value::Null;
+            if let Some(pending) = gw::wake::take_pending(id)
+                && apply_pending_wake
+                && let Some(url) = pending["url"].as_str()
+                && let Some(secret) = pending["secret"].as_str()
+            {
+                let auth_header = pending["auth_header"].as_str();
+                let allow_private = pending["allow_private"].as_bool().unwrap_or(false);
+                let as_role = pending["as_role"].as_str().unwrap_or("");
+                if gw::wake::configure_direct(
+                    id,
+                    url,
+                    secret,
+                    auth_header,
+                    allow_private,
+                    Some(as_role),
+                )
+                .is_ok()
+                {
+                    wake_auto_configured = true;
+                    wake_summary = gw::wake::summary(id).unwrap_or(Value::Null);
+                    if is_hub_v2 && let Some(ref space) = space_owned {
+                        let synced = bridge_v2(
+                            &st.engine,
+                            &st.hub,
+                            space,
+                            "wake/set",
+                            json!({
+                                "bot": id,
+                                "as_role": as_role,
+                                "url": url,
+                                "secret": secret,
+                                "auth_header": auth_header,
+                                "allow_private": allow_private,
+                            }),
+                        )
+                        .await;
+                        if synced.is_ok() {
+                            set_hub_wake_cache(
+                                id,
+                                Some(json!({
+                                    "url": url,
+                                    "allow_private": allow_private,
+                                    "has_auth_header": auth_header.is_some_and(|s| !s.trim().is_empty()),
+                                    "as_role": as_role,
+                                    "source": "hub",
+                                })),
+                            );
+                        } else {
+                            gw::wake::mark_pending_hub_sync(id);
+                        }
+                    }
+                }
+            }
             let _ = reconcile(&st.engine).await;
             SIGNAL.notify_one();
             Ok(json!({
                 "ok": true,
                 "id": id,
                 "binding_state": "awaiting_handshake",
+                "wake_auto_configured": wake_auto_configured,
+                "wake_summary": wake_summary,
             }))
         }
         "ungrant_local" => {
@@ -1315,6 +1382,7 @@ pub async fn private_bot(
                 let _ = st.engine.interrupt(&task_id).await;
             }
             gw::delete_secret_compat(&format!("wake-{id}"));
+            gw::wake::clear_pending(id);
             clear_hub_health(id);
             clear_hub_wake_cache(id);
             reconcile(&st.engine).await?;
@@ -1349,6 +1417,7 @@ pub async fn private_bot(
             for name in [id.to_owned(), format!("wake-{id}")] {
                 gw::delete_secret_compat(&name);
             }
+            gw::wake::clear_pending(id);
             clear_hub_health(id);
             clear_hub_wake_cache(id);
             reconcile(&st.engine).await?;
@@ -1362,13 +1431,24 @@ pub async fn private_bot(
             Ok(json!(true))
         }
         "wake_config" => {
-            // Wake 2.0 桌面端图形直配（支持显式允许本机回环/LAN/Tailscale 与可选 Authorization 头）
+            // Wake 2.0 桌面端图形直配：签名密钥可选（未填时自动沿用旧密钥或自动生成），私网地址自动识别
             let url = data["url"].as_str().ok_or("请填写唤醒 Webhook 地址")?;
-            let secret = data["secret"].as_str().ok_or("请填写至少 16 位签名密钥")?;
+            let secret_opt = data["secret"].as_str();
             let auth_header = data["auth_header"].as_str();
-            let allow_private = data["allow_private"] == true;
+            let keep_existing_auth = data["keep_existing_auth"] == true;
+            let allow_private = data["allow_private"]
+                .as_bool()
+                .unwrap_or_else(|| gw::wake::is_likely_private_url(url));
             let as_role = data["as_role"].as_str();
-            gw::wake::configure_direct(id, url, secret, auth_header, allow_private, as_role)?;
+            let (effective_secret, effective_auth, secret_generated) = gw::wake::configure_direct_ex(
+                id,
+                url,
+                secret_opt,
+                auth_header,
+                keep_existing_auth,
+                allow_private,
+                as_role,
+            )?;
             let binding = store(&st)
                 .bots()
                 .ok()
@@ -1386,8 +1466,8 @@ pub async fn private_bot(
                         "bot": id,
                         "as_role": as_role.unwrap_or(""),
                         "url": url,
-                        "secret": secret,
-                        "auth_header": auth_header,
+                        "secret": effective_secret,
+                        "auth_header": effective_auth.as_deref(),
                         "allow_private": allow_private
                     }),
                 )
@@ -1397,16 +1477,21 @@ pub async fn private_bot(
                     Some(json!({
                         "url": url,
                         "allow_private": allow_private,
-                        "has_auth_header": auth_header.is_some_and(|s| !s.trim().is_empty()),
+                        "has_auth_header": effective_auth.as_deref().is_some_and(|s| !s.trim().is_empty()),
                         "as_role": as_role.unwrap_or(""),
                         "source": "hub",
                     })),
                 );
             }
-            Ok(json!(true))
+            Ok(json!({
+                "ok": true,
+                "url": url.trim(),
+                "allow_private": allow_private,
+                "secret_generated": secret_generated,
+            }))
         }
         "wake_ticket" => {
-            // 对标 Hermesh `message wake`：生成 30 分钟一次性唤醒配置链接（供 Owner 浏览器填写 Webhook，提交即作废）
+            // 生成 30 分钟一次性唤醒配置链接（供浏览器填写 Webhook，提交即作废）
             let b = store(&st)
                 .bots()
                 .map_err(err)?

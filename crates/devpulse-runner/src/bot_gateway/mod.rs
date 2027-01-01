@@ -335,12 +335,17 @@ pub async fn process_mailbox_frame(e: &Arc<Engine>, f: &Frame) -> Result<Option<
         let token = field(&req, "token")?;
         let token_hash = field(&req, "token_hash")?;
         let code = db(e).bot_claim(id, token, peer, token_hash, &req["profile"])?;
+        let wake_staged = req
+            .get("wake")
+            .filter(|w| w.is_object())
+            .and_then(|w| wake::stage_pending(id, w).ok().flatten())
+            .is_some();
         let reply = key.seal_v2(
             id,
             &device_id,
             peer,
             "reply",
-            &json!({"request": f.id, "result": {"sas": code}}),
+            &json!({"request": f.id, "result": {"sas": code, "wake_staged": wake_staged}}),
         )?;
         return Ok(Some(reply));
     }
@@ -528,10 +533,20 @@ pub async fn process(e: &Arc<Engine>, f: &Frame, bearer: Option<&str>) -> Result
     }
     let result = if pair {
         if binding["peer"] == *peer && bearer.is_none() {
-            return Ok(key.seal(id,peer,"reply",&json!({"request":f.id,"result":{"sas":devpulse_core::bot::sas(&key.public(),peer)}}))?);
+            let wake_staged = req
+                .get("wake")
+                .filter(|w| w.is_object())
+                .and_then(|w| wake::stage_pending(id, w).ok().flatten())
+                .is_some();
+            return Ok(key.seal(id,peer,"reply",&json!({"request":f.id,"result":{"sas":devpulse_core::bot::sas(&key.public(),peer),"wake_staged":wake_staged}}))?);
         }
         let code = db(e).bot_claim(id, token, peer, field(&req, "token_hash")?, &req["profile"])?;
-        json!({"sas":code})
+        let wake_staged = req
+            .get("wake")
+            .filter(|w| w.is_object())
+            .and_then(|w| wake::stage_pending(id, w).ok().flatten())
+            .is_some();
+        json!({"sas":code,"wake_staged":wake_staged})
     } else {
         if db(e).bot_auth(id, token)? != peer {
             return Err("auth".into());

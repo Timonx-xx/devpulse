@@ -1,7 +1,8 @@
-//! 一次性唤醒（Wake）配置网页渲染器（对标 Hermesh `message wake`）。
+//! 一次性唤醒（Wake）配置网页渲染器。
 //!
 //! 同时供本机 `bot_gateway`（`http://<host>:17880/wake/{ticket}`）与团队 Hub
 //! （`https://<hub>/wake/{ticket}`）复用，零外部资源依赖，支持深浅色自适应。
+//! 默认仅展示 Webhook 地址，签名密钥自动生成并同 Auth 头、角色过滤、内网开关收纳进折叠高级项。
 
 /// HTML 文本转义，防止 Bot 名称或指纹中的特殊字符注入页面。
 pub fn escape_html(raw: &str) -> String {
@@ -201,12 +202,51 @@ input:focus {{
   display: flex;
   align-items: flex-start;
   gap: 8px;
-  margin: 8px 0 16px;
+  margin: 4px 0 0;
   font-size: 13px;
   color: var(--muted);
   cursor: pointer;
 }}
 .check input {{ margin-top: 3px; accent-color: var(--accent); }}
+details.adv {{
+  margin: 12px 0 16px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--raised);
+}}
+details.adv summary {{
+  padding: 10px 12px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--muted);
+  cursor: pointer;
+  user-select: none;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}}
+details.adv summary::-webkit-details-marker {{ display: none; }}
+details.adv summary::after {{
+  content: "展开";
+  font-size: 12px;
+  color: var(--muted);
+}}
+details.adv[open] summary::after {{ content: "收起"; }}
+.adv-body {{
+  padding: 12px;
+  border-top: 1px solid var(--border);
+  background: var(--card);
+  border-radius: 0 0 10px 10px;
+}}
+.priv-badge {{
+  display: none;
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--ok-fg);
+}}
+.priv-badge.show {{ display: inline-block; }}
 .btn {{
   height: 38px;
   padding: 0 14px;
@@ -267,17 +307,17 @@ input:focus {{
 <body>
 <main class="card">
   <div class="head">
-    <span class="brand">Miaomo · 一次性唤醒配置</span>
+    <span class="brand">Miaomo · 通知唤醒</span>
     <span class="pill warn" id="countdown">剩余 {init_mm:02}:{init_ss:02}</span>
   </div>
-  <h1>为「{safe_name}」配置唤醒 Webhook</h1>
+  <h1>为「{safe_name}」配置通知唤醒</h1>
   <p class="sub">
-    此链接仅限本人使用一次，提交后立即失效。收到新任务、消息或待审批提醒时，Miaomo 将向下方地址发送无明文 HMAC-SHA256 签名请求，唤醒外部 Agent 及时拉取。
+    填写接收通知的 Webhook 地址即可完成配置，签名密钥已自动生成；此链接单次有效，提交后立即失效。
   </p>
   <div class="pills">
     <span class="pill">{safe_channel}</span>
     {fp_badge}
-    <span class="pill">单次有效 · 密钥不经 Bot 上下文</span>
+    <span class="pill">单次有效</span>
   </div>
 
   <div id="errBox" class="alert" role="alert"></div>
@@ -286,43 +326,54 @@ input:focus {{
     <div class="field">
       <label class="lbl" for="url">Webhook 地址</label>
       <input id="url" class="mono" type="url" required placeholder="https://example.com/wake 或 http://127.0.0.1:8787/wake" autocomplete="off" />
-      <span class="hint">公网默认要求 HTTPS 域名；本机回环、局域网或 Tailscale 地址请勾选下方开关。</span>
+      <span class="hint">公网使用 HTTPS 域名；本机回环、局域网或 Tailscale 地址会自动放行。</span>
+      <span id="privHint" class="priv-badge">已自动识别为本机 / 内网地址</span>
     </div>
 
-    <div class="field">
-      <label class="lbl" for="secret">签名密钥（HMAC-SHA256 Secret）</label>
-      <div class="row-inline">
-        <input id="secret" class="mono" type="text" required minlength="16" placeholder="至少 16 位随机密钥" autocomplete="off" />
-        <button type="button" class="btn" id="genBtn">随机生成</button>
-        <button type="button" class="btn" id="copySecretBtn">复制</button>
+    <details class="adv" id="wakeAdv">
+      <summary>高级选项（签名密钥、Authorization、角色过滤、内网开关）</summary>
+      <div class="adv-body">
+        <div class="field">
+          <label class="lbl" for="secret">签名密钥（HMAC-SHA256，已自动生成）</label>
+          <div class="row-inline">
+            <input id="secret" class="mono" type="text" required minlength="16" placeholder="至少 16 位随机密钥" autocomplete="off" />
+            <button type="button" class="btn" id="genBtn">随机生成</button>
+            <button type="button" class="btn" id="copySecretBtn">复制</button>
+          </div>
+          <span class="hint">请求头附带 X-Miaomo-Signature / X-Miaomo-Timestamp / X-Miaomo-Wake-Id。</span>
+        </div>
+
+        <div class="field">
+          <label class="lbl" for="auth">Authorization 请求头（可选）</label>
+          <input id="auth" class="mono" type="text" placeholder="例如 Bearer &lt;token&gt;" autocomplete="off" />
+        </div>
+
+        <div class="field">
+          <label class="lbl" for="role">角色过滤 as_role（可选）</label>
+          <input id="role" class="mono" type="text" placeholder="留空表示匹配全部角色，例如 ops" autocomplete="off" />
+        </div>
+
+        <label class="check">
+          <input id="allowPrivate" type="checkbox" />
+          <span>允许唤醒本机回环（127.0.0.1 / ::1）或局域网 / Tailscale 地址</span>
+        </label>
       </div>
-      <span class="hint">请求头将附带 X-Miaomo-Signature / X-Miaomo-Timestamp / X-Miaomo-Wake-Id 供接收端验签。</span>
-    </div>
+    </details>
 
-    <div class="field">
-      <label class="lbl" for="auth">Authorization 请求头（可选）</label>
-      <input id="auth" class="mono" type="text" placeholder="例如 Bearer &lt;token&gt;" autocomplete="off" />
-    </div>
-
-    <div class="field">
-      <label class="lbl" for="role">角色过滤 as_role（可选）</label>
-      <input id="role" class="mono" type="text" placeholder="留空表示匹配全部角色，例如 ops" autocomplete="off" />
-    </div>
-
-    <label class="check">
-      <input id="allowPrivate" type="checkbox" />
-      <span>允许唤醒本机回环（127.0.0.1 / ::1）或局域网 / Tailscale 地址</span>
-    </label>
-
-    <button type="submit" class="btn primary" id="submitBtn">保存唤醒配置并使链接失效</button>
+    <button type="submit" class="btn primary" id="submitBtn">保存配置</button>
   </form>
 
   <section id="doneBox" class="done-box">
-    <div class="alert ok">唤醒配置已保存，本次一次性链接已自动失效。</div>
+    <div class="alert ok">通知唤醒已保存，本次一次性链接已自动失效。</div>
     <div class="kv">
       <div><strong>Bot：</strong>{safe_name}</div>
       <div><strong>Webhook：</strong><code id="doneUrl"></code></div>
-      <div><strong>内网唤醒：</strong><span id="donePriv"></span></div>
+      <div><strong>网络范围：</strong><span id="donePriv"></span></div>
+      <div style="margin-top:8px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <strong>签名密钥：</strong>
+        <code id="doneSecret"></code>
+        <button type="button" class="btn" id="copyDoneSecretBtn" style="height:28px;padding:0 10px;font-size:12px;">复制密钥</button>
+      </div>
     </div>
     <p class="sub">现在可以关闭此页面，回到 Miaomo 桌面端「设置 → Bot」点击「测试唤醒」验证送达。</p>
   </section>
@@ -339,9 +390,11 @@ input:focus {{
   const authEl = document.getElementById('auth');
   const roleEl = document.getElementById('role');
   const allowEl = document.getElementById('allowPrivate');
+  const privHintEl = document.getElementById('privHint');
   const submitBtn = document.getElementById('submitBtn');
   const genBtn = document.getElementById('genBtn');
   const copySecretBtn = document.getElementById('copySecretBtn');
+  const copyDoneSecretBtn = document.getElementById('copyDoneSecretBtn');
 
   function genHex(bytesLen) {{
     const arr = new Uint8Array(bytesLen);
@@ -365,11 +418,22 @@ input:focus {{
       setTimeout(() => {{ copySecretBtn.textContent = '复制'; }}, 1500);
     }} catch (_) {{}}
   }});
+  copyDoneSecretBtn.addEventListener('click', async () => {{
+    try {{
+      await navigator.clipboard.writeText(document.getElementById('doneSecret').textContent || '');
+      copyDoneSecretBtn.textContent = '已复制';
+      setTimeout(() => {{ copyDoneSecretBtn.textContent = '复制密钥'; }}, 1500);
+    }} catch (_) {{}}
+  }});
 
   urlEl.addEventListener('input', () => {{
     const v = urlEl.value.trim().toLowerCase();
-    if (/^https?:\/\/(127\.|localhost\b|\[::1\]|10\.|192\.168\.|100\.|172\.(1[6-9]|2\d|3[01])\.)/.test(v)) {{
+    const isPriv = /^https?:\/\/(127\.|localhost\b|\[::1\]|10\.|192\.168\.|100\.|172\.(1[6-9]|2\d|3[01])\.)/.test(v);
+    if (isPriv) {{
       allowEl.checked = true;
+      privHintEl.classList.add('show');
+    }} else {{
+      privHintEl.classList.remove('show');
     }}
   }});
 
@@ -420,7 +484,7 @@ input:focus {{
       if (!resp.ok) {{
         showErr(data.error || ('保存失败（HTTP ' + resp.status + '）'));
         submitBtn.disabled = false;
-        submitBtn.textContent = '保存唤醒配置并使链接失效';
+        submitBtn.textContent = '保存配置';
         return;
       }}
       clearInterval(timer);
@@ -429,11 +493,12 @@ input:focus {{
       form.style.display = 'none';
       document.getElementById('doneUrl').textContent = data.url || url;
       document.getElementById('donePriv').textContent = (data.allow_private ?? allowEl.checked) ? '允许本机 / 内网 / Tailscale' : '仅公网 HTTPS';
+      document.getElementById('doneSecret').textContent = data.secret || secret;
       doneBox.classList.add('show');
     }} catch (e) {{
       showErr('网络异常，无法连接 Miaomo：' + (e && e.message ? e.message : String(e)));
       submitBtn.disabled = false;
-      submitBtn.textContent = '保存唤醒配置并使链接失效';
+      submitBtn.textContent = '保存配置';
     }}
   }});
 }})();
@@ -511,6 +576,8 @@ mod tests {
         assert!(!html.contains("<Muse & Co>"));
         assert!(html.contains("ab12 cd34"));
         assert!(html.contains("id=\"wakeForm\""));
+        assert!(html.contains("<details class=\"adv\" id=\"wakeAdv\">"));
+        assert!(!html.to_lowercase().contains("hermesh"));
         assert!(html.contains("剩余 30:00"));
     }
 

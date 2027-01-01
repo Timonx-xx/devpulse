@@ -1344,6 +1344,9 @@ mark.dp-hl.dp-hl-flash { box-shadow: 0 0 0 2px var(--accent), 0 0 0 5px var(--ac
 .bot-guide-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; color: var(--text-secondary); }
 .bot-guide-cmd { width: 100%; box-sizing: border-box; padding: 8px 12px; border: 1px solid var(--border-default); border-radius: var(--r-md); background: var(--bg-editor); color: var(--text-primary); font-family: var(--mono); font-size: var(--fs-caption); line-height: 1.55; resize: vertical; word-break: break-all; }
 .bot-wake-panel { margin-top: 4px; padding: 12px; border: 1px solid var(--border-subtle); border-radius: var(--r-md); background: var(--bg-canvas); display: flex; flex-direction: column; gap: 12px; }
+.bot-wake-primary { display: flex; flex-direction: column; gap: 6px; }
+.bot-wake-adv-fields { display: flex; flex-direction: column; gap: 12px; padding-top: 6px; }
+.bot-pending-wake-box { display: flex; flex-direction: column; gap: 6px; padding: 12px; border: 1px solid var(--border-subtle); border-radius: var(--r-md); background: var(--bg-canvas); }
 .bot-wake-status-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 12px; border: 1px solid var(--border-subtle); border-radius: var(--r-md); background: var(--bg-canvas); }
 .bot-wake-status-main { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; flex: 1; }
 .bot-wake-summary-url { font-family: var(--mono); font-size: var(--fs-caption); color: var(--text-primary); word-break: break-all; }

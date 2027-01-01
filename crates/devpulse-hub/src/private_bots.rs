@@ -572,7 +572,7 @@ const DEFAULT_TO_BOT_TTL_MS: i64 = 7 * 86_400_000;
 const DEFAULT_TO_DEVICE_TTL_MS: i64 = 24 * 3_600_000;
 const WAKE_TICKET_TTL_MS: i64 = 30 * 60 * 1000;
 
-/// 内存态 30 分钟一次性唤醒票据（对标 Hermesh `message wake`，无需改表结构）。
+/// 内存态 30 分钟一次性唤醒票据（无需改表结构）。
 #[derive(Clone, Debug)]
 pub struct HubWakeTicket {
     pub bot_id: String,
@@ -718,12 +718,18 @@ pub async fn wake_submit(
         )
             .into_response();
     };
-    let Some(secret) = v["secret"].as_str().map(str::trim) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "请填写至少 16 位签名密钥"})),
-        )
-            .into_response();
+    let (secret, secret_generated) = match v["secret"].as_str().map(str::trim) {
+        Some(s) if !s.is_empty() => (s.to_owned(), false),
+        _ => match devpulse_core::bot::random::<24>() {
+            Ok(bytes) => (hex::encode(bytes), true),
+            Err(_) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": "随机源不可用"})),
+                )
+                    .into_response();
+            }
+        },
     };
     if secret.len() < 16 || secret.len() > 256 {
         return (
@@ -732,7 +738,9 @@ pub async fn wake_submit(
         )
             .into_response();
     }
-    let allow_private = v["allow_private"].as_bool().unwrap_or(false);
+    let allow_private = v["allow_private"]
+        .as_bool()
+        .unwrap_or_else(|| is_likely_private_wake_url(url_raw));
     let Ok(url) = validate_wake_url(url_raw, allow_private) else {
         let msg = if allow_private {
             "唤醒地址格式无效（支持 http/https 与自定义端口）"
@@ -779,7 +787,7 @@ pub async fn wake_submit(
         )
             .into_response();
     };
-    let Ok(sec_enc) = h.cipher.encrypt("bot_wake_secret", secret) else {
+    let Ok(sec_enc) = h.cipher.encrypt("bot_wake_secret", &secret) else {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": "加密签名密钥失败"})),
@@ -847,9 +855,27 @@ pub async fn wake_submit(
             "url": url.as_str(),
             "allow_private": allow_private,
             "as_role": as_role,
+            "secret": secret,
+            "secret_generated": secret_generated,
         })),
     )
         .into_response()
+}
+
+fn is_likely_private_wake_url(raw: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw.trim()) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let lower = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".local") || lower.ends_with(".localhost") {
+        return true;
+    }
+    lower
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(is_private_or_tailscale_ip)
 }
 
 fn is_private_or_tailscale_ip(ip: std::net::IpAddr) -> bool {
@@ -2078,7 +2104,7 @@ pub async fn route_v2(
                     json!({"ok": true})
                 }
                 "wake/ticket" => {
-                    // 对标 Hermesh `message wake`：允许已确认 Bot 申请 30 分钟一次性链接转交主人填写 Webhook，Bot 自身不接触密钥
+                    // 允许已确认 Bot 申请 30 分钟一次性链接转交主人填写 Webhook，Bot 自身不接触密钥
                     let (uid, bpub) = auth_bot_v2(&h, &tx, bot, &token)?;
                     let (bname, confirmed): (String, i64) = tx
                         .query_row(
@@ -2107,12 +2133,21 @@ pub async fn route_v2(
                 "wake/configure" => {
                     let _ = auth_bot_v2(&h, &tx, bot, &token)?;
                     let as_role = v["as_role"].as_str().unwrap_or("").trim().chars().take(80).collect::<String>();
-                    let allow_private = v["allow_private"].as_bool().unwrap_or(false);
-                    let url = validate_wake_url(field(&v, "url")?, allow_private)?;
-                    let secret = field(&v, "secret")?;
+                    let url_raw = field(&v, "url")?;
+                    let allow_private = v["allow_private"]
+                        .as_bool()
+                        .unwrap_or_else(|| is_likely_private_wake_url(url_raw));
+                    let url = validate_wake_url(url_raw, allow_private)?;
+                    let (secret, secret_generated) = match v["secret"].as_str().map(str::trim) {
+                        Some(s) if !s.is_empty() => (s.to_owned(), false),
+                        _ => {
+                            let bytes = devpulse_core::bot::random::<24>().map_err(|_| hidden())?;
+                            (hex::encode(bytes), true)
+                        }
+                    };
                     check(secret.len() >= 16 && secret.len() <= 256)?;
                     let url_enc = h.cipher.encrypt("bot_wake_url", url.as_str()).map_err(|_| hidden())?;
-                    let sec_enc = h.cipher.encrypt("bot_wake_secret", secret).map_err(|_| hidden())?;
+                    let sec_enc = h.cipher.encrypt("bot_wake_secret", &secret).map_err(|_| hidden())?;
                     let auth_enc = v["auth_header"]
                         .as_str()
                         .map(str::trim)
@@ -2130,7 +2165,13 @@ pub async fn route_v2(
                         params![bot, as_role, url_enc, sec_enc, auth_enc, allow_private, now],
                     )
                     .map_err(|_| hidden())?;
-                    json!({"ok": true})
+                    json!({
+                        "ok": true,
+                        "url": url.as_str(),
+                        "allow_private": allow_private,
+                        "secret_generated": secret_generated,
+                        "secret": if secret_generated { json!(secret) } else { Value::Null }
+                    })
                 }
                 _ => return Err(hidden()),
             }
@@ -2529,7 +2570,7 @@ async fn v2_one_time_wake_link_owner_and_bot_flow() {
     assert_eq!(list_body["wakes"][0]["has_auth_header"], true);
     assert_eq!(list_body["wakes"][0]["as_role"], "ops");
 
-    // 3. Bot 自身申请一次性链接（对标 Hermesh `message wake`），Owner 可查状态并一键作废
+    // 3. Bot 自身申请一次性链接，Owner 可查状态并一键作废；同时验证仅传 URL（省略密钥与内网开关）自动补齐
     let bot_t_resp = call("wake/ticket", "bot-tok", json!({"bot": bot_id}))
         .await
         .unwrap();
@@ -2555,4 +2596,28 @@ async fn v2_one_time_wake_link_owner_and_bot_flow() {
         wake_page(State(h.clone()), Route(bot_ticket)).await.status(),
         StatusCode::GONE
     );
+
+    // 4. 极简提交：仅填本机地址（省略 secret 与 allow_private），自动生成 48 位密钥并放行本机回环
+    let min_t_resp = call("bridge/wake/ticket", &own, json!({"bot": bot_id}))
+        .await
+        .unwrap();
+    let min_t_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(min_t_resp.into_body(), 1024 * 1024).await.unwrap(),
+    )
+    .unwrap();
+    let min_ticket = min_t_body["ticket"].as_str().unwrap().to_string();
+    let min_ok = wake_submit(
+        State(h.clone()),
+        Route(min_ticket),
+        Json(json!({"url": "http://127.0.0.1:8787/wake"})),
+    )
+    .await;
+    assert_eq!(min_ok.status(), StatusCode::OK);
+    let min_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(min_ok.into_body(), 1024 * 1024).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(min_body["allow_private"], true);
+    assert_eq!(min_body["secret_generated"], true);
+    assert_eq!(min_body["secret"].as_str().unwrap().len(), 48);
 }

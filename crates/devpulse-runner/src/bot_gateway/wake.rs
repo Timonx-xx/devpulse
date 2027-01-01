@@ -1,11 +1,122 @@
 use super::*;
 use axum::http::header;
-use devpulse_core::bot::hmac_sha256_hex;
+use devpulse_core::bot::{hmac_sha256_hex, random};
 use devpulse_core::ids::new_id;
 use std::collections::HashSet;
 
 static PENDING_HUB_SYNC: std::sync::LazyLock<Mutex<HashSet<String>>> =
     std::sync::LazyLock::new(Default::default);
+
+/// 生成 48 位随机十六进制 HMAC-SHA256 签名密钥。
+pub fn generate_secret() -> std::result::Result<String, String> {
+    let bytes = random::<24>().map_err(|_| "随机源不可用".to_string())?;
+    Ok(hex::encode(bytes))
+}
+
+/// 判断目标唤醒地址是否指向本机回环、内网或 Tailscale（用于自动放行内网开关，减少用户手填）。
+pub fn is_likely_private_url(raw: &str) -> bool {
+    let Ok(url) = url::Url::parse(raw.trim()) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let lower = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".local") || lower.ends_with(".localhost") {
+        return true;
+    }
+    if let Ok(ip) = lower.parse::<IpAddr>() {
+        return is_private_or_tailscale(ip);
+    }
+    false
+}
+
+/// 暂存 Bot 在 `pair/claim` 时随配对自动携带的通知配置（仅存 `0600` 凭据文件，确认 6 位码前绝不激活）。
+pub fn stage_pending(bot_id: &str, wake: &Value) -> std::result::Result<Option<Value>, String> {
+    let Some(obj) = wake.as_object() else {
+        return Ok(None);
+    };
+    let Some(url_raw) = obj
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let allow_private = obj
+        .get("allow_private")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| is_likely_private_url(url_raw));
+    let secret = match obj
+        .get("secret")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(s) => s.to_owned(),
+        None => generate_secret()?,
+    };
+    let url = validate_direct_input(url_raw, &secret, allow_private)?;
+    let auth_header = obj
+        .get("auth_header")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let as_role: String = obj
+        .get("as_role")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .chars()
+        .take(80)
+        .collect();
+    let cfg = json!({
+        "url": url.as_str(),
+        "secret": secret,
+        "auth_header": auth_header,
+        "allow_private": allow_private,
+        "as_role": as_role,
+    });
+    save_secret_0600(&format!("pending-wake-{bot_id}"), &Zeroizing::new(cfg.to_string()))
+        .map_err(|_| "无法暂存配对携带的通知配置".to_string())?;
+    Ok(Some(json!({
+        "url": url.as_str(),
+        "allow_private": allow_private,
+        "has_auth_header": auth_header.is_some(),
+        "as_role": as_role,
+    })))
+}
+
+/// 读取配对暂存通知配置的非敏感摘要（供桌面端第 3 步确认弹窗展示，绝不暴露密钥与 Auth 原文）。
+pub fn pending_summary(bot_id: &str) -> Option<Value> {
+    let raw = read_secret_compat(&format!("pending-wake-{bot_id}")).ok()?;
+    let cfg: Value = serde_json::from_str(&Zeroizing::new(raw)).ok()?;
+    let url = cfg["url"].as_str()?.trim();
+    if url.is_empty() {
+        return None;
+    }
+    Some(json!({
+        "url": url,
+        "allow_private": cfg["allow_private"].as_bool().unwrap_or(false),
+        "has_auth_header": cfg["auth_header"].as_str().is_some_and(|s| !s.trim().is_empty()),
+        "as_role": cfg["as_role"].as_str().unwrap_or(""),
+    }))
+}
+
+/// 取出并删除配对暂存通知配置（供桌面端 6 位确认码通过后激活）。
+pub fn take_pending(bot_id: &str) -> Option<Value> {
+    let key = format!("pending-wake-{bot_id}");
+    let raw = read_secret_compat(&key).ok()?;
+    delete_secret_compat(&key);
+    serde_json::from_str(&Zeroizing::new(raw)).ok()
+}
+
+/// 清理未使用的配对暂存通知配置（取消邀请、吊销或停用时调用）。
+pub fn clear_pending(bot_id: &str) {
+    delete_secret_compat(&format!("pending-wake-{bot_id}"));
+}
 
 /// 标记某 Bot 通过本机一次性链接更新了唤醒配置，供桌面端在 Hub v2 降级场景下自动同步到 Hub。
 pub fn mark_pending_hub_sync(bot_id: &str) {
@@ -153,6 +264,53 @@ pub fn configure_direct(
         .map_err(|_| "无法保存唤醒配置到 0600 凭据文件".into())
 }
 
+/// 由主人在桌面端直接图形化配置 Wake 2.0（支持省略密钥时自动沿用旧密钥或自动生成，减少填写项）。
+pub fn configure_direct_ex(
+    bot: &str,
+    url_raw: &str,
+    secret_opt: Option<&str>,
+    auth_header: Option<&str>,
+    keep_existing_auth: bool,
+    allow_private: bool,
+    as_role: Option<&str>,
+) -> std::result::Result<(String, Option<String>, bool), String> {
+    let existing = read_raw_config(bot);
+    let trimmed_secret = secret_opt.map(str::trim).filter(|s| !s.is_empty());
+    let (effective_secret, secret_generated) = match trimmed_secret {
+        Some(s) => (s.to_owned(), false),
+        None => {
+            if let Some(prev) = existing
+                .as_ref()
+                .and_then(|c| c["secret"].as_str().map(str::to_owned))
+                .filter(|s| s.len() >= 16)
+            {
+                (prev, false)
+            } else {
+                (generate_secret()?, true)
+            }
+        }
+    };
+    let effective_auth = match auth_header.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(a) => Some(a.to_owned()),
+        None if keep_existing_auth => existing
+            .as_ref()
+            .and_then(|c| c["auth_header"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        None => None,
+    };
+    configure_direct(
+        bot,
+        url_raw,
+        &effective_secret,
+        effective_auth.as_deref(),
+        allow_private,
+        as_role,
+    )?;
+    Ok((effective_secret, effective_auth, secret_generated))
+}
+
 /// 通过 30 分钟一次性网页票据保存唤醒配置：参数不合法时不消费票据，合法时原子消费并落盘。
 pub fn submit_via_ticket(
     e: &Engine,
@@ -176,11 +334,17 @@ pub fn submit_via_ticket(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| (StatusCode::BAD_REQUEST, "请填写唤醒 Webhook 地址".into()))?;
-    let secret = payload["secret"]
-        .as_str()
-        .map(str::trim)
-        .ok_or_else(|| (StatusCode::BAD_REQUEST, "请填写至少 16 位签名密钥".into()))?;
-    let allow_private = payload["allow_private"].as_bool().unwrap_or(false);
+    let (secret, secret_generated) = match payload["secret"].as_str().map(str::trim) {
+        Some(s) if !s.is_empty() => (s.to_owned(), false),
+        _ => (
+            generate_secret()
+                .map_err(|msg| (StatusCode::INTERNAL_SERVER_ERROR, msg))?,
+            true,
+        ),
+    };
+    let allow_private = payload["allow_private"]
+        .as_bool()
+        .unwrap_or_else(|| is_likely_private_url(url_raw));
     let auth_header = payload["auth_header"]
         .as_str()
         .map(str::trim)
@@ -189,7 +353,7 @@ pub fn submit_via_ticket(
         .as_str()
         .map(str::trim)
         .unwrap_or("");
-    let url = validate_direct_input(url_raw, secret, allow_private)
+    let url = validate_direct_input(url_raw, &secret, allow_private)
         .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
 
     // 先原子消费一次性票据，确保并发重放至多成功一次
@@ -199,7 +363,7 @@ pub fn submit_via_ticket(
     configure_direct(
         &bot_id,
         url.as_str(),
-        secret,
+        &secret,
         auth_header,
         allow_private,
         Some(as_role),
@@ -213,6 +377,8 @@ pub fn submit_via_ticket(
         "url": url.as_str(),
         "allow_private": allow_private,
         "as_role": as_role,
+        "secret": secret,
+        "secret_generated": secret_generated,
     }))
 }
 
@@ -659,5 +825,79 @@ mod tests {
             .unwrap();
         assert_eq!(r_replay_post.status(), StatusCode::GONE);
         server.abort();
+    }
+
+    #[test]
+    fn pair_claim_stages_pending_wake_safely_and_configure_ex_reuses_secret() {
+        let bot_id = new_id();
+        // 1. 配对时自动暂存（未传 secret 与 allow_private），应自动生成 48 位密钥并识别本机回环
+        let staged = stage_pending(
+            &bot_id,
+            &json!({
+                "url": "http://127.0.0.1:8787/wake",
+                "auth_header": "Bearer pair-token",
+                "as_role": "ops"
+            }),
+        )
+        .unwrap()
+        .expect("staged summary");
+        assert_eq!(staged["url"], "http://127.0.0.1:8787/wake");
+        assert_eq!(staged["allow_private"], true);
+        assert_eq!(staged["has_auth_header"], true);
+        assert_eq!(staged["as_role"], "ops");
+        // 确认前绝不提前生效，且摘要绝不泄露 secret/auth 原文
+        assert!(!is_configured(&bot_id));
+        let preview = pending_summary(&bot_id).expect("pending summary");
+        assert!(preview.get("secret").is_none());
+        assert!(preview.get("auth_header").is_none());
+
+        // 2. 确认阶段原子取出并激活
+        let raw_pending = take_pending(&bot_id).expect("take pending");
+        assert!(pending_summary(&bot_id).is_none());
+        let staged_secret = raw_pending["secret"].as_str().unwrap();
+        assert_eq!(staged_secret.len(), 48);
+        configure_direct(
+            &bot_id,
+            raw_pending["url"].as_str().unwrap(),
+            staged_secret,
+            raw_pending["auth_header"].as_str(),
+            raw_pending["allow_private"].as_bool().unwrap(),
+            raw_pending["as_role"].as_str(),
+        )
+        .unwrap();
+        assert!(is_configured(&bot_id));
+
+        // 3. 桌面端后续仅修改 URL（省略 secret 且保留原 auth），沿用已有密钥与 Authorization 头
+        let (reused_sec, reused_auth, generated) = configure_direct_ex(
+            &bot_id,
+            "http://127.0.0.1:9000/wake",
+            None,
+            None,
+            true,
+            true,
+            Some("ops"),
+        )
+        .unwrap();
+        assert!(!generated);
+        assert_eq!(reused_sec, staged_secret);
+        assert_eq!(reused_auth.as_deref(), Some("Bearer pair-token"));
+        assert_eq!(summary(&bot_id).unwrap()["url"], "http://127.0.0.1:9000/wake");
+        assert_eq!(summary(&bot_id).unwrap()["has_auth_header"], true);
+
+        // 4. 首次无密钥直接配置时自动生成 48 位密钥
+        let fresh_bot = new_id();
+        let (auto_sec, _, auto_gen) = configure_direct_ex(
+            &fresh_bot,
+            "https://example.com/wake",
+            None,
+            None,
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(auto_gen);
+        assert_eq!(auto_sec.len(), 48);
+        assert!(is_configured(&fresh_bot));
     }
 }

@@ -537,16 +537,27 @@ test("第 2 台设备发现同账号已绑定 Bot 后须明确勾选本机项目
   await act(async () => wakeBtn.click());
   const wakeDialog = document.body.querySelector('[data-testid="bot-wake-dialog"]')!;
   expect(wakeDialog).not.toBeNull();
-  const urlInput = wakeDialog.querySelector<HTMLInputElement>('input[aria-label="唤醒 Webhook 地址"]')!;
-  const authInput = wakeDialog.querySelector<HTMLInputElement>('input[aria-label="唤醒 Authorization 头"]')!;
-  const privCheck = wakeDialog.querySelector<HTMLInputElement>('input[aria-label="允许唤醒本机回环或局域网 / Tailscale 地址"]')!;
+  // 默认只暴露 Webhook 地址，高级选项默认折叠，且文案不含「对标 Hermesh」
+  expect(wakeDialog.textContent).not.toContain("Hermesh");
+  expect(wakeDialog.querySelector('[data-testid="bot-wake-adv-body"]')).toBeNull();
+  expect(wakeDialog.querySelector('[data-testid="bot-wake-link-pane"]')).toBeNull();
 
+  const urlInput = wakeDialog.querySelector<HTMLInputElement>('input[aria-label="唤醒 Webhook 地址"]')!;
   await act(async () => {
     setInputValue(urlInput, "http://127.0.0.1:8787/wake");
+  });
+
+  // 展开高级选项填写 Authorization 头并确认内网开关已自动勾选
+  const advToggle = wakeDialog.querySelector<HTMLButtonElement>('[data-testid="bot-wake-adv-toggle"]')!;
+  await act(async () => advToggle.click());
+  expect(wakeDialog.querySelector('[data-testid="bot-wake-adv-body"]')).not.toBeNull();
+
+  const authInput = wakeDialog.querySelector<HTMLInputElement>('input[aria-label="唤醒 Authorization 头"]')!;
+  const privCheck = wakeDialog.querySelector<HTMLInputElement>('input[aria-label="允许唤醒本机回环或局域网 / Tailscale 地址"]')!;
+  expect(privCheck.checked).toBe(true);
+  await act(async () => {
     setInputValue(authInput, "Bearer demo-wake");
   });
-  // 输入本机地址时自动勾选允许内网，无需二次点击；确保勾选状态为 true
-  expect(privCheck.checked).toBe(true);
 
   const saveWakeBtn = [...wakeDialog.querySelectorAll<HTMLButtonElement>("button")].find(
     (b) => b.textContent === "保存唤醒配置",
@@ -566,10 +577,13 @@ test("第 2 台设备发现同账号已绑定 Bot 后须明确勾选本机项目
   );
 });
 
-test("Bot 设置顶层提供唤醒票据入口（对标 Hermesh message wake）：生成 30 分钟一次性链接、复制、浏览器打开、查看 CLI 命令与作废", async () => {
+test("Bot 唤醒配置简化：默认只填 Webhook 地址、高级项与一次性链接折叠，支持展开生成/复制/打开/作废链接，且不含对标 Hermesh 文案", async () => {
   await act(async () => {
     root.render(<PrivateBots />);
   });
+
+  // 页面主视图与弹窗文案不包含「Hermesh」
+  expect(container.textContent).not.toContain("Hermesh");
 
   // 无需展开「高级操作」，卡片顶层直接展示「唤醒配置」入口
   const wakeEntry = container.querySelector<HTMLButtonElement>('[data-testid="bot-wake-entry-bot-1"]')!;
@@ -579,6 +593,33 @@ test("Bot 设置顶层提供唤醒票据入口（对标 Hermesh message wake）�
 
   const dialog = document.body.querySelector('[data-testid="bot-wake-dialog"]')!;
   expect(dialog).not.toBeNull();
+  expect(dialog.textContent).not.toContain("Hermesh");
+  // 默认折叠高级项与一次性网页链接
+  expect(dialog.querySelector('[data-testid="bot-wake-adv-body"]')).toBeNull();
+  expect(dialog.querySelector('[data-testid="bot-wake-link-pane"]')).toBeNull();
+
+  // 仅填 Webhook 地址即可一键保存（无需手填签名密钥）
+  const urlInput = dialog.querySelector<HTMLInputElement>('input[aria-label="唤醒 Webhook 地址"]')!;
+  await act(async () => setInputValue(urlInput, "https://bot.example.com/wake"));
+  const saveBtn = [...dialog.querySelectorAll<HTMLButtonElement>("button")].find(
+    (b) => b.textContent === "保存唤醒配置",
+  )!;
+  expect(saveBtn.disabled).toBe(false);
+  await act(async () => saveBtn.click());
+  expect(mocks.invoke).toHaveBeenCalledWith(
+    "private_bot",
+    expect.objectContaining({
+      action: "wake_config",
+      data: expect.objectContaining({
+        id: "bot-1",
+        url: "https://bot.example.com/wake",
+      }),
+    }),
+  );
+
+  // 展开「一次性网页配置链接」折叠区
+  const linkToggle = dialog.querySelector<HTMLButtonElement>('[data-testid="bot-wake-link-toggle"]')!;
+  await act(async () => linkToggle.click());
   expect(dialog.querySelector('[data-testid="bot-wake-link-pane"]')).not.toBeNull();
 
   // 点击「生成一次性唤醒链接（30 分钟有效）」
@@ -628,4 +669,91 @@ test("Bot 设置顶层提供唤醒票据入口（对标 Hermesh message wake）�
     expect.objectContaining({ action: "wake_ticket_revoke", data: { id: "bot-1" } }),
   );
   expect(dialog.querySelector('[data-testid="bot-wake-ticket-empty"]')).not.toBeNull();
+});
+
+test("Bot 配对时自动携带通知配置：确认码步骤展示预览，核验确认后自动启用并回显", async () => {
+  mocks.invoke.mockImplementation(async (cmd: string, payload?: { action?: string; data?: Record<string, unknown> }) => {
+    if (cmd === "private_bot") {
+      if (payload?.action === "list") {
+        return [
+          {
+            id: "bot-auto-wake",
+            enabled: 0,
+            endpoint: "127.0.0.1",
+            peer_claimed: true,
+            fingerprint: "aa11 bb22",
+            expires_in_ms: 600_000,
+            binding_state: "pending_confirm",
+            pending_wake_summary: {
+              url: "http://127.0.0.1:8787/wake",
+              allow_private: true,
+              has_auth_header: true,
+              as_role: "ops",
+            },
+            profile: { name: "Muse" },
+            projects: [{ id: "p-1", remote: 1 }],
+          },
+        ];
+      }
+      if (payload?.action === "device_info") return { device_id: "dev-mac", device_slug: "timonx-mac-mini" };
+      if (payload?.action === "account_bots") return [];
+      if (payload?.action === "confirm") {
+        return {
+          ok: true,
+          id: "bot-auto-wake",
+          binding_state: "awaiting_handshake",
+          wake_auto_configured: true,
+          wake_summary: { url: "http://127.0.0.1:8787/wake", allow_private: true },
+        };
+      }
+      if (payload?.action === "verify") {
+        return { ok: true, binding_state: "connected", gateway_listening: true, seen: Date.now() };
+      }
+      return true;
+    }
+    return null;
+  });
+
+  await act(async () => {
+    root.render(<PrivateBots />);
+  });
+
+  // 空态文案也不包含「Hermesh」
+  expect(container.textContent).not.toContain("Hermesh");
+
+  const confirmEntry = [...container.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+    b.textContent?.includes("输入 6 位确认码"),
+  )!;
+  await act(async () => confirmEntry.click());
+
+  const pendingWakeBox = document.body.querySelector('[data-testid="bot-pending-wake-box"]')!;
+  expect(pendingWakeBox).not.toBeNull();
+  expect(pendingWakeBox.textContent).toContain("已随配对附带通知配置");
+  expect(pendingWakeBox.textContent).toContain("http://127.0.0.1:8787/wake");
+  const applyCheckbox = pendingWakeBox.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+  expect(applyCheckbox.checked).toBe(true);
+
+  const firstBox = document.body.querySelector<HTMLInputElement>('input[aria-label="确认码第 1 位"]')!;
+  await act(async () => setInputValue(firstBox, "482917"));
+  const submitCodeBtn = [...document.body.querySelectorAll<HTMLButtonElement>(".dialog-f button")].find(
+    (b) => b.textContent === "核对确认码并绑定",
+  )!;
+  await act(async () => submitCodeBtn.click());
+
+  expect(mocks.invoke).toHaveBeenCalledWith(
+    "private_bot",
+    expect.objectContaining({
+      action: "confirm",
+      data: expect.objectContaining({
+        id: "bot-auto-wake",
+        code: "482917",
+        apply_pending_wake: true,
+      }),
+    }),
+  );
+
+  const wakeReady = document.body.querySelector('[data-testid="bot-wizard-wake-ready"]')!;
+  expect(wakeReady).not.toBeNull();
+  expect(wakeReady.textContent).toContain("通知唤醒已自动启用");
+  expect(wakeReady.textContent).toContain("http://127.0.0.1:8787/wake");
 });

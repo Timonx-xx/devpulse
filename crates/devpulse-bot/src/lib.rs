@@ -510,6 +510,10 @@ fn positional_after(index: usize) -> Vec<String> {
                         | "--url"
                         | "--secret"
                         | "--auth"
+                        | "--wake-url"
+                        | "--wake-secret"
+                        | "--wake-auth"
+                        | "--wake-as"
                         | "--ticket"
                         | "--bot"
                         | "--peer-key"
@@ -528,6 +532,139 @@ fn positional_after(index: usize) -> Vec<String> {
 
 fn profile_name() -> String {
     arg("--profile").unwrap_or_else(|| "default".into())
+}
+
+fn env_non_empty(keys: &[&str]) -> Option<String> {
+    for k in keys {
+        if let Ok(v) = env::var(k) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn is_likely_private_url(raw: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw.trim()) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let lower = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".local") || lower.ends_with(".localhost") {
+        return true;
+    }
+    if let Ok(ip) = lower.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_loopback()
+                    || v4.is_private()
+                    || (v4.octets()[0] == 100 && (64..128).contains(&v4.octets()[1]))
+            }
+            std::net::IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
+        };
+    }
+    false
+}
+
+#[derive(Debug, Clone)]
+struct PairWakeBundle {
+    url: String,
+    secret: String,
+    secret_generated: bool,
+    auth_header: Option<String>,
+    as_role: String,
+    allow_private: bool,
+}
+
+impl PairWakeBundle {
+    fn build(
+        url_opt: Option<String>,
+        secret_opt: Option<String>,
+        auth_opt: Option<String>,
+        role_opt: Option<String>,
+        allow_private_flag: Option<bool>,
+    ) -> Result<Option<Self>> {
+        let Some(url_raw) = url_opt.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        let parsed = reqwest::Url::parse(&url_raw).map_err(|_| "无效的唤醒地址 --wake-url")?;
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err("唤醒地址不允许内嵌账号或密码".into());
+        }
+        let inferred_private = is_likely_private_url(&url_raw);
+        let allow_private = allow_private_flag.unwrap_or(inferred_private);
+        if allow_private {
+            if !matches!(parsed.scheme(), "http" | "https") {
+                return Err("唤醒地址仅支持 http 或 https".into());
+            }
+        } else if parsed.scheme() != "https" || parsed.domain().is_none() {
+            return Err("公网唤醒地址需使用 HTTPS 域名（内网/本机请传 --wake-allow-private）".into());
+        }
+        let (secret, secret_generated) = match secret_opt
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+        {
+            Some(s) => {
+                if s.len() < 16 || s.len() > 256 {
+                    return Err("唤醒签名密钥长度需在 16 至 256 个字符之间".into());
+                }
+                (s, false)
+            }
+            None => (hex::encode(random::<24>()?), true),
+        };
+        let auth_header = auth_opt
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let as_role: String = role_opt
+            .unwrap_or_default()
+            .trim()
+            .chars()
+            .take(80)
+            .collect();
+        Ok(Some(Self {
+            url: parsed.to_string(),
+            secret,
+            secret_generated,
+            auth_header,
+            as_role,
+            allow_private,
+        }))
+    }
+
+    fn from_cli_and_env() -> Result<Option<Self>> {
+        if has_flag("--no-wake") {
+            return Ok(None);
+        }
+        let url = arg("--wake-url").or_else(|| env_non_empty(&["MIAOMO_WAKE_URL", "DEVPULSE_WAKE_URL"]));
+        let secret = arg("--wake-secret")
+            .or_else(|| env_non_empty(&["MIAOMO_WAKE_SECRET", "DEVPULSE_WAKE_SECRET"]));
+        let auth =
+            arg("--wake-auth").or_else(|| env_non_empty(&["MIAOMO_WAKE_AUTH", "DEVPULSE_WAKE_AUTH"]));
+        let role =
+            arg("--wake-as").or_else(|| env_non_empty(&["MIAOMO_WAKE_AS", "DEVPULSE_WAKE_AS"]));
+        let allow_private = if has_flag("--wake-allow-private") {
+            Some(true)
+        } else {
+            env_non_empty(&["MIAOMO_WAKE_ALLOW_PRIVATE", "DEVPULSE_WAKE_ALLOW_PRIVATE"]).map(|v| {
+                matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+            })
+        };
+        Self::build(url, secret, auth, role, allow_private)
+    }
+
+    fn to_claim_json(&self) -> Value {
+        json!({
+            "url": self.url,
+            "secret": self.secret,
+            "auth_header": self.auth_header,
+            "as_role": self.as_role,
+            "allow_private": self.allow_private,
+        })
+    }
 }
 
 fn current_as_role() -> Option<String> {
@@ -1068,8 +1205,9 @@ pub async fn run() -> Result<()> {
     if cmd.is_empty() || cmd == "--help" || cmd == "-h" {
         println!(
             "miaomo-bot (兼容别名 devpulse-bot) — 单 Bot 控多设备 / 双向 E2EE 邮局 v2\n\
-             配对、自检与凭据迁移（默认 0600 文件存储，对标 Hermesh，SSH/无头稳定可读）:\n\
+             配对、自检与凭据迁移（默认 0600 文件存储，SSH/无头稳定可读）:\n\
                pair ENDPOINT --bot ID --peer-key KEY --ticket T [--name Muse] [--roles a,b] [--relay] [--v2] [--join] [--store file|keyring]\n\
+                    [--wake-url URL [--wake-secret KEY] [--wake-auth 'Bearer ...'] [--wake-as ROLE] [--wake-allow-private] | --no-wake]\n\
                auth status\n\
                auth migrate [--remove-keyring]     将已有系统钥匙串凭据迁入 ~/.miaomo-bot/profiles/ (0600)\n\
              收发与确认:\n\
@@ -1086,10 +1224,10 @@ pub async fn run() -> Result<()> {
                remote watch|events|diff|approvals|steer|answer|stop|archive --task <DTAG:TASK_ID|TASK_ID> [--text TEXT] [--decision accept|acceptForSession|decline|cancel] [--approval-id ID] [--json JSON]\n\
                remote approve --task <DTAG:TASK_ID|TASK_ID> [--approval-id ID] [--decision accept|acceptForSession|decline|cancel | --allow | --allow-session | --decline | --cancel]\n\
              运维与唤醒:\n\
-               wake [--link]                                       生成 30 分钟一次性唤醒配置链接转交主人（对标 Hermesh message wake）\n\
-               wake --url URL --secret KEY [--auth 'Bearer ...'] [--as ROLE] [--allow-private] [--ticket T]\n\
+               wake [--link]                                       生成 30 分钟一次性唤醒配置链接转交主人\n\
+               wake --url URL [--secret KEY] [--auth 'Bearer ...'] [--as ROLE] [--allow-private] [--ticket T]\n\
                rotate | endpoint URL\n\
-             环境变量：MIAOMO_AS / DEVPULSE_AS、MIAOMO_BOT_STORE=file|keyring（默认 file）、MIAOMO_BOT_CONFIG_DIR、MIAOMO_BOT_MASTER_KEY"
+             环境变量：MIAOMO_AS / DEVPULSE_AS、MIAOMO_BOT_STORE=file|keyring（默认 file）、MIAOMO_BOT_CONFIG_DIR、MIAOMO_BOT_MASTER_KEY、MIAOMO_WAKE_URL / MIAOMO_WAKE_SECRET / MIAOMO_WAKE_AUTH / MIAOMO_WAKE_AS"
         );
         return Ok(());
     }
@@ -1252,6 +1390,9 @@ pub async fn run() -> Result<()> {
             }
         });
 
+        // 配对时自动携带通知配置（支持 --wake-url 或 MIAOMO_WAKE_URL，前置校验避免浪费 15 分钟票据）
+        let pair_wake = PairWakeBundle::from_cli_and_env()?;
+
         // 零 Hub 多机直连聚合（--join）：复用已有 bot_key，追加一台直连设备进 peers[]
         if join && !relay {
             let (raw, _) = store.load_raw()?;
@@ -1259,6 +1400,10 @@ pub async fn run() -> Result<()> {
             let bot = need("--bot")?;
             let peer_pub = need("--peer-key")?;
             let tok = format!("dpb_{}", hex::encode(random::<32>()?));
+            let mut claim_payload = json!({"token_hash": hash(&tok), "profile": profile_meta});
+            if let Some(ref w) = pair_wake {
+                claim_payload["wake"] = w.to_claim_json();
+            }
             let v = Profile::call_v1_peer(
                 &existing.key,
                 &endpoint,
@@ -1267,7 +1412,7 @@ pub async fn run() -> Result<()> {
                 &tok,
                 false,
                 "pair/claim",
-                json!({"token_hash": hash(&tok), "profile": profile_meta}),
+                claim_payload,
             )
             .await?;
             existing.peers.retain(|x| x.endpoint != endpoint || x.bot != bot);
@@ -1298,11 +1443,14 @@ pub async fn run() -> Result<()> {
 
         let result = if profile.is_hub_v2() {
             let ticket = need("--ticket")?;
-            let claim_body = json!({
+            let mut claim_body = json!({
                 "token": ticket,
                 "token_hash": hash(&profile.token),
                 "profile": profile_meta
             });
+            if let Some(ref w) = pair_wake {
+                claim_body["wake"] = w.to_claim_json();
+            }
             let frame = profile.key.seal(
                 &profile.bot,
                 &profile.peer,
@@ -1322,12 +1470,11 @@ pub async fn run() -> Result<()> {
                 .error_for_status()?;
             resp.json::<Value>().await?
         } else {
-            profile
-                .call(
-                    "pair/claim",
-                    json!({"token_hash": hash(&profile.token), "profile": profile_meta}),
-                )
-                .await?
+            let mut claim_body = json!({"token_hash": hash(&profile.token), "profile": profile_meta});
+            if let Some(ref w) = pair_wake {
+                claim_body["wake"] = w.to_claim_json();
+            }
+            profile.call("pair/claim", claim_body).await?
         };
 
         let saved_backend = store.save_raw(&Zeroizing::new(serde_json::to_string(&profile)?))?;
@@ -1341,7 +1488,20 @@ pub async fn run() -> Result<()> {
             out["credential_path"] = json!(cred_path);
             out["fingerprint"] = json!(fp);
             out["verify_command"] = json!("miaomo-bot auth status");
-            out["hint"] = json!("请将 6 位确认码 (sas) 发给用户在 Miaomo 桌面端输入确认，确认后运行 miaomo-bot auth status 完成真实连通校验");
+            if let Some(ref w) = pair_wake {
+                out["wake_attached"] = json!(true);
+                out["wake_url"] = json!(w.url);
+                out["wake_allow_private"] = json!(w.allow_private);
+                out["wake_secret_generated"] = json!(w.secret_generated);
+                if w.secret_generated {
+                    out["wake_secret"] = json!(w.secret);
+                }
+            }
+            out["hint"] = json!(if pair_wake.is_some() {
+                "请将 6 位确认码 (sas) 发给用户在 Miaomo 桌面端输入确认（已随配对附带通知配置，确认后自动生效），随后运行 miaomo-bot auth status 完成连通校验"
+            } else {
+                "请将 6 位确认码 (sas) 发给用户在 Miaomo 桌面端输入确认，确认后运行 miaomo-bot auth status 完成真实连通校验"
+            });
         }
         if let Some(sas_code) = out["sas"].as_str() {
             let pretty = if sas_code.len() == 6 {
@@ -1355,6 +1515,12 @@ pub async fn run() -> Result<()> {
             eprintln!("└──────────────────────────────────────────────┘");
             if let Some(ref p) = cred_path {
                 eprintln!("凭据已默认落盘为 0600 文件：{p}");
+            }
+            if let Some(ref w) = pair_wake {
+                eprintln!(
+                    "已随配对自动携带通知配置：{}（桌面端确认 6 位码后即刻生效）",
+                    w.url
+                );
             }
             eprintln!("请在 Miaomo 桌面端输入以上 6 位确认码完成绑定，然后运行 `miaomo-bot auth status` 验证连通。");
         }
@@ -1635,30 +1801,59 @@ pub async fn run() -> Result<()> {
                     return Err("本机直连模式下请打开 Miaomo 桌面端「设置 → Bot → 唤醒配置」生成 30 分钟一次性链接或票据命令（如需直接配置请传入 --ticket --url --secret）".into());
                 }
             } else if p.is_hub_v2() {
-                p.hub_v2_post(
-                    "wake/configure",
-                    json!({
-                        "bot": p.bot,
-                        "as_role": current_as_role().unwrap_or_default(),
-                        "url": need("--url")?,
-                        "secret": need("--secret")?,
-                        "auth_header": arg("--auth"),
-                        "allow_private": has_flag("--allow-private")
-                    }),
-                )
-                .await?
+                let url_val = need("--url")?;
+                let (secret, secret_generated) = match arg("--secret")
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(s) => (s, false),
+                    None => (hex::encode(random::<24>()?), true),
+                };
+                let allow_private = has_flag("--allow-private") || is_likely_private_url(&url_val);
+                let mut res = p
+                    .hub_v2_post(
+                        "wake/configure",
+                        json!({
+                            "bot": p.bot,
+                            "as_role": current_as_role().unwrap_or_default(),
+                            "url": url_val,
+                            "secret": secret,
+                            "auth_header": arg("--auth"),
+                            "allow_private": allow_private
+                        }),
+                    )
+                    .await?;
+                if secret_generated && res.is_object() {
+                    res["secret"] = json!(secret);
+                    res["secret_generated"] = json!(true);
+                }
+                res
             } else {
-                p.call(
-                    "wake/configure",
-                    json!({
-                        "ticket": need("--ticket")?,
-                        "url": need("--url")?,
-                        "secret": need("--secret")?,
-                        "auth_header": arg("--auth"),
-                        "as_role": current_as_role().unwrap_or_default()
-                    }),
-                )
-                .await?
+                let url_val = need("--url")?;
+                let (secret, secret_generated) = match arg("--secret")
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(s) => (s, false),
+                    None => (hex::encode(random::<24>()?), true),
+                };
+                let mut res = p
+                    .call(
+                        "wake/configure",
+                        json!({
+                            "ticket": need("--ticket")?,
+                            "url": url_val,
+                            "secret": secret,
+                            "auth_header": arg("--auth"),
+                            "as_role": current_as_role().unwrap_or_default()
+                        }),
+                    )
+                    .await?;
+                if secret_generated && res.is_object() {
+                    res["secret"] = json!(secret);
+                    res["secret_generated"] = json!(true);
+                }
+                res
             }
         }
         _ => return Err("unknown command".into()),
@@ -1838,5 +2033,54 @@ mod tests {
             run_handler_process(&fail_sh, &json!({"seq": 3})),
             HandlerOutcome::Retryable(_)
         ));
+    }
+
+    #[test]
+    fn pair_wake_bundle_infers_private_and_auto_generates_secret() {
+        // 1. 仅传本机地址：自动生成 48 位密钥 + 自动识别为内网地址
+        let local = PairWakeBundle::build(
+            Some("http://127.0.0.1:8787/wake".into()),
+            None,
+            Some("Bearer tok".into()),
+            Some("ops".into()),
+            None,
+        )
+        .unwrap()
+        .expect("local bundle");
+        assert!(local.allow_private);
+        assert!(local.secret_generated);
+        assert_eq!(local.secret.len(), 48);
+        assert_eq!(local.auth_header.as_deref(), Some("Bearer tok"));
+        assert_eq!(local.as_role, "ops");
+
+        // 2. 公网 HTTPS + 显式密钥
+        let pub_b = PairWakeBundle::build(
+            Some("https://bot.example.com/wake".into()),
+            Some("0123456789abcdef0123456789abcdef".into()),
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        .expect("public bundle");
+        assert!(!pub_b.allow_private);
+        assert!(!pub_b.secret_generated);
+
+        // 3. 公网明文 HTTP 且未允许内网 -> 拒绝
+        assert!(
+            PairWakeBundle::build(Some("http://bot.example.com/wake".into()), None, None, None, None)
+                .is_err()
+        );
+        // 4. 密钥过短 -> 拒绝
+        assert!(
+            PairWakeBundle::build(
+                Some("https://bot.example.com/wake".into()),
+                Some("short".into()),
+                None,
+                None,
+                None,
+            )
+            .is_err()
+        );
     }
 }
