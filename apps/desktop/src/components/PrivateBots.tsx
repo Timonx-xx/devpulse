@@ -3,10 +3,12 @@ import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, type TaskDetail } from "../api";
 import { actions, toast, toastError, useStore } from "../store";
+import { BOT_BRANDS, TTL_OPTIONS, buildBotPrompt, grantText, pairCommand, parseWakePaste, ttlOf, type BotBrand } from "../botConnect";
 import { Dialog } from "./Dialog";
 import { Group, Row } from "./Form";
 import { Icon } from "./Icon";
 import { confirmDialog } from "./Modals";
+import { RemoteAccess } from "./RemoteAccess";
 import { Select } from "./Select";
 
 export type WakeHistoryItem = {
@@ -56,6 +58,7 @@ export type BindingState =
   | "awaiting_handshake"
   | "connected"
   | "broken"
+  | "grant_expired"
   | "expired";
 
 export type Binding = {
@@ -85,6 +88,11 @@ export type Binding = {
   pending_wake_summary?: WakeSummary | null;
   wake_history?: WakeHistoryItem[];
   wake_ticket_expires_at?: number | null;
+  /** 密钥由团队 Hub 托管的远程 MCP 连接器 */
+  hosted?: boolean;
+  grant_ttl_ms?: number | null;
+  grant_expires?: number | null;
+  grant_expired?: boolean;
   profile: { name?: string; sub_roles?: string[] };
   projects: { id: string; remote: number }[];
 };
@@ -107,6 +115,7 @@ export type AccountBot = {
   confirmed: boolean;
   authorized_locally: boolean;
   bot_last_seen_at?: number | null;
+  hosted?: boolean;
   devices: AccountBotDevice[];
 };
 
@@ -168,18 +177,6 @@ export function resolveBindingState(b: Binding): BindingState {
     return "pending_claim";
   }
   return b.seen ? "connected" : "awaiting_handshake";
-}
-
-function buildBotPrompt(command: string, deviceSlug?: string): string {
-  const devHint = deviceSlug ? `（设备标识：${deviceSlug}）` : "";
-  return [
-    `请接入我的 Miaomo 桌面端${devHint}：`,
-    "1. 在终端运行以下一次性配对命令（15 分钟内有效，凭据默认存为 ~/.miaomo-bot/profiles/ 0600 文件，SSH/无头直接可读）：",
-    command,
-    "   如你有通知 Webhook，可在命令后直接附加 `--wake-url <通知地址>`（可选 `--wake-secret` / `--wake-auth`，或提前配置环境变量 `MIAOMO_WAKE_URL`），我确认后将自动生效，无需二次设置。",
-    "2. 运行完成后，把返回的 6 位确认码（sas）和指纹发给我，我在桌面端输入确认；",
-    "3. 我确认后，运行 `miaomo-bot auth status` 完成首次真实连通校验（已有旧钥匙串凭据可执行 `miaomo-bot auth migrate` 迁入 0600 文件）。",
-  ].join("\n");
 }
 
 function formatCountdown(ms?: number): string {
@@ -245,6 +242,8 @@ function statusMeta(state: BindingState): { label: string; cls: string } {
       return { label: "已连通", cls: "team-st-ok" };
     case "awaiting_handshake":
       return { label: "待首次连通", cls: "team-st-warn" };
+    case "grant_expired":
+      return { label: "授权已到期", cls: "team-st-danger" };
     case "broken":
       return { label: "连接异常", cls: "team-st-danger" };
     case "pending_confirm":
@@ -456,6 +455,18 @@ function PermissionScopeEditor({
   );
 }
 
+function TtlField({ value, onChange }: { value: string; onChange: (v: string) => void }) {
+  return (
+    <div className="bot-ttl">
+      <div className="bot-proj-title">
+        <span>授权有效期</span>
+        <small>到期后自动停止访问，可随时续期。</small>
+      </div>
+      <Select label="授权有效期" value={value} options={TTL_OPTIONS} onChange={onChange} />
+    </div>
+  );
+}
+
 function ConfirmationCodeInput({
   value,
   onChange,
@@ -581,6 +592,8 @@ export function PrivateBots() {
   const [wizRestrictAgents, setWizRestrictAgents] = useState(false);
   const [wizAllowedAgents, setWizAllowedAgents] = useState<string[]>([]);
   const [wizMaxMode, setWizMaxMode] = useState<RuntimeCap>("auto");
+  const [wizTtl, setWizTtl] = useState("30");
+  const [wizBrand, setWizBrand] = useState<BotBrand>("claude");
   const [wizChannel, setWizChannel] = useState<ChannelMode>("local");
   const [wizLanHost, setWizLanHost] = useState("");
   const [wizShowConn, setWizShowConn] = useState(false);
@@ -606,6 +619,7 @@ export function PrivateBots() {
   const [editRestrictAgents, setEditRestrictAgents] = useState(false);
   const [editAllowedAgents, setEditAllowedAgents] = useState<string[]>([]);
   const [editMaxMode, setEditMaxMode] = useState<RuntimeCap>("auto");
+  const [editTtl, setEditTtl] = useState("30");
 
   const refresh = async () => {
     const list = await request<Binding[]>("list");
@@ -705,6 +719,7 @@ export function PrivateBots() {
     setWizRestrictAgents(false);
     setWizAllowedAgents([]);
     setWizMaxMode("auto");
+    setWizTtl("30");
     setWizChannel("local");
     setWizLanHost("");
     setWizShowConn(false);
@@ -766,6 +781,7 @@ export function PrivateBots() {
         remote: wizRemote,
         allowed_agents: wizRemote && wizRestrictAgents ? wizAllowedAgents : null,
         max_runtime_mode: wizRemote ? wizMaxMode : "auto",
+        ttl_days: Number(wizTtl),
         host,
         space,
       });
@@ -875,15 +891,17 @@ export function PrivateBots() {
     setEditRestrictAgents(hasRestricted);
     setEditAllowedAgents(b.allowed_agents ?? []);
     setEditMaxMode(b.max_runtime_mode === "supervised" ? "supervised" : "auto");
+    setEditTtl(ttlOf(b.grant_ttl_ms));
   };
 
   const openAuthorizeDialog = (ab: AccountBot) => {
     setAuthBot(ab);
     setEditSelected(projects.length === 1 ? [projects[0].id] : []);
-    setEditRemote(false);
+    setEditRemote(ab.hosted === true);
     setEditRestrictAgents(false);
     setEditAllowedAgents([]);
-    setEditMaxMode("auto");
+    setEditMaxMode(ab.hosted ? "supervised" : "auto");
+    setEditTtl("30");
   };
 
   async function savePermissions() {
@@ -905,10 +923,25 @@ export function PrivateBots() {
         allowed_agents: editRemote && editRestrictAgents ? editAllowedAgents : null,
         max_runtime_mode: editRemote ? editMaxMode : "auto",
       });
+      // 只有改了有效期才重新计时，避免顺手保存变成续期
+      if (editTtl !== ttlOf(permBot.grant_ttl_ms)) await request("set_ttl", { id: permBot.id, ttl_days: Number(editTtl) });
       toast("权限隔离已更新", "新白名单与审批策略已立即生效，越界任务已自动收敛", "success");
       setPermBot(null);
       await refresh();
       await actions.refreshAgents();
+    } catch (e) {
+      toastError(e);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function renewGrant(b: Binding) {
+    setBusy(true);
+    try {
+      await request("set_ttl", { id: b.id, ttl_days: Number(ttlOf(b.grant_ttl_ms)) });
+      toast("已续期", `「${b.profile.name || "私人 Bot"}」从现在起重新计时 ${ttlOf(b.grant_ttl_ms)} 天`, "success");
+      await refresh();
     } catch (e) {
       toastError(e);
     } finally {
@@ -939,6 +972,8 @@ export function PrivateBots() {
         allowed_agents: editRemote && editRestrictAgents ? editAllowedAgents : null,
         max_runtime_mode: editRemote ? editMaxMode : "auto",
         all_projects: false,
+        ttl_days: Number(editTtl),
+        hosted: authBot.hosted === true,
       });
       toast("已授权控制本机", `「${authBot.bot_name || "私人 Bot"}」已按勾选白名单接入本机`, "success");
       setAuthBot(null);
@@ -1088,7 +1123,12 @@ export function PrivateBots() {
       });
       setWakeSecret("");
       setWakeAuthDirty(false);
-      toast("唤醒配置已保存", "现在可点击「发送测试唤醒」校验送达", "success");
+      try {
+        const ms = await request<number>("test", { id: b.id });
+        toast("唤醒配置已保存", `测试已送达，耗时 ${String(ms)} ms`, "success");
+      } catch (e) {
+        toast("已保存，但测试未送达", String(e), "warn");
+      }
       await refresh();
     } catch (e) {
       toastError(e);
@@ -1189,7 +1229,7 @@ export function PrivateBots() {
     ...teamSpaces.map((s) => ({ value: `relay:${s.id}`, label: `${s.name} · 双向加密邮局 v2` })),
   ];
 
-  const wizardPromptText = wizCommand ? buildBotPrompt(wizCommand, deviceSlug || undefined) : "";
+  const wizardPromptText = wizCommand ? buildBotPrompt(wizCommand, wizBrand, deviceSlug || undefined) : "";
   const wizardRemainingMs = wizExpiresAt > 0 ? Math.max(0, wizExpiresAt - nowTick) : activeWizBinding?.expires_in_ms;
   const stepIndex = wizardStep === "scope" ? 1 : wizardStep === "command" ? 2 : 3;
 
@@ -1353,6 +1393,7 @@ export function PrivateBots() {
                         已配唤醒
                       </span>
                     )}
+                    {b.hosted && <span className="pill" title="密钥由团队 Hub 保管，不能代审批">远程 MCP</span>}
                     {b.fingerprint && <span className="pill">指纹 {b.fingerprint}</span>}
                     {b.profile.sub_roles?.map((r) => (
                       <span key={r} className="pill">
@@ -1390,6 +1431,11 @@ export function PrivateBots() {
                       <Icon name="shield" size={13} />
                       <span>权限隔离</span>
                     </button>
+                    {b.grant_expires && (b.grant_expired || b.grant_expires - nowTick < 7 * 86_400_000) && (
+                      <button type="button" className={"btn small" + (b.grant_expired ? " primary" : "")} disabled={busy} onClick={() => void renewGrant(b)}>
+                        续期
+                      </button>
+                    )}
                     {isHubV2 && (
                       <button
                         type="button"
@@ -1411,9 +1457,9 @@ export function PrivateBots() {
                   </div>
                 </div>
 
-                {(st === "awaiting_handshake" || st === "broken") && (
+                {(st === "awaiting_handshake" || st === "broken" || st === "grant_expired") && (
                   <div
-                    className={"bot-health-note " + (st === "broken" ? "is-broken" : "is-await")}
+                    className={"bot-health-note " + (st === "awaiting_handshake" ? "is-await" : "is-broken")}
                     data-testid={`bot-health-${b.id}`}
                   >
                     <Icon name="alert" size={14} />
@@ -1421,7 +1467,7 @@ export function PrivateBots() {
                       {b.binding_reason ||
                         (st === "awaiting_handshake"
                           ? "已确认授权，但尚未收到 Bot 真实认证请求；请在 Bot 端运行 miaomo-bot auth status 后点击「验证连接」。"
-                          : "通道状态异常，请重新校验或清理后重新绑定。")}
+                          : (st === "grant_expired" ? "授权已到期，Bot 暂时不能访问本机。续期后立即恢复。" : "通道状态异常，请重新校验或清理后重新绑定。"))}
                     </span>
                     {st === "awaiting_handshake" && (
                       <button
@@ -1451,6 +1497,10 @@ export function PrivateBots() {
                       ? `允许在本机开任务（独立 worktree · ${agentScopeText} · ${approvalText}）`
                       : "仅接收你派发的任务（禁止本机开任务）"}
                   </span>
+                  <span className="bot-perm-dot" aria-hidden="true">
+                    ·
+                  </span>
+                  <span>{grantText(b, nowTick)}</span>
                   <span className="bot-perm-dot" aria-hidden="true">
                     ·
                   </span>
@@ -1525,6 +1575,8 @@ export function PrivateBots() {
           })
         )}
       </Group>
+
+      <RemoteAccess accountBots={accountBots} onAuthorize={openAuthorizeDialog} />
 
       {/* 3 步「连接 Bot」向导弹窗 */}
       {wizardOpen && (
@@ -1662,6 +1714,7 @@ export function PrivateBots() {
                   maxRuntimeMode={wizMaxMode}
                   onMaxRuntimeModeChange={setWizMaxMode}
                 />
+                <TtlField value={wizTtl} onChange={setWizTtl} />
 
                 <div className="bot-adv-section">
                   <button
@@ -1721,6 +1774,21 @@ export function PrivateBots() {
 
                 {wizCommand ? (
                   <>
+                    <div className="bot-copy-tabs" role="radiogroup" aria-label="要接入的 Bot">
+                      {BOT_BRANDS.map((brand) => (
+                        <button
+                          key={brand.value}
+                          type="button"
+                          role="radio"
+                          aria-checked={wizBrand === brand.value}
+                          title={brand.hint}
+                          className={"team-chip" + (wizBrand === brand.value ? " on" : "")}
+                          onClick={() => setWizBrand(brand.value)}
+                        >
+                          {brand.label}
+                        </button>
+                      ))}
+                    </div>
                     <div className="bot-copy-tabs" role="tablist" aria-label="复制命令模式">
                       <button
                         type="button"
@@ -1746,14 +1814,14 @@ export function PrivateBots() {
                       <div className="bot-guide-head">
                         <span className="small">
                           {wizCopyMode === "prompt"
-                            ? "直接粘贴发给 Muse / Claude / Codex / Grok Bot 对话框即可"
-                            : "在 Bot 所在终端直接执行下面的一次性配对命令"}
+                            ? "直接粘贴到 Bot 对话框，缺少 miaomo-bot 时会先自动安装"
+                            : "在 Bot 所在终端执行（macOS / Linux），会先安装再配对"}
                         </span>
                         <button
                           type="button"
                           className="btn primary small"
                           onClick={() =>
-                            void copyText(wizCopyMode === "prompt" ? wizardPromptText : wizCommand).then((ok) => {
+                            void copyText(wizCopyMode === "prompt" ? wizardPromptText : pairCommand(wizCommand, wizBrand)).then((ok) => {
                               if (ok) {
                                 markCopied(wizCopyMode);
                                 toast("已复制", "发给 Bot 运行后核对返回的 6 位确认码", "success");
@@ -1776,7 +1844,7 @@ export function PrivateBots() {
                         readOnly
                         rows={wizCopyMode === "prompt" ? 6 : 3}
                         aria-label="私人 Bot 配对或唤醒命令"
-                        value={wizCopyMode === "prompt" ? wizardPromptText : wizCommand}
+                        value={wizCopyMode === "prompt" ? wizardPromptText : pairCommand(wizCommand, wizBrand)}
                         onFocus={(e) => e.target.select()}
                       />
                     </div>
@@ -1993,6 +2061,17 @@ export function PrivateBots() {
                     aria-label="唤醒 Webhook 地址"
                     placeholder="https://example.com/wake 或 http://127.0.0.1:8787/wake"
                     value={wakeUrl}
+                    onPaste={(e) => {
+                      // 整段粘贴 curl 命令或说明时，自动拆出地址与鉴权
+                      const hit = parseWakePaste(e.clipboardData.getData("text"));
+                      if (!hit) return;
+                      e.preventDefault();
+                      setWakeUrl(hit.url);
+                      setWakeAuth(hit.auth);
+                      setWakeAuthDirty(true);
+                      if (isLikelyPrivateWakeUrl(hit.url)) setWakeAllowPrivate(true);
+                      toast("已识别地址和鉴权", "保存后会自动发送一次测试", "info");
+                    }}
                     onChange={(e) => {
                       const next = e.target.value;
                       setWakeUrl(next);
@@ -2407,6 +2486,7 @@ export function PrivateBots() {
               maxRuntimeMode={editMaxMode}
               onMaxRuntimeModeChange={setEditMaxMode}
             />
+            <TtlField value={editTtl} onChange={setEditTtl} />
           </div>
         </Dialog>
       )}
@@ -2458,6 +2538,7 @@ export function PrivateBots() {
               maxRuntimeMode={editMaxMode}
               onMaxRuntimeModeChange={setEditMaxMode}
             />
+            <TtlField value={editTtl} onChange={setEditTtl} />
           </div>
         </Dialog>
       )}

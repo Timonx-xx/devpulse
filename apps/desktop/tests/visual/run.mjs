@@ -25,6 +25,7 @@ import { buildManual } from "./manual.mjs";
 import { buildParity } from "./parity.mjs";
 import { turnActivity, USAGE_COMMITS, usageStats } from "./usage.mjs";
 import { gateScenes, overviewScenes } from "./scenes.mjs";
+import { remoteScenes } from "./remote.mjs";
 import { relayMotionScenes, relayScenes } from "./relay.mjs";
 import { workbenchScenes } from "./workbench.mjs";
 
@@ -84,6 +85,7 @@ const VIEWS = (manual?.views ?? [
   ["settings-general", pane("general")],
   ["task-toast", { kind: "task", id: "t1" }, `window.__toast?.("已完成", "补齐支付回调幂等键与超时退避单测", "success", "t3", { engine: "codex", additions: 128, deletions: 34 })`],
   ["settings-engine", pane("engine")],
+  ...remoteScenes(FIXED_NOW),
   ["settings-env", pane("env_check")],
   ["settings-prompt", pane("prompt")],
   ["search", { kind: "overview" }, key("k")],

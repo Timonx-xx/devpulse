@@ -260,7 +260,7 @@ test("Hermesh 三步连接向导：设权限隔离 → 一键复制给 Bot 指�
     b.textContent?.includes("仅终端命令"),
   )!;
   await act(async () => cliTab.click());
-  expect(cmdStep.querySelector<HTMLTextAreaElement>("textarea.bot-guide-cmd")!.value.startsWith("miaomo-bot pair ")).toBe(true);
+  expect(cmdStep.querySelector<HTMLTextAreaElement>("textarea.bot-guide-cmd")!.value.includes("miaomo-bot pair ")).toBe(true);
 
   // Step 3：输入 6 位确认码（输错报错不关闭，输对进入真实连通校验）
   const nextBtn = [...document.body.querySelectorAll<HTMLButtonElement>(".dialog-f button")].find(

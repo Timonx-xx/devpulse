@@ -3071,3 +3071,29 @@ button.kbh-row:hover:not(:disabled), button.kbh-stale:hover:where(:not(:disabled
 .relay-warn { display: flex; flex-direction: column; gap: 6px; padding: 8px 12px; border: 1px solid var(--warning-border); border-radius: var(--r-md); background: var(--warning-subtle); } .relay-warn b { font-weight: var(--fw-medium); } .relay-warn label { display: inline-flex; align-items: center; gap: 6px; } .relay-warn .relay-acts { justify-content: flex-start; } .relay-more { align-self: flex-start; margin-left: -6px; font-size: var(--fs-caption); }
 .relay-acts { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; } .relay-who { display: inline-flex; align-items: center; gap: 6px; margin-right: auto; font-size: var(--fs-caption); color: var(--text-secondary); } .relay-who .select { height: 28px; font-size: var(--fs-caption); }
 .ob-defaults { margin-top: 12px; }
+
+/* 远程使用、历史会话导入、单 Agent 代理 */
+.bot-ttl { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.agent-proxy-form { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 12px; }
+.agent-proxy-form > label { display: flex; flex-direction: column; gap: 4px; min-width: 0; font-size: var(--fs-caption); color: var(--text-secondary); }
+.agent-proxy-acts { grid-column: 1 / -1; display: flex; justify-content: flex-end; }
+.imp-bar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 8px; }
+.imp-check { display: flex; align-items: center; gap: 6px; font-size: var(--fs-caption); color: var(--text-secondary); }
+.imp-list { display: flex; flex-direction: column; gap: 12px; max-height: 52vh; overflow: auto; }
+.imp-group { display: flex; flex-direction: column; }
+.imp-dir, .imp-row { display: flex; align-items: center; gap: 8px; min-width: 0; padding: 4px 8px; border-radius: var(--r-sm); font-size: var(--fs-body); }
+.imp-dir { font-weight: var(--fw-medium); color: var(--text-primary); }
+.imp-dir > span { flex: none; max-width: 50%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.imp-dir > small { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.imp-row { padding-left: 24px; }
+.imp-row:hover { background: var(--fill-hover); }
+.imp-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.imp-dir small, .imp-row small { font-size: var(--fs-caption); font-weight: var(--fw-regular); color: var(--text-secondary); }
+.ra-allow { display: flex; align-items: center; gap: 6px; font-size: var(--fs-caption); color: var(--text-secondary); }
+.ra-dialog { display: flex; flex-direction: column; gap: 12px; max-height: 60vh; overflow: auto; }
+.ra-projects { display: flex; flex-wrap: wrap; gap: 6px 16px; }
+.ra-projects label { display: flex; align-items: center; gap: 6px; }
+.ra-qr { display: flex; flex-direction: column; align-items: center; gap: 8px; text-align: center; }
+.ra-steps { margin: 0; padding-left: 20px; display: flex; flex-direction: column; gap: 12px; }
+.ra-copy { display: flex; align-items: center; gap: 8px; margin-top: 4px; }
+.ra-copy code { flex: 1; min-width: 0; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }

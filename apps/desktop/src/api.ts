@@ -3179,6 +3179,15 @@ export type SideChatEvent =
 /** 任务在本机可打开的目录；不存在或在其他设备上时为 null */
 export interface TaskPlaces { project: string | null; worktree: string | null; session: string | null }
 
+/** 单 Agent 代理设置；密码只存本机，界面只知道是否已设置。 */
+export interface AgentProxy { mode: "inherit" | "direct" | "custom"; url: string; no_proxy: string; username: string; has_password: boolean }
+
+/** 终端里已有的 Claude Code / Codex 会话，按目录分组。 */
+export interface NativeSessionGroup {
+  dir: string; display: string; exists: boolean; project_id?: string | null; project_name?: string | null;
+  sessions: { engine: string; id: string; title: string; turns: number; started_at: number; last_at: number; branch?: string | null; automated: boolean; task_id?: string | null }[];
+}
+
 export const api = {
   appInfo: () => invoke<AppInfo>("app_info"),
   pilotEnvCheck: () => invoke<PilotEnvCheck>("pilot_env_check"),
@@ -3227,6 +3236,17 @@ export const api = {
   agentsList: () => invoke<AgentConfig[]>("agents_list"),
   agentSetupCommand: (agentId: string, action: "install" | "login") => invoke<string | null>("agent_setup_command", { agentId, action }),
   agentSetupRun: (agentId: string, action: "install" | "login") => invoke<void>("agent_setup_run", { agentId, action }),
+  agentInstallCommand: (agentId: string) => invoke<string | null>("agent_install_command", { agentId }),
+  agentInstall: (agentId: string) => invoke<AgentUpgradeResult>("agent_install", { agentId }),
+  agentUpgradeWhenIdle: (agentId: string) => invoke<boolean>("agent_upgrade_when_idle", { agentId }),
+  agentUpgradeCancel: (agentId: string) => invoke<boolean>("agent_upgrade_cancel", { agentId }),
+  agentUpgradesQueued: () => invoke<string[]>("agent_upgrades_queued"),
+  agentProxyGet: (agentId: string) => invoke<AgentProxy>("agent_proxy_get", { agentId }),
+  agentProxySave: (agentId: string, proxy: AgentProxy, password: string | null) => invoke<AgentProxy>("agent_proxy_save", { agentId, proxy, password }),
+  agentProxyTest: (agentId: string, proxy: AgentProxy, password: string | null) => invoke<number>("agent_proxy_test", { agentId, proxy, password }),
+  nativeSessionsScan: (days: number) => invoke<NativeSessionGroup[]>("native_sessions_scan", { days }),
+  nativeSessionsImport: (picks: { engine: string; id: string }[]) =>
+    invoke<{ imported: number; skipped: number; failed: string[]; task_id?: string | null }>("native_sessions_import", { picks }),
   agentsScan: (forceRefresh = false) => invoke<AgentDiscovery[]>("agents_scan", { forceRefresh }),
   agentProfileInspect: (agentId: string, projectId?: string | null, forceRefresh = false) =>
     invoke<AgentNativeProfile>("agent_profile_inspect", {

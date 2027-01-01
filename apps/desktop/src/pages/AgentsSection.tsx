@@ -2,6 +2,8 @@ import { AgentSetup } from "../components/AgentSetup";
 import { AgentProbePanel, defaultPendingStages, formatProbeMs } from "../components/AgentProbeView";
 import { AgentDefaultsRows, askAgentDefaults, saveAgentDefaults, type AgentDefaultsValue } from "../components/AgentDefaults";
 import { AgentMark } from "../components/AgentMark";
+import { AgentProxyRow } from "../components/AgentProxyRow";
+import { ImportSessionsGroup } from "../components/ImportSessions";
 import { CodexConfigFixer } from "../components/CodexConfigFixer";
 import { humanizePilotError } from "../pilot";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -620,6 +622,8 @@ export function AgentsSection({
         </div>
       )}
 
+      <ImportSessionsGroup />
+
       <AcpStartupSettingsGroup s={s} save={save} />
 
       <Group title="默认权限" note="仅对新会话生效；单个对话也可在输入框下方切换「只读」或其他安全策略。">
@@ -647,6 +651,27 @@ export function AgentsSection({
       </Group>
     </>
   );
+}
+
+/** 有任务在跑时先排队，空闲后自动升级并通知。 */
+function IdleUpgrade({ agentId }: { agentId: string }) {
+  const [queued, setQueued] = useState(false);
+  useEffect(() => {
+    let live = true;
+    const load = () => void api.agentUpgradesQueued().then((l) => { if (live) setQueued(Array.isArray(l) && l.includes(agentId)); }, () => {});
+    load();
+    const t = setInterval(load, 5000);
+    return () => { live = false; clearInterval(t); };
+  }, [agentId]);
+  const toggle = async () => {
+    try {
+      if (queued) { await api.agentUpgradeCancel(agentId); setQueued(false); return; }
+      const waiting = await api.agentUpgradeWhenIdle(agentId);
+      setQueued(true);
+      toast(waiting ? "等任务结束后升级" : "正在升级", "完成后会通知你", "info");
+    } catch (e) { toastError(e, "无法安排升级"); }
+  };
+  return <button type="button" className="btn small" onClick={() => void toggle()}>{queued ? "取消等待升级" : "空闲时升级"}</button>;
 }
 
 function AgentDetailPage({
@@ -881,6 +906,7 @@ function AgentDetailPage({
                 {isUpgrading ? <><span className="spin" />升级中…</> : "升级"}
               </button>
             )}
+            {item.found && ver?.can_upgrade && ver.has_update && !isUpgrading && <IdleUpgrade agentId={item.id} />}
             {item.found && ver?.has_update && !ver.can_upgrade && ver.release_url && (
               <button
                 type="button"
@@ -997,6 +1023,7 @@ function AgentDetailPage({
             ))}
           </div>
         </Row>
+        <AgentProxyRow agentId={item.id} />
 
         <Row
           label="安装来源"
