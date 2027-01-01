@@ -4,6 +4,15 @@
 
 ## 近期重点版本速览
 
+### [v0.2.164](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.164)（修复 Bot `remote answer` 代审批假成功、用量分享卡 5 倍高清导出）
+
+- **修复私人 Bot `remote answer` 返回 `ok` 但仍 `pending_approval` 的代审批假成功**：
+  - 派活引擎 `Engine::dispatch` 增加待审批硬门禁，任务存在未处理审批时拒绝派发，封死 Codex 活跃回合被审批阻塞时悄悄走 `turn/steer` 返回假成功的问题。
+  - `owner/answer` 只要显式携带 `decision` / `approval_id` / `approve`（无论是否同时带 `text`），或在待审批态收到明确中英文审批口令（如 `accept` / `allow` / `同意` / `允许` / `本会话允许` / `decline` / `拒绝` / `cancel`），均执行真实代审批并回传最新 `pending_approval` 状态；待审批态发送普通非审批文本或 `owner/steer` 一律返回结构化错误提示，不再返回假 `ok`。
+  - `news.approval_needed` 通知附带 `approval_id` 与 `can_bot_approve: true`；`miaomo-bot` CLI 补齐 `--cancel` 快捷参数。
+- **用量分享卡导出清晰度提升 2.5 倍（5× 超清长图）**：导出长图默认倍率由旧版 `2×` 提升至 `5×`（单张宽度 `1760px → 4400px`），总像素上限由 40MP 扩至 120MP 并开启高质量平滑渲染、超长图平滑降倍率与 `5 → 4 → 3 → 2` 导出兜底；预览画布卸载时主动回收显存/画布内存。
+- 相比 v0.2.163 **无需升级 Hub**，Schema 仍为 v13。
+
 ### [v0.2.163](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.163)（审批卡吸底常驻与本会话全部允许、对话底部安全策略切换、模型/思考强度上报修复、Bot 远程接口 403 修复与代审批）
 
 - **最新审批卡吸底常驻 + 「本会话全部允许」**：修复审批卡卡在对话中间的问题，活跃待审批统一吸底固定在输入舱上方（多条并发审批默认聚焦最新一条并支持上一条/下一条切换，历史已审批留痕在对话流中）；审批卡新增 **「本会话全部允许」** 按钮，一键放行并切换本对话为全部允许。

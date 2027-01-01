@@ -1,5 +1,15 @@
 # 变更记录
 
+## devpulse：修复 Bot `remote answer` 代审批假成功与用量分享卡 5 倍高清导出（v0.2.164）（Hub 同步：无需升级）
+
+- **Hub 同步说明（无需升级 Hub · Schema 仍为 v13）**：全部改动位于本机 Runner、`miaomo-bot` CLI 与桌面端，不涉及 Hub 服务端协议或数据库迁移。
+- **1. 修复 Bot `remote answer` 返回 `ok` 但仍 `pending_approval` 的代审批假成功（`crates/devpulse-runner/src/{engine.rs,bot_gateway/owner.rs}`、`crates/devpulse-bot/src/lib.rs`）**：
+  - `Engine::dispatch_turn_inner` 在原子查忙阶段检查 `rt.approvals`，只要目标任务存在未处理的 `PendingApproval` 即拒绝派发，彻底封死 Codex 活跃回合在等待审批时仍走 `turn/steer` 返回 `Ok` 导致代审批假成功的路径。
+  - `bot_gateway/owner.rs` 重构 `owner/answer|steer` 审批路由：显式传入 `decision` / `approval_id` / `approve(d)`（含同时附带 `text`）一律优先走真实 `respond_approval`；仅传 `approval_id` + 非决策正文时明确报错；任务处于 `pending_approval` 时，`answer` 携带明确中英文审批口令直接代审批并返回最新 `approved`、`pending_approval` 与 `pending_approvals`，非审批文本或 `steer` 一律返回带 `approval_id` 指引的结构化错误；`notify_bot_approval_needed` 附带 `approval_id` 与 `can_bot_approve: true`。
+  - `miaomo-bot` CLI 补齐 `remote approve --cancel` 快捷参数并更新帮助文本；补齐 Codex 待审批拒绝 `turn/steer` 与 `owner/answer` 全分支回归测试。
+- **2. 用量分享卡导出分辨率提升 2.5 倍（`apps/desktop/src/overview/{usageImage.ts,UsageShare.tsx}`、`apps/desktop/tests/usage_range.test.ts`）**：
+  - 导出默认倍率由 `2×` 提升至 `EXPORT_IMAGE_SCALE = 5`（逻辑宽 `880px` → 导出宽 **`4400px`**，线性分辨率提升 2.5 倍、像素量提升 6.25 倍），总像素上限由 `40MP` 提至 `120MP`（单边仍受 `32,000px` 约束），开启 `imageSmoothingQuality = "high"` 与 `5 → 4 → 3 → 2` 导出降级保护；`LongImage` 预览卸载时主动清零画布尺寸释放内存。
+
 ## devpulse：审批卡吸底常驻与本会话全部允许、对话底部安全策略、模型/思考强度上报修复、Bot 远程 403 修复与代审批（v0.2.163）（Hub 同步：无需升级）
 
 - **Hub 同步说明（无需升级 Hub · Schema 仍为 v13）**：全部改动位于本机 Core、Runner、`miaomo-bot` CLI 与桌面端，不涉及 Hub 服务端协议或数据库迁移。

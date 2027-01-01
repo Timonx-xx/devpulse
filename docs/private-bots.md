@@ -36,7 +36,7 @@
 - **严格隔离执行**：
   - 项目白名单：未勾选项目对 Bot 彻底不可见；取消勾选或删除项目后立即中断关联回合与本机任务；
   - 允许调用的本机 Agent 白名单：支持所有已启用的本地内置及自定义 ACP 编码 Agent（按白名单过滤）；
-  - 独立 worktree、权限上限与 Bot 代审批：Bot 发起的本机任务强制使用独立 Git worktree、绝不继承全局 `FullAccess`（`supervised` 模式每步均需确认），触发审批时推送 `news.approval_needed`；已授权 Bot 可在白名单项目内通过 `remote watch` / `remote approvals` 查看待审批详情并通过 `remote approve` 代审批（或直接在桌面吸底审批卡处理）；认证通过后的业务错误均随加密响应返回可读原因，不再误报 403；
+  - 独立 worktree、权限上限与 Bot 代审批：Bot 发起的本机任务强制使用独立 Git worktree、绝不继承全局 `FullAccess`（`supervised` 模式每步均需确认），触发审批时推送附带 `approval_id` 的 `news.approval_needed`；已授权 Bot 可在白名单项目内通过 `remote watch` / `remote approvals` 查看待审批详情并通过 `remote approve`（或 `remote answer --decision ...` / 明确审批口令）真实代审批并回传最新 `pending_approval` 状态（待审批期间发送普通非审批文本或 `steer` 一律明确报错，绝不静默 `turn/steer` 返回假成功）；认证通过后的业务错误均随加密响应返回可读原因，不再误报 403；
   - 单机停用 vs 全局吊销：Hub v2 可在单台电脑点「停用本机」（不影响他机），点「全局吊销」通过 Hub SSE `private_bot.revoked` 广播让所有在线设备即时终止关联任务。
 
 ## 4. 默认 `0600` 文件凭据存储与已有钥匙串迁移（对标 Hermesh）
@@ -81,9 +81,9 @@ miaomo-bot outbox cancel <MSG_ID>
 # 使用返回的自路由句柄 <dtag>:<task_id> 查进展、纠偏、代审批、停机或看 Diff（自动路由至目标设备；支持白名单项目内任意本机任务）
 miaomo-bot remote watch --task <DTAG:TASK_ID>
 miaomo-bot remote approvals --task <DTAG:TASK_ID>
-miaomo-bot remote approve --task <DTAG:TASK_ID> --decision accept        # 支持 accept / acceptForSession / decline / cancel（默认最新一条待审批）
+miaomo-bot remote approve --task <DTAG:TASK_ID> --decision accept        # 支持 accept / acceptForSession / decline / cancel（亦支持 --allow / --allow-session / --decline / --cancel，默认最新一条待审批）
 miaomo-bot remote diff --task <DTAG:TASK_ID>
-miaomo-bot remote answer --task <DTAG:TASK_ID> --text '按确认方案继续修改'
+miaomo-bot remote answer --task <DTAG:TASK_ID> --text '按确认方案继续修改' # 待审批态传 --decision ... 或明确审批口令（如 --text 同意/拒绝）真实代审批，普通正文则明确报错防假成功
 miaomo-bot remote steer --task <DTAG:TASK_ID> --text '优先跑核心单测'
 miaomo-bot remote stop --task <DTAG:TASK_ID>
 ```
