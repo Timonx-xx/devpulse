@@ -1,42 +1,69 @@
-# 私人绑定 Bot（一 Bot 控多设备与双向 E2EE 邮局 v2）
+# 私人绑定 Bot（Hermesh 对标三步绑定、真实连通校验、0600 默认凭据与权限隔离）
 
-在「设置 → Bot」把外部执行器（如 Muse、Grok Bot 或自定义脚本）加入自己的项目白名单。单人使用默认本机直连、无需登录团队；多设备场景既支持零 Hub 的局域网/Tailscale `--join` 聚合，也支持登录自托管 Hub 启用 **双向加密邮局 v2**（**首台配对 1 次，其余电脑点一次「允许控制本机」即刻接入**）。
+在「设置 → Bot」点击 **「连接 Bot」**，按对标 Hermesh 的三步闭环把外部执行器（如 Muse、Claude Code、Codex、Grok Bot 或自定义脚本）接入自己的项目白名单。单人使用默认本机直连、无需登录团队；多设备场景既支持零 Hub 的局域网/Tailscale `--join` 聚合，也支持登录自托管 Hub 启用 **双向加密邮局 v2**（**首台配对 1 次，其余电脑核对指纹后按本机白名单一键授权接入**）。
 
-> **Hub 同步说明（Schema v12 → v13）**：单机直连与零 Hub 多机 `--join` 无需 Hub；启用**账号级多设备一键授权、离线目录卡、双向 E2EE 邮局 v2 与 Hub 代发 Wake 2.0** 需先升级 Hub 至 `v0.2.158+`（Schema v13，`features` 含 `private_bots_v2`）。存量 v1 单机绑定（`/api/bot/v1/*`）继续向下兼容，无需推倒重配。
+> **Hub 同步说明（Schema 保持 v13，无数据库迁移）**：单机直连与零 Hub 多机 `--join` 无需 Hub；启用**账号级多设备一键授权、离线目录卡、双向 E2EE 邮局 v2 与 Hub 代发 Wake 2.0** 需要 Hub `v0.2.158+`（Schema v13，`features` 含 `private_bots_v2`）。升级 Hub 至 `v0.2.160` 可额外提供 `bot_last_seen_at` 实时远端活跃时间辅助真校验（无需数据迁移，向下兼容）。
 
-## 1. 身份模型与权限隔离边界
+## 1. 对标 Hermesh 的三步绑定流程
+
+在「设置 → Bot」右上角点击 **「连接 Bot」** 打开三步向导：
+
+1. **① 设定权限隔离（先定边界，再出命令）**：
+   - 勾选 **可见项目白名单**（展示项目名与本地路径，未勾选项目对 Bot 完全不可见）；
+   - 按需开启 **允许 Bot 在本机开任务**（默认关闭），开启后可进一步限定 **允许调用的本机 Agent 白名单**（如仅允许 Codex / Claude Code）与 **桌面审批严格度**（危险操作需桌面确认 `auto` / 每一步均需桌面确认 `supervised`，绝不继承全局「完全放开」）；
+   - 连接方式默认「本机直连」（不暴露 `127.0.0.1`），按需展开切换「局域网 / Tailscale」或「团队双向加密邮局 v2」。
+2. **② 一键复制命令给 Bot**：
+   - 提供双模式复制：**「发给 Bot 的接入指令（推荐）」**（整段可直接贴给 Muse / Claude / Codex / Grok Bot 对话框）与 **「仅终端命令」**（单行 `miaomo-bot pair ...`）；
+   - 向导实时等待 Bot 握手（显示 15 分钟倒计时），一旦收到 Bot 配对请求**自动跳到第 3 步**；取消配对会立即清理未完成记录，绝不残留僵尸条目。
+3. **③ 输入 6 位确认码 + 真实连通校验**：
+   - 桌面端不自动代填确认码，防止盲点与中间人劫持；你查看 Bot 端返回的 **6 位确认码** 与 **公钥短指纹**，在 6 格输入框输入核验（支持直接粘贴 6 位数字）；
+   - Hub v2 模式下先完成远端 `bot/confirm` 与 `bot/grant` 成功后再提交本地授权，根治半完成假绑定；
+   - 确认完成后立即进入实时握手校验，Bot 执行 `miaomo-bot auth status` 后通过真校验才亮起绿色 **「已连通」**。
+
+## 2. 已绑定状态真实校验（彻底修复假绑定）
+
+- **待确认请求与已绑定列表严格分离**：尚未完成 6 位确认码核验的邀请只停留在独立「待完成的配对请求」区（15 分钟自动过期清理），绝不混入「已绑定的 Bot」。
+- **三态真实健康检测（绝不假绿）**：
+  - **`已连通`**：已确认授权 + 本机网关正在监听 / Hub 授权有效 + 已收到 Bot 真实认证请求（`last_seen`）；
+  - **`待首次连通`**：已通过 6 位确认码或第 2 台设备授权，但尚未收到 Bot 真实认证心跳（提供一键复制 `miaomo-bot auth status` 与 **「验证连接」** 按钮）；
+  - **`连接异常`**：本机网关未监听、Hub 已吊销/无此记录、未登录团队 Hub 或白名单项目已全部移除时，直接标红并展示真实原因。
+- **CLI 真就绪门禁**：`miaomo-bot auth status` 在 Hub v2 模式下严格核验 `confirmed == true` 且至少存在 1 台已授权设备，未确认前返回退出码 `3`，不再误报 `ready: true`。
+
+## 3. 身份模型与权限隔离边界
 
 - **身份拆分（1 Bot × N Devices）**：每个私人 Bot 全局仅持 1 对 `BotIdentity` 密钥；每台 Miaomo 桌面端仅持 1 对固定的 `DeviceIdentity` 密钥，并在本机维护可读寻址标识 `device_slug`（如 `timonx-mac-mini`、`timonx-pc`）。
-- **项目白名单**：以清晰列表展示本机已登记项目的名称与路径，按需勾选；未勾选项目对 Bot 完全不可见，取消勾选或删除项目后立即生效并终止该项目的未完成任务。
-- **允许 Bot 在本机开任务（默认关闭）**：仅在你显式打开该开关后，Bot 才能在白名单项目中调用本机 Agent 执行任务，且强制使用独立 Git worktree（绝不降级直接改原目录）。
-- **审批留桌面**：Bot 反向发起的本机任务绝不继承全局「完全放开」模式，网关拒绝任何远程审批 RPC（`ApprovalDesktopOnly`）；触发桌面审批时会即时向 Bot 推送 `news.approval_needed` 提醒你回桌面点确认。
-- **单机停用 vs 全局吊销**：Hub v2 模式下可在某台电脑单独点「停用本机」（仅收回该设备授权，不影响其他电脑）；点「全局吊销」会删除账号级 Bot、清空全部信箱密文，并通过 Hub SSE `private_bot.revoked` 广播让名下所有在线设备即时终止关联回合与本机任务。
+- **多设备最小权限接入**：Hub v2 模式下，第 2..N 台电脑在「同账号其他设备已绑定的 Bot」区点击 **「配置权限并接入本机」**，核对指纹并**明确勾选当前电脑的白名单项目与隔离策略**后生效（不继承其他设备目录权限）。
+- **严格隔离执行**：
+  - 项目白名单：未勾选项目对 Bot 彻底不可见；取消勾选或删除项目后立即中断关联回合与本机任务；
+  - 允许调用的本机 Agent 白名单：仅限指定内置编码 Agent；
+  - 审批留桌面与独立 worktree：Bot 发起的本机任务强制使用独立 Git worktree、绝不继承全局 `FullAccess`（`supervised` 模式每步均需桌面确认），网关拒绝所有远程审批 RPC（`ApprovalDesktopOnly`），触发审批时推送 `news.approval_needed`；
+  - 单机停用 vs 全局吊销：Hub v2 可在单台电脑点「停用本机」（不影响他机），点「全局吊销」通过 Hub SSE `private_bot.revoked` 广播让所有在线设备即时终止关联任务。
 
-## 2. 选择通道与多设备配对
+## 4. 默认 `0600` 文件凭据存储与已有钥匙串迁移（对标 Hermesh）
 
-| 使用环境 | 桌面设置（高级连接选项） | 多设备接入方式 | 需要升级 Hub 吗 |
-| --- | --- | --- | --- |
-| 同一台电脑 | 保持默认「本机直连」（不露地址） | 单机直连 | 无需 Hub |
-| 局域网或 Tailscale | 选「局域网或 Tailscale」填本机 IPv4 | 第 2..N 台电脑在 Bot 端追加 `--join` 复用同一 `bot_key` 聚合进同一 Profile | 无需 Hub |
-| 跨网多机 / 离线休眠 | 登录本人团队空间，选「双向加密邮局 v2」 | **首台电脑配对 1 次，其余电脑在「设置 → Bot」核对指纹点「允许控制本机」一键授权（0 CLI 命令）** | **需先升级 Hub 至 Schema v13** |
+全面对标 Hermesh，避免仅存系统钥匙串导致 SSH、无头 Linux、Docker 或 macOS 后台守护/ad-hoc 更新读不到凭据：
 
-## 3. 无头环境凭据与配对前预检
+- **默认 `0600` 文件存储**：
+  - **`miaomo-bot` CLI**：默认落盘 `~/.miaomo-bot/profiles/<profile>.json`（目录 `0700`、文件 `0600` 原子落盘，启动强制校验权限过宽即拒绝；设置 `MIAOMO_BOT_MASTER_KEY` 时使用 `ChaCha20-Poly1305` 密封为 `.enc`；可用 `MIAOMO_BOT_CONFIG_DIR` 自定义目录；仅显式传 `--store keyring` 或 `MIAOMO_BOT_STORE=keyring` 时才使用系统钥匙串）；
+  - **配对前预检**：`miaomo-bot pair` 触发网络 `pair/claim` 前先做写/读/删探针，不可写立即退出绝不浪费 15 分钟票据；同公钥重试幂等返回同一六位码；
+  - **桌面端设备与唤醒密钥**：本机固定 `DeviceIdentity` 与唤醒密钥同样默认落盘为 `<data_dir>/bot-device-identity.key` 与 `<data_dir>/bot-secrets/*.key`（`0700`/`0600`），不再因 macOS 钥匙串权限锁死。
+- **已有系统钥匙串凭据平滑迁移**：
+  - **自动透明迁移**：新版本 `miaomo-bot` 与桌面端首次读取时，若 `0600` 文件尚不存在但系统钥匙串（含旧 `dev.devpulse.*`）中存在已有凭据，会**自动读取并原子迁入 `0600` 文件**；
+  - **显式 CLI 迁移命令**：也可主动执行 `miaomo-bot auth migrate`（附 `--remove-keyring` 可在回读校验通过后一并清理旧钥匙串条目）。
 
-`miaomo-bot`（兼容别名 `devpulse-bot`）内置三级凭据存储与配对前写读预检，根治 SSH / 无头 Linux / Docker 环境下的钥匙串 `NoEntry` 与一次性票据误消费：
+## 5. 配对、迁移、发现与多设备命令示例
 
-- **配对前预检**：执行 `miaomo-bot pair` 触发网络 `pair/claim` 之前，先在目标后端做一次写/读/删探针；不可写立即本地报错退出，绝不浪费 15 分钟一次性票据。同公钥在有效期内因网络超时重试 `pair/claim` 幂等返回同一六位码。
-- **自动回退 `0600` 密封文件**：`--store auto|file|keyring`（或环境变量 `MIAOMO_BOT_STORE`，默认 `auto`）。在 SSH 或无图形会话的 Linux 环境下自动落盘至 `~/.miaomo-bot/profiles/<profile>.json`（目录 `0700`、文件 `0600` 原子落盘，启动强制校验权限）；设置 `MIAOMO_BOT_MASTER_KEY` 时使用 `ChaCha20-Poly1305` 密封为 `.enc` 文件。可用 `MIAOMO_BOT_CONFIG_DIR` 自定义配置目录。
-
-## 4. 配对、发现与多设备命令示例
-
-### 首台设备配对与自检
+### 首台设备配对、自检与旧钥匙串迁移
 ```sh
-# 1. 运行桌面端生成的配对命令（Hub v2 指向 /api/bot/v2，直连指向 /api/bot/v1）
+# 1. 运行桌面端「连接 Bot」向导生成的配对命令（默认存入 ~/.miaomo-bot/profiles/default.json，权限 0600）
 miaomo-bot pair https://hub.example.com/api/bot/v2 --bot <BOT_ID> --ticket <TICKET> --peer-key <DEVICE_PUB> --relay --name Muse
 
-# 2. 核对两端六位码并在桌面确认；其余电脑在桌面「设置 → Bot」直接点「允许控制本机」即可
-# 3. 检查本地凭据、指纹与在线/离线设备数（退出码：0 就绪 / 3 未配对或吊销 / 4 网络不可达）
+# 2. 把终端返回的 6 位确认码与指纹发给桌面端，在向导第 3 步输入确认码完成绑定
+# 3. 真实连通校验（退出码：0 已确认且就绪 / 3 未配对、未确认或无授权设备 / 4 网络不可达）
 miaomo-bot auth status
+
+# 4. 如本机曾使用旧版钥匙串存储凭据，可一键迁移至 0600 文件（加 --remove-keyring 可清理旧钥匙串项）
+miaomo-bot auth migrate
 ```
 
 ### 多设备发现、离线排队与反向派活
@@ -74,13 +101,13 @@ miaomo-bot emit --turn <TURN_ID> --kind progress --text '正在梳理测试范�
 miaomo-bot emit --turn <TURN_ID> --kind completed --text '已完成测试计划'
 ```
 
-## 5. 崩溃安全守护（`daemon`）与 Wake 2.0 唤醒
+## 6. 崩溃安全守护（`daemon`）与 Wake 2.0 唤醒
 
 - **先执行后 ACK（零丢消息）**：`miaomo-bot daemon --handler /path/to/handler` 拉取时先领 60 秒租约（`taken`），将 JSON 写入 handler 标准输入并等待子进程退出码：`0` 自动 `ack handled`、`77` 自动 `ack refused`（附首行脱敏 stderr 原因，桌面即时失败不再干等超时）、其他非零或崩溃自动 `nack` 退回队列重投。
 - **Wake 2.0 桌面图形直配与 Hub 离线代响铃**：
   - 在已绑定 Bot 卡片展开「高级操作 → 配置唤醒」即可直接填写 Webhook URL、签名密钥与可选 `Authorization` 头（原生兼容 `Bearer <token>` 平台如 Grok Bot / OpenClaw / n8n），并可显式勾选 **「允许唤醒本机回环或局域网 / Tailscale 地址」**（支持 IPv4 / IPv6 与自定义端口）；卡片直接展示最近唤醒状态码与耗时历史。
   - 在 Hub v2 模式下，唤醒配置会加密同步至 Hub `hub_bot_wakes`：任意设备推送新信件或 `SessionNews` 到 `to_bot` 时，即便桌面随后休眠，也由 Hub 统一发送无明文 HMAC-SHA256 签名唤醒请求（附 `X-Miaomo-Signature`、`X-DevPulse-Signature`、`X-Miaomo-Timestamp`、`X-Miaomo-Wake-Id`）。
 
-## 6. 零知识隐私与换服恢复
+## 7. 零知识隐私与换服恢复
 
 Hub 只存储经过 Ed25519 + X25519 + ChaCha20-Poly1305 签名加密的 `miaomo-bot-v2` 帧（将 `device_id` 纳入 AEAD AAD 防止跨机重放）与加密目录卡 `sealed_catalog`，看不到任何项目名、路径、提示词或回复；非本人账号（含团队管理员）访问私人信箱恒返回 `404`。Hub 灾备快照（L2）同步覆盖 `hub_account_bots` 与多设备授权目录卡；换服后用 `miaomo-bot endpoint https://新域名/api/bot/v2` 更新地址即可继续使用。

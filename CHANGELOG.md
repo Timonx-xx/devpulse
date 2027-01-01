@@ -4,6 +4,14 @@
 
 ## 近期重点版本速览
 
+### [v0.2.160](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.160)（Hermesh 对标三步绑定 Bot 向导、6 位确认码、真实连通校验修复假绑定、权限隔离与默认 `0600` 文件凭据迁移 · **Hub 可选同步升级，Schema 仍为 v13**）
+
+- **全面对标 Hermesh 的三步绑定 Bot 界面与流程**：重构「设置 → Bot」为清爽主页 + 顶部 **「连接 Bot」** 三步向导弹窗（① 设定权限隔离 → ② 一键复制「发给 Bot 的接入指令」或「仅终端命令」，实时等待握手并支持取消清理 → ③ 手动输入 Bot 端返回的 **6 位确认码**并进入实时连通校验）。
+- **彻底修复假绑定（已绑定状态真实校验）**：待确认配对独立展示并 15 分钟自动过期清理，不再混入「已绑定的 Bot」；已绑定状态真实校验本机网关监听、Hub 侧确认与授权记录、项目白名单完整性及真实认证活跃时间（`last_seen`），诚实区分 **「已连通 / 待首次连通 / 连接异常」** 并提供一键 **「验证连接」**；修复 Hub v2 确认半完成先落本地 `enabled=1` 及 `miaomo-bot auth status` 未确认即报 `ready: true` 的假绑定漏洞。
+- **全链路权限隔离加固**：打通 **项目白名单 + 允许本机开任务 + 允许调用的本机 Agent 白名单 + 桌面审批严格度（`auto` 危险操作确认 / `supervised` 每步严格桌面确认）**，Runner `effective_runtime_mode` 严格执行 `supervised` 封顶且永不继承全局完全放开；Hub v2 第 2..N 台电脑接入前必须明确勾选当前电脑的白名单项目与隔离策略。
+- **默认 `0600` 文件凭据存储与已有钥匙串迁移（对标 Hermesh）**：`miaomo-bot` CLI（`~/.miaomo-bot/profiles/`）与桌面端本机设备/唤醒密钥（`<data_dir>/bot-device-identity.key`、`bot-secrets/`）全面改为默认 `0600` 文件落盘（SSH / 无头 / 后台常驻稳定可读，不再卡系统钥匙串）；已有系统钥匙串凭据自动回退读取并透明迁入 `0600` 文件，新增 `miaomo-bot auth migrate [--remove-keyring]` 显式迁移命令。
+- **Hub 同步说明**：**可选同步升级 Hub（Schema 仍为 v13，无数据库迁移）**；升级 Hub 可额外在 `bridge/bot/list` 返回 `bot_last_seen_at` 远端活跃时间辅助真校验，不升级 Hub 亦完全兼容。
+
 ### [v0.2.159](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.159)（桌面猫咪趴睡与悬停唤醒）
 
 - 桌面小组件空闲时改为闭眼趴睡，前爪和卷尾清晰可见。悬停时猫咪睁眼、抬头、翘尾，点击「去派活」新建任务。移开后恢复静止。

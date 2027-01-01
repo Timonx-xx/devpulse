@@ -1,5 +1,22 @@
 # 变更记录
 
+## devpulse：Hermesh 对标三步绑定 Bot、6 位确认码、已绑定状态真实校验（假绑定修复）、权限隔离与默认 0600 文件凭据迁移（v0.2.160）（Hub 同步：可选同步升级，Schema 仍为 v13）
+
+- **Hub 同步说明（可选同步升级 · Schema 仍为 v13，无数据库迁移）**：本次仅在 Hub `bridge/bot/list` 补充内存态+信箱态聚合的 `bot_last_seen_at` 真实活跃时间字段，无表结构变更；不升级 Hub 亦完全兼容现有 v0.2.158 Hub（Schema v13），同步升级 Hub 后多设备真校验可即时感知 Bot 远端活跃。
+- **1. 核心存储与 Runner 权限隔离加固（`crates/devpulse-core/src/store/bots.rs`、`crates/devpulse-runner/src/{engine.rs,bot_gateway/{mod,owner,wake}.rs}`）**：
+  - 新增 `bot_prune_expired`（自动清理过期未确认邀请）、`bot_cancel_invite`（仅允许取消 `enabled=0` 待配对邀请）、`bot_verify_sas`（仅校验 6 位数字确认码不提前写 `enabled=1`）、`bot_touch_seen`（所有经签名与令牌认证的 Bot 请求均刷新真实 `last_seen`）与 `bot_remote_max_mode`。
+  - `Engine::effective_runtime_mode` 真正执行 `external_bots.max_runtime_mode`：`supervised` 强制所有远程 Bot 本机任务每步均需桌面确认，`auto` 严禁继承全局 `FullAccess`；补齐单元测试覆盖 `supervised` 与 `allowed_agents` 过滤。
+  - 桌面端 `DeviceIdentity` 与唤醒/旧版 Bot 密钥全面对标 Hermesh 改为默认 `0700/0600` 文件存储（`<data_dir>/bot-device-identity.key`、`<data_dir>/bot-secrets/*.key`），首次读取若命中系统钥匙串旧凭据则自动透明迁入 `0600` 文件。
+- **2. 桌面端真实绑定状态校验与原子确认（`apps/desktop/src-tauri/src/private_bots.rs`、`crates/devpulse-hub/src/{main,private_bots}.rs`）**：
+  - 彻底修复假绑定：`list` 自动清理过期邀请，不再把 6 位确认码直接下发给前端防止盲点确认；基于真实本机网关监听态（`SERVERS`）、Hub 健康缓存（`HUB_HEALTH`）、登录态、白名单项目有效数与真实 `last_seen` 输出 `binding_state`（`pending_claim` / `pending_confirm` / `awaiting_handshake` / `connected` / `broken` / `expired`）。
+  - 新增 `verify` 端到端实时真校验与 `cancel_invite` 清理动作；`confirm` 改为先 `bot_verify_sas`，Hub v2 必须先完成 `bot/confirm` + `bot/grant` 成功后再提交本地 `enabled=1`，杜绝半完成假绑定；全链路透传 `allowed_agents` 与 `max_runtime_mode`。
+- **3. `miaomo-bot` CLI 默认 `0600` 文件凭据、钥匙串迁移与真就绪自检（`crates/devpulse-bot/src/lib.rs`）**：
+  - 默认存储后端由 `auto`（GUI 下优先钥匙串）改为 `0600` 文件（`~/.miaomo-bot/profiles/<profile>.json` 或密封 `.enc`），SSH / 无头 / 后台常驻稳定可读；已有系统钥匙串凭据自动回退读取并透明迁入 `0600` 文件，新增 `miaomo-bot auth migrate [--remove-keyring]` 显式迁移命令。
+  - 修复 `miaomo-bot auth status` 在 Hub v2 未确认或 0 授权设备时误报 `ready: true` 的漏洞，严格校验 `confirmed == true && devices > 0`；`pair` 输出清晰 6 位确认码与指纹提示卡及校验命令指引。
+- **4. 对标 Hermesh 的「设置 → Bot」三步绑定向导与权限隔离 UI（`apps/desktop/src/components/PrivateBots.tsx`、`styles.css`、`tests/private_bots_ui.test.tsx`）**：
+  - 移除底部冗长常驻表单，改为顶部主操作 **「连接 Bot」** 呼出 3 步弹窗向导（① 设定项目白名单、本机开任务、Agent 白名单与审批严格度 → ② 一键复制「发给 Bot 的接入指令」或「仅终端命令」并自动检测握手 → ③ 6 格大号确认码输入框与绑定后实时连通校验）。
+  - 待完成配对独立区块展示并支持一键取消；已绑定卡片诚实展示「已连通 / 待首次连通 / 连接异常」与真实故障诊断，新增「验证连接」与独立「权限隔离」弹窗；Hub v2 第 2..N 台电脑接入改由「配置权限并接入本机」弹窗显式勾选本机白名单。
+
 ## devpulse：桌面猫咪趴睡与悬停唤醒（v0.2.159）（Hub 同步：无需升级）
 
 - 桌面小组件空闲时改为闭眼趴睡，前爪和卷尾清晰可见。悬停时猫咪睁眼、抬头、翘尾，点击「去派活」新建任务。移开后恢复静止。
