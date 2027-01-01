@@ -32,8 +32,12 @@ jobs:
           git checkout --detach "$REVISION"
           image="ghcr.io/${GITHUB_REPOSITORY,,}-hub:sha-$REVISION"
           echo "IMAGE=$image" >> "$GITHUB_ENV"
+          # 提交正好对应发布标签时写入版本号
+          tag=$(git describe --tags --exact-match "$REVISION" 2>/dev/null || true)
           docker build --provenance=false \
+            --build-arg MIAOMO_BUILD_COMMIT="$REVISION" \
             --build-arg DEVPULSE_BUILD_COMMIT="$REVISION" \
+            --build-arg MIAOMO_RELEASE_TAG="$tag" \
             --build-arg CARGO_BUILD_JOBS=4 \
             --build-arg CARGO_PROFILE_RELEASE_CODEGEN_UNITS=4 \
             --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
