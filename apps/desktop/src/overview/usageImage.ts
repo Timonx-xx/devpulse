@@ -30,9 +30,15 @@ function palette(): Palette {
   return Object.fromEntries(COLORS.map((c) => [c, css.getPropertyValue(`--mm-${c}`).trim()])) as Palette;
 }
 
-/** 单张图片的像素与边长上限：清晰度优先 2 倍，过长时降低倍率而不是截断。 */
-export function imageScale(height: number): number {
-  return Math.min(2, 32_000 / height, Math.sqrt(40e6 / (W * height)));
+/** 导出长图的默认倍率：由旧版 2 倍提升至 5 倍（清晰度提升 2.5 倍，单张宽度 4400px）。 */
+export const EXPORT_IMAGE_SCALE = 5;
+const MAX_EDGE = 32_000;
+const MAX_PIXELS = 120e6;
+const EXPORT_FALLBACK_SCALES = [EXPORT_IMAGE_SCALE, 4, 3, 2] as const;
+
+/** 单张图片的像素与边长上限：清晰度优先 5 倍，过长时平滑降低倍率而不是截断。 */
+export function imageScale(height: number, maxScale = EXPORT_IMAGE_SCALE): number {
+  return Math.min(maxScale, MAX_EDGE / height, Math.sqrt(MAX_PIXELS / (W * height)));
 }
 
 export function imageName(data: UsageCardData): string {
@@ -108,7 +114,7 @@ async function pictures(colors: Palette, scale: number): Promise<Pictures> {
   return Object.fromEntries(entries) as Pictures;
 }
 
-export async function paintUsageImage(data: UsageCardData): Promise<HTMLCanvasElement> {
+export async function paintUsageImage(data: UsageCardData, maxScale = EXPORT_IMAGE_SCALE): Promise<HTMLCanvasElement> {
   const canvas = document.createElement("canvas");
   const ctx = canvas.getContext("2d");
   if (!ctx) throw new Error("无法创建画布");
@@ -116,12 +122,14 @@ export async function paintUsageImage(data: UsageCardData): Promise<HTMLCanvasEl
   const bodyTop = HERO + ACTIVITY + 24;
   const stubTop = bodyTop + sections.reduce((n, s) => n + s.height, 0) + 34 + 14;
   const height = stubTop + 59 + 12;
-  const scale = imageScale(height);
+  const scale = imageScale(height, maxScale);
   canvas.width = Math.round(W * scale);
   canvas.height = Math.round(height * scale);
   const colors = palette();
   const pics = await pictures(colors, scale);
   ctx.scale(scale, scale);
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = "high";
   ctx.textBaseline = "middle";
 
   const text = (s: string, x: number, y: number, style: string, color: string, align: CanvasTextAlign = "left", max?: number) => {
@@ -371,9 +379,11 @@ const TOES = [[4, 10, 2.6, 3.7, -25], [9.2, 5.4, 2.7, 3.9, -9], [15.7, 5.4, 2.7,
 const PAD = "M5 19C5 16 9 11 12.5 11S20 16 20 19C20 25 15 22 12.5 22S5 25 5 19Z";
 
 export async function usageImagePng(data: UsageCardData): Promise<Uint8Array> {
-  const canvas = await paintUsageImage(data);
-  const blob = await new Promise<Blob | null>((done) => canvas.toBlob(done, "image/png"));
-  canvas.width = canvas.height = 0; // 立即归还画布内存
-  if (!blob) throw new Error("图片过大，请缩短时间范围后重试");
-  return new Uint8Array(await blob.arrayBuffer());
+  for (const maxScale of EXPORT_FALLBACK_SCALES) {
+    const canvas = await paintUsageImage(data, maxScale);
+    const blob = await new Promise<Blob | null>((done) => canvas.toBlob(done, "image/png"));
+    canvas.width = canvas.height = 0; // 立即归还画布内存
+    if (blob) return new Uint8Array(await blob.arrayBuffer());
+  }
+  throw new Error("图片过大，请缩短时间范围后重试");
 }

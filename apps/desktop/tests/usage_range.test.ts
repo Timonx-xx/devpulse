@@ -1,7 +1,7 @@
 import { describe, expect, test } from "vitest";
 import type { UsageStats, UsageSum } from "../src/api";
 import { buildUsageCard, metricText, restLabel } from "../src/overview/usageCardData";
-import { imageName, imageScale, wrapText } from "../src/overview/usageImage";
+import { EXPORT_IMAGE_SCALE, imageName, imageScale, wrapText } from "../src/overview/usageImage";
 import { axisText, bucketText, chartTitle, dateText, maskProjects, maskedText, percent, serialText, short, spanError, streakDays, usagePlan } from "../src/overview/usageRange";
 
 const NOW = new Date(2026, 11, 31, 15, 30);
@@ -103,14 +103,17 @@ describe("卡片与长图内容", () => {
     expect(metricText(card({ commits: { count: 3, partial: false, failed: ["x"] } }).metrics[2])).toBe("3+");
   });
 
-  test("文件名标明是否含项目名；超长图降低倍率而不截断", () => {
+  test("文件名标明是否含项目名；默认 5 倍导出清晰度（相对旧版 2 倍提升 2.5 倍），超长图平滑降倍率而不截断", () => {
     expect(imageName(card())).toBe("Miaomo-完整用量-部分脱敏-2026.12.02_2026.12.31.png");
     expect(imageName(card({ showNames: true }))).toContain("含项目名");
-    expect(imageScale(1200)).toBe(2);
+    expect(EXPORT_IMAGE_SCALE).toBe(5);
+    expect(imageScale(1200)).toBe(5);
+    expect(imageScale(3000)).toBe(5);
+    expect(880 * imageScale(1200)).toBe(4400);
     for (const h of [8_000, 20_000, 60_000]) {
       const s = imageScale(h);
       expect(h * s).toBeLessThanOrEqual(32_000);
-      expect(880 * h * s * s).toBeLessThanOrEqual(40e6 + 1);
+      expect(880 * h * s * s).toBeLessThanOrEqual(120e6 + 1);
     }
   });
 

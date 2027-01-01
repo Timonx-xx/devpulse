@@ -223,15 +223,26 @@ function LongImage({ data, onFail }: { data: UsageCardData; onFail: () => void }
   const theme = useAppliedTheme();
   useEffect(() => {
     let off = false;
+    let mounted: HTMLCanvasElement | null = null;
     paintUsageImage(data).then((canvas) => {
-      if (off || !box.current) return;
+      if (off || !box.current) {
+        canvas.width = canvas.height = 0;
+        return;
+      }
+      mounted = canvas;
       canvas.className = "mm-long";
       canvas.setAttribute("role", "img");
       canvas.setAttribute("aria-label", "全部模型组合和项目的完整导出长图");
       box.current.replaceChildren(canvas);
       setReady(true);
     }).catch((e) => { if (!off) { toastError(e, "长图生成失败"); onFail(); } });
-    return () => { off = true; };
+    return () => {
+      off = true;
+      if (mounted) {
+        mounted.width = mounted.height = 0;
+        mounted = null;
+      }
+    };
   }, [data, theme]);
   return <>{!ready && <Loading />}<div ref={box} /></>;
 }
