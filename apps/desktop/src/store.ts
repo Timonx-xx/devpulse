@@ -75,7 +75,7 @@ export interface Toast {
   deletions?: number | null;
 }
 
-interface State {
+export interface State {
   tasks: Task[];
   tasksLoaded: boolean;
   briefs: Record<string, TaskBrief>;

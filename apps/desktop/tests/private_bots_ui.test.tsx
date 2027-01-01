@@ -41,6 +41,7 @@ vi.mock("../src/store", () => {
       { id: "p-2", name: "billing-api", local_path: "/Users/dev/code/billing-api" },
     ],
     spaces: [{ id: "sp-team", kind: "team", name: "研发团队" }],
+    hubSpaces: [{ space_id: "sp-team", user: { role: "admin" } }],
     discoveredAgents: [],
     agentProbes: {},
     agentVersions: {},

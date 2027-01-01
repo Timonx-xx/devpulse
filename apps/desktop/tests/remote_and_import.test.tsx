@@ -7,7 +7,7 @@ const m = vi.hoisted(() => ({ invoke: vi.fn(), confirm: vi.fn(), prompt: vi.fn()
 vi.mock("@tauri-apps/api/core", () => ({ invoke: m.invoke }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn().mockResolvedValue(() => {}) }));
 vi.mock("../src/store", () => ({
-  useStore: (f: (s: unknown) => unknown) => f({ spaces: m.spaces }),
+  useStore: (f: (s: unknown) => unknown) => f({ spaces: m.spaces, hubSpaces: m.spaces.map((x) => ({ space_id: (x as { id: string }).id, user: { role: "admin" } })) }),
   actions: { refresh: vi.fn().mockResolvedValue(undefined), scanAgents: m.scan },
   toast: m.toast, toastError: m.toastError,
 }));

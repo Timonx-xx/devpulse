@@ -1054,6 +1054,12 @@ pub async fn private_bot(
                     }),
                 )
                 .await;
+                // 没有权限时直接说明，不再回退旧通道
+                if let Err(e) = &reg_v2
+                    && e.contains("仅团队管理员")
+                {
+                    return Err(e.clone());
+                }
                 if reg_v2.is_ok() {
                     store(&st)
                         .bot_invite_v2(

@@ -22,7 +22,7 @@ async fn start() -> Env {
     let http = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build().unwrap();
     let token = {
         let db = hub.db();
-        db.execute("INSERT INTO users(id,username,display_name,password_hash,role,created_at) VALUES('u1','owner','主人','x','member',0)", []).unwrap();
+        db.execute("INSERT INTO users(id,username,display_name,password_hash,role,created_at) VALUES('u1','owner','主人','x','admin',0)", []).unwrap();
         hub.issue_token(&db, "u1", None).unwrap()
     };
     Env { hub, base, http, token, _dir: dir }
@@ -264,4 +264,24 @@ async fn wake_update_keeps_hub_authorization_and_actually_sends_it() {
     t.hub.db().execute("UPDATE hub_bot_wakes SET auth_header_enc='broken'", []).unwrap();
     let r = test("ops").await;
     assert!(r["status_code"].is_null() && r["error"].as_str().unwrap().contains("解密失败"), "{r}");
+}
+
+#[tokio::test]
+async fn only_team_admin_can_add_bots() {
+    let t = start().await;
+    let key = Identity::generate().unwrap().public();
+    let hash = "ab".repeat(32);
+    let v2 = || json!({"bot": devpulse_core::ids::new_id(), "device_id": "mac", "device_pub_key": key, "ticket_hash": hash});
+    let mcp = || json!({"name": "Claude", "device_id": "mac", "device_pub_key": key});
+    let v1 = || async {
+        let body = json!({"bot": devpulse_core::ids::new_id(), "owner_key": key, "ticket_hash": hash});
+        t.http.post(format!("{}/api/bot/v1/bridge/register", t.base)).bearer_auth(&t.token).json(&body).send().await.unwrap().status().as_u16()
+    };
+    assert_eq!((t.bridge("bot/register", v2()).await.0, t.bridge("mcp/create", mcp()).await.0, v1().await), (200, 200, 200));
+    t.hub.db().execute("UPDATE users SET role='member'", []).unwrap();
+    let (code, body) = t.bridge("bot/register", v2()).await;
+    assert!(code == 403 && body["error"].as_str().unwrap().contains("管理员"), "{body}");
+    assert_eq!((t.bridge("mcp/create", mcp()).await.0, v1().await), (403, 403));
+    // 已有的 Bot 仍可查看
+    assert_eq!(t.bridge("bot/list", json!({})).await.0, 200);
 }

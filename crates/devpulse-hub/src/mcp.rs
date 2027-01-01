@@ -107,6 +107,7 @@ pub fn bridge(h: &Hub, uid: &str, action: &str, v: &Value) -> Result<Value, ApiE
     ensure_open(&h.db())?;
     match action {
         "create" => {
+            crate::private_bots::require_bot_admin(&h.db(), uid)?;
             let name: String = v["name"].as_str().unwrap_or_default().trim().chars().take(60).collect();
             let name = if name.is_empty() { "远程连接器".to_string() } else { name };
             let (device, key) = (v["device_id"].as_str().unwrap_or_default(), v["device_pub_key"].as_str().unwrap_or_default());

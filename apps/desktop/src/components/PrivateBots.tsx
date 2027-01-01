@@ -9,6 +9,7 @@ import { Group, Row } from "./Form";
 import { Icon } from "./Icon";
 import { confirmDialog } from "./Modals";
 import { RemoteAccess } from "./RemoteAccess";
+import { botTeamOf } from "../botAdmin";
 import { Select } from "./Select";
 
 export type WakeHistoryItem = {
@@ -568,8 +569,9 @@ export function PrivateBots() {
   const spaces = useStore((s) => s.spaces) ?? [];
   const agents = useStore((s) => s.agents) ?? [];
   const teamSpaces = spaces.filter((s) => s.kind === "team");
-  // 登录团队后默认经 Hub 连接，Bot 换电脑或远程运行都能用；未登录时只能直连本机
-  const defaultChannel: ChannelMode = teamSpaces.length > 0 ? `relay:${teamSpaces[0].id}` : "local";
+  // 默认绑定到自己管理的团队，不需要选 Hub；没有团队时只能直连本机
+  const botTeam = useStore(botTeamOf);
+  const defaultChannel: ChannelMode = botTeam ? `relay:${botTeam}` : "local";
   const builtinAgents = useMemo(
     () =>
       agents
@@ -1270,8 +1272,9 @@ export function PrivateBots() {
     }
   }
 
+  const hubChannel = wizChannel.startsWith("relay:") ? wizChannel : defaultChannel;
   const connOptions = [
-    ...teamSpaces.map((s) => ({ value: `relay:${s.id}`, label: `团队 Hub · ${s.name}` })),
+    ...(hubChannel.startsWith("relay:") ? [{ value: hubChannel, label: "团队 Hub" }] : []),
     { value: "local", label: "本机直连" },
     { value: "lan", label: "局域网或 Tailscale" },
   ];
@@ -1399,13 +1402,7 @@ export function PrivateBots() {
         {boundBots.length === 0 ? (
           <div className="bot-empty-card" data-testid="bot-empty-state">
             <div className="bot-empty-title">还没有绑定 Bot</div>
-            <p className="bot-empty-desc">
-              三步完成接入：1. 勾选项目白名单设定权限隔离 → 2. 一键复制指令发给 Bot（配对时可自动携带通知配置） → 3. 输入 6 位确认码并完成真实连通校验。
-            </p>
-            <button type="button" className="btn primary small" disabled={busy} onClick={openConnectWizard}>
-              <Icon name="plus" size={14} />
-              <span>连接第一个 Bot</span>
-            </button>
+            <p className="bot-empty-desc">点右上角「连接 Bot」开始接入。</p>
           </div>
         ) : (
           boundBots.map((b) => {

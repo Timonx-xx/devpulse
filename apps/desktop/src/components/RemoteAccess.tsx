@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { toast, toastError, useStore } from "../store";
+import { botTeamOf } from "../botAdmin";
 import { TTL_OPTIONS } from "../botConnect";
 import { Dialog } from "./Dialog";
 import { Group, Row } from "./Form";
@@ -19,11 +20,9 @@ type RemoteVersion = { id: string; latest?: string | null; has_update: boolean; 
 const call = <T,>(action: string, data: object) => invoke<T>("remote_access", { action, data });
 const when = (t?: number | null) => (t ? new Date(t).toLocaleString() : "从未");
 
-/** 设置 → Bot：我的其他电脑、手机签批与远程 MCP。都依赖团队 Hub 中转密文。 */
+/** 设置 → Bot：我的其他电脑、手机签批与远程 MCP。都经自己管理的团队 Hub 中转密文，不需要选择。 */
 export function RemoteAccess({ accountBots, onAuthorize }: { accountBots: AccountBot[]; onAuthorize: (bot: AccountBot) => void }) {
-  const spaces = (useStore((s) => s.spaces) ?? []).filter((s) => s.kind === "team");
-  const [picked, setPicked] = useState("");
-  const space = spaces.find((s) => s.id === picked)?.id ?? spaces[0]?.id;
+  const space = useStore(botTeamOf);
   if (!space) {
     return (
       <Group title="远程使用">
@@ -33,11 +32,6 @@ export function RemoteAccess({ accountBots, onAuthorize }: { accountBots: Accoun
   }
   return (
     <div data-testid="remote-access">
-      {spaces.length > 1 && (
-        <Group title="远程使用">
-          <Row label="使用哪个团队 Hub"><Select label="团队 Hub" value={space} options={spaces.map((s) => ({ value: s.id, label: s.name }))} onChange={setPicked} /></Row>
-        </Group>
-      )}
       <Devices key={`d${space}`} space={space} accountBots={accountBots.filter((b) => b.space === space)} />
       <Phones key={`p${space}`} space={space} />
       <Connectors key={`m${space}`} space={space} onAuthorize={onAuthorize} />

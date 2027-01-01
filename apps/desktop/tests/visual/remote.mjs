@@ -8,6 +8,7 @@ export function remoteScenes(now) {
     authorized: now - 5 * DAY, projects: [{ id: "p1", name: "支付网关", remote: true }], profile: { name }, max_runtime_mode: "supervised", grant_ttl_ms: 30 * DAY, grant_expires: now + 25 * DAY, grant_expired: false, ...x,
   });
   const cmd = {
+    hub_spaces: [{ space_id: "sp-team", team_id: "tm", name: "演练团队", url: "https://hub.example.com", connected: true, user: { id: "m1", name: "林舟", role: "admin" } }],
     "private_bot:list": [bot("b1", "Muse"), bot("b2", "值班助手", { binding_state: "grant_expired", grant_expires: now - DAY, grant_expired: true })],
     "private_bot:account_bots": [], "private_bot:device_info": { device_slug: "demo-mac" },
     "private_bot:invite": { id: "b7", command: "miaomo-bot pair demo-ticket", expires_at: now + 900_000 },
@@ -36,6 +37,7 @@ export function remoteScenes(now) {
   const scroll = `document.querySelector('[data-testid="remote-access"]')?.scrollIntoView()`;
   return [
     ["bots", pane("bot"), undefined, { cmd }],
+    ["bots-empty", pane("bot"), undefined, { cmd: { ...cmd, "private_bot:list": [] } }],
     ["bots-wizard-all", pane("bot"), [text("连接 Bot"), `document.querySelector('[aria-label="授权所有项目"]')?.click()`], { cmd }],
     ["bots-wizard-scope", pane("bot"), [text("连接 Bot"), `document.querySelector(".bot-ttl")?.scrollIntoView()`], { cmd }],
     ["bots-wake", pane("bot"), [text("唤醒配置")], { cmd: { ...cmd, "private_bot:wake_status": { wake_configured: true, wake_summary: { url: "https://bot.example.com/wake", has_auth_header: true }, wake_history: [], ticket_active: false } } }],
