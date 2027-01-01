@@ -180,8 +180,9 @@ pub async fn route(State(h): State<Hub>, headers: HeaderMap, Json(v): Json<Value
                     f.recipient == public
                         && f.bot == id
                         && f.device.as_deref() == Some(event)
+                        && (96..=32096).contains(&f.sealed.len())
                         && f.op == "room.message"
-                        && f.is_v2(),
+                        && f.v == Some(3),
                 )?;
                 f.verify(key, 300000).map_err(|_| hidden())?;
                 tx.execute(

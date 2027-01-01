@@ -131,7 +131,10 @@ impl Room {
     }
     pub fn owner(&mut self, action: &str, v: &Value) -> Result<Value, String> {
         match action {
-            "configure" if self.pending.is_empty() => self.configure(v)?,
+            "configure" if self.pending.iter().all(|t| t.expires <= now_ms()) => {
+                self.pending.clear();
+                self.configure(v)?
+            }
             "stop" => {
                 self.pending.clear();
                 self.next.clear();
@@ -170,6 +173,10 @@ impl Room {
                 if self.proposal.is_none() {
                     if self.roundtable {
                         for b in self.members.clone() {
+                            // With six members the lead speaks once, at the final summary.
+                            if self.members.len() == 6 && b == self.lead {
+                                continue;
+                            }
                             self.invite(b, false);
                         }
                     } else {
@@ -277,7 +284,7 @@ pub fn encrypt_event(
         if peer.len() != 128 || !peer.bytes().all(|c| c.is_ascii_hexdigit()) {
             return Err("成员密钥无效".into());
         }
-        let frame = key.seal_v2(room, &event, peer, "room.message", &json!({"text":text}))?;
+        let frame = key.seal_room(room, &event, peer, text)?;
         frames.insert(actor.clone(), json!(frame));
     }
     Ok(json!({"event":event,"frames":frames}))
@@ -292,8 +299,8 @@ pub fn decrypt_events(key: &crate::bot::Identity, entry: &mut Value) -> Result<(
             return Err("群消息来源错误".into());
         }
         let event = f.device.clone().ok_or("缺少事件编号")?;
-        let body = key.open_v2(&f, &event, field(e, "sender")?, u64::MAX)?;
-        texts.insert(event, body["text"].clone());
+        let body = key.open_room(&f, &id, field(e, "sender")?)?;
+        texts.insert(event, json!(body));
     }
     let r = &mut entry["room"];
     for m in r["history"].as_array_mut().ok_or("缺少消息")? {

@@ -128,13 +128,7 @@ pub fn open_bytes_with_key(key_material: &[u8], aad: &[u8], ciphertext: &[u8]) -
         .map_err(|_| "hkdf")?;
     let cipher = ChaCha20Poly1305::new((&*key).into());
     cipher
-        .decrypt(
-            nonce.into(),
-            Payload {
-                msg: body,
-                aad,
-            },
-        )
+        .decrypt(nonce.into(), Payload { msg: body, aad })
         .map_err(|_| "open".into())
 }
 fn bytes<const N: usize>(s: &str) -> Result<[u8; N]> {
@@ -157,7 +151,11 @@ impl Frame {
     fn header(&self) -> Vec<u8> {
         if self.v == Some(2) || self.device.is_some() {
             serde_json::to_vec(&(
-                "miaomo-bot-v2",
+                if self.v == Some(3) {
+                    "miaomo-envelope-v3"
+                } else {
+                    "miaomo-bot-v2"
+                },
                 "POST",
                 &self.bot,
                 self.device.as_deref().unwrap_or(""),
@@ -245,6 +243,73 @@ impl Identity {
             .expand(header, &mut *key)
             .map_err(|_| "hkdf")?;
         Ok(ChaCha20Poly1305::new((&*key).into()))
+    }
+    /// A new X25519 key per recipient and event. The Ed25519 signature covers
+    /// the routing header, ephemeral public key and ciphertext together.
+    pub fn seal_room(&self, room: &str, event: &str, recipient: &str, text: &str) -> Result<Frame> {
+        let ephemeral = Identity::generate()?;
+        let nonce = random::<12>()?;
+        let mut frame = Frame {
+            v: Some(3),
+            device: Some(event.into()),
+            bot: room.into(),
+            id: new_id(),
+            sent: now_ms(),
+            op: "room.message".into(),
+            sender: self.public(),
+            recipient: recipient.into(),
+            nonce: hex::encode(nonce),
+            sealed: String::new(),
+            signature: String::new(),
+        };
+        let aad = frame.header();
+        let ephemeral_public = PublicKey::from(&StaticSecret::from(ephemeral.exchange));
+        let ciphertext = ephemeral
+            .cipher(recipient, &aad)?
+            .encrypt(
+                (&nonce).into(),
+                Payload {
+                    msg: text.as_bytes(),
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| "群消息加密失败")?;
+        frame.sealed = hex::encode([ephemeral_public.as_bytes().as_slice(), &ciphertext].concat());
+        frame.signature = hex::encode(
+            SigningKey::from_bytes(&self.sign)
+                .sign(&frame.signed())
+                .to_bytes(),
+        );
+        Ok(frame)
+    }
+
+    pub fn open_room(&self, f: &Frame, room: &str, sender: &str) -> Result<String> {
+        if f.v != Some(3)
+            || f.op != "room.message"
+            || f.bot != room
+            || f.recipient != self.public()
+            || f.device.is_none()
+        {
+            return Err("群消息来源错误".into());
+        }
+        f.verify(sender, u64::MAX)?;
+        if f.sealed.len() < 96 {
+            return Err("群消息不完整".into());
+        }
+        let (public, ct) = f.sealed.split_at(64);
+        let peer = format!("{}{public}", &sender[..64]);
+        let aad = f.header();
+        let bytes = self
+            .cipher(&peer, &aad)?
+            .decrypt(
+                (&bytes::<12>(&f.nonce)?).into(),
+                Payload {
+                    msg: &hex::decode(ct).map_err(|_| "群消息编码错误")?,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| "群消息解密失败")?;
+        String::from_utf8(bytes).map_err(|_| "群消息格式错误".into())
     }
     pub fn seal(
         &self,
@@ -360,7 +425,13 @@ mod tests {
         let dev = Identity::generate().unwrap();
         let bot = Identity::generate().unwrap();
         let mut f = dev
-            .seal_v2("bot-1", "dev-mac", &bot.public(), "catalog", &serde_json::json!({"ok":true}))
+            .seal_v2(
+                "bot-1",
+                "dev-mac",
+                &bot.public(),
+                "catalog",
+                &serde_json::json!({"ok":true}),
+            )
             .unwrap();
         assert!(f.is_v2());
         assert_eq!(
@@ -378,7 +449,10 @@ mod tests {
         assert_eq!(tag, Some(device_tag("dev-mac").as_str()));
         assert_eq!(tid, "task-123");
         assert_eq!(parse_task_handle("plain-task"), (None, "plain-task"));
-        assert_eq!(normalize_device_slug("Timonx's Mac Mini!"), "timonx-s-mac-mini");
+        assert_eq!(
+            normalize_device_slug("Timonx's Mac Mini!"),
+            "timonx-s-mac-mini"
+        );
 
         let ct = seal_bytes_with_key(b"master-secret", b"aad-v2", b"hello-headless").unwrap();
         assert_eq!(
