@@ -60,7 +60,7 @@ impl DriverKind {
             Self::CodexAppServer => "原生 Codex App-Server",
             Self::ClaudeStream => "原生 Claude Stream",
             Self::GrokStream => "原生 Grok Stream",
-            Self::ExternalBot => "私人绑定 Bot",
+            Self::ExternalBot => "绑定 Bot",
             Self::Acp => "ACP 统一驱动",
         }
     }

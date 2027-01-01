@@ -344,7 +344,7 @@ export function AgentPicker({
             const tag = denied?"未授权 · 前往设置":statusTagOf(a.id);
             return (
               <Fragment key={a.id}>
-              {hasBots && (i===0 || list[i-1].id.startsWith("bot:")!==bot) && <div className="menu-caption" role="presentation">{bot?"私人绑定 Bot":"本机 Agent"}</div>}
+              {hasBots && (i===0 || list[i-1].id.startsWith("bot:")!==bot) && <div className="menu-caption" role="presentation">{bot?"绑定 Bot":"本机 Agent"}</div>}
               <button
                 style={denied?{opacity:0.6}:undefined}
                 type="button"

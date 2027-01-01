@@ -624,7 +624,10 @@ export function PrivateBots() {
 
   const refresh = async () => {
     const list = await request<Binding[]>("list");
-    const safeList = list ?? [];
+    // 旧版为未命名 Bot 存的默认名，统一显示为 Bot
+    const safeList = (list ?? []).map((b) =>
+      b.profile?.name === "私人 Bot" ? { ...b, profile: { ...b.profile, name: "Bot" } } : b,
+    );
     setBindings(safeList);
     const info = await request<{ device_slug?: string }>("device_info").catch(() => null);
     if (info?.device_slug) setDeviceSlug(info.device_slug);
@@ -867,7 +870,7 @@ export function PrivateBots() {
       const res = await request<VerifyResult>("verify", { id: b.id });
       await refresh();
       if (res.binding_state === "connected") {
-        toast("真实连通校验通过", `「${b.profile.name || "私人 Bot"}」通道正常且已验证认证活跃`, "success");
+        toast("真实连通校验通过", `「${b.profile.name || "Bot"}」通道正常且已验证认证活跃`, "success");
       } else if (res.binding_state === "awaiting_handshake") {
         toast(
           "尚未收到 Bot 首次握手",
@@ -941,7 +944,7 @@ export function PrivateBots() {
     setBusy(true);
     try {
       await request("set_ttl", { id: b.id, ttl_days: Number(ttlOf(b.grant_ttl_ms)) });
-      toast("已续期", `「${b.profile.name || "私人 Bot"}」从现在起重新计时 ${ttlOf(b.grant_ttl_ms)} 天`, "success");
+      toast("已续期", `「${b.profile.name || "Bot"}」从现在起重新计时 ${ttlOf(b.grant_ttl_ms)} 天`, "success");
       await refresh();
     } catch (e) {
       toastError(e);
@@ -966,7 +969,7 @@ export function PrivateBots() {
         id: authBot.id,
         space: authBot.space,
         bot_pub_key: authBot.bot_pub_key,
-        bot_name: authBot.bot_name || "私人 Bot",
+        bot_name: authBot.bot_name || "Bot",
         bot_last_seen_at: authBot.bot_last_seen_at ?? null,
         projects: editSelected,
         remote: editRemote,
@@ -976,7 +979,7 @@ export function PrivateBots() {
         ttl_days: Number(editTtl),
         hosted: authBot.hosted === true,
       });
-      toast("已授权控制本机", `「${authBot.bot_name || "私人 Bot"}」已按勾选白名单接入本机`, "success");
+      toast("已授权控制本机", `「${authBot.bot_name || "Bot"}」已按勾选白名单接入本机`, "success");
       setAuthBot(null);
       await refresh();
       await actions.refreshAgents();
@@ -1250,7 +1253,7 @@ export function PrivateBots() {
     <div className="bot-page">
       <div className="bot-hero-bar">
         <div className="bot-hero-meta">
-          <span className="bot-hero-title">私人绑定 Bot</span>
+          <span className="bot-hero-title">绑定 Bot</span>
           <span className="bot-hero-sub">
             {deviceSlug ? (
               <>
@@ -1331,7 +1334,7 @@ export function PrivateBots() {
             <div key={`${ab.space}:${ab.id}`} className="bot-card" data-testid={`account-bot-${ab.id}`}>
               <div className="bot-card-head">
                 <div className="bot-card-title">
-                  <span className="bot-card-name">{ab.bot_name || "私人 Bot"}</span>
+                  <span className="bot-card-name">{ab.bot_name || "Bot"}</span>
                   {ab.fingerprint && <span className="pill">指纹 {ab.fingerprint}</span>}
                   {ab.devices.map((d) => (
                     <span key={d.device_id} className={"pill " + (d.online ? "team-st-ok" : "team-st-muted")}>
@@ -1364,7 +1367,7 @@ export function PrivateBots() {
       >
         {boundBots.length === 0 ? (
           <div className="bot-empty-card" data-testid="bot-empty-state">
-            <div className="bot-empty-title">还没有绑定私人 Bot</div>
+            <div className="bot-empty-title">还没有绑定 Bot</div>
             <p className="bot-empty-desc">
               三步完成接入：1. 勾选项目白名单设定权限隔离 → 2. 一键复制指令发给 Bot（配对时可自动携带通知配置） → 3. 输入 6 位确认码并完成真实连通校验。
             </p>
@@ -1397,7 +1400,7 @@ export function PrivateBots() {
               <div key={b.id} className="bot-card" data-testid={`bot-card-${b.id}`}>
                 <div className="bot-card-head">
                   <div className="bot-card-title">
-                    <span className="bot-card-name">{b.profile.name || "私人 Bot"}</span>
+                    <span className="bot-card-name">{b.profile.name || "Bot"}</span>
                     <span className={"pill " + badge.cls} data-testid={`bot-status-${b.id}`}>
                       {badge.label}
                     </span>
@@ -1594,7 +1597,7 @@ export function PrivateBots() {
       {/* 3 步「连接 Bot」向导弹窗 */}
       {wizardOpen && (
         <Dialog
-          title="连接私人 Bot"
+          title="连接 Bot"
           wide
           onClose={() => setWizardOpen(false)}
           actions={
@@ -1856,7 +1859,7 @@ export function PrivateBots() {
                         className="bot-guide-cmd"
                         readOnly
                         rows={wizCopyMode === "prompt" ? 6 : 3}
-                        aria-label="私人 Bot 配对或唤醒命令"
+                        aria-label="Bot 配对或唤醒命令"
                         value={wizCopyMode === "prompt" ? wizardPromptText : pairCommand(wizCommand, wizBrand)}
                         onFocus={(e) => e.target.select()}
                       />
@@ -1956,7 +1959,7 @@ export function PrivateBots() {
                     <div>
                       <strong>真实连通校验通过！</strong>
                       <p>
-                        「{activeWizBinding?.profile.name || "私人 Bot"}」已完成加密确认、通道校验与真实认证握手，现在可以直接派活或远程协作。
+                        「{activeWizBinding?.profile.name || "Bot"}」已完成加密确认、通道校验与真实认证握手，现在可以直接派活或远程协作。
                       </p>
                     </div>
                   </div>
@@ -2007,7 +2010,7 @@ export function PrivateBots() {
       {/* Bot 唤醒配置弹窗（极简默认 + 高级项折叠） */}
       {wakeDialogBot && (
         <Dialog
-          title={`唤醒配置 · ${wakeDialogBot.profile.name || "私人 Bot"}`}
+          title={`唤醒配置 · ${wakeDialogBot.profile.name || "Bot"}`}
           wide
           onClose={() => setWakeDialogBotId(null)}
           actions={
@@ -2506,7 +2509,7 @@ export function PrivateBots() {
       {/* 独立「权限隔离」编辑弹窗 */}
       {permBot && (
         <Dialog
-          title={`权限隔离 · ${permBot.profile.name || "私人 Bot"}`}
+          title={`权限隔离 · ${permBot.profile.name || "Bot"}`}
           wide
           onClose={() => setPermBot(null)}
           actions={
@@ -2548,7 +2551,7 @@ export function PrivateBots() {
       {/* Hub v2 第 2..N 台设备「配置权限并接入本机」弹窗 */}
       {authBot && (
         <Dialog
-          title={`允许「${authBot.bot_name || "私人 Bot"}」控制本机`}
+          title={`允许「${authBot.bot_name || "Bot"}」控制本机`}
           wide
           onClose={() => setAuthBot(null)}
           actions={
@@ -2571,7 +2574,7 @@ export function PrivateBots() {
             <div className="bot-peer-card">
               <div className="bot-peer-row">
                 <Icon name="shield" size={16} />
-                <strong>{authBot.bot_name || "私人 Bot"}</strong>
+                <strong>{authBot.bot_name || "Bot"}</strong>
                 {authBot.fingerprint && <span className="pill">核对指纹 {authBot.fingerprint}</span>}
               </div>
               <div className="bot-perm-meta">

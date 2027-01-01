@@ -2260,7 +2260,7 @@ impl Engine {
             })?;
         input.engine = Some(chosen_agent.clone());
         if let Some(bot) = chosen_agent.strip_prefix("bot:") {
-            if input.scratch || !first.attachments.is_empty() { return Err(EngineError::Invalid("私人 Bot 仅接受项目文本任务".into())); }
+            if input.scratch || !first.attachments.is_empty() { return Err(EngineError::Invalid("Bot 仅接受项目文本任务".into())); }
             let (id, turn) = {
                 let mut db = lock(&self.store);
                 db.bot_grant(bot, input.project_id.as_deref().unwrap_or_default(), false)?;
@@ -3484,7 +3484,7 @@ impl Engine {
             .unwrap_or_else(|| session.engine.clone());
 
         if let Some(bot) = target_agent.strip_prefix("bot:") {
-            if !input.attachments.is_empty() { return Err(EngineError::Invalid("私人 Bot 不支持本机附件".into())); }
+            if !input.attachments.is_empty() { return Err(EngineError::Invalid("Bot 不支持本机附件".into())); }
             let turn = lock(&self.store).bot_dispatch(task_id, bot, &text, input.model.as_deref(), input.intent.as_deref()==Some("fresh_context"), input.read_only)?;
             crate::bot_gateway::notify_inbox();
             self.emit_bot_turn(&turn.id);
@@ -7213,12 +7213,12 @@ impl Engine {
         if let Some(cap) = cap {
             if normalized == Some("full_access") {
                 return Err(EngineError::Invalid(
-                    "私人 Bot 远程调用受权限隔离约束，不可自行切换为「全部允许」；如需放行请在桌面端手动确认".into(),
+                    "Bot 远程调用受权限隔离约束，不可自行切换为「全部允许」；如需放行请在桌面端手动确认".into(),
                 ));
             }
             if cap == "supervised" && normalized == Some("auto") {
                 return Err(EngineError::Invalid(
-                    "该私人 Bot 已锁定为每步桌面确认，远程调用不可放宽至「工作区自动」；如需放行请在桌面端手动确认".into(),
+                    "该 Bot 已锁定为每步桌面确认，远程调用不可放宽至「工作区自动」；如需放行请在桌面端手动确认".into(),
                 ));
             }
         }

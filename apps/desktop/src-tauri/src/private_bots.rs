@@ -549,7 +549,7 @@ pub fn agents(st: &AppState) -> Vec<AgentConfig> {
             serde_json::from_value(json!({
                 "id": format!("bot:{}", b["id"].as_str()?),
                 "name": b["profile"]["name"],
-                "vendor": "私人绑定 Bot",
+                "vendor": "绑定 Bot",
                 "driver": "external_bot",
                 "custom_models": b["profile"]["sub_roles"].as_array().cloned().unwrap_or_default()
             }))
@@ -1144,7 +1144,7 @@ pub async fn private_bot(
             // 第 2..N 台设备一键授权已配对账号级 Bot（0 CLI 操作）
             let space = data["space"].as_str().ok_or("缺少团队空间")?;
             let bot_pub = data["bot_pub_key"].as_str().ok_or("缺少 Bot 公钥")?;
-            let bot_name = data["bot_name"].as_str().unwrap_or("私人 Bot");
+            let bot_name = data["bot_name"].as_str().unwrap_or("Bot");
             let projects: Vec<String> =
                 serde_json::from_value(data["projects"].clone()).unwrap_or_default();
             let all_projects = data["all_projects"] == true;
@@ -1527,7 +1527,7 @@ pub async fn private_bot(
             let bot_name = b["profile"]["name"]
                 .as_str()
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or("私人 Bot")
+                .unwrap_or("Bot")
                 .to_owned();
             let is_hub_v2 = b["mode"] == "hub_v2";
             let space = b["space"].as_str().map(str::to_owned);

@@ -29,7 +29,7 @@ pub fn render_wake_setup_page(
     channel_label: &str,
 ) -> String {
     let safe_name = escape_html(if bot_name.trim().is_empty() {
-        "私人 Bot"
+        "Bot"
     } else {
         bot_name.trim()
     });

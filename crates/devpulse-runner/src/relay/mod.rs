@@ -443,7 +443,7 @@ impl Engine {
 
     fn check_relay_agent(&self, engine: &str) -> Result<()> {
         if engine.starts_with("bot:") {
-            return Err(invalid("私人 Bot 不在本机工作区里运行，不能参加接力"));
+            return Err(invalid("Bot 不在本机工作区里运行，不能参加接力"));
         }
         match agents::resolve_config(&self.relay_db(), engine) {
             Some(_) => Ok(()),

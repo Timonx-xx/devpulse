@@ -105,7 +105,7 @@ pub struct BotStopTargets {
 }
 
 fn denied() -> StoreError {
-    StoreError::Invalid("私人 Bot 未授权或请求已失效".into())
+    StoreError::Invalid("Bot 未授权或请求已失效".into())
 }
 fn rows(st: &mut rusqlite::Statement<'_>, p: impl rusqlite::Params) -> Result<Vec<Value>> {
     st.query_map(p, |r| r.get::<_, String>(0))?
@@ -262,7 +262,7 @@ impl Store {
         };
         let agents_json = allowed_agents.map(|a| json!(a).to_string());
         let profile = json!({
-            "name": if bot_name.trim().is_empty() { "私人 Bot" } else { bot_name.trim() },
+            "name": if bot_name.trim().is_empty() { "Bot" } else { bot_name.trim() },
             "allow_dynamic_as": true
         })
         .to_string();
@@ -1768,7 +1768,7 @@ impl Store {
                 .ok()
                 .and_then(|v| v["name"].as_str().map(str::to_owned))
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "私人 Bot".into());
+                .unwrap_or_else(|| "Bot".into());
             let fp = peer.as_deref().map(fingerprint);
             (id, name, fp, expires)
         }))

@@ -132,9 +132,9 @@ function DeviceDialog({ space, device, accountBots, onClose }: { space: string; 
   const shown = status?.agents.filter((a) => a.found || (all && a.installable)) ?? [];
   const target = accountBots.find((b) => b.id === bot);
   const grant = () => act("grant", {
-    action: "bot/grant", bot, bot_pub_key: target?.bot_pub_key, bot_name: target?.bot_name || "私人 Bot", hosted: target?.hosted === true,
+    action: "bot/grant", bot, bot_pub_key: target?.bot_pub_key, bot_name: target?.bot_name || "Bot", hosted: target?.hosted === true,
     projects, remote, max_runtime_mode: "supervised", ttl_days: Number(ttl),
-  }, () => ["已授权", `「${target?.bot_name || "私人 Bot"}」可访问 ${device.name} 上的 ${projects.length} 个项目`]);
+  }, () => ["已授权", `「${target?.bot_name || "Bot"}」可访问 ${device.name} 上的 ${projects.length} 个项目`]);
   return (
     <Dialog title={`管理「${device.name}」`} wide onClose={onClose} actions={<button type="button" className="btn primary" onClick={onClose}>完成</button>}>
       {error && <p className="banner warn" role="alert">{error}</p>}
@@ -159,7 +159,7 @@ function DeviceDialog({ space, device, accountBots, onClose }: { space: string; 
           </Group>
           {accountBots.length > 0 && (
             <Group title="给 Bot 授权" note="只在那台电脑上生效，到期自动收回；每步操作仍需你审批。">
-              <Row label="Bot"><Select label="Bot" value={bot} options={accountBots.map((b) => ({ value: b.id, label: b.bot_name || "私人 Bot", hint: b.fingerprint ?? undefined }))} onChange={setBot} /></Row>
+              <Row label="Bot"><Select label="Bot" value={bot} options={accountBots.map((b) => ({ value: b.id, label: b.bot_name || "Bot", hint: b.fingerprint ?? undefined }))} onChange={setBot} /></Row>
               <Row label="项目" stack>
                 <div className="ra-projects">
                   {status.projects.length === 0 ? <span className="muted">那台电脑还没有项目</span> : status.projects.map((p) => (

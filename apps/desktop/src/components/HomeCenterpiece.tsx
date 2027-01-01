@@ -179,7 +179,7 @@ export function HomeCenterpiece({
           </>
         ) : (
           <div className="nt-home-meta">
-            {externalBot ? <span>私人 Bot · 外部执行，不占本机工作区</span> : scratch ? (
+            {externalBot ? <span>Bot · 外部执行，不占本机工作区</span> : scratch ? (
               <>
                 <span>{machine}</span>
                 <span className="nt-home-sep" aria-hidden="true">·</span>

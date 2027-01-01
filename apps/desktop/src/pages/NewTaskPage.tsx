@@ -586,7 +586,7 @@ export function NewTaskPage({
       toast("已识别为接力", "请核对各棒后再开始", "info");
       return;
     }
-    if (externalBot && nextScratch) { toast("私人 Bot 需要授权项目","请先选择项目","warn"); return; }
+    if (externalBot && nextScratch) { toast("Bot 需要授权项目","请先选择项目","warn"); return; }
     if (!nextScratch && !nextProjectId) {
       toast("请先选择项目", "或切换为临时会话", "warn");
       return;

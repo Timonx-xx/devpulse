@@ -477,7 +477,7 @@ pub struct AgentCapabilityTier {
 pub fn capability_for_agent(agent_id: &str, driver: DriverKind) -> AgentCapabilityTier {
     let id = agent_id.trim().to_ascii_lowercase();
     match (id.as_str(), driver) {
-        (_, DriverKind::ExternalBot) => AgentCapabilityTier { tier:"external".into(), badge:"私人 Bot".into(), can_toggle_skills:false, can_toggle_mcp:false, note:"外部执行".into() },
+        (_, DriverKind::ExternalBot) => AgentCapabilityTier { tier:"external".into(), badge:"Bot".into(), can_toggle_skills:false, can_toggle_mcp:false, note:"外部执行".into() },
         ("codex", _) | (_, DriverKind::CodexAppServer) => AgentCapabilityTier {
             tier: "hard_isolation".into(),
             badge: "硬隔离 · 省前缀 Token".into(),

@@ -612,7 +612,7 @@ fn issue_hub_wake_ticket(
             bot_id: bot_id.to_owned(),
             owner_user_id: owner_user_id.to_owned(),
             bot_name: if bot_name.trim().is_empty() {
-                "私人 Bot".into()
+                "Bot".into()
             } else {
                 bot_name.trim().chars().take(64).collect()
             },
@@ -1724,7 +1724,7 @@ pub async fn route_v2(
                     let display_name = if !bname.trim().is_empty() {
                         bname.as_str()
                     } else {
-                        v["bot_name"].as_str().unwrap_or("私人 Bot")
+                        v["bot_name"].as_str().unwrap_or("Bot")
                     };
                     let fp = bpub.as_deref().map(fingerprint);
                     let (raw_ticket, expires_at) =
