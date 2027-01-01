@@ -80,6 +80,7 @@ docker build \
 | `MIAOMO_HUB_DATA` | `DEVPULSE_HUB_DATA` | `/data`（裸机默认 `./hub-data`） | SQLite 数据目录（CLI `--data` 优先级更高） |
 | `MIAOMO_HUB_SETUP_TOKEN` | `DEVPULSE_HUB_SETUP_TOKEN` | 无（可选） | 首次初始化/导入迁移包口令 |
 | `MIAOMO_HUB_PORT` | `DEVPULSE_HUB_PORT` | `7878` | `docker-compose.yml` 宿主机映射端口 |
+| `MIAOMO_PUBLIC_URL` | `DEVPULSE_PUBLIC_URL` | 按请求主机名推断 | 远程 MCP 与手机签批对外使用的地址，如 `https://hub.example.com`；反向代理未转发 `Host` / `X-Forwarded-Proto` 时必填 |
 | `TZ` | — | `Asia/Shanghai` | 容器时区 |
 
 > 团队版飞书配置（App ID / App Secret / Verification Token / Encrypt Key）不再通过环境变量配置，而是由管理员在 Miaomo 客户端 **「设置 → 飞书 → 高级与运维设置」** 在线填写，Hub 以 Encrypt-then-MAC 加密存入 `/data/hub.db`（主密钥位于 `/data/.hub-secret.key`，Unix `0600` 权限），保存后立即生效。
@@ -377,6 +378,8 @@ server {
 ---
 
 ## 5. 升级与备份
+
+> **升级到 v0.2.170（Schema v13 → v14）**：先升级 Hub，再升级桌面端。首次启动自动备份并迁移数据库。升级后访问 `/api/health`，确认 `schema` 为 `14` 且 `features` 含 `remote_mcp`、`device_rpc`、`phone_approval`。反向代理需放行 `/mcp`、`/oauth/`、`/.well-known/`、`/phone` 与 `/api/phone/`，转发 `Host` 与 `X-Forwarded-Proto`，且不要记录 `Authorization` 与请求体。手机签批和远程 MCP 必须使用 HTTPS。旧版 Hub 打不开 v14 数据库，回退时须连同升级前的备份一起恢复。远程 MCP 连接器的密钥由 Hub 保管，请按敏感数据保护数据目录与备份。
 
 > **升级到 v0.2.130（Schema v9 → v10）**：先升级 Hub，再升级桌面端。首次启动会自动升级数据库，并在数据目录留存 `hub.db.pre-v10-<毫秒>.bak`。升级后访问 `/api/health`，确认 `schema` 为 `10` 且 `features` 含 `capsule_subtasks`。旧版 Hub 打不开 v10 数据库，需要回退时必须连同该备份一起恢复。群聊多人协作单默认开启，不想使用的项目可在桌面端「团队管理」页关闭。
 

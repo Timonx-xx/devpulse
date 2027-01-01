@@ -4,6 +4,14 @@
 
 ## 近期重点版本速览
 
+### [v0.2.170](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.170)（品牌一键接入、远程管理电脑、手机签批与远程 MCP · **远程功能需升级 Hub 至 Schema v14；其余无需 Hub**）
+
+- **Bot 接入更省事**：选 Claude Code / Codex / Grok / OpenClaw / Muse 即生成对应指令，缺少 `miaomo-bot` 时先校验 SHA-256 再安装；Claude Code 与 Codex 可用 `miaomo-bot hook` 自动带入新消息。授权默认 30 天，可选 7 / 90 天或长期，支持续期。
+- **Agent 更好管**：npm / uv / pipx / brew 渠道的 Agent 可直接在应用里安装；终端登录完成后自动重新检测；有任务时可排队到空闲再升级；每个 Agent 可单独设置代理。
+- **导入终端会话**：把 Claude Code、Codex 的历史对话导入为任务并接着聊，内容只存本机。
+- **远程使用**：在一台电脑上管理自己其他电脑的 Agent 与 Bot 授权；手机扫码后批准或拒绝任务请求；claude.ai 等客户端通过远程 MCP 派活（密钥由团队 Hub 保管，Hub 管理员技术上可见经过它的任务内容）。
+- **升级顺序**：先升级 Hub（自动备份并迁至 Schema v14），再升级桌面端。只在单机使用可直接升级桌面端。
+
 ### [v0.2.169](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.169)（新任务首页小猫玩毛线球主视觉重做与全 App 清理旧标语/「蜷」字文案 · **无需升级 Hub，Schema 仍为 v13**）
 
 - **新任务首页主视觉重做**：移除旧版方框图标与「蜷在静处，随时开工」标语，改为延续桌面状态小组件同一线条小猫与品牌蓝毛线球造型的「小猫玩球」插画（支持浅/深双主题与悬停轻互动，静态零帧耗并遵循减弱动态效果）。

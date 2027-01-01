@@ -1,5 +1,18 @@
 # 变更记录
 
+## devpulse：品牌一键接入、远程管理电脑、手机签批与远程 MCP（v0.2.170）（Hub 同步：远程功能需升级，Schema v13 → v14）
+
+- **Hub 同步说明（Schema v14）**：手机签批、管理其他电脑、远程 MCP 需要升级 Hub，启动时自动备份并迁移数据库；`/api/health` 的 `features` 新增 `remote_mcp`、`device_rpc`、`phone_approval`。通信协议版本不变，旧桌面端可继续连接。品牌预设、消息钩子、历史导入、单 Agent 代理、应用内安装、授权有效期不依赖新 Hub。
+- **1. 品牌预设与安装脚本（`botConnect.ts`、`scripts/install-bot.sh`、`scripts/install-bot.ps1`）**：向导按品牌生成「安装 + 配对 + 钩子」指令；脚本从 Release 下载并校验 SHA-256，缺少校验文件时拒绝安装。Release 为各平台 `miaomo-bot` 附带 `.sha256`。唤醒地址支持整段粘贴，自动拆出 URL 与 Authorization，保存后自动测试。
+- **2. 消息钩子（`crates/devpulse-bot/src/hook.rs`）**：`miaomo-bot hook claude|codex --install|--uninstall`，写入前备份原配置，只增删自己的条目。
+- **3. 授权有效期（core 迁移 0026、`PrivateBots.tsx`）**：7 / 30 / 90 天或长期，默认 30 天；到期后信箱与本机网关都拒绝访问，可在卡片续期。升级前已有的授权保持长期有效。
+- **4. Agent 安装、登录与升级（`agents/version.rs`、`engine.rs`、`AgentSetup.tsx`）**：应用内安装只执行内置白名单命令，不请求管理员权限；终端安装或登录期间自动检测最多 10 分钟；有任务时升级排队，空闲后执行。
+- **5. 单 Agent 代理（`agents/proxy.rs`、`AgentProxyRow.tsx`）**：跟随系统 / 直连 / 自定义 `http://`、`socks5://`；密码存本机 `0600` 文件；自定义代理失败时不会悄悄改走直连。
+- **6. 历史导入（`history_import.rs`、core 迁移 0027、`ImportSessions.tsx`）**：按目录扫描本机 Claude Code / Codex 会话，单次最多 200 条，重复导入自动跳过；对话正文不进入同步日志。
+- **7. 管理其他电脑（`device_rpc.rs`、`remote_access.rs`）**：默认关闭，逐台核对指纹后允许；请求端到端加密，只开放查看、检测、安装、升级、启停 Agent 与 Bot 授权，不能派活、读文件或改代理。
+- **8. 手机签批（`relay.rs`、`phone.html`、core `phone.rs`）**：扫码配对，手机用 P-256 私钥签名，电脑验签并核对请求摘要后执行；Hub 只中转密文。没有推送通知，需打开网页查看；网页须经 HTTPS 访问。
+- **9. 远程 MCP（`crates/devpulse-hub/src/mcp.rs`）**：OAuth 2.1 + PKCE + 动态客户端注册，提供列设备、派活、查看、回复、看 Diff、停止共 7 个工具，不提供审批。密钥由 Hub 托管，创建时明确提示。
+
 ## devpulse：新任务首页小猫玩毛线球主视觉重做与全 App 清理旧标语/「蜷」字文案（v0.2.169）（Hub 同步：无需升级，Schema 仍为 v13）
 
 - **Hub 同步说明（无需升级 Hub · Schema 仍为 v13）**：全部改动位于桌面端 UI 与文档配图，不涉及 Hub 协议或数据库迁移。

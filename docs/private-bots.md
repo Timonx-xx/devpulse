@@ -2,7 +2,9 @@
 
 在「设置 → Bot」点击 **「连接 Bot」**，按三步闭环把外部执行器（如 Muse、Claude Code、Codex、Grok Bot 或自定义脚本）接入自己的项目白名单。单人使用默认本机直连、无需登录团队；多设备场景既支持零 Hub 的局域网/Tailscale `--join` 聚合，也支持登录自托管 Hub 启用 **双向加密邮局 v2**（**首台配对 1 次，其余电脑核对指纹后按本机白名单一键授权接入**）。
 
-> **Hub 同步说明（Schema 保持 v13，无数据库迁移）**：单机直连与零 Hub 多机 `--join` 无需 Hub；启用**账号级多设备一键授权、离线目录卡、双向 E2EE 邮局 v2 与 Hub 代发 Wake 2.0** 需要 Hub `v0.2.158+`（Schema v13，`features` 含 `private_bots_v2`）。升级 Hub 至 `v0.2.166+` 可额外支持 **跨设备 HTTPS 一次性唤醒链接 `/wake/{ticket}`**、Bot 侧 `miaomo-bot wake --link` 与极简提交自动生成密钥（内存态 30 分钟单次票据，零数据库迁移；未升级 Hub 时桌面端自动降级为本机一次性链接并同步至 Hub）。
+> **v0.2.170**：「管理其他电脑、手机签批、远程 MCP」需要 Hub 升级至 v0.2.170+（Schema v14），其余 Bot 功能沿用下述要求。
+>
+> **Hub 同步说明（Schema v13 起）**：单机直连与零 Hub 多机 `--join` 无需 Hub；启用**账号级多设备一键授权、离线目录卡、双向 E2EE 邮局 v2 与 Hub 代发 Wake 2.0** 需要 Hub `v0.2.158+`（Schema v13，`features` 含 `private_bots_v2`）。升级 Hub 至 `v0.2.166+` 可额外支持 **跨设备 HTTPS 一次性唤醒链接 `/wake/{ticket}`**、Bot 侧 `miaomo-bot wake --link` 与极简提交自动生成密钥（内存态 30 分钟单次票据，零数据库迁移；未升级 Hub 时桌面端自动降级为本机一次性链接并同步至 Hub）。
 
 ## 1. 三步绑定与自动携带通知流程
 
@@ -11,8 +13,10 @@
 1. **① 设定权限隔离（先定边界，再出命令）**：
    - 勾选 **可见项目白名单**（展示项目名与本地路径，未勾选项目对 Bot 完全不可见）；
    - 按需开启 **允许 Bot 在本机开任务**（默认关闭），开启后可进一步限定 **允许调用的本机 Agent 白名单**（如仅允许 Codex / Claude Code）与 **桌面审批严格度**（危险操作需桌面确认 `auto` / 每一步均需桌面确认 `supervised`，绝不继承全局「全部允许」）；
+   - 选择 **授权有效期**（7 / 30 / 90 天或长期，默认 30 天）。到期后 Bot 立即不能访问本机，剩余 7 天内或到期后可在卡片点 **「续期」**；在「权限隔离」中改有效期会从当时重新计时。升级前已有的授权保持长期有效；
    - 连接方式默认「本机直连」（不暴露 `127.0.0.1`），按需展开切换「局域网 / Tailscale」或「团队双向加密邮局 v2」。
 2. **② 一键复制命令给 Bot（支持配对自动带通知配置）**：
+   - 先选品牌（Claude Code / Codex / Grok / OpenClaw / Muse / 其他）。指令会在缺少 `miaomo-bot` 时先运行安装脚本：从 GitHub Release 下载、校验 SHA-256、装到用户目录（macOS / Linux 用 `install-bot.sh`，Windows 用 `install-bot.ps1`）；
    - 提供双模式复制：**「发给 Bot 的接入指令（推荐）」**（整段可直接贴给 Muse / Claude / Codex / Grok Bot 对话框）与 **「仅终端命令」**（单行 `miaomo-bot pair ...`）；
    - **配对自动携带通知**：Bot 执行 `miaomo-bot pair` 时可直接附加 `--wake-url <通知地址>`（可选 `--wake-secret`、`--wake-auth`、`--wake-as`、`--wake-allow-private`），或提前配置环境变量 `MIAOMO_WAKE_URL`（未传密钥自动生成 48 位随机密钥并回显、本机/内网/Tailscale 地址自动识别，如需显式跳过可加 `--no-wake`）；通知配置随 `pair/claim` 端到端加密到达桌面端并暂存于 `0600` 文件，确认前绝不提前生效；
    - 向导实时等待 Bot 握手（显示 15 分钟倒计时），一旦收到 Bot 配对请求**自动跳到第 3 步**；取消配对会立即清理未完成记录与暂存通知配置，绝不残留僵尸条目。
@@ -118,6 +122,49 @@ miaomo-bot emit --turn <TURN_ID> --kind completed --text '已完成测试计划'
   - **Bot CLI 便捷唤醒**：Hub v2 模式下 `miaomo-bot wake` / `miaomo-bot wake --link` 可申请 30 分钟一次性链接转交主人填写；直接命令行配置时 `miaomo-bot wake --url <URL>` 亦支持省略 `--secret` 自动生成密钥。
   - 在 Hub v2 模式下，唤醒配置会加密同步至 Hub `hub_bot_wakes`：任意设备推送新信件或 `SessionNews` 到 `to_bot` 时，即便桌面随后休眠，也由 Hub 统一发送无明文 HMAC-SHA256 签名唤醒请求（附 `X-Miaomo-Signature`、`X-DevPulse-Signature`、`X-Miaomo-Timestamp`、`X-Miaomo-Wake-Id`）。
 
+- **整段粘贴**：在 Webhook 地址框粘贴 curl 命令或平台给出的说明，会自动拆出地址与 `Authorization`；保存后自动发送一次测试，未送达时配置仍会保留并说明原因。
+
+### 让 Claude Code / Codex 自动收到新消息
+
+```sh
+miaomo-bot hook claude --install     # 写入 ~/.claude/settings.json
+miaomo-bot hook codex --install      # 写入 ~/.codex/hooks.json
+miaomo-bot hook claude --uninstall   # 只移除自己写入的条目
+```
+
+打开会话、提交消息或准备结束时，会把你发给 Bot 的新消息带入上下文。修改前会备份原文件（`.miaomo-bak`）；`--dir` 可只对某个目录生效，`--profile` 指定 Bot 身份。Codex 可能要求先信任该钩子。由 Miaomo 启动的 Agent 不会触发，避免重复。
+
 ## 7. 零知识隐私与换服恢复
 
 Hub 只存储经过 Ed25519 + X25519 + ChaCha20-Poly1305 签名加密的 `miaomo-bot-v2` 帧（将 `device_id` 纳入 AEAD AAD 防止跨机重放）与加密目录卡 `sealed_catalog`，看不到任何项目名、路径、提示词或回复；非本人账号（含团队管理员）访问私人信箱恒返回 `404`。Hub 灾备快照（L2）同步覆盖 `hub_account_bots` 与多设备授权目录卡；换服后用 `miaomo-bot endpoint https://新域名/api/bot/v2` 更新地址即可继续使用。
+
+
+远程 MCP 连接器是例外，见下节。
+
+## 8. 远程使用
+
+入口在「设置 → Bot」下方，需登录团队，Hub 为 v0.2.170+（Schema v14）。
+
+### 管理我的其他电脑
+
+1. 在被管理的电脑上找到对方设备，核对指纹后打开 **「允许它管理本机」**。默认全部关闭，且只对同一账号的设备开放。
+2. 在另一台电脑点 **「管理 Agent」**：可查看、检测、安装、升级、启停 Agent，也可把已绑定的 Bot 授权到那台电脑的指定项目。
+3. 对方重装后身份会变化，需重新核对指纹才能继续。
+
+请求端到端加密，10 分钟未送达即失效。不支持远程派活、读取文件或修改代理；登录 Agent 仍需在那台电脑上完成。
+
+### 手机签批
+
+点 **「配对手机」** 并扫码，10 分钟内有效。之后在手机网页查看待审批请求并批准或拒绝，每次都由手机私钥签名，电脑核对签名与请求内容后才执行。
+
+- 电脑需开机并运行 Miaomo；请求内容仅以密文经过 Hub，短时保存。
+- **手机不会收到推送**，需打开网页查看。网页须通过 HTTPS 访问。
+- 手机丢失时在同一处点 **「移除」**。
+
+### 远程 MCP（claude.ai 等）
+
+1. 点 **「新建」**，选择项目、审批严格度与有效期。
+2. 点 **「连接客户端」**，在客户端添加自定义连接器并填入地址，在授权页输入一次性连接码（10 分钟有效）。
+3. 可用工具：列出设备、派活、列任务、查看进展、回复、看 Diff、停止。**不能代你审批**，待审批时只能在桌面或手机处理。
+
+> **数据边界**：云端客户端无法自行保管设备密钥，因此连接器密钥由团队 Hub 保管，Hub 管理员技术上能看到经过它的任务内容，客户端厂商也会收到工具返回的结果。介意时请使用普通 Bot。停用开关会立即断开已连接的客户端。
