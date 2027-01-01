@@ -4,6 +4,16 @@
 
 ## 近期重点版本速览
 
+### [v0.2.167](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.167)（Bot 唤醒配置简化：配对自动携带通知配置、默认单字段填写、高级项折叠 · **Hub 可选同步升级，Schema 仍为 v13**）
+
+- **Bot 配对时自动携带通知配置（免二次设置）**：
+  - `miaomo-bot pair` 新增 `--wake-url`、`--wake-secret`（可选，未传自动生成 48 位随机密钥并返回）、`--wake-auth`、`--wake-as`、`--wake-allow-private`（本机/内网/Tailscale 自动识别）与 `--no-wake`，并自动读取 `MIAOMO_WAKE_URL` / `MIAOMO_WAKE_SECRET` / `MIAOMO_WAKE_AUTH` / `MIAOMO_WAKE_AS` 环境变量；桌面端「发给 Bot 的接入指令」同步附带配对携带通知的引导。
+  - 配对携带的通知配置随 `pair/claim` 端到端加密到达桌面端，确认 6 位码前仅暂存于本机 `0600` 文件、绝不提前激活；第 3 步确认弹窗展示通知地址与网络徽标预览，输入 6 位确认码核验通过后自动启用并同步至团队 Hub v2。
+- **唤醒配置极简化与高级项折叠**：
+  - 桌面端「唤醒配置」弹窗与独立一次性配置网页 `/wake/{ticket}` 默认仅展示 **Webhook 地址** 单一输入框，首次保存自动生成 48 位签名密钥、修改地址自动沿用既有密钥与 Authorization、输入本机/局域网/Tailscale 地址自动放行内网；签名密钥、Authorization 请求头、角色过滤 `as_role`、内网开关、30 分钟一次性网页配置链接及最近唤醒记录全部收纳进折叠高级区。
+  - 同步精简 `miaomo-bot wake --url`（`--secret` 改为可选、内网地址自动识别），并清理界面与 CLI 帮助文案中的外部产品参照字样。
+- **Hub 同步说明**：**可选同步升级 Hub（Schema 仍为 v13，无数据库迁移）**；升级 Hub 可支持 `/wake/{ticket}` 与 `wake/configure` 省略密钥自动生成与私网自动识别，不升级亦不影响桌面端配对自动携带通知与简化配置。
+
 ### [v0.2.166](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.166)（Bot 设置补齐对标 Hermesh `message wake` 的一次性唤醒链接与票据生成入口 · **Hub 可选同步升级，Schema 仍为 v13**）
 
 - **Bot 设置顶层新增「唤醒配置」入口与一次性配置链接（对标 Hermesh `message wake`）**：

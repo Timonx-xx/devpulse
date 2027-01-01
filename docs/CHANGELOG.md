@@ -1,5 +1,17 @@
 # 变更记录
 
+## devpulse：简化 Bot 唤醒配置（配对自动带通知配置、默认单字段、高级项折叠）与界面文案清理（v0.2.167）（Hub 同步：可选同步升级，Schema 仍为 v13）
+
+- **Hub 同步说明（可选同步升级 · Schema 仍为 v13，无数据库迁移）**：Hub `POST /wake/{ticket}` 与 `wake/configure` 支持省略 `secret` 时自动生成 48 位随机签名密钥并在响应回传，省略 `allow_private` 时按目标地址自动识别本机/内网/Tailscale。无表结构变更；不升级 Hub 时桌面端配对自动带通知、自动生成密钥与同步 `bridge/wake/set` 均可正常工作。
+- **1. Bot 配对自动携带通知配置（`crates/devpulse-bot/src/lib.rs`、`crates/devpulse-runner/src/bot_gateway/{mod,wake}.rs`、`apps/desktop/src-tauri/src/private_bots.rs`）**：
+  - `miaomo-bot pair` 新增 `--wake-url` / `--wake-secret` / `--wake-auth` / `--wake-as` / `--wake-allow-private` / `--no-wake` 及 `MIAOMO_WAKE_*` / `DEVPULSE_WAKE_*` 环境变量自动探测；缺失 `--wake-secret` 时自动生成 48 位十六进制密钥并在 JSON 回显，本机/局域网/Tailscale 地址自动推断 `allow_private: true`，并在发送 `pair/claim` 前置校验避免浪费 15 分钟票据。
+  - `bot_gateway::{process, process_mailbox_frame}` 收到 E2EE `pair/claim` 中的 `wake` 字段后调用 `wake::stage_pending` 暂存于 `0600` 凭据文件 `pending-wake-<bot_id>`（未确认前不激活、不落 SQLite、前端仅见非敏感摘要 `pending_wake_summary`）；桌面端 `confirm` 核验 6 位确认码通过后原子取出激活并同步至 Hub v2 `wake/set`（遇瞬断自动标记 `pending_hub_sync` 稍后补传）；取消配对、停用或吊销时一并清理暂存文件。
+  - 同步简化 `miaomo-bot wake --url`（`--secret` 变为可选并自动推断内网地址）与桌面端 `wake_config`（支持 `secret` 可选、改 URL 时自动沿用旧密钥与 `keep_existing_auth`）。
+- **2. 唤醒 UI 与一次性配置页极简改版 + 清理界面文案（`apps/desktop/src/components/PrivateBots.tsx`、`styles.css`、`crates/devpulse-core/src/wake_page.rs`、`apps/desktop/tests/private_bots_ui.test.tsx`）**：
+  - 「连接 Bot」向导第 2 步接入指令补充 `--wake-url` / `MIAOMO_WAKE_URL` 自动携带提示；第 3 步确认码弹窗新增 `bot-pending-wake-box` 预览卡（默认勾选「确认绑定时自动启用该通知配置」），第 4 步回显「通知唤醒已自动启用」。
+  - 桌面端「唤醒配置」弹窗去掉双页签切屏与平铺 5 项表单：主区仅保留 **Webhook 地址** 单项输入与一键保存（自动生成/沿用密钥、自动识别内网地址），将签名密钥、Authorization、角色过滤、内网开关收敛至折叠「高级选项」，将 30 分钟一次性网页链接与最近唤醒记录分别收敛至折叠区；同步精简 `/wake/{ticket}` 独立网页为单字段主表单 + `<details>` 高级项折叠，完成页支持一键复制自动生成的签名密钥。
+  - 清理桌面 Bot UI、一次性网页与 `miaomo-bot --help` 中的「对标 Hermesh」字样，补充 Rust（`devpulse-core`/`devpulse-runner`/`devpulse-hub`/`devpulse-bot`）与前端 UI 回归测试。
+
 ## devpulse：Bot 设置补齐对标 Hermesh `message wake` 的一次性唤醒链接与票据生成入口（v0.2.166）（Hub 同步：可选同步升级，Schema 仍为 v13）
 
 - **Hub 同步说明（可选同步升级 · Schema 仍为 v13，无数据库迁移）**：Hub 新增内存态 30 分钟一次性唤醒票据（`bot_wake_tickets`）、`GET/POST /wake/{ticket}` 独立配置网页、`bridge/wake/ticket` / `revoke` / `status` 与 Bot 侧 `wake/ticket` 接口（`FEATURES` 追加 `bot_wake_link`），并在本人鉴权的 `bridge/wake/list` 返回解密后的 Webhook URL 供桌面端回显。无表结构变更；未升级 Hub 时，桌面端自动降级使用本机回环一次性链接并在提交后同步至旧版 Hub `bridge/wake/set`。

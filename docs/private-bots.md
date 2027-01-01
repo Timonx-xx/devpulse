@@ -1,10 +1,10 @@
-# 私人绑定 Bot（Hermesh 对标三步绑定、真实连通校验、0600 默认凭据与权限隔离）
+# 私人绑定 Bot（三步绑定、配对自动带通知、真实连通校验、0600 默认凭据与权限隔离）
 
-在「设置 → Bot」点击 **「连接 Bot」**，按对标 Hermesh 的三步闭环把外部执行器（如 Muse、Claude Code、Codex、Grok Bot 或自定义脚本）接入自己的项目白名单。单人使用默认本机直连、无需登录团队；多设备场景既支持零 Hub 的局域网/Tailscale `--join` 聚合，也支持登录自托管 Hub 启用 **双向加密邮局 v2**（**首台配对 1 次，其余电脑核对指纹后按本机白名单一键授权接入**）。
+在「设置 → Bot」点击 **「连接 Bot」**，按三步闭环把外部执行器（如 Muse、Claude Code、Codex、Grok Bot 或自定义脚本）接入自己的项目白名单。单人使用默认本机直连、无需登录团队；多设备场景既支持零 Hub 的局域网/Tailscale `--join` 聚合，也支持登录自托管 Hub 启用 **双向加密邮局 v2**（**首台配对 1 次，其余电脑核对指纹后按本机白名单一键授权接入**）。
 
-> **Hub 同步说明（Schema 保持 v13，无数据库迁移）**：单机直连与零 Hub 多机 `--join` 无需 Hub；启用**账号级多设备一键授权、离线目录卡、双向 E2EE 邮局 v2 与 Hub 代发 Wake 2.0** 需要 Hub `v0.2.158+`（Schema v13，`features` 含 `private_bots_v2`）。升级 Hub 至 `v0.2.166` 可额外支持 **跨设备 HTTPS 一次性唤醒链接 `/wake/{ticket}`** 与 Bot 侧 `miaomo-bot wake --link`（内存态 30 分钟单次票据，零数据库迁移；未升级 Hub 时桌面端自动降级为本机一次性链接并同步至 Hub）。
+> **Hub 同步说明（Schema 保持 v13，无数据库迁移）**：单机直连与零 Hub 多机 `--join` 无需 Hub；启用**账号级多设备一键授权、离线目录卡、双向 E2EE 邮局 v2 与 Hub 代发 Wake 2.0** 需要 Hub `v0.2.158+`（Schema v13，`features` 含 `private_bots_v2`）。升级 Hub 至 `v0.2.166+` 可额外支持 **跨设备 HTTPS 一次性唤醒链接 `/wake/{ticket}`**、Bot 侧 `miaomo-bot wake --link` 与极简提交自动生成密钥（内存态 30 分钟单次票据，零数据库迁移；未升级 Hub 时桌面端自动降级为本机一次性链接并同步至 Hub）。
 
-## 1. 对标 Hermesh 的三步绑定流程
+## 1. 三步绑定与自动携带通知流程
 
 在「设置 → Bot」右上角点击 **「连接 Bot」** 打开三步向导：
 
@@ -12,11 +12,13 @@
    - 勾选 **可见项目白名单**（展示项目名与本地路径，未勾选项目对 Bot 完全不可见）；
    - 按需开启 **允许 Bot 在本机开任务**（默认关闭），开启后可进一步限定 **允许调用的本机 Agent 白名单**（如仅允许 Codex / Claude Code）与 **桌面审批严格度**（危险操作需桌面确认 `auto` / 每一步均需桌面确认 `supervised`，绝不继承全局「完全放开」）；
    - 连接方式默认「本机直连」（不暴露 `127.0.0.1`），按需展开切换「局域网 / Tailscale」或「团队双向加密邮局 v2」。
-2. **② 一键复制命令给 Bot**：
+2. **② 一键复制命令给 Bot（支持配对自动带通知配置）**：
    - 提供双模式复制：**「发给 Bot 的接入指令（推荐）」**（整段可直接贴给 Muse / Claude / Codex / Grok Bot 对话框）与 **「仅终端命令」**（单行 `miaomo-bot pair ...`）；
-   - 向导实时等待 Bot 握手（显示 15 分钟倒计时），一旦收到 Bot 配对请求**自动跳到第 3 步**；取消配对会立即清理未完成记录，绝不残留僵尸条目。
-3. **③ 输入 6 位确认码 + 真实连通校验**：
+   - **配对自动携带通知**：Bot 执行 `miaomo-bot pair` 时可直接附加 `--wake-url <通知地址>`（可选 `--wake-secret`、`--wake-auth`、`--wake-as`、`--wake-allow-private`），或提前配置环境变量 `MIAOMO_WAKE_URL`（未传密钥自动生成 48 位随机密钥并回显、本机/内网/Tailscale 地址自动识别，如需显式跳过可加 `--no-wake`）；通知配置随 `pair/claim` 端到端加密到达桌面端并暂存于 `0600` 文件，确认前绝不提前生效；
+   - 向导实时等待 Bot 握手（显示 15 分钟倒计时），一旦收到 Bot 配对请求**自动跳到第 3 步**；取消配对会立即清理未完成记录与暂存通知配置，绝不残留僵尸条目。
+3. **③ 输入 6 位确认码 + 自动启用通知 + 真实连通校验**：
    - 桌面端不自动代填确认码，防止盲点与中间人劫持；你查看 Bot 端返回的 **6 位确认码** 与 **公钥短指纹**，在 6 格输入框输入核验（支持直接粘贴 6 位数字）；
+   - 若 Bot 配对时附带了通知配置，确认弹窗会清晰展示通知地址与网络徽标预览（默认勾选「确认绑定时自动启用该通知配置」），核验 6 位码通过后自动激活并同步至 Hub v2，无需再手动配置唤醒；
    - Hub v2 模式下先完成远端 `bot/confirm` 与 `bot/grant` 成功后再提交本地授权，根治半完成假绑定；
    - 确认完成后立即进入实时握手校验，Bot 执行 `miaomo-bot auth status` 后通过真校验才亮起绿色 **「已连通」**。
 
@@ -39,9 +41,9 @@
   - 独立 worktree、权限上限与 Bot 代审批：Bot 发起的本机任务强制使用独立 Git worktree、默认绝不继承全局 `FullAccess`（`supervised` 模式每步均需确认，远程 Bot RPC 自身亦不可通过 `security_policy` 自行提权至 `full_access`；若由用户在**本机桌面端**审批卡点击「本会话全部允许」或在底部安全策略选择器手动授权 `full_access`，则按桌面本人意愿即时生效并自动放行同回合后续审批），触发审批时推送附带 `approval_id` 的 `news.approval_needed`；已授权 Bot 可在白名单项目内通过 `remote watch` / `remote approvals` 查看待审批详情并通过 `remote approve`（或 `remote answer --decision ...` / 明确审批口令）真实代审批并回传最新 `pending_approval` 状态（待审批期间发送普通非审批文本或 `steer` 一律明确报错，绝不静默 `turn/steer` 返回假成功）；认证通过后的业务错误均随加密响应返回可读原因，不再误报 403；
   - 单机停用 vs 全局吊销：Hub v2 可在单台电脑点「停用本机」（不影响他机），点「全局吊销」通过 Hub SSE `private_bot.revoked` 广播让所有在线设备即时终止关联任务。
 
-## 4. 默认 `0600` 文件凭据存储与已有钥匙串迁移（对标 Hermesh）
+## 4. 默认 `0600` 文件凭据存储与已有钥匙串迁移
 
-全面对标 Hermesh，避免仅存系统钥匙串导致 SSH、无头 Linux、Docker 或 macOS 后台守护/ad-hoc 更新读不到凭据：
+为避免仅存系统钥匙串导致 SSH、无头 Linux、Docker 或 macOS 后台守护/ad-hoc 更新读不到凭据：
 
 - **默认 `0600` 文件存储**：
   - **`miaomo-bot` CLI**：默认落盘 `~/.miaomo-bot/profiles/<profile>.json`（目录 `0700`、文件 `0600` 原子落盘，启动强制校验权限过宽即拒绝；设置 `MIAOMO_BOT_MASTER_KEY` 时使用 `ChaCha20-Poly1305` 密封为 `.enc`；可用 `MIAOMO_BOT_CONFIG_DIR` 自定义目录；仅显式传 `--store keyring` 或 `MIAOMO_BOT_STORE=keyring` 时才使用系统钥匙串）；
@@ -56,7 +58,8 @@
 ### 首台设备配对、自检与旧钥匙串迁移
 ```sh
 # 1. 运行桌面端「连接 Bot」向导生成的配对命令（默认存入 ~/.miaomo-bot/profiles/default.json，权限 0600）
-miaomo-bot pair https://hub.example.com/api/bot/v2 --bot <BOT_ID> --ticket <TICKET> --peer-key <DEVICE_PUB> --relay --name Muse
+#    若 Bot 有通知 Webhook，可加 --wake-url（或提前设置 MIAOMO_WAKE_URL）随配对自动带上，确认后即刻生效
+miaomo-bot pair https://hub.example.com/api/bot/v2 --bot <BOT_ID> --ticket <TICKET> --peer-key <DEVICE_PUB> --relay --name Muse --wake-url https://bot.example.com/wake
 
 # 2. 把终端返回的 6 位确认码与指纹发给桌面端，在向导第 3 步输入确认码完成绑定
 # 3. 真实连通校验（退出码：0 已确认且就绪 / 3 未配对、未确认或无授权设备 / 4 网络不可达）
@@ -104,17 +107,15 @@ miaomo-bot emit --turn <TURN_ID> --kind progress --text '正在梳理测试范�
 miaomo-bot emit --turn <TURN_ID> --kind completed --text '已完成测试计划'
 ```
 
-## 6. 崩溃安全守护（`daemon`）与 Wake 2.0 唤醒（对标 Hermesh `message wake` 一次性链接）
+## 6. 崩溃安全守护（`daemon`）与极简唤醒配置（Wake 2.0）
 
 - **先执行后 ACK（零丢消息）**：`miaomo-bot daemon --handler /path/to/handler` 拉取时先领 60 秒租约（`taken`），将 JSON 写入 handler 标准输入并等待子进程退出码：`0` 自动 `ack handled`、`77` 自动 `ack refused`（附首行脱敏 stderr 原因，桌面即时失败不再干等超时）、其他非零或崩溃自动 `nack` 退回队列重投。
-- **一次性唤醒配置链接（对标 Hermesh `message wake`，30 分钟有效、单次消费）**：
-  - 在「设置 → Bot」每张已绑定 Bot 卡片顶层直接点击 **「唤醒配置」** 打开独立唤醒弹窗，默认进入 **「一次性配置链接（对标 Hermesh）」** 页签：
-    - 点击 **「生成一次性唤醒链接（30 分钟有效）」** 立即签发单次有效的配置链接（本机/局域网模式托管于本机网关 `/wake/{ticket}`；Hub v2 模式托管于团队 Hub HTTPS `/wake/{ticket}`，支持手机或其他设备打开，未升级 Hub 时自动降级为本机链接并同步至 Hub）；
-    - 支持 **一键复制链接**、**浏览器打开填写**、实时 30 分钟倒计时、**重新生成**、**作废当前链接**，并可展开查看 **CLI 票据命令与原始票据**；
-    - 本人打开一次性链接后，在独立网页中填写 Webhook URL、随机生成/复制 HMAC-SHA256 签名密钥、可选 `Authorization` 头（兼容 `Bearer <token>` 平台如 Grok Bot / OpenClaw / n8n）、可选角色过滤 `as_role` 与「允许本机回环 / 局域网 / Tailscale」开关；参数校验出错不会误消耗票据，合法提交后原子保存并立即使链接失效，桌面弹窗自动感知生效并可直接点 **「发送测试唤醒」**。
-  - **Bot CLI 申请一次性链接**：在 Hub v2 模式下，Bot 可直接运行 `miaomo-bot wake` 或 `miaomo-bot wake --link` 生成 30 分钟一次性链接转交主人打开填写，Bot 自身全程不接触 Webhook 地址与密钥。
-- **本机直接填写 Webhook、测试与历史**：
-  - 同一「唤醒配置」弹窗也提供 **「本机直接填写 Webhook」** 页签，支持随机生成/复制签名密钥、发送测试唤醒、一键清除唤醒配置以及查看最近唤醒状态码与耗时历史。
+- **配对自动带通知（免二次设置）**：在 `miaomo-bot pair` 附带 `--wake-url <地址>`（或环境设置 `MIAOMO_WAKE_URL`）即可将通知配置端到端加密随配对送达桌面端；未传 `--wake-secret` 时自动生成 48 位随机 HMAC 密钥并在输出返回，本机/局域网/Tailscale 地址自动放行；桌面端输入 6 位确认码核验通过后自动启用并同步至团队 Hub v2。
+- **极简桌面配置 + 高级项折叠**：
+  - 在「设置 → Bot」每张已绑定 Bot 卡片顶层点击 **「唤醒配置」** 打开弹窗，默认仅展示 **Webhook 地址** 单一输入框与「保存唤醒配置」按钮：首次保存自动生成 48 位安全密钥、修改地址自动沿用既有密钥与 Authorization、输入本机/内网/Tailscale 地址自动识别；支持一键「发送测试唤醒」与「清除」。
+  - **高级选项默认折叠**：按需展开查看或修改 HMAC-SHA256 签名密钥（随机生成/复制）、可选 `Authorization` 头（兼容 `Bearer <token>` 平台如 Grok Bot / OpenClaw / n8n）、可选角色过滤 `as_role` 与「允许本机回环 / 局域网 / Tailscale」开关。
+  - **一次性网页配置链接（默认折叠，30 分钟单次有效）**：适合手机或其他设备浏览器填写——展开后一键签发 30 分钟单次有效链接（本机/局域网模式托管于本机网关 `/wake/{ticket}`；Hub v2 模式托管于团队 Hub HTTPS `/wake/{ticket}`，未升级 Hub 时自动降级为本机链接并同步至 Hub）；独立网页同样采用「Webhook 地址 + 高级选项折叠」，合法提交后原子保存并立即失效，完成页支持一键复制自动生成的签名密钥；桌面弹窗自动感知生效。
+  - **Bot CLI 便捷唤醒**：Hub v2 模式下 `miaomo-bot wake` / `miaomo-bot wake --link` 可申请 30 分钟一次性链接转交主人填写；直接命令行配置时 `miaomo-bot wake --url <URL>` 亦支持省略 `--secret` 自动生成密钥。
   - 在 Hub v2 模式下，唤醒配置会加密同步至 Hub `hub_bot_wakes`：任意设备推送新信件或 `SessionNews` 到 `to_bot` 时，即便桌面随后休眠，也由 Hub 统一发送无明文 HMAC-SHA256 签名唤醒请求（附 `X-Miaomo-Signature`、`X-DevPulse-Signature`、`X-Miaomo-Timestamp`、`X-Miaomo-Wake-Id`）。
 
 ## 7. 零知识隐私与换服恢复
