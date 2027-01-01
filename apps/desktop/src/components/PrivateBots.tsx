@@ -1,11 +1,12 @@
-import { Select } from "./Select";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { api, type TaskDetail } from "../api";
 import { actions, toast, toastError, useStore } from "../store";
+import { Dialog } from "./Dialog";
 import { Group, Row } from "./Form";
 import { Icon } from "./Icon";
 import { confirmDialog } from "./Modals";
+import { Select } from "./Select";
 
 export type WakeHistoryItem = {
   id: string;
@@ -25,17 +26,36 @@ export type WakeSummary = {
   as_role?: string;
 };
 
+export type BindingState =
+  | "pending_claim"
+  | "pending_confirm"
+  | "awaiting_handshake"
+  | "connected"
+  | "broken"
+  | "expired";
+
 export type Binding = {
   id: string;
-  space?: string;
+  space?: string | null;
   mode?: string;
   enabled: number;
   endpoint: string;
+  peer?: string | null;
+  peer_claimed?: boolean;
   sas?: string;
-  seen?: number;
+  seen?: number | null;
+  expires?: number;
+  expires_in_ms?: number;
   fingerprint?: string;
   device_slug?: string;
   all_projects?: number;
+  allowed_agents?: string[] | null;
+  max_runtime_mode?: "auto" | "supervised" | string;
+  binding_state?: BindingState;
+  binding_reason?: string | null;
+  gateway_listening?: boolean;
+  hub_verified?: boolean | null;
+  active_project_count?: number;
   wake_configured?: boolean;
   wake_summary?: WakeSummary | null;
   wake_history?: WakeHistoryItem[];
@@ -60,11 +80,34 @@ export type AccountBot = {
   bot_name?: string;
   confirmed: boolean;
   authorized_locally: boolean;
+  bot_last_seen_at?: number | null;
   devices: AccountBotDevice[];
+};
+
+type InviteResult =
+  | string
+  | {
+      id: string;
+      command: string;
+      mode: string;
+      endpoint?: string;
+      device_slug?: string;
+      expires_at?: number;
+    };
+
+type VerifyResult = {
+  ok: boolean;
+  binding_state: BindingState;
+  binding_reason?: string | null;
+  gateway_listening?: boolean;
+  hub_verified?: boolean | null;
+  seen?: number | null;
 };
 
 type Timing = { task: string; frozen?: number; lease?: number };
 type ChannelMode = "local" | "lan" | `relay:${string}`;
+type RuntimeCap = "auto" | "supervised";
+type WizardStep = "scope" | "command" | "confirm" | "verify";
 
 const request = <T,>(action: string, data: object = {}) => invoke<T>("private_bot", { action, data });
 
@@ -78,10 +121,52 @@ function genWakeSecret(): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+export function resolveBindingState(b: Binding): BindingState {
+  if (b.binding_state) return b.binding_state;
+  if (!b.enabled) {
+    if (b.peer_claimed || b.peer || b.sas) return "pending_confirm";
+    return "pending_claim";
+  }
+  return b.seen ? "connected" : "awaiting_handshake";
+}
+
+function buildBotPrompt(command: string, deviceSlug?: string): string {
+  const devHint = deviceSlug ? `（设备标识：${deviceSlug}）` : "";
+  return [
+    `请接入我的 Miaomo 桌面端${devHint}：`,
+    "1. 在终端运行以下一次性配对命令（15 分钟内有效，凭据默认存为 ~/.miaomo-bot/profiles/ 0600 文件，SSH/无头直接可读）：",
+    command,
+    "2. 运行完成后，把返回的 6 位确认码（sas）和指纹发给我，我在桌面端输入确认；",
+    "3. 我确认后，运行 `miaomo-bot auth status` 完成首次真实连通校验（已有旧钥匙串凭据可执行 `miaomo-bot auth migrate` 迁入 0600 文件）。",
+  ].join("\n");
+}
+
+function formatCountdown(ms?: number): string {
+  if (!ms || ms <= 0) return "即将过期";
+  const totalSec = Math.ceil(ms / 1000);
+  const min = Math.floor(totalSec / 60);
+  const sec = totalSec % 60;
+  return `${min}:${String(sec).padStart(2, "0")}`;
+}
+
+async function copyText(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch (e) {
+    toastError(e);
+    return false;
+  }
+}
+
 export function useBotAccess(open: boolean) {
   const [bots, setBots] = useState<Binding[]>([]);
   useEffect(() => {
-    if (open) void request<Binding[]>("list").then((list) => setBots(list ?? [])).catch(() => setBots([]));
+    if (open) {
+      void request<Binding[]>("list")
+        .then((list) => setBots((list ?? []).filter((b) => b.enabled === 1)))
+        .catch(() => setBots([]));
+    }
   }, [open]);
   return bots;
 }
@@ -107,38 +192,368 @@ function channelBadge(b: Binding, spaces: { id: string; name: string }[]): strin
     const suffix = b.mode === "hub_v2" ? "双向加密邮局 v2" : "加密中继";
     return name ? `${name} · ${suffix}` : suffix;
   }
-  // 默认本机直连不暴露 127.0.0.1
   if (b.endpoint && b.endpoint !== "127.0.0.1") {
     return `局域网 · ${b.endpoint}`;
   }
   return null;
 }
 
+function statusMeta(state: BindingState): { label: string; cls: string } {
+  switch (state) {
+    case "connected":
+      return { label: "已连通", cls: "team-st-ok" };
+    case "awaiting_handshake":
+      return { label: "待首次连通", cls: "team-st-warn" };
+    case "broken":
+      return { label: "连接异常", cls: "team-st-danger" };
+    case "pending_confirm":
+      return { label: "待输入确认码", cls: "team-st-warn" };
+    case "pending_claim":
+      return { label: "等待 Bot 连接", cls: "team-st-muted" };
+    case "expired":
+      return { label: "已过期", cls: "team-st-muted" };
+  }
+}
+
+type ScopeEditorProps = {
+  projects: { id: string; name: string; local_path?: string | null }[];
+  builtinAgents: { id: string; name: string }[];
+  selected: string[];
+  onSelectedChange: (ids: string[]) => void;
+  remote: boolean;
+  onRemoteChange: (v: boolean) => void;
+  restrictAgents: boolean;
+  onRestrictAgentsChange: (v: boolean) => void;
+  allowedAgents: string[];
+  onAllowedAgentsChange: (ids: string[]) => void;
+  maxRuntimeMode: RuntimeCap;
+  onMaxRuntimeModeChange: (v: RuntimeCap) => void;
+};
+
+function PermissionScopeEditor({
+  projects,
+  builtinAgents,
+  selected,
+  onSelectedChange,
+  remote,
+  onRemoteChange,
+  restrictAgents,
+  onRestrictAgentsChange,
+  allowedAgents,
+  onAllowedAgentsChange,
+  maxRuntimeMode,
+  onMaxRuntimeModeChange,
+}: ScopeEditorProps) {
+  const [filter, setFilter] = useState("");
+  const allProjectIds = projects.map((p) => p.id);
+  const allSelected = projects.length > 0 && selected.length === projects.length;
+  const visibleProjects = useMemo(() => {
+    const q = filter.trim().toLowerCase();
+    if (!q) return projects;
+    return projects.filter(
+      (p) => p.name.toLowerCase().includes(q) || (p.local_path ?? "").toLowerCase().includes(q),
+    );
+  }, [projects, filter]);
+
+  const toggleProject = (projectId: string, checked: boolean) => {
+    onSelectedChange(
+      checked ? (selected.includes(projectId) ? selected : [...selected, projectId]) : selected.filter((id) => id !== projectId),
+    );
+  };
+
+  const toggleAgent = (agentId: string) => {
+    onAllowedAgentsChange(
+      allowedAgents.includes(agentId) ? allowedAgents.filter((id) => id !== agentId) : [...allowedAgents, agentId],
+    );
+  };
+
+  return (
+    <div className="bot-scope-editor">
+      <div className="bot-proj-section">
+        <div className="bot-proj-head">
+          <div className="bot-proj-title">
+            <span>可见项目白名单</span>
+            <small>只勾选需要交给 Bot 的项目，未勾选的项目对 Bot 完全不可见。</small>
+          </div>
+          {projects.length > 0 && (
+            <div className="bot-proj-head-acts">
+              <span className="bot-proj-count">
+                已选 {selected.length} / {projects.length}
+              </span>
+              {projects.length > 1 && (
+                <button
+                  type="button"
+                  className="btn ghost small"
+                  onClick={() => onSelectedChange(allSelected ? [] : allProjectIds)}
+                >
+                  {allSelected ? "清空" : "全选"}
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+
+        {projects.length > 6 && (
+          <input
+            className="input"
+            aria-label="筛选白名单项目"
+            placeholder="按项目名或路径筛选…"
+            value={filter}
+            onChange={(e) => setFilter(e.target.value)}
+          />
+        )}
+
+        {projects.length === 0 ? (
+          <div className="bot-proj-empty">还没有登记项目，请先到「设置 → 项目」添加本机代码仓库。</div>
+        ) : (
+          <div className="bot-proj-list" role="group" aria-label="允许访问的项目白名单">
+            {visibleProjects.map((p) => {
+              const checked = selected.includes(p.id);
+              return (
+                <label key={p.id} className={"bot-proj-item" + (checked ? " is-checked" : "")}>
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    onChange={(e) => toggleProject(p.id, e.target.checked)}
+                  />
+                  <span className="bot-proj-main">
+                    <span className="bot-proj-name">{p.name}</span>
+                    <span className="bot-proj-path" title={p.local_path ?? undefined}>
+                      {p.local_path || "未绑定本机目录（仅可由你派活给 Bot）"}
+                    </span>
+                  </span>
+                  {!p.local_path && remote && checked && <span className="pill team-st-muted">无本地目录</span>}
+                </label>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      <Row
+        label="允许 Bot 在本机开任务"
+        desc="打开后，Bot 可以在上面勾选的项目里调用本机 Agent 干活。任务强制在独立副本运行，涉及命令与改动的审批始终留在桌面由你确认。"
+      >
+        <input
+          className="switch"
+          type="checkbox"
+          aria-label="允许 Bot 在本机开任务"
+          checked={remote}
+          onChange={(e) => onRemoteChange(e.target.checked)}
+        />
+      </Row>
+
+      {remote && (
+        <div className="bot-iso-panel" data-testid="bot-iso-panel">
+          <Row
+            label="桌面审批严格度"
+            desc="Bot 发起的本机任务绝不继承全局「完全放开」模式，所有危险操作或每一步均可锁定在桌面人工确认。"
+          >
+            <Select
+              label="桌面审批严格度"
+              value={maxRuntimeMode}
+              onChange={(v) => onMaxRuntimeModeChange(v === "supervised" ? "supervised" : "auto")}
+              options={[
+                { value: "auto", label: "危险操作需桌面确认（推荐）" },
+                { value: "supervised", label: "每一步均需桌面确认（严格）" },
+              ]}
+            />
+          </Row>
+
+          {builtinAgents.length > 0 && (
+            <div className="bot-iso-agents">
+              <div className="bot-iso-agents-head">
+                <div className="bot-proj-title">
+                  <span>允许调用的本机 Agent</span>
+                  <small>默认可使用本机已启用的内置编码 Agent，也可收窄为指定白名单。</small>
+                </div>
+                <div className="team-chips" role="radiogroup" aria-label="本机 Agent 范围">
+                  <button
+                    type="button"
+                    className={"team-chip" + (!restrictAgents ? " on" : "")}
+                    onClick={() => onRestrictAgentsChange(false)}
+                  >
+                    全部已启用
+                  </button>
+                  <button
+                    type="button"
+                    className={"team-chip" + (restrictAgents ? " on" : "")}
+                    onClick={() => {
+                      onRestrictAgentsChange(true);
+                      if (allowedAgents.length === 0) {
+                        onAllowedAgentsChange(builtinAgents.slice(0, 1).map((a) => a.id));
+                      }
+                    }}
+                  >
+                    仅指定 Agent
+                  </button>
+                </div>
+              </div>
+              {restrictAgents && (
+                <div className="team-chips" role="group" aria-label="允许的本机 Agent 白名单">
+                  {builtinAgents.map((a) => {
+                    const active = allowedAgents.includes(a.id);
+                    return (
+                      <button
+                        key={a.id}
+                        type="button"
+                        className={"team-chip" + (active ? " on" : "")}
+                        aria-pressed={active}
+                        onClick={() => toggleAgent(a.id)}
+                      >
+                        {a.name}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ConfirmationCodeInput({
+  value,
+  onChange,
+  onSubmit,
+  disabled,
+}: {
+  value: string;
+  onChange: (digits: string) => void;
+  onSubmit: () => void;
+  disabled?: boolean;
+}) {
+  const refs = useRef<(HTMLInputElement | null)[]>([]);
+  const digits = Array.from({ length: 6 }, (_, i) => value[i] ?? "");
+
+  const setAt = (index: number, raw: string) => {
+    const clean = raw.replace(/\D/g, "");
+    if (!clean) {
+      const next = digits.slice();
+      next[index] = "";
+      onChange(next.join(""));
+      return;
+    }
+    if (clean.length > 1) {
+      const pasted = clean.slice(0, 6);
+      onChange(pasted);
+      const focusIdx = Math.min(pasted.length, 5);
+      refs.current[focusIdx]?.focus();
+      return;
+    }
+    const next = digits.slice();
+    next[index] = clean[0];
+    const joined = next.join("").slice(0, 6);
+    onChange(joined);
+    if (index < 5) refs.current[index + 1]?.focus();
+  };
+
+  return (
+    <div className="bot-code-grid" data-testid="bot-code-input">
+      {digits.map((d, i) => (
+        <input
+          key={i}
+          ref={(el) => {
+            refs.current[i] = el;
+          }}
+          className="bot-code-cell"
+          type="text"
+          inputMode="numeric"
+          autoComplete="one-time-code"
+          maxLength={6}
+          disabled={disabled}
+          aria-label={`确认码第 ${i + 1} 位`}
+          value={d}
+          onChange={(e) => setAt(i, e.target.value)}
+          onPaste={(e) => {
+            const pasted = e.clipboardData.getData("text").replace(/\D/g, "").slice(0, 6);
+            if (pasted) {
+              e.preventDefault();
+              onChange(pasted);
+              refs.current[Math.min(pasted.length, 5)]?.focus();
+            }
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Backspace" && !digits[i] && i > 0) {
+              refs.current[i - 1]?.focus();
+            } else if (e.key === "ArrowLeft" && i > 0) {
+              refs.current[i - 1]?.focus();
+            } else if (e.key === "ArrowRight" && i < 5) {
+              refs.current[i + 1]?.focus();
+            } else if (e.key === "Enter" && value.length === 6) {
+              onSubmit();
+            }
+          }}
+        />
+      ))}
+    </div>
+  );
+}
+
 export function PrivateBots() {
   const projects = useStore((s) => s.projects) ?? [];
   const spaces = useStore((s) => s.spaces) ?? [];
+  const agents = useStore((s) => s.agents) ?? [];
   const teamSpaces = spaces.filter((s) => s.kind === "team");
+  const builtinAgents = useMemo(
+    () =>
+      agents
+        .filter((a) => a.enabled && a.builtin && !a.id.startsWith("bot:"))
+        .map((a) => ({ id: a.id, name: a.name || a.id })),
+    [agents],
+  );
+
   const [bindings, setBindings] = useState<Binding[]>([]);
   const [accountBots, setAccountBots] = useState<AccountBot[]>([]);
   const [deviceSlug, setDeviceSlug] = useState<string>("");
-  const [editing, setEditing] = useState<Binding>();
-  const [selected, setSelected] = useState<string[]>([]);
-  const [channel, setChannel] = useState<ChannelMode>("local");
-  const [lanHost, setLanHost] = useState("");
-  const [remote, setRemote] = useState(false);
-  const [guide, setGuide] = useState("");
   const [busy, setBusy] = useState(false);
-  const [showAdvancedConn, setShowAdvancedConn] = useState(false);
+  const [verifyingId, setVerifyingId] = useState<string | null>(null);
   const [expandedAdv, setExpandedAdv] = useState<Record<string, boolean>>({});
   const [wakeEditorBot, setWakeEditorBot] = useState<string | null>(null);
   const [wakeUrl, setWakeUrl] = useState("");
   const [wakeSecret, setWakeSecret] = useState("");
   const [wakeAuth, setWakeAuth] = useState("");
   const [wakeAllowPrivate, setWakeAllowPrivate] = useState(false);
+  const [wakeCliGuide, setWakeCliGuide] = useState<{ botId: string; command: string } | null>(null);
+
+  // Hermesh 风格「连接 Bot」三步向导弹窗状态
+  const [wizardOpen, setWizardOpen] = useState(false);
+  const [wizardStep, setWizardStep] = useState<WizardStep>("scope");
+  const [wizSelected, setWizSelected] = useState<string[]>([]);
+  const [wizRemote, setWizRemote] = useState(false);
+  const [wizRestrictAgents, setWizRestrictAgents] = useState(false);
+  const [wizAllowedAgents, setWizAllowedAgents] = useState<string[]>([]);
+  const [wizMaxMode, setWizMaxMode] = useState<RuntimeCap>("auto");
+  const [wizChannel, setWizChannel] = useState<ChannelMode>("local");
+  const [wizLanHost, setWizLanHost] = useState("");
+  const [wizShowConn, setWizShowConn] = useState(false);
+  const [wizBotId, setWizBotId] = useState<string | null>(null);
+  const [wizCommand, setWizCommand] = useState("");
+  const [wizExpiresAt, setWizExpiresAt] = useState<number>(0);
+  const [wizCopyMode, setWizCopyMode] = useState<"prompt" | "cli">("prompt");
+  const [wizCopied, setWizCopied] = useState<"prompt" | "cli" | "verify" | null>(null);
+  const [wizCode, setWizCode] = useState("");
+  const [wizCodeError, setWizCodeError] = useState("");
+  const [wizVerifyState, setWizVerifyState] = useState<BindingState>("awaiting_handshake");
+  const [wizVerifyReason, setWizVerifyReason] = useState<string | null>(null);
+  const [nowTick, setNowTick] = useState(() => Date.now());
+
+  // 独立「权限隔离」弹窗 & 第 2 台设备「配置权限并接入本机」弹窗
+  const [permBot, setPermBot] = useState<Binding | null>(null);
+  const [authBot, setAuthBot] = useState<AccountBot | null>(null);
+  const [editSelected, setEditSelected] = useState<string[]>([]);
+  const [editRemote, setEditRemote] = useState(false);
+  const [editRestrictAgents, setEditRestrictAgents] = useState(false);
+  const [editAllowedAgents, setEditAllowedAgents] = useState<string[]>([]);
+  const [editMaxMode, setEditMaxMode] = useState<RuntimeCap>("auto");
 
   const refresh = async () => {
     const list = await request<Binding[]>("list");
-    setBindings(list ?? []);
+    const safeList = list ?? [];
+    setBindings(safeList);
     const info = await request<{ device_slug?: string }>("device_info").catch(() => null);
     if (info?.device_slug) setDeviceSlug(info.device_slug);
     if (teamSpaces.length > 0) {
@@ -149,32 +564,317 @@ export function PrivateBots() {
       );
       setAccountBots(results.flat().filter((b) => b && b.confirmed && b.bot_pub_key));
     }
+    return safeList;
   };
 
   useEffect(() => {
     void refresh().catch(() => {});
-    const timer = setInterval(() => void refresh().catch(() => {}), 3000);
+    const intervalMs = wizardOpen && (wizardStep === "command" || wizardStep === "verify") ? 1500 : 3000;
+    const timer = setInterval(() => {
+      setNowTick(Date.now());
+      void refresh().catch(() => {});
+    }, intervalMs);
     return () => clearInterval(timer);
-  }, [teamSpaces.length]);
+  }, [teamSpaces.length, wizardOpen, wizardStep]);
 
-  const toggleProject = (projectId: string, checked: boolean) => {
-    setSelected((prev) =>
-      checked ? (prev.includes(projectId) ? prev : [...prev, projectId]) : prev.filter((id) => id !== projectId),
-    );
+  // 当向导处于等待命令阶段，检测到目标 Bot 已完成 pair/claim 时自动跳转至确认码步骤
+  const activeWizBinding = useMemo(
+    () => (wizBotId ? bindings.find((b) => b.id === wizBotId) ?? null : null),
+    [bindings, wizBotId],
+  );
+
+  useEffect(() => {
+    if (!wizardOpen || !activeWizBinding) return;
+    const st = resolveBindingState(activeWizBinding);
+    if (wizardStep === "command" && st === "pending_confirm") {
+      setWizardStep("confirm");
+      setWizCode("");
+      setWizCodeError("");
+    } else if (wizardStep === "verify") {
+      setWizVerifyState(st);
+      setWizVerifyReason(activeWizBinding.binding_reason ?? null);
+    }
+  }, [wizardOpen, wizardStep, activeWizBinding]);
+
+  // 确认成功后，在 Step 4 自动触发一次真实校验（并随轮询刷新）
+  useEffect(() => {
+    if (!wizardOpen || wizardStep !== "verify" || !wizBotId) return;
+    let cancelled = false;
+    const probe = async () => {
+      try {
+        const res = await request<VerifyResult>("verify", { id: wizBotId });
+        if (!cancelled && res) {
+          setWizVerifyState(res.binding_state);
+          setWizVerifyReason(res.binding_reason ?? null);
+          if (res.binding_state === "connected") {
+            void refresh().catch(() => {});
+          }
+        }
+      } catch {
+        // 静默重试
+      }
+    };
+    void probe();
+    const timer = setInterval(() => void probe(), 2500);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [wizardOpen, wizardStep, wizBotId]);
+
+  const boundBots = useMemo(() => bindings.filter((b) => b.enabled === 1), [bindings]);
+  const pendingInvites = useMemo(
+    () =>
+      bindings.filter((b) => {
+        if (b.enabled === 1) return false;
+        const st = resolveBindingState(b);
+        return st === "pending_claim" || st === "pending_confirm";
+      }),
+    [bindings],
+  );
+  const pendingAccountBots = useMemo(
+    () => accountBots.filter((ab) => !ab.authorized_locally),
+    [accountBots],
+  );
+
+  const markCopied = (kind: "prompt" | "cli" | "verify") => {
+    setWizCopied(kind);
+    setTimeout(() => setWizCopied((cur) => (cur === kind ? null : cur)), 2000);
   };
 
-  const startEditing = (b: Binding) => {
-    setEditing(b);
-    setSelected(b.projects.map((p) => p.id));
-    setRemote(b.projects.some((p) => !!p.remote));
-    setGuide("");
+  const openConnectWizard = () => {
+    setWizSelected([]);
+    setWizRemote(false);
+    setWizRestrictAgents(false);
+    setWizAllowedAgents([]);
+    setWizMaxMode("auto");
+    setWizChannel("local");
+    setWizLanHost("");
+    setWizShowConn(false);
+    setWizBotId(null);
+    setWizCommand("");
+    setWizExpiresAt(0);
+    setWizCopyMode("prompt");
+    setWizCopied(null);
+    setWizCode("");
+    setWizCodeError("");
+    setWizVerifyState("awaiting_handshake");
+    setWizVerifyReason(null);
+    setWizardStep("scope");
+    setWizardOpen(true);
   };
 
-  const cancelEditing = () => {
-    setEditing(undefined);
-    setSelected([]);
-    setRemote(false);
+  const resumePendingConfirm = (b: Binding) => {
+    setWizBotId(b.id);
+    setWizSelected(b.projects.map((p) => p.id));
+    setWizRemote(b.projects.some((p) => !!p.remote));
+    setWizMaxMode(b.max_runtime_mode === "supervised" ? "supervised" : "auto");
+    setWizAllowedAgents(b.allowed_agents ?? []);
+    setWizRestrictAgents(Boolean(b.allowed_agents && b.allowed_agents.length > 0));
+    setWizCode("");
+    setWizCodeError("");
+    setWizardStep(resolveBindingState(b) === "pending_confirm" ? "confirm" : "command");
+    setWizardOpen(true);
   };
+
+  async function generateInvite(replaceOldId?: string) {
+    if (wizSelected.length === 0) {
+      toast("请先勾选项目白名单", "至少选择一个允许 Bot 接触的项目", "warn");
+      return;
+    }
+    if (wizRestrictAgents && wizAllowedAgents.length === 0) {
+      toast("请至少选择一个本机 Agent", "或者切换为「全部已启用」", "warn");
+      return;
+    }
+    const isRelay = wizChannel.startsWith("relay:");
+    const space = isRelay ? wizChannel.slice("relay:".length) : null;
+    const host = wizChannel === "lan" ? wizLanHost.trim() : "127.0.0.1";
+    if (wizChannel === "lan" && !host) {
+      toast("请填写局域网地址", "输入这台电脑的局域网或 Tailscale IPv4 地址", "warn");
+      return;
+    }
+    setBusy(true);
+    try {
+      if (replaceOldId) {
+        await request("cancel_invite", { id: replaceOldId }).catch(() => {});
+      }
+      const res = await request<InviteResult>("invite", {
+        projects: wizSelected,
+        remote: wizRemote,
+        allowed_agents: wizRemote && wizRestrictAgents ? wizAllowedAgents : null,
+        max_runtime_mode: wizRemote ? wizMaxMode : "auto",
+        host,
+        space,
+      });
+      if (typeof res === "string") {
+        setWizCommand(res);
+        setWizExpiresAt(Date.now() + 900_000);
+        const refreshed = await refresh();
+        const latestPending = refreshed.find((x) => x.enabled === 0);
+        if (latestPending) setWizBotId(latestPending.id);
+      } else {
+        setWizBotId(res.id);
+        setWizCommand(res.command);
+        setWizExpiresAt(res.expires_at ?? Date.now() + 900_000);
+        await refresh();
+      }
+      setWizardStep("command");
+      setWizCopied(null);
+    } catch (e) {
+      toastError(e);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function cancelInvite(id: string, closeModal = false) {
+    setBusy(true);
+    try {
+      await request("cancel_invite", { id });
+      if (closeModal) {
+        setWizardOpen(false);
+        setWizBotId(null);
+        setWizCommand("");
+      }
+      toast("已取消配对邀请", "未完成记录已清理", "info");
+      await refresh();
+    } catch (e) {
+      toastError(e);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function submitConfirmCode() {
+    if (!wizBotId) return;
+    const digits = wizCode.replace(/\D/g, "");
+    if (digits.length !== 6) {
+      setWizCodeError("请输入完整的 6 位数字确认码");
+      return;
+    }
+    setBusy(true);
+    setWizCodeError("");
+    try {
+      await request("confirm", { id: wizBotId, code: digits, sas: digits });
+      toast("确认码验证通过", "正在等待 Bot 完成首次真实连通校验", "success");
+      setWizVerifyState("awaiting_handshake");
+      setWizVerifyReason(null);
+      setWizardStep("verify");
+      await refresh();
+      await actions.refreshAgents();
+    } catch (e) {
+      setWizCodeError(String(e instanceof Error ? e.message : e).replace(/^Error:\s*/, ""));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function verifyBinding(b: Binding) {
+    setVerifyingId(b.id);
+    try {
+      const res = await request<VerifyResult>("verify", { id: b.id });
+      await refresh();
+      if (res.binding_state === "connected") {
+        toast("真实连通校验通过", `「${b.profile.name || "私人 Bot"}」通道正常且已验证认证活跃`, "success");
+      } else if (res.binding_state === "awaiting_handshake") {
+        toast(
+          "尚未收到 Bot 首次握手",
+          "请先在 Bot 端运行 miaomo-bot auth status，再点击「验证连接」",
+          "warn",
+        );
+      } else {
+        toast("检测到连接异常", res.binding_reason || "请检查网关、Hub 状态或清理无效绑定", "warn");
+      }
+    } catch (e) {
+      toastError(e);
+    } finally {
+      setVerifyingId(null);
+    }
+  }
+
+  const openPermDialog = (b: Binding) => {
+    setPermBot(b);
+    setEditSelected(b.projects.map((p) => p.id));
+    setEditRemote(b.projects.some((p) => !!p.remote));
+    const hasRestricted = Boolean(b.allowed_agents && b.allowed_agents.length > 0);
+    setEditRestrictAgents(hasRestricted);
+    setEditAllowedAgents(b.allowed_agents ?? []);
+    setEditMaxMode(b.max_runtime_mode === "supervised" ? "supervised" : "auto");
+  };
+
+  const openAuthorizeDialog = (ab: AccountBot) => {
+    setAuthBot(ab);
+    setEditSelected(projects.length === 1 ? [projects[0].id] : []);
+    setEditRemote(false);
+    setEditRestrictAgents(false);
+    setEditAllowedAgents([]);
+    setEditMaxMode("auto");
+  };
+
+  async function savePermissions() {
+    if (!permBot) return;
+    if (editSelected.length === 0) {
+      toast("请至少保留一个白名单项目", "如需彻底收回访问，请点「吊销」或「停用本机」", "warn");
+      return;
+    }
+    if (editRemote && editRestrictAgents && editAllowedAgents.length === 0) {
+      toast("请至少选择一个允许调用的本机 Agent", "", "warn");
+      return;
+    }
+    setBusy(true);
+    try {
+      await request("permissions", {
+        id: permBot.id,
+        projects: editSelected,
+        remote: editRemote,
+        allowed_agents: editRemote && editRestrictAgents ? editAllowedAgents : null,
+        max_runtime_mode: editRemote ? editMaxMode : "auto",
+      });
+      toast("权限隔离已更新", "新白名单与审批策略已立即生效，越界任务已自动收敛", "success");
+      setPermBot(null);
+      await refresh();
+      await actions.refreshAgents();
+    } catch (e) {
+      toastError(e);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function confirmAuthorizeExisting() {
+    if (!authBot) return;
+    if (editSelected.length === 0) {
+      toast("请先勾选项目白名单", "最小权限原则：请明确选择允许该 Bot 访问的本机项目", "warn");
+      return;
+    }
+    if (editRemote && editRestrictAgents && editAllowedAgents.length === 0) {
+      toast("请至少选择一个允许调用的本机 Agent", "", "warn");
+      return;
+    }
+    setBusy(true);
+    try {
+      await request("authorize_local", {
+        id: authBot.id,
+        space: authBot.space,
+        bot_pub_key: authBot.bot_pub_key,
+        bot_name: authBot.bot_name || "私人 Bot",
+        bot_last_seen_at: authBot.bot_last_seen_at ?? null,
+        projects: editSelected,
+        remote: editRemote,
+        allowed_agents: editRemote && editRestrictAgents ? editAllowedAgents : null,
+        max_runtime_mode: editRemote ? editMaxMode : "auto",
+        all_projects: false,
+      });
+      toast("已授权控制本机", `「${authBot.bot_name || "私人 Bot"}」已按勾选白名单接入本机`, "success");
+      setAuthBot(null);
+      await refresh();
+      await actions.refreshAgents();
+    } catch (e) {
+      toastError(e);
+    } finally {
+      setBusy(false);
+    }
+  }
 
   const openWakeEditor = (b: Binding) => {
     if (wakeEditorBot === b.id) {
@@ -212,119 +912,60 @@ export function PrivateBots() {
     }
   }
 
-  async function authorizeExisting(ab: AccountBot) {
-    const chosen = selected.length > 0 ? selected : projects.map((p) => p.id);
-    if (chosen.length === 0) {
-      toast("请先登记项目", "请先在「设置 → 项目」添加本机代码仓库后再一键授权", "warn");
-      return;
-    }
-    setBusy(true);
-    try {
-      await request("authorize_local", {
-        id: ab.id,
-        space: ab.space,
-        bot_pub_key: ab.bot_pub_key,
-        bot_name: ab.bot_name || "私人 Bot",
-        projects: chosen,
-        remote,
-        all_projects: false,
-      });
-      toast("已授权控制本机", `「${ab.bot_name || "私人 Bot"}」已接入本机，Bot 端无需重配`, "success");
-      await refresh();
-      await actions.refreshAgents();
-    } catch (e) {
-      toastError(e);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function reset(b: Binding) {
-    if (
-      !b.space ||
-      !(await confirmDialog(
-        "重置加密通道",
-        "会清空旧的中继信箱和未读消息，终止未完成任务，并生成新的配对命令。",
-      ))
-    ) {
-      return;
-    }
-    setBusy(true);
-    setGuide("");
-    try {
-      await request("revoke", { id: b.id });
-      setEditing(undefined);
-      setGuide(
-        await request<string>("invite", {
-          space: b.space,
-          projects: b.projects.map((p) => p.id),
-          remote: b.projects.some((p) => !!p.remote),
-        }),
-      );
-    } catch (e) {
-      toastError(e);
-    } finally {
-      setBusy(false);
-      void refresh().catch(toastError);
-      void actions.refreshAgents();
-    }
-  }
-
-  async function run(action: string, b?: Binding) {
-    if (
-      action === "revoke" &&
-      !(await confirmDialog(
-        b?.mode === "hub_v2" ? "全局吊销这个 Bot？" : "吊销这个 Bot？",
-        b?.mode === "hub_v2"
+  async function runCardAction(action: "revoke" | "ungrant_local" | "test" | "wake" | "reset", b: Binding) {
+    if (action === "revoke") {
+      const ok = await confirmDialog(
+        b.mode === "hub_v2" ? "全局吊销这个 Bot？" : "吊销这个 Bot？",
+        b.mode === "hub_v2"
           ? "会从你的账号彻底删除这个 Bot，并通知名下所有在线设备立即断开连接、终止未完成任务。"
           : "会立即断开连接、停止该 Bot 尚未完成的任务（包含它在本机发起的任务）并删除授权，之后如需使用要重新配对。",
-      ))
-    ) {
-      return;
+        { danger: true, okText: b.mode === "hub_v2" ? "全局吊销" : "确认吊销" },
+      );
+      if (!ok) return;
     }
-    if (
-      action === "ungrant_local" &&
-      !(await confirmDialog(
+    if (action === "ungrant_local") {
+      const ok = await confirmDialog(
         "仅停用本机访问？",
         "只会收回这个 Bot 对当前电脑的授权并停止本机未完任务，不影响它继续控制你名下的其他电脑。",
-      ))
-    ) {
-      return;
+      );
+      if (!ok) return;
     }
-    const isRelay = channel.startsWith("relay:");
-    const space = isRelay ? channel.slice("relay:".length) : null;
-    const host = channel === "lan" ? lanHost.trim() : "127.0.0.1";
-    if (action === "invite" && channel === "lan" && !host) {
-      toast("请填写局域网地址", "输入这台电脑的局域网或 Tailscale IPv4 地址", "warn");
-      return;
+    if (action === "reset") {
+      if (
+        !b.space ||
+        !(await confirmDialog(
+          "重置加密通道",
+          "会清空旧的中继信箱和未读消息，终止未完成任务，并打开新配对向导生成新的配对命令。",
+        ))
+      ) {
+        return;
+      }
     }
     setBusy(true);
     try {
-      const result = await request<string>(action, {
-        id: b?.id,
-        sas: b?.sas,
-        projects: selected,
-        remote,
-        host,
-        space,
-      });
-      if (action === "test") toast("唤醒测试已送达", `${String(result)} ms`, "success");
-      else if (action === "permissions") {
-        toast("权限已更新", "新的项目白名单与本机开任务权限已立即生效", "success");
-        setGuide("");
-        cancelEditing();
-      } else if (action === "confirm") {
-        toast("配对已确认", "现在可以向这个 Bot 派活", "success");
+      if (action === "reset") {
+        await request("revoke", { id: b.id });
+        setWizSelected(b.projects.map((p) => p.id));
+        setWizRemote(b.projects.some((p) => !!p.remote));
+        setWizMaxMode(b.max_runtime_mode === "supervised" ? "supervised" : "auto");
+        setWizAllowedAgents(b.allowed_agents ?? []);
+        setWizRestrictAgents(Boolean(b.allowed_agents && b.allowed_agents.length > 0));
+        setWizChannel(b.space ? `relay:${b.space}` : "local");
+        setWizardStep("scope");
+        setWizardOpen(true);
+        await refresh();
+        await actions.refreshAgents();
+        return;
+      }
+      const res = await request<string>(action, { id: b.id });
+      if (action === "test") {
+        toast("唤醒测试已送达", `${String(res)} ms`, "success");
+      } else if (action === "wake") {
+        setWakeCliGuide({ botId: b.id, command: String(res) });
       } else if (action === "ungrant_local") {
         toast("已停用本机访问", "其他设备的授权保持不变", "success");
-        if (editing?.id === b?.id) cancelEditing();
-        setGuide("");
       } else if (action === "revoke") {
         toast("已吊销 Bot", "连接已断开，权限已收回", "success");
-        if (editing?.id === b?.id) cancelEditing();
-        setGuide("");
-      } else {
-        setGuide(["invite", "wake"].includes(action) ? result : "");
       }
       await refresh();
       await actions.refreshAgents();
@@ -335,21 +976,96 @@ export function PrivateBots() {
     }
   }
 
-  const allProjectIds = projects.map((p) => p.id);
-  const allSelected = projects.length > 0 && selected.length === projects.length;
   const connOptions = [
-    { value: "local", label: "本机直连（默认）" },
+    { value: "local", label: "本机直连（默认，零配置）" },
     { value: "lan", label: "局域网或 Tailscale" },
     ...teamSpaces.map((s) => ({ value: `relay:${s.id}`, label: `${s.name} · 双向加密邮局 v2` })),
   ];
-  const pendingAccountBots = accountBots.filter((ab) => !ab.authorized_locally);
+
+  const wizardPromptText = wizCommand ? buildBotPrompt(wizCommand, deviceSlug || undefined) : "";
+  const wizardRemainingMs = wizExpiresAt > 0 ? Math.max(0, wizExpiresAt - nowTick) : activeWizBinding?.expires_in_ms;
+  const stepIndex = wizardStep === "scope" ? 1 : wizardStep === "command" ? 2 : 3;
 
   return (
     <div className="bot-page">
+      <div className="bot-hero-bar">
+        <div className="bot-hero-meta">
+          <span className="bot-hero-title">私人绑定 Bot</span>
+          <span className="bot-hero-sub">
+            {deviceSlug ? (
+              <>
+                本机寻址标识 <code className="bot-dev-slug">{deviceSlug}</code> · 多设备路由{" "}
+                <code>{deviceSlug}/&lt;项目名&gt;</code>
+              </>
+            ) : (
+              "仅你本人可用 · 端到端加密 · 严格项目白名单与审批留桌面"
+            )}
+          </span>
+        </div>
+        <button type="button" className="btn primary small" disabled={busy} onClick={openConnectWizard}>
+          <Icon name="plus" size={14} />
+          <span>连接 Bot</span>
+        </button>
+      </div>
+
+      {pendingInvites.length > 0 && (
+        <Group
+          title="待完成的配对请求"
+          note="尚未完成 6 位确认码核验的配对会停留在下方，不会进入「已绑定的 Bot」列表；15 分钟后自动过期清理。"
+        >
+          {pendingInvites.map((p) => {
+            const st = resolveBindingState(p);
+            const isConfirm = st === "pending_confirm";
+            const badge = statusMeta(st);
+            return (
+              <div key={p.id} className="bot-card bot-pending-card" data-testid={`bot-pending-${p.id}`}>
+                <div className="bot-card-head">
+                  <div className="bot-card-title">
+                    <span className="bot-card-name">
+                      {isConfirm ? p.profile.name || "外部 Bot" : "等待 Bot 执行配对命令"}
+                    </span>
+                    <span className={"pill " + badge.cls}>{badge.label}</span>
+                    {p.fingerprint && <span className="pill">指纹 {p.fingerprint}</span>}
+                    {typeof p.expires_in_ms === "number" && (
+                      <span className="pill team-st-muted">剩余 {formatCountdown(p.expires_in_ms)}</span>
+                    )}
+                  </div>
+                  <div className="bot-card-acts">
+                    <button
+                      type="button"
+                      className={"btn small" + (isConfirm ? " primary" : "")}
+                      disabled={busy}
+                      onClick={() => resumePendingConfirm(p)}
+                    >
+                      {isConfirm ? "输入 6 位确认码" : "查看配对状态"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn ghost small"
+                      disabled={busy}
+                      onClick={() => void cancelInvite(p.id)}
+                    >
+                      取消配对
+                    </button>
+                  </div>
+                </div>
+                <div className="bot-perm-meta">
+                  <span>
+                    {isConfirm
+                      ? "Bot 已建立加密身份，请输入 Bot 端显示的 6 位确认码完成绑定。"
+                      : "Bot 尚未运行配对命令。如果已丢失命令，可取消后重新点「连接 Bot」。"}
+                  </span>
+                </div>
+              </div>
+            );
+          })}
+        </Group>
+      )}
+
       {pendingAccountBots.length > 0 && (
         <Group
           title="同账号其他设备已绑定的 Bot"
-          note="首台设备完成配对后，其余电脑无需再在 Bot 端运行配对命令；核对指纹后点「允许控制本机」即刻接入（默认授权下方勾选的项目，未勾则授权全部已登记项目）。"
+          note="首台设备完成配对后，其余电脑无需再在 Bot 端运行配对命令；核对指纹后点「配置权限并接入本机」，明确勾选本机项目白名单即可接入。"
         >
           {pendingAccountBots.map((ab) => (
             <div key={`${ab.space}:${ab.id}`} className="bot-card" data-testid={`account-bot-${ab.id}`}>
@@ -368,14 +1084,14 @@ export function PrivateBots() {
                     type="button"
                     className="btn primary small"
                     disabled={busy}
-                    onClick={() => void authorizeExisting(ab)}
+                    onClick={() => openAuthorizeDialog(ab)}
                   >
-                    允许控制本机
+                    配置权限并接入本机
                   </button>
                 </div>
               </div>
               <div className="bot-perm-meta">
-                <span>已在 {ab.devices.length} 台设备授权 · 0 次 CLI 操作一键接入本机</span>
+                <span>已在 {ab.devices.length} 台设备授权 · 0 次 CLI 操作 · 按本机白名单独立隔离</span>
               </div>
             </div>
           ))}
@@ -384,44 +1100,52 @@ export function PrivateBots() {
 
       <Group
         title="已绑定的 Bot"
-        note="仅你本人可用。每个 Bot 只能接触勾选的白名单项目，所有危险操作审批始终留在桌面确认。"
+        note="仅展示已通过 6 位确认码授权的 Bot，并真实校验通道与握手状态；绝不将未握手或失效记录误报为「已连通」。"
       >
-        {deviceSlug && (
-          <div className="bot-dev-bar">
-            <span>本机寻址标识：</span>
-            <span className="bot-dev-slug">{deviceSlug}</span>
-            <span className="bot-perm-dot" aria-hidden="true">·</span>
-            <span>多设备可用 <code>{deviceSlug}/&lt;项目名&gt;</code> 精准路由</span>
+        {boundBots.length === 0 ? (
+          <div className="bot-empty-card" data-testid="bot-empty-state">
+            <div className="bot-empty-title">还没有绑定私人 Bot</div>
+            <p className="bot-empty-desc">
+              对标 Hermesh 极简接入流程：1. 勾选项目白名单设定权限隔离 → 2. 一键复制指令发给 Bot → 3. 输入 6 位确认码并完成真实连通校验。
+            </p>
+            <button type="button" className="btn primary small" disabled={busy} onClick={openConnectWizard}>
+              <Icon name="plus" size={14} />
+              <span>连接第一个 Bot</span>
+            </button>
           </div>
-        )}
-        {bindings.length === 0 ? (
-          <Row
-            label="还没有绑定 Bot"
-            desc="在下方勾选允许访问的项目，点「绑定私人 Bot」即可生成一次性配对命令。"
-          />
         ) : (
-          bindings.map((b) => {
+          boundBots.map((b) => {
+            const st = resolveBindingState(b);
+            const badge = statusMeta(st);
             const canOpenLocal = b.projects.some((p) => !!p.remote);
             const projNames = b.projects
               .map((p) => projects.find((x) => x.id === p.id)?.name)
               .filter((n): n is string => Boolean(n));
             const extraChannel = channelBadge(b, teamSpaces);
             const advOpen = !!expandedAdv[b.id];
-            const isEditingThis = editing?.id === b.id;
             const isHubV2 = b.mode === "hub_v2";
             const matchedAccount = accountBots.find((ab) => ab.id === b.id);
+            const isVerifying = verifyingId === b.id;
+            const agentScopeText =
+              b.allowed_agents && b.allowed_agents.length > 0
+                ? `仅限 ${b.allowed_agents.join("、")}`
+                : "全部已启用内置 Agent";
+            const approvalText =
+              b.max_runtime_mode === "supervised" ? "每步严格桌面确认" : "危险操作需桌面确认";
 
             return (
-              <div key={b.id} className={"bot-card" + (isEditingThis ? " is-editing" : "")} data-testid={`bot-card-${b.id}`}>
+              <div key={b.id} className="bot-card" data-testid={`bot-card-${b.id}`}>
                 <div className="bot-card-head">
                   <div className="bot-card-title">
-                    <span className="bot-card-name">{b.profile.name || "等待配对"}</span>
-                    <span className={"pill " + (b.enabled ? "team-st-ok" : "team-st-warn")}>
-                      {b.enabled ? "已连接" : "待确认六位码"}
+                    <span className="bot-card-name">{b.profile.name || "私人 Bot"}</span>
+                    <span className={"pill " + badge.cls} data-testid={`bot-status-${b.id}`}>
+                      {badge.label}
                     </span>
                     {b.fingerprint && <span className="pill">指纹 {b.fingerprint}</span>}
                     {b.profile.sub_roles?.map((r) => (
-                      <span key={r} className="pill">{r}</span>
+                      <span key={r} className="pill">
+                        {r}
+                      </span>
                     ))}
                     {extraChannel && <span className="pill">{extraChannel}</span>}
                     {matchedAccount?.devices.map((d) => (
@@ -431,319 +1155,681 @@ export function PrivateBots() {
                     ))}
                   </div>
                   <div className="bot-card-acts">
-                    {!b.enabled && b.sas && (
-                      <button type="button" className="btn primary small" disabled={busy} onClick={() => void run("confirm", b)}>
-                        核对并确认 {b.sas}
-                      </button>
-                    )}
-                    {!!b.enabled && (
-                      <button type="button" className="btn small" disabled={busy} onClick={() => startEditing(b)}>
-                        {isEditingThis ? "正在修改" : "修改权限"}
-                      </button>
-                    )}
-                    {!!b.enabled && isHubV2 && (
-                      <button type="button" className="btn small" disabled={busy} onClick={() => void run("ungrant_local", b)}>
+                    <button
+                      type="button"
+                      className="btn small"
+                      disabled={busy || isVerifying}
+                      onClick={() => void verifyBinding(b)}
+                    >
+                      <Icon name="refresh" size={13} />
+                      <span>{isVerifying ? "校验中…" : "验证连接"}</span>
+                    </button>
+                    <button type="button" className="btn small" disabled={busy} onClick={() => openPermDialog(b)}>
+                      <Icon name="shield" size={13} />
+                      <span>权限隔离</span>
+                    </button>
+                    {isHubV2 && (
+                      <button
+                        type="button"
+                        className="btn small"
+                        disabled={busy}
+                        onClick={() => void runCardAction("ungrant_local", b)}
+                      >
                         停用本机
                       </button>
                     )}
-                    <button type="button" className="btn small danger" disabled={busy} onClick={() => void run("revoke", b)}>
+                    <button
+                      type="button"
+                      className="btn small danger"
+                      disabled={busy}
+                      onClick={() => void runCardAction("revoke", b)}
+                    >
                       {isHubV2 ? "全局吊销" : "吊销"}
                     </button>
                   </div>
                 </div>
 
-                <div className="bot-perm-meta">
-                  <span>
-                    项目白名单：{projNames.length > 0 ? projNames.join("、") : "暂无"}
-                  </span>
-                  <span className="bot-perm-dot" aria-hidden="true">·</span>
-                  <span>
-                    {canOpenLocal ? "允许在本机开任务 · 审批留桌面" : "仅接收你派发的任务"}
-                  </span>
-                  {b.seen && (
-                    <>
-                      <span className="bot-perm-dot" aria-hidden="true">·</span>
-                      <span>最近活跃 {new Date(b.seen).toLocaleString()}</span>
-                    </>
-                  )}
-                </div>
-
-                {!!b.enabled && (
-                  <div className="bot-card-adv">
-                    <button
-                      type="button"
-                      className="bot-adv-toggle"
-                      aria-expanded={advOpen}
-                      onClick={() => setExpandedAdv((prev) => ({ ...prev, [b.id]: !prev[b.id] }))}
-                    >
-                      <Icon name={advOpen ? "chevronDown" : "chevron"} size={12} />
-                      <span>高级操作</span>
-                    </button>
-                    {advOpen && (
-                      <>
-                        <div className="bot-card-adv-body">
-                          <button type="button" className="btn small" disabled={busy} onClick={() => openWakeEditor(b)}>
-                            配置唤醒
-                          </button>
-                          <button
-                            type="button"
-                            className="btn small"
-                            disabled={busy || b.wake_configured === false}
-                            title={b.wake_configured === false ? "尚未配置唤醒 Webhook，请先点击「配置唤醒」" : "发送一次测试唤醒请求"}
-                            onClick={() => void run("test", b)}
-                          >
-                            测试
-                          </button>
-                          <button type="button" className="btn ghost small" disabled={busy} onClick={() => void run("wake", b)}>
-                            生成 CLI 唤醒命令
-                          </button>
-                          {b.space && (
-                            <button type="button" className="btn small" disabled={busy} onClick={() => void reset(b)}>
-                              重置加密通道
-                            </button>
-                          )}
-                        </div>
-
-                        {wakeEditorBot === b.id && (
-                          <div className="bot-wake-panel" data-testid={`bot-wake-panel-${b.id}`}>
-                            <div className="bot-wake-grid">
-                              <span className="bot-wake-lbl">Webhook 地址</span>
-                              <input
-                                className="input"
-                                aria-label="唤醒 Webhook 地址"
-                                placeholder="https://example.com/wake 或 http://127.0.0.1:8787/wake"
-                                value={wakeUrl}
-                                onChange={(e) => setWakeUrl(e.target.value)}
-                              />
-                              <span className="bot-wake-lbl">签名密钥</span>
-                              <input
-                                className="input"
-                                aria-label="唤醒签名密钥"
-                                value={wakeSecret}
-                                onChange={(e) => setWakeSecret(e.target.value)}
-                              />
-                              <span className="bot-wake-lbl">Authorization</span>
-                              <input
-                                className="input"
-                                aria-label="唤醒 Authorization 头"
-                                placeholder="可选，如 Bearer <token>"
-                                value={wakeAuth}
-                                onChange={(e) => setWakeAuth(e.target.value)}
-                              />
-                            </div>
-                            <label className="bot-wake-check">
-                              <input
-                                type="checkbox"
-                                aria-label="允许唤醒本机回环或局域网 / Tailscale 地址"
-                                checked={wakeAllowPrivate}
-                                onChange={(e) => setWakeAllowPrivate(e.target.checked)}
-                              />
-                              <span>允许唤醒本机回环（127.0.0.1 / ::1）或局域网 / Tailscale 地址</span>
-                            </label>
-                            <div className="bot-wake-acts">
-                              <button
-                                type="button"
-                                className="btn primary small"
-                                disabled={busy || !wakeUrl.trim() || wakeSecret.trim().length < 16}
-                                onClick={() => void saveWakeConfig(b)}
-                              >
-                                保存唤醒配置
-                              </button>
-                              <button type="button" className="btn small" onClick={() => setWakeEditorBot(null)}>
-                                取消
-                              </button>
-                            </div>
-                          </div>
-                        )}
-
-                        {b.wake_history && b.wake_history.length > 0 && (
-                          <div className="bot-wake-hist" data-testid={`bot-wake-hist-${b.id}`}>
-                            <span>最近唤醒记录：</span>
-                            {b.wake_history.slice(0, 5).map((h) => (
-                              <div key={h.id} className="bot-wake-hist-row">
-                                <span className={"pill " + (h.ok ? "team-st-ok" : "team-st-danger")}>
-                                  {h.ok ? `HTTP ${h.status_code ?? 200}` : h.error || "失败"}
-                                </span>
-                                <span>{h.intent}</span>
-                                {h.latency_ms != null && <span>{h.latency_ms} ms</span>}
-                              </div>
-                            ))}
-                          </div>
-                        )}
-                      </>
+                {(st === "awaiting_handshake" || st === "broken") && (
+                  <div
+                    className={"bot-health-note " + (st === "broken" ? "is-broken" : "is-await")}
+                    data-testid={`bot-health-${b.id}`}
+                  >
+                    <Icon name="alert" size={14} />
+                    <span>
+                      {b.binding_reason ||
+                        (st === "awaiting_handshake"
+                          ? "已确认授权，但尚未收到 Bot 真实认证请求；请在 Bot 端运行 miaomo-bot auth status 后点击「验证连接」。"
+                          : "通道状态异常，请重新校验或清理后重新绑定。")}
+                    </span>
+                    {st === "awaiting_handshake" && (
+                      <button
+                        type="button"
+                        className="btn ghost small"
+                        onClick={() =>
+                          void copyText("miaomo-bot auth status").then((ok) => {
+                            if (ok) toast("已复制校验命令", "在 Bot 端运行后点「验证连接」", "success");
+                          })
+                        }
+                      >
+                        复制校验命令
+                      </button>
                     )}
                   </div>
                 )}
+
+                <div className="bot-perm-meta">
+                  <span>
+                    项目白名单：{projNames.length > 0 ? `${projNames.join("、")}（共 ${projNames.length} 个）` : "暂无"}
+                  </span>
+                  <span className="bot-perm-dot" aria-hidden="true">
+                    ·
+                  </span>
+                  <span>
+                    {canOpenLocal
+                      ? `允许在本机开任务（独立 worktree · ${agentScopeText} · ${approvalText}）`
+                      : "仅接收你派发的任务（禁止本机开任务）"}
+                  </span>
+                  <span className="bot-perm-dot" aria-hidden="true">
+                    ·
+                  </span>
+                  <span>{b.seen ? `最近真实活跃 ${new Date(b.seen).toLocaleString()}` : "尚未收到 Bot 真实心跳"}</span>
+                </div>
+
+                <div className="bot-card-adv">
+                  <button
+                    type="button"
+                    className="bot-adv-toggle"
+                    aria-expanded={advOpen}
+                    onClick={() => setExpandedAdv((prev) => ({ ...prev, [b.id]: !prev[b.id] }))}
+                  >
+                    <Icon name={advOpen ? "chevronDown" : "chevron"} size={12} />
+                    <span>高级操作</span>
+                  </button>
+                  {advOpen && (
+                    <>
+                      <div className="bot-card-adv-body">
+                        <button type="button" className="btn small" disabled={busy} onClick={() => openWakeEditor(b)}>
+                          配置唤醒
+                        </button>
+                        <button
+                          type="button"
+                          className="btn small"
+                          disabled={busy || b.wake_configured === false}
+                          title={
+                            b.wake_configured === false
+                              ? "尚未配置唤醒 Webhook，请先点击「配置唤醒」"
+                              : "发送一次测试唤醒请求"
+                          }
+                          onClick={() => void runCardAction("test", b)}
+                        >
+                          测试
+                        </button>
+                        <button
+                          type="button"
+                          className="btn ghost small"
+                          disabled={busy}
+                          onClick={() => void runCardAction("wake", b)}
+                        >
+                          生成 CLI 唤醒命令
+                        </button>
+                        {b.space && (
+                          <button
+                            type="button"
+                            className="btn small"
+                            disabled={busy}
+                            onClick={() => void runCardAction("reset", b)}
+                          >
+                            重置加密通道
+                          </button>
+                        )}
+                      </div>
+
+                      {wakeCliGuide?.botId === b.id && (
+                        <div className="bot-cmd-card">
+                          <div className="bot-guide-head">
+                            <span className="small">30 分钟内运行下面命令完成唤醒地址配置</span>
+                            <button
+                              type="button"
+                              className="btn small"
+                              onClick={() =>
+                                void copyText(wakeCliGuide.command).then((ok) => {
+                                  if (ok) toast("已复制", "", "success");
+                                })
+                              }
+                            >
+                              复制命令
+                            </button>
+                          </div>
+                          <pre className="bot-cmd-pre">{wakeCliGuide.command}</pre>
+                        </div>
+                      )}
+
+                      {wakeEditorBot === b.id && (
+                        <div className="bot-wake-panel" data-testid={`bot-wake-panel-${b.id}`}>
+                          <div className="bot-wake-grid">
+                            <span className="bot-wake-lbl">Webhook 地址</span>
+                            <input
+                              className="input"
+                              aria-label="唤醒 Webhook 地址"
+                              placeholder="https://example.com/wake 或 http://127.0.0.1:8787/wake"
+                              value={wakeUrl}
+                              onChange={(e) => setWakeUrl(e.target.value)}
+                            />
+                            <span className="bot-wake-lbl">签名密钥</span>
+                            <input
+                              className="input"
+                              aria-label="唤醒签名密钥"
+                              value={wakeSecret}
+                              onChange={(e) => setWakeSecret(e.target.value)}
+                            />
+                            <span className="bot-wake-lbl">Authorization</span>
+                            <input
+                              className="input"
+                              aria-label="唤醒 Authorization 头"
+                              placeholder="可选，如 Bearer <token>"
+                              value={wakeAuth}
+                              onChange={(e) => setWakeAuth(e.target.value)}
+                            />
+                          </div>
+                          <label className="bot-wake-check">
+                            <input
+                              type="checkbox"
+                              aria-label="允许唤醒本机回环或局域网 / Tailscale 地址"
+                              checked={wakeAllowPrivate}
+                              onChange={(e) => setWakeAllowPrivate(e.target.checked)}
+                            />
+                            <span>允许唤醒本机回环（127.0.0.1 / ::1）或局域网 / Tailscale 地址</span>
+                          </label>
+                          <div className="bot-wake-acts">
+                            <button
+                              type="button"
+                              className="btn primary small"
+                              disabled={busy || !wakeUrl.trim() || wakeSecret.trim().length < 16}
+                              onClick={() => void saveWakeConfig(b)}
+                            >
+                              保存唤醒配置
+                            </button>
+                            <button type="button" className="btn small" onClick={() => setWakeEditorBot(null)}>
+                              取消
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {b.wake_history && b.wake_history.length > 0 && (
+                        <div className="bot-wake-hist" data-testid={`bot-wake-hist-${b.id}`}>
+                          <span>最近唤醒记录：</span>
+                          {b.wake_history.slice(0, 5).map((h) => (
+                            <div key={h.id} className="bot-wake-hist-row">
+                              <span className={"pill " + (h.ok ? "team-st-ok" : "team-st-danger")}>
+                                {h.ok ? `HTTP ${h.status_code ?? 200}` : h.error || "失败"}
+                              </span>
+                              <span>{h.intent}</span>
+                              {h.latency_ms != null && <span>{h.latency_ms} ms</span>}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
               </div>
             );
           })
         )}
       </Group>
 
-      <Group
-        title={editing ? `修改「${editing.profile.name || "Bot"}」的权限` : "绑定新的私人 Bot"}
-        note={
-          editing
-            ? "调整项目白名单或关闭本机开任务后会立即生效，已收回权限的任务会自动停止。"
-            : "默认本机直连，无需额外配置服务器。先选定白名单项目，再生成一次性配对命令。"
-        }
-      >
-        <div className="bot-proj-section">
-          <div className="bot-proj-head">
-            <div className="bot-proj-title">
-              <span>允许访问的项目（白名单）</span>
-              <small>只勾选需要交给 Bot 的项目，未勾选的项目对 Bot 完全不可见。</small>
-            </div>
-            {projects.length > 0 && (
-              <div className="bot-proj-head-acts">
-                <span className="bot-proj-count">已选 {selected.length} / {projects.length}</span>
-                {projects.length > 1 && (
+      {/* Hermesh 对标：3 步「连接 Bot」向导弹窗 */}
+      {wizardOpen && (
+        <Dialog
+          title="连接私人 Bot"
+          wide
+          onClose={() => setWizardOpen(false)}
+          actions={
+            wizardStep === "scope" ? (
+              <>
+                <button type="button" className="btn" onClick={() => setWizardOpen(false)}>
+                  取消
+                </button>
+                <button
+                  type="button"
+                  className="btn primary"
+                  disabled={busy || wizSelected.length === 0}
+                  onClick={() => void generateInvite()}
+                >
+                  生成配对命令
+                </button>
+              </>
+            ) : wizardStep === "command" ? (
+              <>
+                {wizBotId && (
                   <button
                     type="button"
-                    className="btn ghost small"
-                    onClick={() => setSelected(allSelected ? [] : allProjectIds)}
+                    className="btn ghost"
+                    disabled={busy}
+                    onClick={() => void cancelInvite(wizBotId, true)}
                   >
-                    {allSelected ? "清空" : "全选"}
+                    取消配对
                   </button>
                 )}
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={busy}
+                  onClick={() => void generateInvite(wizBotId ?? undefined)}
+                >
+                  重新生成命令
+                </button>
+                <button
+                  type="button"
+                  className="btn primary"
+                  disabled={busy}
+                  onClick={() => {
+                    setWizardStep("confirm");
+                    setWizCodeError("");
+                  }}
+                >
+                  已拿到确认码，下一步
+                </button>
+              </>
+            ) : wizardStep === "confirm" ? (
+              <>
+                {wizBotId && (
+                  <button
+                    type="button"
+                    className="btn ghost"
+                    disabled={busy}
+                    onClick={() => void cancelInvite(wizBotId, true)}
+                  >
+                    取消配对
+                  </button>
+                )}
+                {wizCommand && (
+                  <button type="button" className="btn" disabled={busy} onClick={() => setWizardStep("command")}>
+                    返回看命令
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn primary"
+                  disabled={busy || wizCode.replace(/\D/g, "").length !== 6}
+                  onClick={() => void submitConfirmCode()}
+                >
+                  核对确认码并绑定
+                </button>
+              </>
+            ) : (
+              <>
+                {wizBotId && wizVerifyState !== "connected" && (
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={busy}
+                    onClick={() => {
+                      if (!wizBotId) return;
+                      void request<VerifyResult>("verify", { id: wizBotId })
+                        .then((r) => {
+                          setWizVerifyState(r.binding_state);
+                          setWizVerifyReason(r.binding_reason ?? null);
+                          void refresh();
+                        })
+                        .catch(toastError);
+                    }}
+                  >
+                    立即校验
+                  </button>
+                )}
+                <button type="button" className="btn primary" onClick={() => setWizardOpen(false)}>
+                  {wizVerifyState === "connected" ? "完成" : "稍后校验并关闭"}
+                </button>
+              </>
+            )
+          }
+        >
+          <div className="bot-wiz" data-testid="bot-connect-wizard">
+            <div className="bot-wiz-steps" aria-label="绑定步骤">
+              <span className={"bot-wiz-step" + (stepIndex === 1 ? " is-active" : stepIndex > 1 ? " is-done" : "")}>
+                <i>1</i> 设定权限隔离
+              </span>
+              <span className={"bot-wiz-step" + (stepIndex === 2 ? " is-active" : stepIndex > 2 ? " is-done" : "")}>
+                <i>2</i> 复制命令给 Bot
+              </span>
+              <span className={"bot-wiz-step" + (stepIndex === 3 ? " is-active" : "")}>
+                <i>3</i> 确认码与真校验
+              </span>
+            </div>
+
+            {wizardStep === "scope" && (
+              <div className="bot-wiz-body">
+                <PermissionScopeEditor
+                  projects={projects}
+                  builtinAgents={builtinAgents}
+                  selected={wizSelected}
+                  onSelectedChange={setWizSelected}
+                  remote={wizRemote}
+                  onRemoteChange={setWizRemote}
+                  restrictAgents={wizRestrictAgents}
+                  onRestrictAgentsChange={setWizRestrictAgents}
+                  allowedAgents={wizAllowedAgents}
+                  onAllowedAgentsChange={setWizAllowedAgents}
+                  maxRuntimeMode={wizMaxMode}
+                  onMaxRuntimeModeChange={setWizMaxMode}
+                />
+
+                <div className="bot-adv-section">
+                  <button
+                    type="button"
+                    className="bot-adv-toggle"
+                    aria-expanded={wizShowConn}
+                    onClick={() => setWizShowConn((v) => !v)}
+                  >
+                    <Icon name={wizShowConn ? "chevronDown" : "chevron"} size={12} />
+                    <span>连接方式</span>
+                    <span className="bot-adv-summary">
+                      {wizChannel === "local"
+                        ? "本机直连（默认）"
+                        : wizChannel === "lan"
+                          ? "局域网 / Tailscale"
+                          : "双向加密邮局 v2"}
+                    </span>
+                  </button>
+                  {wizShowConn && (
+                    <div className="bot-adv-body">
+                      <Row
+                        label="连接通道"
+                        desc="同一台电脑保持本机直连即可；跨设备可选局域网地址或团队双向加密邮局 v2（1 次配对全设备一键授权）。"
+                      >
+                        <Select
+                          label="连接方式"
+                          value={wizChannel}
+                          onChange={(v) => setWizChannel(v as ChannelMode)}
+                          options={connOptions}
+                        />
+                      </Row>
+                      {wizChannel === "lan" && (
+                        <Row label="本机局域网地址" desc="填写这台电脑的局域网或 Tailscale IPv4，仅对可信设备开放。">
+                          <input
+                            className="input"
+                            aria-label="本机网卡 IPv4"
+                            placeholder="例如 192.168.1.20 或 100.x.y.z"
+                            value={wizLanHost}
+                            onChange={(e) => setWizLanHost(e.target.value)}
+                          />
+                        </Row>
+                      )}
+                    </div>
+                  )}
+                </div>
               </div>
             )}
-          </div>
 
-          {projects.length === 0 ? (
-            <div className="bot-proj-empty">还没有登记项目，请先到「设置 → 项目」添加本机代码仓库。</div>
-          ) : (
-            <div className="bot-proj-list" role="group" aria-label="允许访问的项目白名单">
-              {projects.map((p) => {
-                const checked = selected.includes(p.id);
-                return (
-                  <label key={p.id} className={"bot-proj-item" + (checked ? " is-checked" : "")}>
-                    <input
-                      type="checkbox"
-                      checked={checked}
-                      onChange={(e) => toggleProject(p.id, e.target.checked)}
-                    />
-                    <span className="bot-proj-main">
-                      <span className="bot-proj-name">{p.name}</span>
-                      <span className="bot-proj-path" title={p.local_path ?? undefined}>
-                        {p.local_path || "未绑定本机目录（仅可由你派活给 Bot）"}
-                      </span>
-                    </span>
-                    {!p.local_path && remote && checked && (
-                      <span className="pill team-st-muted">无本地目录</span>
+            {wizardStep === "command" && (
+              <div className="bot-wiz-body" data-testid="bot-wizard-command">
+                <div className="bot-wiz-wait">
+                  <span className="pill team-st-warn">正在等待 Bot 执行配对命令…</span>
+                  <span className="small">
+                    收到连接后将自动进入第 3 步输入确认码 · 剩余 {formatCountdown(wizardRemainingMs)}
+                  </span>
+                </div>
+
+                {wizCommand ? (
+                  <>
+                    <div className="bot-copy-tabs" role="tablist" aria-label="复制命令模式">
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={wizCopyMode === "prompt"}
+                        className={"team-chip" + (wizCopyMode === "prompt" ? " on" : "")}
+                        onClick={() => setWizCopyMode("prompt")}
+                      >
+                        发给 Bot 的接入指令（推荐）
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={wizCopyMode === "cli"}
+                        className={"team-chip" + (wizCopyMode === "cli" ? " on" : "")}
+                        onClick={() => setWizCopyMode("cli")}
+                      >
+                        仅终端命令
+                      </button>
+                    </div>
+
+                    <div className="bot-cmd-card" data-testid="bot-guide-box">
+                      <div className="bot-guide-head">
+                        <span className="small">
+                          {wizCopyMode === "prompt"
+                            ? "直接粘贴发给 Muse / Claude / Codex / Grok Bot 对话框即可"
+                            : "在 Bot 所在终端直接执行下面的一次性配对命令"}
+                        </span>
+                        <button
+                          type="button"
+                          className="btn primary small"
+                          onClick={() =>
+                            void copyText(wizCopyMode === "prompt" ? wizardPromptText : wizCommand).then((ok) => {
+                              if (ok) {
+                                markCopied(wizCopyMode);
+                                toast("已复制", "发给 Bot 运行后核对返回的 6 位确认码", "success");
+                              }
+                            })
+                          }
+                        >
+                          <Icon name={wizCopied === wizCopyMode ? "check" : "copy"} size={13} />
+                          <span>
+                            {wizCopied === wizCopyMode
+                              ? "已复制"
+                              : wizCopyMode === "prompt"
+                                ? "一键复制给 Bot"
+                                : "复制终端命令"}
+                          </span>
+                        </button>
+                      </div>
+                      <textarea
+                        className="bot-guide-cmd"
+                        readOnly
+                        rows={wizCopyMode === "prompt" ? 6 : 3}
+                        aria-label="私人 Bot 配对或唤醒命令"
+                        value={wizCopyMode === "prompt" ? wizardPromptText : wizCommand}
+                        onFocus={(e) => e.target.select()}
+                      />
+                    </div>
+                  </>
+                ) : (
+                  <div className="bot-health-note is-await">
+                    <Icon name="alert" size={14} />
+                    <span>这是一次之前创建的待配对邀请（一次性票据不保留明文）。若需查看新命令，请点击下方「重新生成命令」。</span>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {wizardStep === "confirm" && (
+              <div className="bot-wiz-body" data-testid="bot-wizard-confirm">
+                <div className="bot-peer-card">
+                  <div className="bot-peer-row">
+                    <Icon name="bot" size={16} />
+                    <strong>{activeWizBinding?.profile.name || "等待 Bot 连接…"}</strong>
+                    {activeWizBinding?.fingerprint && (
+                      <span className="pill">指纹 {activeWizBinding.fingerprint}</span>
                     )}
-                  </label>
-                );
-              })}
-            </div>
-          )}
-        </div>
+                    <span
+                      className={
+                        "pill " + (activeWizBinding?.peer_claimed || activeWizBinding?.peer ? "team-st-ok" : "team-st-warn")
+                      }
+                    >
+                      {activeWizBinding?.peer_claimed || activeWizBinding?.peer ? "已收到配对握手" : "尚未收到 Bot 命令"}
+                    </span>
+                  </div>
+                  <div className="bot-perm-meta">
+                    <span>已授权 {wizSelected.length} 个白名单项目</span>
+                    <span className="bot-perm-dot">·</span>
+                    <span>
+                      {wizRemote
+                        ? `允许本机开任务（${wizMaxMode === "supervised" ? "每步桌面确认" : "危险操作桌面确认"}）`
+                        : "仅单向接收派活"}
+                    </span>
+                  </div>
+                </div>
 
-        <Row
-          label="允许 Bot 在本机开任务"
-          desc="打开后，Bot 可以在上面勾选的项目里调用本机 Agent 干活。任务强制在独立副本运行，涉及命令与改动的审批始终留在桌面由你确认。"
-        >
-          <input
-            className="switch"
-            type="checkbox"
-            aria-label="允许 Bot 在本机开任务"
-            checked={remote}
-            onChange={(e) => setRemote(e.target.checked)}
-          />
-        </Row>
-
-        {!editing && (
-          <div className="bot-adv-section">
-            <button
-              type="button"
-              className="bot-adv-toggle"
-              aria-expanded={showAdvancedConn}
-              onClick={() => setShowAdvancedConn((v) => !v)}
-            >
-              <Icon name={showAdvancedConn ? "chevronDown" : "chevron"} size={12} />
-              <span>高级连接选项</span>
-              <span className="bot-adv-summary">
-                {channel === "local"
-                  ? "本机直连"
-                  : channel === "lan"
-                    ? "局域网 / Tailscale"
-                    : "双向加密邮局 v2"}
-              </span>
-            </button>
-            {showAdvancedConn && (
-              <div className="bot-adv-body">
-                <Row label="连接方式" desc="同一台电脑保持本机直连即可；跨设备可选局域网地址（--join 聚合多机）或团队双向加密邮局 v2（1 次配对全设备一键授权）。">
-                  <Select
-                    label="连接方式"
-                    value={channel}
-                    onChange={(v) => setChannel(v as ChannelMode)}
-                    options={connOptions}
+                <div className="bot-code-section">
+                  <div className="bot-code-title">输入 Bot 端返回的 6 位确认码</div>
+                  <p className="bot-code-desc">
+                    为防止中间人劫持，桌面端不自动代填确认码。请查看 Bot 端执行 <code>miaomo-bot pair</code> 后显示的 6 位数字并输入下方（支持直接粘贴）。
+                  </p>
+                  <ConfirmationCodeInput
+                    value={wizCode}
+                    onChange={(d) => {
+                      setWizCode(d);
+                      if (wizCodeError) setWizCodeError("");
+                    }}
+                    onSubmit={() => void submitConfirmCode()}
+                    disabled={busy}
                   />
-                </Row>
-                {channel === "lan" && (
-                  <Row label="本机局域网地址" desc="填写这台电脑的局域网或 Tailscale IPv4，仅对可信设备开放。">
-                    <input
-                      className="input"
-                      aria-label="本机网卡 IPv4"
-                      placeholder="例如 192.168.1.20 或 100.x.y.z"
-                      value={lanHost}
-                      onChange={(e) => setLanHost(e.target.value)}
-                    />
-                  </Row>
+                  {wizCodeError && (
+                    <div className="bot-code-err" role="alert" data-testid="bot-code-error">
+                      {wizCodeError}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {wizardStep === "verify" && (
+              <div className="bot-wiz-body" data-testid="bot-wizard-verify">
+                {wizVerifyState === "connected" ? (
+                  <div className="bot-verify-box is-ok">
+                    <Icon name="checkCircle" size={20} />
+                    <div>
+                      <strong>真实连通校验通过！</strong>
+                      <p>
+                        「{activeWizBinding?.profile.name || "私人 Bot"}」已完成加密确认、通道校验与真实认证握手，现在可以直接派活或远程协作。
+                      </p>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="bot-verify-box is-wait">
+                    <Icon name="alert" size={20} />
+                    <div>
+                      <strong>6 位确认码已验证，正在等待 Bot 首次真实握手…</strong>
+                      <p>
+                        {wizVerifyReason ||
+                          "为避免假绑定，在收到 Bot 真实认证请求前不会显示「已连通」。请让 Bot 运行下面命令完成最终握手："}
+                      </p>
+                      <div className="bot-verify-cmd">
+                        <code>miaomo-bot auth status</code>
+                        <button
+                          type="button"
+                          className="btn small"
+                          onClick={() =>
+                            void copyText("miaomo-bot auth status").then((ok) => {
+                              if (ok) markCopied("verify");
+                            })
+                          }
+                        >
+                          <Icon name={wizCopied === "verify" ? "check" : "copy"} size={13} />
+                          <span>{wizCopied === "verify" ? "已复制" : "复制"}</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
                 )}
               </div>
             )}
           </div>
-        )}
+        </Dialog>
+      )}
 
-        <div className="bot-form-foot">
-          {editing && (
-            <button type="button" className="btn small" onClick={cancelEditing}>
-              取消
-            </button>
-          )}
-          <button
-            type="button"
-            className="btn primary small"
-            disabled={busy || !selected.length}
-            onClick={() => void run(editing ? "permissions" : "invite", editing)}
-          >
-            {editing ? "保存权限" : "绑定私人 Bot"}
-          </button>
-        </div>
-
-        {guide && (
-          <div className="bot-guide-box" data-testid="bot-guide-box">
-            <div className="bot-guide-head">
-              <span className="small">
-                {guide.includes(" pair ")
-                  ? "15 分钟内把命令发给 Bot 运行，然后核对双方显示的六位码"
-                  : "30 分钟内运行下面命令完成唤醒地址配置"}
-              </span>
+      {/* 独立「权限隔离」编辑弹窗 */}
+      {permBot && (
+        <Dialog
+          title={`权限隔离 · ${permBot.profile.name || "私人 Bot"}`}
+          wide
+          onClose={() => setPermBot(null)}
+          actions={
+            <>
+              <button type="button" className="btn" onClick={() => setPermBot(null)}>
+                取消
+              </button>
               <button
                 type="button"
-                className="btn small"
-                onClick={() =>
-                  navigator.clipboard
-                    .writeText(guide)
-                    .then(() => toast("已复制", "", "success"))
-                    .catch(toastError)
-                }
+                className="btn primary"
+                disabled={busy || editSelected.length === 0}
+                onClick={() => void savePermissions()}
               >
-                复制命令
+                保存权限
               </button>
-            </div>
-            <textarea
-              className="bot-guide-cmd"
-              readOnly
-              rows={3}
-              aria-label="私人 Bot 配对或唤醒命令"
-              value={guide}
-              onFocus={(e) => e.target.select()}
+            </>
+          }
+        >
+          <div className="bot-wiz-body" data-testid="bot-perm-dialog">
+            <PermissionScopeEditor
+              projects={projects}
+              builtinAgents={builtinAgents}
+              selected={editSelected}
+              onSelectedChange={setEditSelected}
+              remote={editRemote}
+              onRemoteChange={setEditRemote}
+              restrictAgents={editRestrictAgents}
+              onRestrictAgentsChange={setEditRestrictAgents}
+              allowedAgents={editAllowedAgents}
+              onAllowedAgentsChange={setEditAllowedAgents}
+              maxRuntimeMode={editMaxMode}
+              onMaxRuntimeModeChange={setEditMaxMode}
             />
           </div>
-        )}
-      </Group>
+        </Dialog>
+      )}
+
+      {/* Hub v2 第 2..N 台设备「配置权限并接入本机」弹窗 */}
+      {authBot && (
+        <Dialog
+          title={`允许「${authBot.bot_name || "私人 Bot"}」控制本机`}
+          wide
+          onClose={() => setAuthBot(null)}
+          actions={
+            <>
+              <button type="button" className="btn" onClick={() => setAuthBot(null)}>
+                取消
+              </button>
+              <button
+                type="button"
+                className="btn primary"
+                disabled={busy || editSelected.length === 0}
+                onClick={() => void confirmAuthorizeExisting()}
+              >
+                确认授权本机
+              </button>
+            </>
+          }
+        >
+          <div className="bot-wiz-body" data-testid="bot-auth-local-dialog">
+            <div className="bot-peer-card">
+              <div className="bot-peer-row">
+                <Icon name="shield" size={16} />
+                <strong>{authBot.bot_name || "私人 Bot"}</strong>
+                {authBot.fingerprint && <span className="pill">核对指纹 {authBot.fingerprint}</span>}
+              </div>
+              <div className="bot-perm-meta">
+                <span>请先为当前电脑单独勾选允许访问的项目白名单与本机任务策略，不会继承其他设备的目录权限。</span>
+              </div>
+            </div>
+            <PermissionScopeEditor
+              projects={projects}
+              builtinAgents={builtinAgents}
+              selected={editSelected}
+              onSelectedChange={setEditSelected}
+              remote={editRemote}
+              onRemoteChange={setEditRemote}
+              restrictAgents={editRestrictAgents}
+              onRestrictAgentsChange={setEditRestrictAgents}
+              allowedAgents={editAllowedAgents}
+              onAllowedAgentsChange={setEditAllowedAgents}
+              maxRuntimeMode={editMaxMode}
+              onMaxRuntimeModeChange={setEditMaxMode}
+            />
+          </div>
+        </Dialog>
+      )}
     </div>
   );
 }

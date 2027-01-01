@@ -1,7 +1,7 @@
 use super::{AppState, err, hub::HubClient, store};
 use devpulse_core::{
-    bot::{Frame, device_tag, fingerprint, hash, random, sas},
-    ids::new_id,
+    bot::{Frame, device_tag, fingerprint, hash, random},
+    ids::{new_id, now_ms},
 };
 use devpulse_runner::{Engine, agents::AgentConfig, bot_gateway as gw, git};
 use serde_json::{Value, json};
@@ -17,6 +17,70 @@ use tokio::sync::{Mutex, Notify};
 pub static SIGNAL: Notify = Notify::const_new();
 static SERVERS: Mutex<Option<HashMap<SocketAddr, tokio::task::JoinHandle<()>>>> =
     Mutex::const_new(None);
+#[derive(Clone, Debug)]
+struct HubBotHealth {
+    ok: bool,
+    reason: Option<String>,
+    checked_at: i64,
+}
+static HUB_HEALTH: std::sync::LazyLock<std::sync::Mutex<HashMap<String, HubBotHealth>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn set_hub_health(bot_id: &str, ok: bool, reason: Option<String>) {
+    let mut map = HUB_HEALTH.lock().unwrap_or_else(|p| p.into_inner());
+    map.insert(
+        bot_id.to_owned(),
+        HubBotHealth {
+            ok,
+            reason,
+            checked_at: now_ms(),
+        },
+    );
+}
+
+fn get_hub_health(bot_id: &str) -> Option<HubBotHealth> {
+    HUB_HEALTH
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(bot_id)
+        .cloned()
+}
+
+fn clear_hub_health(bot_id: &str) {
+    HUB_HEALTH
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(bot_id);
+}
+
+async fn is_gateway_listening(endpoint: &str) -> bool {
+    let Ok(addr) = address(endpoint) else {
+        return false;
+    };
+    let servers = SERVERS.lock().await;
+    servers
+        .as_ref()
+        .and_then(|m| m.get(&addr))
+        .is_some_and(|h| !h.is_finished())
+}
+
+fn parse_allowed_agents(data: &Value) -> Option<Vec<String>> {
+    let arr = data.get("allowed_agents")?.as_array()?;
+    let list: Vec<String> = arr
+        .iter()
+        .filter_map(|v| v.as_str().map(str::trim))
+        .filter(|s| !s.is_empty() && !s.starts_with("bot:"))
+        .map(str::to_owned)
+        .collect();
+    if list.is_empty() { None } else { Some(list) }
+}
+
+fn parse_max_runtime_mode(data: &Value) -> String {
+    match data["max_runtime_mode"].as_str() {
+        Some("supervised") => "supervised".into(),
+        _ => "auto".into(),
+    }
+}
 
 fn address(host: &str) -> Result<SocketAddr, String> {
     let ip = host.parse::<Ipv4Addr>().map_err(err)?;
@@ -116,6 +180,7 @@ pub async fn on_remote_revoked(e: &Arc<Engine>, bot_id: &str) {
     for name in [bot_id.to_owned(), format!("wake-{bot_id}")] {
         gw::delete_secret_compat(&name);
     }
+    clear_hub_health(bot_id);
     let _ = reconcile(e).await;
 }
 
@@ -123,7 +188,25 @@ async fn poll_v1(e: &Arc<Engine>, hub: &HubClient, b: &Value) -> Result<(), Stri
     let Some(space) = b["space"].as_str() else {
         return Ok(());
     };
-    let v = bridge(e, hub, space, "pull", json!({"bot": b["id"]})).await?;
+    let bot_id = b["id"].as_str().unwrap_or_default();
+    let v = match bridge(e, hub, space, "pull", json!({"bot": b["id"]})).await {
+        Ok(v) => {
+            set_hub_health(bot_id, true, None);
+            v
+        }
+        Err(reason) => {
+            if reason.contains("404") || reason.contains("Not Found") {
+                set_hub_health(
+                    bot_id,
+                    false,
+                    Some("Hub 中已不存在该 Bot 记录（可能已被吊销或重置），请清理后重新绑定".into()),
+                );
+            } else if reason.contains("请先登录 Hub") {
+                set_hub_health(bot_id, false, Some("尚未登录团队空间，无法连接中继".into()));
+            }
+            return Err(reason);
+        }
+    };
     let frames: Vec<Frame> = serde_json::from_value(v["frames"].clone()).map_err(err)?;
     for f in frames {
         if f.bot != b["id"] {
@@ -193,14 +276,32 @@ async fn sync_v2(e: &Arc<Engine>, hub: &HubClient, b: &Value) -> Result<(), Stri
         }
     }
     // 2. 拉取投递给本设备的 to_device 入站信件
-    let pulled = bridge_v2(
+    let pulled = match bridge_v2(
         e,
         hub,
         space,
         "mail/pull",
         json!({"bot": bot_id, "device_id": device_id, "limit": 20}),
     )
-    .await?;
+    .await
+    {
+        Ok(v) => {
+            set_hub_health(bot_id, true, None);
+            v
+        }
+        Err(reason) => {
+            if reason.contains("404") || reason.contains("Not Found") {
+                set_hub_health(
+                    bot_id,
+                    false,
+                    Some("Hub 上该 Bot 已被吊销或尚未升级至 Schema v13，请校验或清理重绑".into()),
+                );
+            } else if reason.contains("请先登录 Hub") {
+                set_hub_health(bot_id, false, Some("尚未登录团队空间，无法连接双向加密邮局".into()));
+            }
+            return Err(reason);
+        }
+    };
     let mut acked_seqs = Vec::new();
     for item in pulled["items"].as_array().cloned().unwrap_or_default() {
         let seq = item["seq"].as_i64().unwrap_or(0);
@@ -292,6 +393,7 @@ async fn heartbeat_device_v2(e: &Arc<Engine>, hub: &HubClient) {
 }
 
 pub fn spawn(e: Arc<Engine>, hub: HubClient) {
+    gw::register_secrets_dir(e.data_dir().join("bot-secrets"));
     tauri::async_runtime::spawn(gw::wake::run(e.clone()));
     let clock = e.clone();
     tauri::async_runtime::spawn(async move {
@@ -347,6 +449,103 @@ pub fn agents(st: &AppState) -> Vec<AgentConfig> {
         .collect()
 }
 
+fn evaluate_binding_status(
+    b: &Value,
+    active_project_ids: &std::collections::HashSet<String>,
+    gateway_listening: bool,
+    hub_logged_in: bool,
+    hub_health: Option<&HubBotHealth>,
+    now: i64,
+) -> (&'static str, Option<String>, usize) {
+    let enabled = b["enabled"].as_i64().unwrap_or(0) == 1;
+    let peer_ok = b["peer"].as_str().is_some_and(|s| !s.is_empty());
+    let all_projects = b["all_projects"].as_i64().unwrap_or(0) == 1;
+    let active_projects = b["projects"]
+        .as_array()
+        .map(|ps| {
+            ps.iter()
+                .filter(|p| {
+                    p["id"]
+                        .as_str()
+                        .is_some_and(|id| active_project_ids.contains(id))
+                })
+                .count()
+        })
+        .unwrap_or(0);
+
+    if !enabled {
+        let expires = b["expires"].as_i64().unwrap_or(0);
+        if expires <= now {
+            return ("expired", Some("配对邀请已过期，请重新发起连接".into()), active_projects);
+        }
+        if peer_ok {
+            return (
+                "pending_confirm",
+                Some("Bot 已发起连接，请输入 Bot 端显示的 6 位确认码".into()),
+                active_projects,
+            );
+        }
+        return (
+            "pending_claim",
+            Some("等待 Bot 运行配对命令".into()),
+            active_projects,
+        );
+    }
+
+    if !peer_ok {
+        return (
+            "broken",
+            Some("缺少 Bot 公钥（无效绑定记录），请清理后重新绑定".into()),
+            active_projects,
+        );
+    }
+    if !all_projects && active_projects == 0 {
+        return (
+            "broken",
+            Some("白名单内的项目已全部移除，请重新勾选项目或清理绑定".into()),
+            active_projects,
+        );
+    }
+    let is_hub = b["space"].as_str().is_some();
+    if is_hub {
+        if !hub_logged_in {
+            return (
+                "broken",
+                Some("未登录对应团队 Hub，无法与 Bot 通信".into()),
+                active_projects,
+            );
+        }
+        if let Some(h) = hub_health
+            && !h.ok
+        {
+            return (
+                "broken",
+                h.reason
+                    .clone()
+                    .or_else(|| Some("Hub 侧该 Bot 状态异常，请点击「验证连接」排查".into())),
+                active_projects,
+            );
+        }
+    } else if !gateway_listening {
+        let ep = b["endpoint"].as_str().unwrap_or("127.0.0.1");
+        return (
+            "broken",
+            Some(format!("本机网关未在 {ep}:17880 监听，请点击「验证连接」重启或检查端口占用")),
+            active_projects,
+        );
+    }
+
+    if b["seen"].as_i64().is_some_and(|t| t > 0) {
+        ("connected", None, active_projects)
+    } else {
+        (
+            "awaiting_handshake",
+            Some("已确认授权，但尚未收到 Bot 真实认证请求；请在 Bot 端运行 miaomo-bot auth status 完成首次连通".into()),
+            active_projects,
+        )
+    }
+}
+
 #[tauri::command]
 pub async fn private_bot(
     st: State<'_, AppState>,
@@ -356,20 +555,218 @@ pub async fn private_bot(
     let id = data["id"].as_str().unwrap_or_default();
     match action.as_str() {
         "list" => {
-            let s = store(&st);
-            let mut bots = s.bots().map_err(err)?;
-            for b in &mut bots {
-                if let (Some(a), Some(p)) = (b["owner"].as_str(), b["peer"].as_str()) {
-                    b["sas"] = json!(sas(a, p));
+            let now = now_ms();
+            let (mut bots, active_project_ids, hub_spaces_logged_in) = {
+                let s = store(&st);
+                let _ = s.bot_prune_expired();
+                let bots = s.bots().map_err(err)?;
+                let proj_ids: std::collections::HashSet<String> = s
+                    .list_projects()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|p| p.project.id)
+                    .collect();
+                let mut logged_in = std::collections::HashSet::new();
+                for b in &bots {
+                    if let Some(sp) = b["space"].as_str()
+                        && st.hub.token_for(&s, sp).ok().flatten().is_some()
+                    {
+                        logged_in.insert(sp.to_owned());
+                    }
                 }
-                if let Some(bid) = b["id"].as_str().map(str::to_owned) {
+                (bots, proj_ids, logged_in)
+            };
+            for b in &mut bots {
+                let bid = b["id"].as_str().unwrap_or_default().to_owned();
+                let is_hub = b["space"].as_str().is_some();
+                let gateway_ok = if is_hub {
+                    true
+                } else {
+                    is_gateway_listening(b["endpoint"].as_str().unwrap_or("127.0.0.1")).await
+                };
+                let hub_logged_in = b["space"]
+                    .as_str()
+                    .is_some_and(|sp| hub_spaces_logged_in.contains(sp));
+                let health = get_hub_health(&bid);
+                let (state_label, reason, active_proj_count) = evaluate_binding_status(
+                    b,
+                    &active_project_ids,
+                    gateway_ok,
+                    hub_logged_in,
+                    health.as_ref(),
+                    now,
+                );
+                b["binding_state"] = json!(state_label);
+                b["binding_reason"] = json!(reason);
+                b["gateway_listening"] = json!(gateway_ok);
+                b["hub_verified"] = json!(health.as_ref().map(|h| h.ok));
+                b["hub_checked_at"] = json!(health.as_ref().map(|h| h.checked_at));
+                b["peer_claimed"] = json!(b["peer"].as_str().is_some_and(|s| !s.is_empty()));
+                b["active_project_count"] = json!(active_proj_count);
+                let expires = b["expires"].as_i64().unwrap_or(0);
+                b["expires_in_ms"] = json!((expires - now).max(0));
+                // 安全约束：不再把 6 位确认码直接下发给前端列表，防止盲点确认；确认码必须由 Bot 端提供、用户在桌面输入核验
+                if !bid.is_empty() {
+                    let s = store(&st);
                     b["wake_configured"] = json!(gw::wake::is_configured(&bid));
                     b["wake_summary"] = gw::wake::summary(&bid).unwrap_or(Value::Null);
-                    b["wake_history"] =
-                        json!(s.bot_wake_history(&bid, 10).unwrap_or_default());
+                    b["wake_history"] = json!(s.bot_wake_history(&bid, 10).unwrap_or_default());
                 }
             }
             Ok(json!(bots))
+        }
+        "verify" => {
+            // 对指定 Bot 执行端到端真实绑定与连通校验（拒绝假绑定）
+            let b = store(&st)
+                .bots()
+                .map_err(err)?
+                .into_iter()
+                .find(|x| x["id"] == id)
+                .ok_or("未找到该 Bot 绑定记录")?;
+            let enabled = b["enabled"].as_i64().unwrap_or(0) == 1;
+            if !enabled {
+                return Ok(json!({
+                    "ok": false,
+                    "binding_state": if b["peer"].is_string() { "pending_confirm" } else { "pending_claim" },
+                    "binding_reason": "该 Bot 尚未完成确认码验证",
+                    "gateway_listening": false,
+                    "hub_verified": false,
+                    "seen": Value::Null,
+                }));
+            }
+            let space = b["space"].as_str().map(str::to_owned);
+            let mode = b["mode"].as_str().unwrap_or("direct").to_owned();
+            let local_peer = b["peer"].as_str().unwrap_or_default().to_owned();
+            let endpoint = b["endpoint"].as_str().unwrap_or("127.0.0.1").to_owned();
+            let did = store(&st).device_id().to_string();
+
+            let mut gateway_listening = true;
+            let mut hub_verified: Option<bool> = None;
+
+            if let Some(sp) = space.as_deref() {
+                if mode == "hub_v2" {
+                    match bridge_v2(&st.engine, &st.hub, sp, "bot/list", json!({})).await {
+                        Ok(v) => {
+                            let found = v["bots"]
+                                .as_array()
+                                .and_then(|arr| arr.iter().find(|item| item["id"] == id));
+                            match found {
+                                None => {
+                                    let msg = "Hub 中已不存在该 Bot（可能已被其他设备吊销或 Hub 已重置），请清理后重新绑定".to_string();
+                                    set_hub_health(id, false, Some(msg));
+                                    hub_verified = Some(false);
+                                }
+                                Some(remote_bot) => {
+                                    let confirmed = remote_bot["confirmed"].as_bool().unwrap_or(false);
+                                    let remote_pub = remote_bot["bot_pub_key"].as_str().unwrap_or_default();
+                                    let granted_here = remote_bot["devices"]
+                                        .as_array()
+                                        .is_some_and(|ds| ds.iter().any(|d| d["device_id"] == did));
+                                    if !confirmed {
+                                        set_hub_health(id, false, Some("Hub 上该 Bot 尚未完成确认（半完成假绑定），请重新确认或清理重绑".into()));
+                                        hub_verified = Some(false);
+                                    } else if !remote_pub.is_empty() && !local_peer.is_empty() && remote_pub != local_peer {
+                                        set_hub_health(id, false, Some("本机与 Hub 的 Bot 公钥不一致，请清理后重新绑定".into()));
+                                        hub_verified = Some(false);
+                                    } else if !granted_here {
+                                        set_hub_health(id, false, Some("当前设备不在 Hub 授权列表中，请重新授权控制本机".into()));
+                                        hub_verified = Some(false);
+                                    } else {
+                                        if let Some(ts) = remote_bot["bot_last_seen_at"].as_i64()
+                                            && ts > 0
+                                        {
+                                            let _ = store(&st).bot_touch_seen(id, ts);
+                                        }
+                                        set_hub_health(id, true, None);
+                                        hub_verified = Some(true);
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            set_hub_health(id, false, Some(format!("无法校验 Hub 状态：{e}")));
+                            hub_verified = Some(false);
+                        }
+                    }
+                } else {
+                    match bridge(&st.engine, &st.hub, sp, "pull", json!({"bot": id})).await {
+                        Ok(_) => {
+                            set_hub_health(id, true, None);
+                            hub_verified = Some(true);
+                        }
+                        Err(e) => {
+                            let msg = if e.contains("404") || e.contains("Not Found") {
+                                "Hub 中已不存在该 Bot 记录，请清理后重新绑定".to_string()
+                            } else {
+                                format!("Hub 校验失败：{e}")
+                            };
+                            set_hub_health(id, false, Some(msg));
+                            hub_verified = Some(false);
+                        }
+                    }
+                }
+            } else {
+                let _ = reconcile(&st.engine).await;
+                gateway_listening = is_gateway_listening(&endpoint).await;
+            }
+
+            let now = now_ms();
+            let (fresh_b, active_project_ids, hub_logged_in) = {
+                let s = store(&st);
+                let fresh = s
+                    .bots()
+                    .map_err(err)?
+                    .into_iter()
+                    .find(|x| x["id"] == id)
+                    .ok_or("未找到该 Bot 绑定记录")?;
+                let proj_ids: std::collections::HashSet<String> = s
+                    .list_projects()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|p| p.project.id)
+                    .collect();
+                let logged_in = space
+                    .as_deref()
+                    .is_some_and(|sp| st.hub.token_for(&s, sp).ok().flatten().is_some());
+                (fresh, proj_ids, logged_in)
+            };
+            let health = get_hub_health(id);
+            let (state_label, reason, _) = evaluate_binding_status(
+                &fresh_b,
+                &active_project_ids,
+                gateway_listening,
+                hub_logged_in,
+                health.as_ref(),
+                now,
+            );
+            Ok(json!({
+                "ok": state_label == "connected",
+                "binding_state": state_label,
+                "binding_reason": reason,
+                "gateway_listening": gateway_listening,
+                "hub_verified": hub_verified,
+                "seen": fresh_b["seen"],
+            }))
+        }
+        "cancel_invite" => {
+            let pending = store(&st)
+                .bots()
+                .ok()
+                .and_then(|bs| bs.into_iter().find(|b| b["id"] == id && b["enabled"] == 0));
+            let removed = store(&st).bot_cancel_invite(id).map_err(err)?;
+            clear_hub_health(id);
+            if let Some(b) = pending {
+                gw::delete_secret_compat(id);
+                if let Some(space) = b["space"].as_str() {
+                    if b["mode"] == "hub_v2" {
+                        let _ = bridge_v2(&st.engine, &st.hub, space, "bot/revoke", json!({"bot": id})).await;
+                    } else {
+                        let _ = bridge(&st.engine, &st.hub, space, "revoke", json!({"bot": id})).await;
+                    }
+                }
+            }
+            let _ = reconcile(&st.engine).await;
+            Ok(json!(removed))
         }
         "device_info" => {
             let (did, slug) = {
@@ -415,6 +812,16 @@ pub async fn private_bot(
                 let in_grants = b["devices"]
                     .as_array()
                     .is_some_and(|ds| ds.iter().any(|d| d["device_id"] == did));
+                if local_ok && in_grants {
+                    if let Some(ts) = b["bot_last_seen_at"].as_i64()
+                        && ts > 0
+                    {
+                        let _ = store(&st).bot_touch_seen(bid, ts);
+                    }
+                    set_hub_health(bid, true, None);
+                } else if local_ok && !in_grants {
+                    set_hub_health(bid, false, Some("当前设备未在 Hub 授权列表中，请重新授权或清理无效记录".into()));
+                }
                 b["authorized_locally"] = json!(local_ok && in_grants);
                 b["space"] = json!(space);
             }
@@ -422,17 +829,21 @@ pub async fn private_bot(
         }
         "times" => store(&st).bot_times().map(|v| json!(v)).map_err(err),
         "invite" => {
+            let _ = store(&st).bot_prune_expired();
             let bot = new_id();
             let projects: Vec<String> =
                 serde_json::from_value(data["projects"].clone()).map_err(err)?;
             let all_projects = data["all_projects"] == true;
             let remote = data["remote"] == true;
+            let allowed_agents = parse_allowed_agents(&data);
+            let max_runtime_mode = parse_max_runtime_mode(&data);
             let ticket = format!("dpp_{}", hash(&format!("{:?}", random::<32>()?)));
             let space = data["space"].as_str();
             let (device_id, device_slug) = {
                 let s = store(&st);
                 (s.device_id().to_string(), s.device_slug())
             };
+            let expires_at = now_ms() + 900_000;
             let endpoint = if let Some(space) = space {
                 let (url, _) = st
                     .hub
@@ -482,22 +893,42 @@ pub async fn private_bot(
                             &projects,
                             remote,
                             all_projects,
-                            None,
-                            "auto",
+                            allowed_agents.as_deref(),
+                            &max_runtime_mode,
                             "hub_v2",
                         )
                         .map_err(err)?;
                     SIGNAL.notify_one();
-                    return Ok(json!(format!(
+                    let command = format!(
                         "miaomo-bot pair {endpoint}/api/bot/v2 --bot {bot} --ticket {ticket} --peer-key {public} --relay"
-                    )));
+                    );
+                    return Ok(json!({
+                        "id": bot,
+                        "command": command,
+                        "mode": "hub_v2",
+                        "endpoint": endpoint,
+                        "device_slug": device_slug,
+                        "expires_at": expires_at,
+                    }));
                 }
                 // 向下兼容旧版 Hub（Schema v11/v12）：回退 v1 单机通道
                 let key = devpulse_core::bot::Identity::generate()?;
                 let v1_pub = key.public();
                 gw::save(&bot, &key)?;
                 store(&st)
-                    .bot_invite(&bot, &endpoint, Some(space), &v1_pub, &ticket, &projects, remote)
+                    .bot_invite_v2(
+                        &bot,
+                        &endpoint,
+                        Some(space),
+                        &v1_pub,
+                        &ticket,
+                        &projects,
+                        remote,
+                        all_projects,
+                        allowed_agents.as_deref(),
+                        &max_runtime_mode,
+                        "hub_v1",
+                    )
                     .map_err(err)?;
                 if let Err(reason) = bridge(
                     &st.engine,
@@ -512,9 +943,17 @@ pub async fn private_bot(
                     gw::delete_secret_compat(&bot);
                     return Err(reason);
                 }
-                return Ok(json!(format!(
+                let command = format!(
                     "miaomo-bot pair {endpoint}/api/bot/v1 --bot {bot} --ticket {ticket} --peer-key {v1_pub} --relay"
-                )));
+                );
+                return Ok(json!({
+                    "id": bot,
+                    "command": command,
+                    "mode": "hub_v1",
+                    "endpoint": endpoint,
+                    "device_slug": device_slug,
+                    "expires_at": expires_at,
+                }));
             }
 
             // 零 Hub 直连 / 局域网 / Tailscale 模式：同样复用本机固定 DeviceIdentity
@@ -530,8 +969,8 @@ pub async fn private_bot(
                     &projects,
                     remote,
                     all_projects,
-                    None,
-                    "auto",
+                    allowed_agents.as_deref(),
+                    &max_runtime_mode,
                     "direct",
                 )
                 .map_err(err)?;
@@ -539,9 +978,17 @@ pub async fn private_bot(
                 let _ = store(&st).bot_revoke(&bot);
                 return Err(reason);
             }
-            Ok(json!(format!(
+            let command = format!(
                 "miaomo-bot pair http://{endpoint}:17880/api/bot/v1 --bot {bot} --ticket {ticket} --peer-key {public}"
-            )))
+            );
+            Ok(json!({
+                "id": bot,
+                "command": command,
+                "mode": "direct",
+                "endpoint": endpoint,
+                "device_slug": device_slug,
+                "expires_at": expires_at,
+            }))
         }
         "authorize_local" => {
             // 第 2..N 台设备一键授权已配对账号级 Bot（0 CLI 操作）
@@ -552,6 +999,8 @@ pub async fn private_bot(
                 serde_json::from_value(data["projects"].clone()).unwrap_or_default();
             let all_projects = data["all_projects"] == true;
             let remote = data["remote"] == true;
+            let allowed_agents = parse_allowed_agents(&data);
+            let max_runtime_mode = parse_max_runtime_mode(&data);
             let (url, _) = st
                 .hub
                 .token_for(&store(&st), space)?
@@ -571,8 +1020,8 @@ pub async fn private_bot(
                         &projects,
                         remote,
                         all_projects,
-                        None,
-                        "auto",
+                        allowed_agents.as_deref(),
+                        &max_runtime_mode,
                     )
                     .map_err(err)?;
                 (s.device_id().to_string(), s.device_slug(), ver)
@@ -598,6 +1047,12 @@ pub async fn private_bot(
                 let _ = store(&st).bot_revoke(id);
                 return Err(e);
             }
+            if let Some(ts) = data["bot_last_seen_at"].as_i64()
+                && ts > 0
+            {
+                let _ = store(&st).bot_touch_seen(id, ts);
+            }
+            set_hub_health(id, true, None);
             SIGNAL.notify_one();
             Ok(json!(true))
         }
@@ -606,8 +1061,17 @@ pub async fn private_bot(
                 serde_json::from_value(data["projects"].clone()).map_err(err)?;
             let all_projects = data["all_projects"] == true;
             let remote = data["remote"] == true;
+            let allowed_agents = parse_allowed_agents(&data);
+            let max_runtime_mode = parse_max_runtime_mode(&data);
             let targets = store(&st)
-                .bot_permissions_ex(id, &projects, remote, all_projects, None, "auto")
+                .bot_permissions_ex(
+                    id,
+                    &projects,
+                    remote,
+                    all_projects,
+                    allowed_agents.as_deref(),
+                    &max_runtime_mode,
+                )
                 .map_err(err)?;
             for turn in targets.stopped_turns {
                 st.engine.emit_bot_turn(&turn);
@@ -650,9 +1114,12 @@ pub async fn private_bot(
             Ok(json!(true))
         }
         "confirm" => {
-            store(&st)
-                .bot_confirm(id, data["sas"].as_str().unwrap_or_default())
-                .map_err(err)?;
+            // 原子确认：先校验 6 位确认码（不改写 enabled），Hub v2 先远端确认与上传目录卡成功后再提交本地 enabled=1，根治半完成假绑定
+            let raw_code = data["code"]
+                .as_str()
+                .or_else(|| data["sas"].as_str())
+                .unwrap_or_default();
+            let normalized = store(&st).bot_verify_sas(id, raw_code).map_err(err)?;
             let binding = store(&st)
                 .bots()
                 .ok()
@@ -692,9 +1159,16 @@ pub async fn private_bot(
                     }),
                 )
                 .await?;
-                SIGNAL.notify_one();
+                set_hub_health(id, true, None);
             }
-            Ok(json!(true))
+            store(&st).bot_confirm(id, &normalized).map_err(err)?;
+            let _ = reconcile(&st.engine).await;
+            SIGNAL.notify_one();
+            Ok(json!({
+                "ok": true,
+                "id": id,
+                "binding_state": "awaiting_handshake",
+            }))
         }
         "ungrant_local" => {
             // 仅停用本机访问，不影响该账号级 Bot 控制其他已授权电脑
@@ -713,6 +1187,7 @@ pub async fn private_bot(
                 let _ = st.engine.interrupt(&task_id).await;
             }
             gw::delete_secret_compat(&format!("wake-{id}"));
+            clear_hub_health(id);
             reconcile(&st.engine).await?;
             if b["mode"] == "hub_v2"
                 && let Some(space) = b["space"].as_str()
@@ -745,6 +1220,7 @@ pub async fn private_bot(
             for name in [id.to_owned(), format!("wake-{id}")] {
                 gw::delete_secret_compat(&name);
             }
+            clear_hub_health(id);
             reconcile(&st.engine).await?;
             if let Some(space) = b["space"].as_str() {
                 if b["mode"] == "hub_v2" {
@@ -883,4 +1359,60 @@ fn review(path: &str, v: &Value) -> Result<Value, String> {
     )
     .map(|s| json!(s))
     .map_err(err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn binding_status_distinguishes_pending_awaiting_connected_and_broken() {
+        let active: HashSet<String> = ["p1".to_string()].into_iter().collect();
+        let now = 1_000_000;
+
+        // 1. 刚生成邀请但 Bot 未运行 pair → pending_claim（绝不是已连接）
+        let pending_claim = json!({
+            "id": "b1", "enabled": 0, "peer": null, "expires": now + 60_000,
+            "endpoint": "127.0.0.1", "space": null, "projects": [{"id": "p1", "remote": 0}]
+        });
+        assert_eq!(evaluate_binding_status(&pending_claim, &active, true, false, None, now).0, "pending_claim");
+
+        // 2. Bot 已运行 pair 等待用户输入 6 位确认码 → pending_confirm
+        let pending_confirm = json!({
+            "id": "b1", "enabled": 0, "peer": "abc", "expires": now + 60_000,
+            "endpoint": "127.0.0.1", "space": null, "projects": [{"id": "p1", "remote": 0}]
+        });
+        assert_eq!(evaluate_binding_status(&pending_confirm, &active, true, false, None, now).0, "pending_confirm");
+
+        // 3. 已确认但尚未收到 Bot 真实认证请求（seen=null）→ awaiting_handshake（绝不假绿）
+        let awaiting = json!({
+            "id": "b1", "enabled": 1, "peer": "abc", "seen": null,
+            "endpoint": "127.0.0.1", "space": null, "projects": [{"id": "p1", "remote": 0}]
+        });
+        assert_eq!(evaluate_binding_status(&awaiting, &active, true, false, None, now).0, "awaiting_handshake");
+
+        // 4. 直连本地网关未监听 → broken
+        let gw_down = json!({
+            "id": "b1", "enabled": 1, "peer": "abc", "seen": now - 1000,
+            "endpoint": "127.0.0.1", "space": null, "projects": [{"id": "p1", "remote": 0}]
+        });
+        assert_eq!(evaluate_binding_status(&gw_down, &active, false, false, None, now).0, "broken");
+
+        // 5. 收到真实认证请求且网关正常 → connected
+        assert_eq!(evaluate_binding_status(&gw_down, &active, true, false, None, now).0, "connected");
+
+        // 6. Hub v2 侧健康异常（如 Hub 返回 404 吊销）→ broken
+        let hub_bot = json!({
+            "id": "b2", "enabled": 1, "peer": "abc", "seen": now - 1000,
+            "endpoint": "https://hub.example.com", "space": "sp-1", "mode": "hub_v2",
+            "projects": [{"id": "p1", "remote": 1}]
+        });
+        let bad = HubBotHealth { ok: false, reason: Some("404".into()), checked_at: now };
+        assert_eq!(evaluate_binding_status(&hub_bot, &active, true, true, Some(&bad), now).0, "broken");
+
+        // 7. 白名单项目全部删除 → broken
+        let empty_proj: HashSet<String> = HashSet::new();
+        assert_eq!(evaluate_binding_status(&gw_down, &empty_proj, true, false, None, now).0, "broken");
+    }
 }

@@ -14,6 +14,7 @@ const mocks = vi.hoisted(() => ({
   checkAgentVersions: vi.fn().mockResolvedValue({}),
   saveSettings: vi.fn().mockResolvedValue(undefined),
   confirmDialog: vi.fn().mockResolvedValue(true),
+  clipboardWrite: vi.fn().mockResolvedValue(undefined),
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -44,7 +45,10 @@ vi.mock("../src/store", () => {
     agentVersions: {},
     agentVersionsChecking: false,
     agentUpgrading: {},
-    agents: [],
+    agents: [
+      { id: "codex", name: "Codex", enabled: true, builtin: true },
+      { id: "claude", name: "Claude Code", enabled: true, builtin: true },
+    ],
   };
   return {
     useStore: (sel: (s: typeof state) => unknown) => sel(state),
@@ -70,11 +74,21 @@ vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
 let container: HTMLDivElement;
 let root: ReturnType<typeof createRoot>;
 
+function setInputValue(el: HTMLInputElement, value: string) {
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+  setter.call(el, value);
+  el.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
 beforeEach(() => {
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { writeText: mocks.clipboardWrite },
+  });
   container = document.createElement("div");
   document.body.append(container);
   root = createRoot(container);
-  mocks.invoke.mockImplementation(async (cmd: string, payload?: { action?: string }) => {
+  mocks.invoke.mockImplementation(async (cmd: string, payload?: { action?: string; data?: Record<string, unknown> }) => {
     if (cmd === "private_bot") {
       if (payload?.action === "list") {
         return [
@@ -82,9 +96,14 @@ beforeEach(() => {
             id: "bot-1",
             enabled: 1,
             endpoint: "127.0.0.1",
+            peer_claimed: true,
+            seen: 1735689600000,
+            binding_state: "connected",
+            gateway_listening: true,
             wake_configured: false,
             profile: { name: "QA-Bot", sub_roles: ["ops"] },
             projects: [{ id: "p-1", remote: 0 }],
+            max_runtime_mode: "auto",
           },
         ];
       }
@@ -95,7 +114,21 @@ beforeEach(() => {
         return [];
       }
       if (payload?.action === "invite") {
-        return "miaomo-bot pair http://127.0.0.1:17880/api/bot/v1 --bot b1 --ticket dpp_abc --peer-key pk1";
+        return {
+          id: "bot-new-1",
+          command: "miaomo-bot pair http://127.0.0.1:17880/api/bot/v1 --bot bot-new-1 --ticket dpp_abc --peer-key pk1",
+          mode: "direct",
+          expires_at: Date.now() + 900_000,
+        };
+      }
+      if (payload?.action === "confirm") {
+        if (payload.data?.code !== "482917") {
+          throw new Error("确认码不匹配，请核对 Bot 端显示的 6 位数字");
+        }
+        return { ok: true, id: payload.data?.id, binding_state: "awaiting_handshake" };
+      }
+      if (payload?.action === "verify") {
+        return { ok: true, binding_state: "connected", gateway_listening: true, seen: Date.now() };
       }
       return true;
     }
@@ -112,6 +145,8 @@ beforeEach(() => {
 afterEach(async () => {
   await act(() => root.unmount());
   container.remove();
+  // 清理 createPortal 挂载的残留弹窗
+  document.body.querySelectorAll(".scrim").forEach((el) => el.remove());
   vi.clearAllMocks();
 });
 
@@ -124,10 +159,8 @@ test("设置页拆分 Agent 与 Bot 两个独立入口，Agent 页不再混入�
   expect(navLabels).toContain("Agent");
   expect(navLabels).toContain("Bot");
   expect(navLabels.indexOf("Bot")).toBe(navLabels.indexOf("Agent") + 1);
-  // Agent 页不再渲染 Bot 绑定表单
   expect(container.querySelector(".bot-page")).toBeNull();
 
-  // 切换到 Bot 入口后渲染独立 Bot 权限隔离页
   const botNav = [...container.querySelectorAll<HTMLButtonElement>(".set-nav button")].find((b) =>
     b.textContent?.includes("Bot"),
   )!;
@@ -136,50 +169,47 @@ test("设置页拆分 Agent 与 Bot 两个独立入口，Agent 页不再混入�
   expect(container.querySelector(".bot-page")).not.toBeNull();
 });
 
-test("Bot 页默认直连不露 127.0.0.1、项目白名单展示项目名与路径、开关用人话且高级项默认折叠", async () => {
+test("Hermesh 三步连接向导：设权限隔离 → 一键复制给 Bot 指令/终端命令 → 输入 6 位确认码核验 → 真实连通校验", async () => {
   await act(async () => {
     root.render(<PrivateBots />);
   });
 
-  // 默认界面完全不暴露 127.0.0.1
+  // 默认主页不暴露 127.0.0.1
   expect(container.textContent).not.toContain("127.0.0.1");
-  expect(container.querySelector('input[aria-label="本机网卡 IPv4"]')).toBeNull();
 
-  // 清晰项目白名单列表：项目名 + 路径 + 勾选框
-  const projItems = [...container.querySelectorAll(".bot-proj-item")];
+  // 点击顶部「连接 Bot」打开三步向导弹窗
+  const connectBtn = [...container.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+    b.textContent?.includes("连接 Bot"),
+  )!;
+  await act(async () => connectBtn.click());
+
+  const wizard = document.body.querySelector('[data-testid="bot-connect-wizard"]')!;
+  expect(wizard).not.toBeNull();
+  expect(wizard.textContent).toContain("设定权限隔离");
+  expect(wizard.textContent).toContain("复制命令给 Bot");
+  expect(wizard.textContent).toContain("确认码与真校验");
+
+  // Step 1：勾选白名单项目、开启本机开任务、收窄到仅 Codex 与严格每步审批
+  const projItems = [...wizard.querySelectorAll(".bot-proj-item")];
   expect(projItems).toHaveLength(2);
   expect(projItems[0].textContent).toContain("miaomo-demo");
   expect(projItems[0].textContent).toContain("/Users/dev/code/miaomo-demo");
-  expect(projItems[1].textContent).toContain("billing-api");
-  expect(projItems[1].textContent).toContain("/Users/dev/code/billing-api");
+  await act(async () => projItems[0].querySelector<HTMLInputElement>('input[type="checkbox"]')!.click());
 
-  // 反向派活改为人话，并明示审批留在桌面
-  const localTaskSwitch = container.querySelector<HTMLInputElement>('input[aria-label="允许 Bot 在本机开任务"]');
-  expect(localTaskSwitch).not.toBeNull();
-  expect(localTaskSwitch!.checked).toBe(false);
-  expect(container.textContent).toContain("审批始终留在桌面由你确认");
-  expect(container.textContent).not.toContain("允许反向派活");
+  const localSwitch = wizard.querySelector<HTMLInputElement>('input[aria-label="允许 Bot 在本机开任务"]')!;
+  await act(async () => localSwitch.click());
+  expect(wizard.querySelector('[data-testid="bot-iso-panel"]')).not.toBeNull();
 
-  // 高级操作默认折叠，展开后可见配置唤醒与禁用的测试按钮（B7 回归）
-  expect([...container.querySelectorAll("button")].find((b) => b.textContent === "测试")).toBeUndefined();
-  const cardAdvBtn = [...container.querySelectorAll<HTMLButtonElement>(".bot-card-adv button.bot-adv-toggle")][0];
-  await act(async () => cardAdvBtn.click());
-  const testBtn = [...container.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "测试")!;
-  expect(testBtn.disabled).toBe(true);
-  expect(testBtn.title).toContain("尚未配置唤醒");
-
-  // 高级连接选项默认折叠，展开后可选局域网并输入地址
-  const connAdvBtn = [...container.querySelectorAll<HTMLButtonElement>(".bot-adv-section button.bot-adv-toggle")][0];
-  await act(async () => connAdvBtn.click());
-  expect(container.textContent).toContain("连接方式");
-
-  // 勾选白名单项目后默认直连绑定，后台静默传 127.0.0.1 且展示 miaomo-bot 配对命令
-  const projCheckbox = projItems[0].querySelector<HTMLInputElement>('input[type="checkbox"]')!;
-  await act(async () => projCheckbox.click());
-  const bindBtn = [...container.querySelectorAll<HTMLButtonElement>("button")].find(
-    (b) => b.textContent === "绑定私人 Bot",
+  // 收窄允许调用的本机 Agent 为「仅指定 Agent」
+  const restrictBtn = [...wizard.querySelectorAll<HTMLButtonElement>("button")].find(
+    (b) => b.textContent === "仅指定 Agent",
   )!;
-  await act(async () => bindBtn.click());
+  await act(async () => restrictBtn.click());
+
+  const genBtn = [...document.body.querySelectorAll<HTMLButtonElement>(".dialog-f button")].find(
+    (b) => b.textContent === "生成配对命令",
+  )!;
+  await act(async () => genBtn.click());
 
   expect(mocks.invoke).toHaveBeenCalledWith(
     "private_bot",
@@ -187,38 +217,183 @@ test("Bot 页默认直连不露 127.0.0.1、项目白名单展示项目名与路
       action: "invite",
       data: expect.objectContaining({
         projects: ["p-1"],
-        remote: false,
+        remote: true,
+        allowed_agents: ["codex"],
+        max_runtime_mode: "auto",
         host: "127.0.0.1",
         space: null,
       }),
     }),
   );
 
-  const guideBox = container.querySelector("[data-testid=bot-guide-box]");
-  expect(guideBox).not.toBeNull();
-  const ta = guideBox!.querySelector<HTMLTextAreaElement>("textarea.bot-guide-cmd")!;
+  // Step 2：默认展示「发给 Bot 的接入指令」，支持一键复制及切换「仅终端命令」
+  const cmdStep = document.body.querySelector('[data-testid="bot-wizard-command"]')!;
+  expect(cmdStep).not.toBeNull();
+  const ta = cmdStep.querySelector<HTMLTextAreaElement>("textarea.bot-guide-cmd")!;
+  expect(ta.value).toContain("请接入我的 Miaomo 桌面端");
   expect(ta.value).toContain("miaomo-bot pair ");
   expect(ta.value).not.toContain("devpulse-bot pair");
+
+  const copyPromptBtn = [...cmdStep.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+    b.textContent?.includes("一键复制给 Bot"),
+  )!;
+  await act(async () => copyPromptBtn.click());
+  expect(mocks.clipboardWrite).toHaveBeenCalledWith(expect.stringContaining("miaomo-bot pair "));
+
+  const cliTab = [...cmdStep.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((b) =>
+    b.textContent?.includes("仅终端命令"),
+  )!;
+  await act(async () => cliTab.click());
+  expect(cmdStep.querySelector<HTMLTextAreaElement>("textarea.bot-guide-cmd")!.value.startsWith("miaomo-bot pair ")).toBe(true);
+
+  // Step 3：输入 6 位确认码（输错报错不关闭，输对进入真实连通校验）
+  const nextBtn = [...document.body.querySelectorAll<HTMLButtonElement>(".dialog-f button")].find(
+    (b) => b.textContent === "已拿到确认码，下一步",
+  )!;
+  await act(async () => nextBtn.click());
+
+  const confirmStep = document.body.querySelector('[data-testid="bot-wizard-confirm"]')!;
+  expect(confirmStep).not.toBeNull();
+  const firstBox = confirmStep.querySelector<HTMLInputElement>('input[aria-label="确认码第 1 位"]')!;
+
+  // 输错 6 位确认码
+  await act(async () => setInputValue(firstBox, "111111"));
+  const submitCodeBtn = [...document.body.querySelectorAll<HTMLButtonElement>(".dialog-f button")].find(
+    (b) => b.textContent === "核对确认码并绑定",
+  )!;
+  await act(async () => submitCodeBtn.click());
+  expect(document.body.querySelector('[data-testid="bot-code-error"]')?.textContent).toContain("确认码不匹配");
+
+  // 输入正确 6 位确认码 -> 调用 confirm -> 进入 Step 4 真实连通校验
+  await act(async () => setInputValue(firstBox, "482917"));
+  await act(async () => submitCodeBtn.click());
+  expect(mocks.invoke).toHaveBeenCalledWith(
+    "private_bot",
+    expect.objectContaining({
+      action: "confirm",
+      data: expect.objectContaining({ id: "bot-new-1", code: "482917" }),
+    }),
+  );
+  const verifyStep = document.body.querySelector('[data-testid="bot-wizard-verify"]')!;
+  expect(verifyStep).not.toBeNull();
+  expect(verifyStep.textContent).toContain("真实连通校验通过");
 });
 
-test("Bot 支持修改项目白名单、开关本机开任务以及确认后吊销", async () => {
+test("假绑定修复：未确认配对不混入已绑定列表；未握手显示「待首次连通」、失效显示「连接异常」且支持一键真校验", async () => {
+  mocks.invoke.mockImplementation(async (cmd: string, payload?: { action?: string }) => {
+    if (cmd === "private_bot") {
+      if (payload?.action === "list") {
+        return [
+          {
+            id: "bot-pending",
+            enabled: 0,
+            endpoint: "127.0.0.1",
+            peer_claimed: true,
+            fingerprint: "1122 3344",
+            expires_in_ms: 420_000,
+            binding_state: "pending_confirm",
+            profile: { name: "Muse" },
+            projects: [{ id: "p-1", remote: 0 }],
+          },
+          {
+            id: "bot-await",
+            enabled: 1,
+            endpoint: "127.0.0.1",
+            peer_claimed: true,
+            seen: null,
+            binding_state: "awaiting_handshake",
+            binding_reason: "已确认授权，但尚未收到 Bot 真实认证请求；请在 Bot 端运行 miaomo-bot auth status 完成首次连通",
+            profile: { name: "FreshBot" },
+            projects: [{ id: "p-1", remote: 0 }],
+          },
+          {
+            id: "bot-broken",
+            enabled: 1,
+            space: "sp-team",
+            mode: "hub_v2",
+            endpoint: "https://hub.example.com",
+            peer_claimed: true,
+            seen: 1735689000000,
+            binding_state: "broken",
+            binding_reason: "Hub 上该 Bot 已被吊销或尚未升级至 Schema v13，请校验或清理重绑",
+            profile: { name: "GhostBot" },
+            projects: [{ id: "p-1", remote: 1 }],
+          },
+        ];
+      }
+      if (payload?.action === "device_info") return { device_id: "dev-mac", device_slug: "timonx-mac-mini" };
+      if (payload?.action === "account_bots") return [];
+      if (payload?.action === "verify") {
+        return {
+          ok: false,
+          binding_state: "broken",
+          binding_reason: "Hub 中已不存在该 Bot（可能已被其他设备吊销或 Hub 已重置）",
+        };
+      }
+      return true;
+    }
+    return null;
+  });
+
   await act(async () => {
     root.render(<PrivateBots />);
   });
 
-  // 点修改权限：回显已授权白名单 p-1，再追加 p-2 并打开「允许 Bot 在本机开任务」
-  const editBtn = [...container.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "修改权限")!;
-  await act(async () => editBtn.click());
+  // 1. 待确认配对在独立区块，不混入已绑定卡片
+  expect(container.querySelector('[data-testid="bot-pending-bot-pending"]')).not.toBeNull();
+  expect(container.querySelector('[data-testid="bot-card-bot-pending"]')).toBeNull();
 
-  const checkboxes = [...container.querySelectorAll<HTMLInputElement>('.bot-proj-item input[type="checkbox"]')];
+  // 2. 已确认但未收到真实心跳：绝不假绿「已连通」，明确显示「待首次连通」
+  expect(container.querySelector('[data-testid="bot-status-bot-await"]')?.textContent).toBe("待首次连通");
+  expect(container.querySelector('[data-testid="bot-health-bot-await"]')?.textContent).toContain("miaomo-bot auth status");
+
+  // 3. Hub 404/失效记录：显示红标「连接异常」及具体原因，点「验证连接」触发 verify
+  expect(container.querySelector('[data-testid="bot-status-bot-broken"]')?.textContent).toBe("连接异常");
+  expect(container.querySelector('[data-testid="bot-health-bot-broken"]')?.textContent).toContain("Hub 上该 Bot 已被吊销");
+
+  const brokenCard = container.querySelector('[data-testid="bot-card-bot-broken"]')!;
+  const verifyBtn = [...brokenCard.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+    b.textContent?.includes("验证连接"),
+  )!;
+  await act(async () => verifyBtn.click());
+  expect(mocks.invoke).toHaveBeenCalledWith(
+    "private_bot",
+    expect.objectContaining({ action: "verify", data: { id: "bot-broken" } }),
+  );
+});
+
+test("独立权限隔离弹窗支持修改白名单、开启本机开任务与吊销，以及高级唤醒操作回归", async () => {
+  await act(async () => {
+    root.render(<PrivateBots />);
+  });
+
+  // 展开高级操作验证 B7 回归（未配置唤醒时「测试」按钮禁用）
+  expect([...container.querySelectorAll("button")].find((b) => b.textContent === "测试")).toBeUndefined();
+  const cardAdvBtn = container.querySelector<HTMLButtonElement>(".bot-card-adv button.bot-adv-toggle")!;
+  await act(async () => cardAdvBtn.click());
+  const testBtn = [...container.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "测试")!;
+  expect(testBtn.disabled).toBe(true);
+  expect(testBtn.title).toContain("尚未配置唤醒");
+
+  // 打开「权限隔离」弹窗修改白名单并开启本机开任务
+  const permBtn = [...container.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+    b.textContent?.includes("权限隔离"),
+  )!;
+  await act(async () => permBtn.click());
+
+  const permDialog = document.body.querySelector('[data-testid="bot-perm-dialog"]')!;
+  expect(permDialog).not.toBeNull();
+  const checkboxes = [...permDialog.querySelectorAll<HTMLInputElement>('.bot-proj-item input[type="checkbox"]')];
   expect(checkboxes[0].checked).toBe(true);
   expect(checkboxes[1].checked).toBe(false);
   await act(async () => checkboxes[1].click());
 
-  const localSwitch = container.querySelector<HTMLInputElement>('input[aria-label="允许 Bot 在本机开任务"]')!;
+  const localSwitch = permDialog.querySelector<HTMLInputElement>('input[aria-label="允许 Bot 在本机开任务"]')!;
   await act(async () => localSwitch.click());
 
-  const saveBtn = [...container.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "保存权限")!;
+  const saveBtn = [...document.body.querySelectorAll<HTMLButtonElement>(".dialog-f button")].find(
+    (b) => b.textContent === "保存权限",
+  )!;
   await act(async () => saveBtn.click());
 
   expect(mocks.invoke).toHaveBeenCalledWith(
@@ -229,25 +404,22 @@ test("Bot 支持修改项目白名单、开关本机开任务以及确认后吊�
         id: "bot-1",
         projects: ["p-1", "p-2"],
         remote: true,
+        max_runtime_mode: "auto",
       }),
     }),
   );
 
-  // 点吊销：弹出确认后调用 revoke
+  // 点吊销：确认后调用 revoke
   const revokeBtn = [...container.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "吊销")!;
   await act(async () => revokeBtn.click());
-
   expect(mocks.confirmDialog).toHaveBeenCalled();
   expect(mocks.invoke).toHaveBeenCalledWith(
     "private_bot",
-    expect.objectContaining({
-      action: "revoke",
-      data: expect.objectContaining({ id: "bot-1" }),
-    }),
+    expect.objectContaining({ action: "revoke", data: { id: "bot-1" } }),
   );
 });
 
-test("第 2 台设备自动发现同账号已绑定的 Bot，点「允许控制本机」免 CLI 一键授权并支持单机停用", async () => {
+test("第 2 台设备发现同账号已绑定 Bot 后须明确勾选本机项目白名单接入，并支持单机停用与 Wake 2.0 图形配置", async () => {
   mocks.invoke.mockImplementation(async (cmd: string, payload?: { action?: string }) => {
     if (cmd === "private_bot") {
       if (payload?.action === "list") {
@@ -257,6 +429,8 @@ test("第 2 台设备自动发现同账号已绑定的 Bot，点「允许控制�
             space: "sp-team",
             mode: "hub_v2",
             enabled: 1,
+            seen: 1735689600000,
+            binding_state: "connected",
             endpoint: "https://hub.example.com",
             fingerprint: "ab12 cd34",
             wake_configured: true,
@@ -294,17 +468,27 @@ test("第 2 台设备自动发现同账号已绑定的 Bot，点「允许控制�
     root.render(<PrivateBots />);
   });
 
-  // 发现同账号其他设备已绑定的 Bot，展示公钥短指纹和在线状态，点一键授权调用 authorize_local
-  const accountCard = container.querySelector('[data-testid="account-bot-bot-hub-2"]');
-  expect(accountCard).not.toBeNull();
-  expect(accountCard!.textContent).toContain("GrokOps");
-  expect(accountCard!.textContent).toContain("ef56 7890");
-  expect(accountCard!.textContent).toContain("timonx-mac-mini · 在线");
+  const accountCard = container.querySelector('[data-testid="account-bot-bot-hub-2"]')!;
+  expect(accountCard.textContent).toContain("GrokOps");
+  expect(accountCard.textContent).toContain("ef56 7890");
+  expect(accountCard.textContent).toContain("timonx-mac-mini · 在线");
 
-  const authBtn = [...accountCard!.querySelectorAll<HTMLButtonElement>("button")].find(
-    (b) => b.textContent === "允许控制本机",
+  const authBtn = [...accountCard.querySelectorAll<HTMLButtonElement>("button")].find(
+    (b) => b.textContent === "配置权限并接入本机",
   )!;
   await act(async () => authBtn.click());
+
+  const authDialog = document.body.querySelector('[data-testid="bot-auth-local-dialog"]')!;
+  expect(authDialog).not.toBeNull();
+  // 默认不偷偷全选，先勾选 p-1 再确认授权
+  const confirmAuthBtn = [...document.body.querySelectorAll<HTMLButtonElement>(".dialog-f button")].find(
+    (b) => b.textContent === "确认授权本机",
+  )!;
+  expect(confirmAuthBtn.disabled).toBe(true);
+  await act(async () => authDialog.querySelector<HTMLInputElement>('.bot-proj-item input[type="checkbox"]')!.click());
+  expect(confirmAuthBtn.disabled).toBe(false);
+  await act(async () => confirmAuthBtn.click());
+
   expect(mocks.invoke).toHaveBeenCalledWith(
     "private_bot",
     expect.objectContaining({
@@ -313,12 +497,12 @@ test("第 2 台设备自动发现同账号已绑定的 Bot，点「允许控制�
         id: "bot-hub-2",
         space: "sp-team",
         bot_name: "GrokOps",
-        projects: ["p-1", "p-2"],
+        projects: ["p-1"],
       }),
     }),
   );
 
-  // hub_v2 已绑定卡片区分「停用本机」与「全局吊销」，并展示 Wake 2.0 图形配置与响铃历史
+  // hub_v2 卡片区分「停用本机」与「全局吊销」并保留 Wake 2.0 图形直配与响铃历史
   const hubCard = container.querySelector('[data-testid="bot-card-bot-hub-1"]')!;
   const ungrantBtn = [...hubCard.querySelectorAll<HTMLButtonElement>("button")].find(
     (b) => b.textContent === "停用本机",
@@ -326,31 +510,22 @@ test("第 2 台设备自动发现同账号已绑定的 Bot，点「允许控制�
   await act(async () => ungrantBtn.click());
   expect(mocks.invoke).toHaveBeenCalledWith(
     "private_bot",
-    expect.objectContaining({
-      action: "ungrant_local",
-      data: expect.objectContaining({ id: "bot-hub-1" }),
-    }),
+    expect.objectContaining({ action: "ungrant_local", data: { id: "bot-hub-1" } }),
   );
 
-  // 展开高级操作 -> 打开 Wake 2.0 图形配置（允许本机/Tailscale + Bearer）
   const advBtn = hubCard.querySelector<HTMLButtonElement>(".bot-card-adv button.bot-adv-toggle")!;
   await act(async () => advBtn.click());
   expect(container.querySelector('[data-testid="bot-wake-hist-bot-hub-1"]')?.textContent).toContain("HTTP 200");
 
-  const wakeBtn = [...hubCard.querySelectorAll<HTMLButtonElement>("button")].find(
-    (b) => b.textContent === "配置唤醒",
-  )!;
+  const wakeBtn = [...hubCard.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "配置唤醒")!;
   await act(async () => wakeBtn.click());
   const urlInput = container.querySelector<HTMLInputElement>('input[aria-label="唤醒 Webhook 地址"]')!;
   const authInput = container.querySelector<HTMLInputElement>('input[aria-label="唤醒 Authorization 头"]')!;
   const privCheck = container.querySelector<HTMLInputElement>('input[aria-label="允许唤醒本机回环或局域网 / Tailscale 地址"]')!;
 
   await act(async () => {
-    const setVal = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
-    setVal.call(urlInput, "http://127.0.0.1:8787/wake");
-    urlInput.dispatchEvent(new Event("input", { bubbles: true }));
-    setVal.call(authInput, "Bearer demo-wake");
-    authInput.dispatchEvent(new Event("input", { bubbles: true }));
+    setInputValue(urlInput, "http://127.0.0.1:8787/wake");
+    setInputValue(authInput, "Bearer demo-wake");
     privCheck.click();
   });
 
