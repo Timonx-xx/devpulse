@@ -231,7 +231,7 @@ function buildBridgeScript(controlUrl, cfg) {
       policy: "on_demand",
       weight: 80,
       tags: ["feishu", "outbox", "retry"],
-      covers: ["crates/devpulse-hub/src/feishu_sync.rs"],
+      covers: ["crates/devpulse-hub/src/adapters/feishu_sync.rs"],
       inferred: false,
       summary: "多维表回写成功后必须同步触发 sync_capsule_card_now，防止断网恢复后卡片卡在待认领。",
       updated_at: now - 3600_000 * 12,

@@ -301,7 +301,7 @@ pub fn ensure_feishu_intake_routing_migrations(conn: &Connection) -> rusqlite::R
            bound_by   TEXT NOT NULL,
            updated_at INTEGER NOT NULL
          );
-         CREATE TABLE IF NOT EXISTS bitable_writeback_outbox (
+         CREATE TABLE IF NOT EXISTS adapter_outbox (
            id            TEXT PRIMARY KEY,
            capsule_id    TEXT NOT NULL,
            source_ref    TEXT NOT NULL,
@@ -317,18 +317,18 @@ pub fn ensure_feishu_intake_routing_migrations(conn: &Connection) -> rusqlite::R
            created_at    INTEGER NOT NULL,
            updated_at    INTEGER NOT NULL
          );
-         CREATE INDEX IF NOT EXISTS idx_writeback_outbox_due ON bitable_writeback_outbox(next_retry_at);
-         CREATE INDEX IF NOT EXISTS idx_writeback_outbox_ref ON bitable_writeback_outbox(source_ref);",
+         CREATE INDEX IF NOT EXISTS idx_writeback_outbox_due ON adapter_outbox(next_retry_at);
+         CREATE INDEX IF NOT EXISTS idx_writeback_outbox_ref ON adapter_outbox(source_ref);",
     )?;
 
     // 转为「待处理」的时间；为空表示仍会自动重试
     let has_blocked: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('bitable_writeback_outbox') WHERE name='blocked_at')",
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('adapter_outbox') WHERE name='blocked_at')",
         [],
         |r| r.get(0),
     )?;
     if !has_blocked {
-        conn.execute("ALTER TABLE bitable_writeback_outbox ADD COLUMN blocked_at INTEGER", [])?;
+        conn.execute("ALTER TABLE adapter_outbox ADD COLUMN blocked_at INTEGER", [])?;
     }
 
     let mut fcc_st = conn.prepare("PRAGMA table_info(feishu_capsule_cards)")?;

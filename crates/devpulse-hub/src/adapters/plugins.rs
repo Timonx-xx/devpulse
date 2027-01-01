@@ -287,6 +287,7 @@ pub fn ingest_team_channel_intake(
             category,
         ],
     )?;
+    tx.execute("INSERT OR IGNORE INTO external_entity_links VALUES(?,?,?)",params![source_kind,cap_id,req.channel_id])?;
     tx.commit()?;
 
     // SSE 仅按项目成员广播轻量信号，绝不把标题/正文放上总线
@@ -507,6 +508,7 @@ pub async fn http_channel_card_action(
 /// Hub 落库后也可主动调用子进程的 `channel/render_card` 与 `channel/update_card`（自动脱敏）。
 pub struct HubChannelPluginBridge {
     pub slug: String,
+    hub:Hub,
     stdin: Mutex<ChildStdin>,
     child: Mutex<Child>,
     next_id: AtomicI64,
@@ -591,11 +593,20 @@ impl HubChannelPluginBridge {
 
         let bridge = Arc::new(Self {
             slug: slug.to_string(),
+            hub:hub.clone(),
             stdin: Mutex::new(stdin),
             child: Mutex::new(child),
             next_id: AtomicI64::new(2),
         });
 
+        let weak=Arc::downgrade(&bridge);
+        tokio::spawn(async move{
+            while let Some(adapter)=weak.upgrade(){
+                crate::adapters::ChannelAdapter::drain(adapter.as_ref(),&adapter.hub).await;
+                drop(adapter);
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
         let bridge_c = bridge.clone();
         let slug_c = slug.to_string();
         tokio::spawn(async move {
@@ -675,13 +686,22 @@ impl HubChannelPluginBridge {
         } else {
             "channel/render_card"
         };
-        self.send_raw(&json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": card,
-        }))
-        .await
+        let message=json!({"jsonrpc":"2.0","id":id,"method":method,"params":card});
+        let pending=new_id();
+        let now=now_ms();
+        self.hub.db().execute("INSERT INTO adapter_outbox(id,capsule_id,source_ref,app_token,table_id,record_id,stage,payload_json,next_retry_at,created_at,updated_at,adapter,lease_until)
+        VALUES(?1,?2,?3,'','','',?4,?5,?6,?6,?6,?7,?6+60000)",params![pending,capsule_id,channel_id,method,message.to_string(),now,format!("plugin:{}",self.slug)]).map_err(|e|e.to_string())?;
+        self.deliver(&pending,&message).await
+    }
+    async fn deliver(&self,oid:&str,message:&Value)->Result<(),String>{
+        let result=self.send_raw(message).await;
+        let db=self.hub.db();
+        if result.is_ok(){
+            db.execute("DELETE FROM adapter_outbox WHERE id=?",[oid])
+        }else{
+            db.execute("UPDATE adapter_outbox SET attempts=attempts+1,lease_until=0,next_retry_at=?1+30000,blocked_at=CASE WHEN attempts>=7 THEN ?1 END WHERE id=?2",params![now_ms(),oid])
+        }.map_err(|e|e.to_string())?;
+        result
     }
 
     pub async fn shutdown(&self) {
@@ -985,5 +1005,21 @@ printf '%s\n' "$render_line" >> "$OUT"
         .0;
         assert_eq!(ok["ok"], json!(true));
         assert_eq!(ok["status"], json!("pool"));
+    }
+}
+
+impl crate::adapters::ChannelAdapter for HubChannelPluginBridge {
+    async fn drain(&self,hub:&Hub)->usize{
+        let name=format!("plugin:{}",self.slug);
+        let item={
+            let db=hub.db();
+            if crate::ensure_open(&db).is_err()||crate::migration::is_write_frozen(&db){return 0;}
+            db.query_row("UPDATE adapter_outbox SET lease_until=?1+60000 WHERE id=(SELECT id FROM adapter_outbox WHERE adapter=?2 AND blocked_at IS NULL AND lease_until<=?1 AND next_retry_at<=?1 ORDER BY created_at LIMIT 1) RETURNING id,payload_json",params![now_ms(),name],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))
+        };
+        if let Ok((id,raw))=item && let Ok(frame)=serde_json::from_str(&raw){
+            let _=self.deliver(&id,&frame).await;
+            return 1;
+        }
+        0
     }
 }

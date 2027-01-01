@@ -6,28 +6,44 @@
 //!
 //! 运行：`devpulse-hub --listen 0.0.0.0:7878 --data ./hub-data`
 
+mod adapters;
 mod attachment_store;
+#[path = "kernel/audit.rs"]
 mod audit;
 mod backup;
+#[path = "domains/collab.rs"]
 mod collab;
+#[path = "adapters/feishu.rs"]
 mod feishu;
+#[path = "adapters/feishu_bot.rs"]
 mod feishu_bot;
+#[path = "adapters/feishu_sync.rs"]
 mod feishu_sync;
+#[path = "domains/handover.rs"]
 mod handover;
+#[path = "domains/kb.rs"]
 mod kb;
 mod migration;
+#[path = "identity/owner.rs"]
 mod owner;
+#[path = "kernel/upgrade.rs"]
 mod upgrade;
 mod patch_store;
+#[path = "adapters/plugins.rs"]
 mod plugins;
+#[path = "domains/projects.rs"]
 mod projects;
 mod recovery;
 mod replica;
+#[path = "domains/requirements.rs"]
 mod requirements;
+#[path = "domains/store.rs"]
 mod store;
 mod mcp;
 mod relay;
+#[path = "kernel/stream.rs"]
 mod stream;
+#[path = "mesh/private_bots.rs"]
 mod private_bots;
 mod kernel;
 mod mesh;
@@ -346,7 +362,9 @@ pub(crate) fn run_all_migrations(
     collab::ensure_migrations(conn).map_err(|e| format!("升级多人协作单字段失败：{e}"))?;
     // 须在 M3 之后：M3 可能重建 capsules 表
     ensure_capsule_category_column(conn).map_err(|e| format!("升级胶囊类别列失败：{e}"))?;
+    adapters::upgrade(conn).map_err(|e|e.to_string())?;
     feishu::ensure_feishu_intake_routing_migrations(conn).map_err(|e| format!("升级飞书群聊分流与卡片状态表失败：{e}"))?;
+    adapters::init(conn).map_err(|e|e.to_string())?;
     requirements::ensure_requirement_migrations(conn).map_err(|e| format!("升级需求拆解分发表失败：{e}"))?;
     kb::ensure_kb_migrations(conn, path).map_err(|e| format!("升级共享知识库表失败：{e}"))?;
     replica::ensure_replica_migrations(conn, cipher).map_err(|e| format!("升级完整加密副本表失败：{e}"))?;
@@ -2284,7 +2302,7 @@ async fn claim_capsule(State(hub): State<Hub>, headers: HeaderMap, Path(id): Pat
     let writeback = feishu_sync::maybe_writeback_claim(&hub, &id, &source_meta, &user.id, &user.display_name).await;
     if writeback.get("ok").and_then(Value::as_bool) == Some(true) {
         let _ = hub.db().execute(
-            "DELETE FROM bitable_writeback_outbox WHERE capsule_id=?1 AND stage='claim'",
+            "DELETE FROM adapter_outbox WHERE capsule_id=?1 AND stage='claim'",
             [&id],
         );
     } else if writeback.get("attempted").and_then(Value::as_bool) == Some(true) {
@@ -3092,7 +3110,7 @@ async fn capsule_status(State(hub): State<Hub>, headers: HeaderMap, Path(id): Pa
         let wb = feishu_sync::maybe_writeback_done(&hub, &id, &source_meta, note.as_deref()).await;
         if wb.get("ok").and_then(Value::as_bool) == Some(true) {
             let _ = hub.db().execute(
-                "DELETE FROM bitable_writeback_outbox WHERE capsule_id=?1 AND stage='done'",
+                "DELETE FROM adapter_outbox WHERE capsule_id=?1 AND stage='done'",
                 [&id],
             );
         } else if wb.get("attempted").and_then(Value::as_bool) == Some(true) {
@@ -3109,7 +3127,7 @@ async fn capsule_status(State(hub): State<Hub>, headers: HeaderMap, Path(id): Pa
         let wb = feishu_sync::maybe_writeback_claim(&hub, &id, &source_meta, &actor_id, &actor_name).await;
         if wb.get("ok").and_then(Value::as_bool) == Some(true) {
             let _ = hub.db().execute(
-                "DELETE FROM bitable_writeback_outbox WHERE capsule_id=?1 AND stage='claim'",
+                "DELETE FROM adapter_outbox WHERE capsule_id=?1 AND stage='claim'",
                 [&id],
             );
         } else if wb.get("attempted").and_then(Value::as_bool) == Some(true) {

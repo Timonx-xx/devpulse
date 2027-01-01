@@ -405,7 +405,7 @@ mod tests {
         assert_eq!(r["status"], "pool");
         assert_eq!(cap(&h, "c_fs"), ("pool".into(), None));
         assert_eq!(text(&h, "SELECT card_stage FROM feishu_capsule_cards"), "pool");
-        assert_eq!(text(&h, "SELECT stage FROM bitable_writeback_outbox WHERE capsule_id='c_fs'"), "release");
+        assert_eq!(text(&h, "SELECT stage FROM adapter_outbox WHERE capsule_id='c_fs'"), "release");
         assert_eq!(text(&h, "SELECT status FROM feishu_dispatches WHERE id='d_cap'"), "cancelled");
         assert_eq!(text(&h, "SELECT decision FROM feishu_dispatch_actions WHERE dispatch_id='d_cap'"), "cancel");
     }
@@ -423,7 +423,7 @@ mod tests {
         assert_eq!(change(&h, &alice, "c_fs", "open").await.unwrap()["status"], "open");
         assert_eq!(cap(&h, "c_fs"), ("open".into(), Some("bob".into())));
         assert_eq!(text(&h, "SELECT card_stage FROM feishu_capsule_cards"), "directed_open");
-        assert_eq!(text(&h, "SELECT stage FROM bitable_writeback_outbox WHERE capsule_id='c_fs'"), "claim");
+        assert_eq!(text(&h, "SELECT stage FROM adapter_outbox WHERE capsule_id='c_fs'"), "claim");
         // 定向私发单的接收人离开后：不得公开到池里
         change(&h, &bob, "c_dir", "done").await.unwrap();
         h.db().execute("DELETE FROM hub_project_members WHERE user_id='bob'", []).unwrap();
@@ -454,7 +454,7 @@ mod tests {
             assert_eq!(cap(&h, "c_fs"), ("pool".into(), None), "{how}");
             assert_eq!(cap(&h, "c_dir").0, "declined", "{how}：私发单退回发起人，不公开");
             assert_eq!(text(&h, "SELECT card_stage FROM feishu_capsule_cards"), "pool");
-            assert_eq!(text(&h, "SELECT stage FROM bitable_writeback_outbox"), "release");
+            assert_eq!(text(&h, "SELECT stage FROM adapter_outbox"), "release");
             let live: i64 = h
                 .db()
                 .query_row(&format!("SELECT COUNT(*) FROM feishu_dispatches WHERE {ACTIVE_DISPATCH}"), [], |r| r.get(0))
