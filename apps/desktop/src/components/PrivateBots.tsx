@@ -570,6 +570,7 @@ export function PrivateBots() {
   const [wakeSecretVisible, setWakeSecretVisible] = useState(false);
   const [wakeAuth, setWakeAuth] = useState("");
   const [wakeAuthDirty, setWakeAuthDirty] = useState(false);
+  const [wakeAuthVisible, setWakeAuthVisible] = useState(false);
   const [wakeRole, setWakeRole] = useState("");
   const [wakeAllowPrivate, setWakeAllowPrivate] = useState(false);
   const [wakeShowAdv, setWakeShowAdv] = useState(false);
@@ -1005,11 +1006,20 @@ export function PrivateBots() {
         if (res.ticket_expires_at !== undefined) setWakeTicketExpiresAt(res.ticket_expires_at ?? null);
         if (
           wakeTicket &&
+          !wakeTicketDone &&
           wakeTicket.bot_id === wakeDialogBotId &&
+          wakeTicket.expires_at > Date.now() && // 自然过期不算已填写
           !res.ticket_active &&
           res.wake_configured
         ) {
           setWakeTicketDone(true);
+          // 同步网页填写的结果，避免再次保存时用旧地址覆盖
+          setWakeUrl(res.wake_summary?.url ?? "");
+          setWakeRole(res.wake_summary?.as_role ?? "");
+          setWakeAllowPrivate(Boolean(res.wake_summary?.allow_private));
+          setWakeSecret("");
+          setWakeAuth("");
+          setWakeAuthDirty(false);
           void refresh().catch(() => {});
         }
       } catch {
@@ -1025,7 +1035,7 @@ export function PrivateBots() {
       cancelled = true;
       clearInterval(timer);
     };
-  }, [wakeDialogBotId, wakeTicket]);
+  }, [wakeDialogBotId, wakeTicket, wakeTicketDone]);
 
   const markWakeCopied = (kind: "url" | "cli" | "ticket" | "secret") => {
     setWakeCopied(kind);
@@ -1038,6 +1048,7 @@ export function PrivateBots() {
     // 已配置时默认留空（保存时自动沿用旧密钥）；未配置时预生成 48 位密钥供展开高级项时随时复制
     setWakeSecret(b.wake_configured ? "" : genWakeSecret());
     setWakeSecretVisible(false);
+    setWakeAuthVisible(false);
     setWakeAuth("");
     setWakeAuthDirty(false);
     setWakeRole(b.wake_summary?.as_role ?? "");
@@ -1122,6 +1133,8 @@ export function PrivateBots() {
         as_role: wakeRole.trim(),
       });
       setWakeSecret("");
+      setWakeAuth("");
+      setWakeAuthVisible(false);
       setWakeAuthDirty(false);
       try {
         const ms = await request<number>("test", { id: b.id });
@@ -2094,6 +2107,55 @@ export function PrivateBots() {
                     ? "已自动识别为本机 / 内网地址；签名密钥自动管理，无需手动填写。"
                     : "只需填写接收通知的 Webhook 地址，签名密钥自动生成并加密保存。"}
                 </span>
+                <label className="bot-wake-lbl" htmlFor="bot-wake-auth-input">
+                  Authorization（可选）
+                </label>
+                <div className="bot-wake-link-row">
+                  <input
+                    id="bot-wake-auth-input"
+                    className="input bot-wake-mono"
+                    type={wakeAuthVisible ? "text" : "password"}
+                    autoComplete="new-password"
+                    spellCheck={false}
+                    aria-label="唤醒 Authorization 头"
+                    placeholder={
+                      !wakeLiveSummary?.has_auth_header
+                        ? "平台要求鉴权时填写，如 Bearer <token>"
+                        : wakeAuthDirty
+                          ? "保存后将清除已配置的 Authorization"
+                          : "已配置，留空保持不变，输入新值可替换"
+                    }
+                    value={wakeAuth}
+                    onChange={(e) => {
+                      setWakeAuth(e.target.value);
+                      // 输入后又删空视为没改，清除需点「清除鉴权」
+                      setWakeAuthDirty(e.target.value.trim() !== "");
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="btn small"
+                    aria-label={wakeAuthVisible ? "隐藏 Authorization" : "显示 Authorization"}
+                    disabled={!wakeAuth}
+                    onClick={() => setWakeAuthVisible((v) => !v)}
+                  >
+                    {wakeAuthVisible ? "隐藏" : "显示"}
+                  </button>
+                  {wakeLiveSummary?.has_auth_header && (
+                    <button
+                      type="button"
+                      className="btn small"
+                      onClick={() => {
+                        const clearing = wakeAuthDirty && !wakeAuth;
+                        setWakeAuth("");
+                        setWakeAuthDirty(!clearing);
+                      }}
+                    >
+                      {wakeAuthDirty && !wakeAuth ? "撤销清除" : "清除鉴权"}
+                    </button>
+                  )}
+                </div>
+                <span className="bot-wake-lbl">内容会原样作为请求头发送，需包含 Bearer 等前缀。修改后点「保存唤醒配置」生效。</span>
               </div>
 
               <div className="bot-adv-section">
@@ -2109,7 +2171,6 @@ export function PrivateBots() {
                   <span className="bot-adv-summary">
                     {[
                       "签名密钥",
-                      wakeAuth.trim() || wakeLiveSummary?.has_auth_header ? "已配 Auth" : "Authorization",
                       wakeRole.trim() ? `角色 ${wakeRole.trim()}` : "角色过滤",
                       wakeAllowPrivate ? "允许内网" : "内网开关",
                     ].join(" · ")}
@@ -2161,23 +2222,6 @@ export function PrivateBots() {
                           {wakeCopied === "secret" ? "已复制" : "复制"}
                         </button>
                       </div>
-                      <span className="bot-wake-lbl">Authorization</span>
-                      <input
-                        className="input bot-wake-mono"
-                        type="password"
-                        autoComplete="new-password"
-                        aria-label="唤醒 Authorization 头"
-                        placeholder={
-                          wakeLiveSummary?.has_auth_header && !wakeAuthDirty
-                            ? "已配置（留空保持不变，输入新值可覆盖）"
-                            : "可选，如 Bearer <token>"
-                        }
-                        value={wakeAuth}
-                        onChange={(e) => {
-                          setWakeAuth(e.target.value);
-                          setWakeAuthDirty(true);
-                        }}
-                      />
                       <span className="bot-wake-lbl">角色过滤</span>
                       <input
                         className="input bot-wake-mono"
@@ -2233,6 +2277,16 @@ export function PrivateBots() {
                                 ? `当前生效 Webhook：${wakeLiveSummary.url}。可点击下方「发送测试唤醒」确认送达。`
                                 : "配置已保存，可点击下方「发送测试唤醒」确认送达。"}
                             </p>
+                            <button
+                              type="button"
+                              className="btn small"
+                              disabled={busy}
+                              data-testid="bot-regen-wake-link"
+                              onClick={() => void generateWakeTicket(wakeDialogBot)}
+                            >
+                              <Icon name="refresh" size={13} />
+                              <span>重新生成链接</span>
+                            </button>
                           </div>
                         </div>
                       ) : (

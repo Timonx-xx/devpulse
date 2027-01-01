@@ -764,3 +764,53 @@ test("Bot 配对时自动携带通知配置：确认码步骤展示预览，核�
   expect(wakeReady.textContent).toContain("通知唤醒已自动启用");
   expect(wakeReady.textContent).toContain("http://127.0.0.1:8787/wake");
 });
+
+test("一次性链接用完后可重新生成；Authorization 直接可见，可沿用、替换或清除", async () => {
+  const base = mocks.invoke.getMockImplementation()!;
+  let active = true;
+  let issued = 0;
+  const wakes: { auth_header: string | null; keep_existing_auth: boolean }[] = [];
+  mocks.invoke.mockImplementation(async (cmd: string, args: { action: string; data: never }) => {
+    if (args?.action === "wake_ticket") {
+      active = true;
+      issued += 1;
+      return { bot_id: "bot-1", ticket: `t${issued}`, url: `http://127.0.0.1:17880/wake/t${issued}`, cli_command: "x", expires_at: Date.now() + 1_800_000, channel: "local" };
+    }
+    if (args?.action === "wake_status") {
+      return { wake_configured: true, wake_summary: { url: "https://new.example.com/wake", has_auth_header: true }, wake_history: [], ticket_active: active };
+    }
+    if (args?.action === "wake_config") wakes.push(args.data);
+    return base(cmd, args);
+  });
+  vi.useFakeTimers();
+  try {
+    await act(async () => root.render(<PrivateBots />));
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="bot-wake-entry-bot-1"]')!.click());
+    const dialog = document.body.querySelector('[data-testid="bot-wake-dialog"]')!;
+    const button = (text: string) => [...dialog.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === text)!;
+    await act(async () => dialog.querySelector<HTMLButtonElement>('[data-testid="bot-wake-link-toggle"]')!.click());
+    await act(async () => dialog.querySelector<HTMLButtonElement>('[data-testid="bot-gen-wake-link"]')!.click());
+
+    active = false; // 对方已在网页提交
+    await act(async () => { await vi.advanceTimersByTimeAsync(2100); });
+    expect(dialog.querySelector('[data-testid="bot-wake-ticket-done"]')).not.toBeNull();
+    expect(dialog.querySelector<HTMLInputElement>('input[aria-label="唤醒 Webhook 地址"]')!.value).toBe("https://new.example.com/wake");
+
+    await act(async () => dialog.querySelector<HTMLButtonElement>('[data-testid="bot-regen-wake-link"]')!.click());
+    await act(async () => { await vi.advanceTimersByTimeAsync(2100); });
+    expect(dialog.querySelector<HTMLInputElement>('input[aria-label="一次性唤醒配置链接"]')!.value).toContain("/wake/t2");
+
+    const save = () => act(async () => button("保存唤醒配置").click());
+    const auth = () => dialog.querySelector<HTMLInputElement>('input[aria-label="唤醒 Authorization 头"]')!;
+    await save();
+    await act(async () => setInputValue(auth(), "Bearer next"));
+    await save();
+    expect(auth().value).toBe("");
+    await act(async () => { await vi.advanceTimersByTimeAsync(2100); });
+    await act(async () => button("清除鉴权").click());
+    await save();
+    expect(wakes.map((w) => [w.auth_header, w.keep_existing_auth])).toEqual([[null, true], ["Bearer next", false], [null, false]]);
+  } finally {
+    vi.useRealTimers();
+  }
+});

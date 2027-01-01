@@ -1,5 +1,11 @@
 # 变更记录
 
+## devpulse：修复唤醒一次性链接无法重新生成，Authorization 可直接配置（v0.2.171）（Hub 同步：可选，Schema 仍为 v14）
+
+- **Hub 同步说明（Schema 仍为 v14）**：桌面端修复不依赖 Hub 升级；Hub 托管的一次性网页要显示新版 Authorization 位置，需升级 Hub。
+- **1. 一次性链接（`PrivateBots.tsx`）**：完成态新增「重新生成链接」；已有配置时链接自然过期不再误判为已填写；网页提交后同步弹窗内的地址、角色与内网开关，避免再次保存时用旧值覆盖。
+- **2. Authorization（`PrivateBots.tsx`、`wake_page.rs`）**：移到主区域，支持显示、替换、清除与撤销清除；留空沿用已有值，保存后清空输入框。网页表单写明留空即不携带。
+
 ## devpulse：品牌一键接入、远程管理电脑、手机签批与远程 MCP（v0.2.170）（Hub 同步：远程功能需升级，Schema v13 → v14）
 
 - **Hub 同步说明（Schema v14）**：手机签批、管理其他电脑、远程 MCP 需要升级 Hub，启动时自动备份并迁移数据库；`/api/health` 的 `features` 新增 `remote_mcp`、`device_rpc`、`phone_approval`。通信协议版本不变，旧桌面端可继续连接。品牌预设、消息钩子、历史导入、单 Agent 代理、应用内安装、授权有效期不依赖新 Hub。

@@ -4,6 +4,11 @@
 
 ## 近期重点版本速览
 
+### [v0.2.171](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.171)（修复唤醒一次性链接无法重新生成，Authorization 可直接配置 · **Schema 仍为 v14**）
+
+- **一次性链接可重新生成**：链接用完后可直接签发新的，不再卡在「已完成」；链接自然过期也不再误显示为已完成。
+- **Authorization 可直接配置**：从高级选项移到唤醒配置主区域，可填写、显示、替换或清除；一次性网页同步调整，团队 Hub 上的网页需升级 Hub 后才会更新。
+
 ### [v0.2.170](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.170)（品牌一键接入、远程管理电脑、手机签批与远程 MCP · **远程功能需升级 Hub 至 Schema v14；其余无需 Hub**）
 
 - **Bot 接入更省事**：选 Claude Code / Codex / Grok / OpenClaw / Muse 即生成对应指令，缺少 `miaomo-bot` 时先校验 SHA-256 再安装；Claude Code 与 Codex 可用 `miaomo-bot hook` 自动带入新消息。授权默认 30 天，可选 7 / 90 天或长期，支持续期。

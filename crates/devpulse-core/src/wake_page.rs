@@ -330,8 +330,14 @@ details.adv[open] summary::after {{ content: "收起"; }}
       <span id="privHint" class="priv-badge">已自动识别为本机 / 内网地址</span>
     </div>
 
+    <div class="field">
+      <label class="lbl" for="auth">Authorization 请求头（可选）</label>
+      <input id="auth" class="mono" type="text" placeholder="例如 Bearer &lt;token&gt;" autocomplete="off" spellcheck="false" />
+      <span class="hint">平台要求鉴权时填写，需包含 Bearer 等前缀。留空则不携带，之前配置的也会清除。</span>
+    </div>
+
     <details class="adv" id="wakeAdv">
-      <summary>高级选项（签名密钥、Authorization、角色过滤、内网开关）</summary>
+      <summary>高级选项（签名密钥、角色过滤、内网开关）</summary>
       <div class="adv-body">
         <div class="field">
           <label class="lbl" for="secret">签名密钥（HMAC-SHA256，已自动生成）</label>
@@ -341,11 +347,6 @@ details.adv[open] summary::after {{ content: "收起"; }}
             <button type="button" class="btn" id="copySecretBtn">复制</button>
           </div>
           <span class="hint">请求头附带 X-Miaomo-Signature / X-Miaomo-Timestamp / X-Miaomo-Wake-Id。</span>
-        </div>
-
-        <div class="field">
-          <label class="lbl" for="auth">Authorization 请求头（可选）</label>
-          <input id="auth" class="mono" type="text" placeholder="例如 Bearer &lt;token&gt;" autocomplete="off" />
         </div>
 
         <div class="field">

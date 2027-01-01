@@ -37,6 +37,7 @@ export function remoteScenes(now) {
   return [
     ["bots", pane("bot"), undefined, { cmd }],
     ["bots-wizard-scope", pane("bot"), [text("连接 Bot"), `document.querySelector(".bot-ttl")?.scrollIntoView()`], { cmd }],
+    ["bots-wake", pane("bot"), [text("唤醒配置")], { cmd: { ...cmd, "private_bot:wake_status": { wake_configured: true, wake_summary: { url: "https://bot.example.com/wake", has_auth_header: true }, wake_history: [], ticket_active: false } } }],
     ["bots-remote", pane("bot"), scroll, { cmd }],
     ["bots-device", pane("bot"), text("管理 Agent"), { cmd }],
     ["agent-import", pane("engine"), text("选择会话…"), { cmd }],
