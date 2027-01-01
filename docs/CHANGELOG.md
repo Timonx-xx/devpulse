@@ -1,5 +1,22 @@
 # 变更记录
 
+## devpulse：审批卡吸底常驻与本会话全部允许、对话底部安全策略、模型/思考强度上报修复、Bot 远程 403 修复与代审批（v0.2.163）（Hub 同步：无需升级）
+
+- **Hub 同步说明（无需升级 Hub · Schema 仍为 v13）**：全部改动位于本机 Core、Runner、`miaomo-bot` CLI 与桌面端，不涉及 Hub 服务端协议或数据库迁移。
+- **1. 最新审批卡吸底可见与「本会话全部允许」（`apps/desktop/src/approvalDock.ts`、`pages/TaskPage.tsx`、`styles.css`、`workbench.css`）**：
+  - 新增 `resolvePendingApprovals` 提取全部未处理待审批条目，在 `.cmp-dock` 内新增吸底常驻的 `ApprovalDock`（最新待审批默认置底/吸底可见，并发多条支持上一条/下一条翻页），并在 `.thread` 对话流内对活跃审批去重防卡在对话中间；审批完成后自动回落至对话时间线留痕。
+  - 审批卡新增 **「本会话全部允许」** 选项，点击后原子切换当前对话安全策略为 `full_access` 并以 `acceptForSession` 放行当前待审批。
+- **2. 每个对话下方独立安全策略选择器（对标 Hermesh）（`crates/devpulse-core/src/{model.rs,store/{mod.rs,fork.rs}}`、`crates/devpulse-runner/src/engine.rs`、`apps/desktop/src-tauri/src/lib.rs`、`components/SecurityPolicyPicker.tsx`、`pages/{TaskPage,NewTaskPage}.tsx`）**：
+  - 在 `TaskDetail` 与本地 `meta`（`task_policy:<task_id>`）支持单对话安全策略持久化（`read_only` / `supervised` / `auto` / `full_access`），分叉会话自动继承，点击「开始执行」自动解除只读覆盖；`Engine::effective_runtime_mode` 优先采用单对话策略并保留 Bot `max_runtime_mode` 权限上限；Codex `ThreadCtx` 跟踪 `runtime_mode` 实现同线程跨回合热切 `approvalPolicy`/`sandboxPolicy` 不丢缓存。
+  - 新任务页与任务详情页底部输入栏常驻 `SecurityPolicyPicker`，随时切换 **只读 / 每次询问 / 工作区自动 / 全部允许**。
+- **3. 修复会话上下文「模型 / 思考强度未上报」（`crates/devpulse-runner/src/engine.rs`、`apps/desktop/src/components/SessionInfo.tsx`）**：
+  - Codex 解析顶层及 `/thread/*`、`/turn/*` 模型与 `reasoningEffort` 并透传至 `turn_start` / `streaming` 实时进度；Claude/Grok 在收到 `StreamCliEvent::Model` 时即时刷新进度并在无账单回合末落库 `model`/`effort`；ACP 同步 `thought.current` 与回合末 `effort` 落库条件。
+  - 右侧栏 `SessionInfo`「上下文与运行」按「当前回合账单 → 实时进度 → 同会话历史回合 → 分叉来源 → Agent 默认配置」回退展示模型与推理强度。
+- **4. 修复私人 Bot `remote start / answer / steer` 403 并支持 Bot 代审批（`crates/devpulse-runner/src/bot_gateway/{mod,owner}.rs`、`crates/devpulse-runner/src/engine.rs`、`crates/devpulse-bot/src/lib.rs`、`apps/desktop/src/components/PrivateBots.tsx`）**：
+  - 修复 `bot_gateway::process` / `handle` 将已通过签名与令牌认证的业务错误全部折返为 HTTP `403 Forbidden` 并计入失败限流的问题，改为随加密 `reply` 返回明确错误信息（仅未认证/验签失败/重放仍返 403）。
+  - 放宽 `owner.rs` 任务归属校验：允许 Bot 操作其白名单内开启远程权限的任意本机任务（仅阻止跨 Bot 访问），`owner/start` 与 `owner/devices` 支持 `agent`/`local_agent` 别名、缺省自动择优与自定义已启用 ACP Agent，并支持透传 `security_policy` / `read_only`。
+  - 新增 `Engine::pending_approvals_for_task`；`owner/watch` 返回 `pending_approvals` 详情列表，开放 `owner/approvals` 与 `owner/approve`（及 `answer` 附带 `decision`）供 Bot 代审批；`miaomo-bot` CLI 新增 `remote approvals`、`remote approve --task ... [--approval-id ID] [--decision ...]` 与 `--policy` / `--read-only` 参数。
+
 ## devpulse：桌面毛线小猫原稿还原（v0.2.162）（Hub 同步：无需升级）
 
 - 桌面小组件按原稿重新描绘猫耳、单点眼、背部、卷尾、爪子和蓝色线球，去掉底部阴影。空闲时小猫趴着看球，悬停时抬头翘尾。

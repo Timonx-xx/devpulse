@@ -35,8 +35,8 @@
 - **多设备最小权限接入**：Hub v2 模式下，第 2..N 台电脑在「同账号其他设备已绑定的 Bot」区点击 **「配置权限并接入本机」**，核对指纹并**明确勾选当前电脑的白名单项目与隔离策略**后生效（不继承其他设备目录权限）。
 - **严格隔离执行**：
   - 项目白名单：未勾选项目对 Bot 彻底不可见；取消勾选或删除项目后立即中断关联回合与本机任务；
-  - 允许调用的本机 Agent 白名单：仅限指定内置编码 Agent；
-  - 审批留桌面与独立 worktree：Bot 发起的本机任务强制使用独立 Git worktree、绝不继承全局 `FullAccess`（`supervised` 模式每步均需桌面确认），网关拒绝所有远程审批 RPC（`ApprovalDesktopOnly`），触发审批时推送 `news.approval_needed`；
+  - 允许调用的本机 Agent 白名单：支持所有已启用的本地内置及自定义 ACP 编码 Agent（按白名单过滤）；
+  - 独立 worktree、权限上限与 Bot 代审批：Bot 发起的本机任务强制使用独立 Git worktree、绝不继承全局 `FullAccess`（`supervised` 模式每步均需确认），触发审批时推送 `news.approval_needed`；已授权 Bot 可在白名单项目内通过 `remote watch` / `remote approvals` 查看待审批详情并通过 `remote approve` 代审批（或直接在桌面吸底审批卡处理）；认证通过后的业务错误均随加密响应返回可读原因，不再误报 403；
   - 单机停用 vs 全局吊销：Hub v2 可在单台电脑点「停用本机」（不影响他机），点「全局吊销」通过 Hub SSE `private_bot.revoked` 广播让所有在线设备即时终止关联任务。
 
 ## 4. 默认 `0600` 文件凭据存储与已有钥匙串迁移（对标 Hermesh）
@@ -78,9 +78,12 @@ miaomo-bot remote start --project timonx-pc/miaomo --agent codex --text '运行�
 miaomo-bot outbox list
 miaomo-bot outbox cancel <MSG_ID>
 
-# 使用返回的自路由句柄 <dtag>:<task_id> 查进展、纠偏、停机或看 Diff（自动路由至目标设备）
+# 使用返回的自路由句柄 <dtag>:<task_id> 查进展、纠偏、代审批、停机或看 Diff（自动路由至目标设备；支持白名单项目内任意本机任务）
 miaomo-bot remote watch --task <DTAG:TASK_ID>
+miaomo-bot remote approvals --task <DTAG:TASK_ID>
+miaomo-bot remote approve --task <DTAG:TASK_ID> --decision accept        # 支持 accept / acceptForSession / decline / cancel（默认最新一条待审批）
 miaomo-bot remote diff --task <DTAG:TASK_ID>
+miaomo-bot remote answer --task <DTAG:TASK_ID> --text '按确认方案继续修改'
 miaomo-bot remote steer --task <DTAG:TASK_ID> --text '优先跑核心单测'
 miaomo-bot remote stop --task <DTAG:TASK_ID>
 ```
