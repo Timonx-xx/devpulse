@@ -1,5 +1,22 @@
 # 变更记录
 
+## devpulse：全 App 复杂配置 P0–P2 全面瘦身与安全交互修复（v0.2.168）（Hub 同步：无需升级，Schema 仍为 v13）
+
+- **Hub 同步说明（无需升级 Hub · Schema 仍为 v13）**：全部改动位于桌面端 UI 与交互状态层，不涉及 Hub 协议或数据库迁移。
+- **1. P0 安全与高频交互修复（`PrivateBots.tsx`、`AgentProbeView.tsx`、`AgentsSection.tsx`、`NewTaskPage.tsx`）**：
+  - `PrivateBots` 唤醒高级选项中签名密钥与 `Authorization` 输入框默认使用 `type="password"`（`autoComplete="new-password"`）掩码显示并提供「显示 / 隐藏」切换，叠加 `v0.2.167` 留空沿用旧密钥机制防止明文暴露与误覆写；加固 `pollWake` 对非对象响应的容错，并统一「全部允许」命名。
+  - `AgentProbePanel` 支持 `openSettingsLabel` 自定义文案，`AgentDetailPage` 传入 `onOpenSettings` 直接展开并定位到本页「高级配置（驱动与启动参数）」，消除自我跳转与误切冲突页签。
+  - `NewTaskPage` 高级面板移除重复的「工作方式」「先看方案，再动手改」「随便聊聊」三项开关，顶栏项目选择器常驻提供「临时会话」，工作区模式与只读策略分别统一由顶栏「工作区模式」与底栏 `SecurityPolicyPicker` 控制。
+  - `AgentsSection` 全局「默认权限」复用 `SECURITY_POLICY_OPTIONS`，统一命名为 **每次询问 / 工作区自动 / 全部允许**（单对话另支持 **只读**）。
+- **2. P1 补齐 `expertMode` 边界与专家项折叠（`AgentsSection.tsx`、`SessionInfo.tsx`、`TaskPage.tsx`、`NewTaskPage.tsx`、`KbContextBill.tsx`、`PluginsSection.tsx`、`ConnectorsSection.tsx`、`PersonalDocsAdvanced.tsx`、`SettingsPage.tsx`）**：
+  - `AgentsSection` 列表「冲突 N」徽标、详情页「规则、Skills 与 MCP」整块默认折叠，且冲突页签、项目冲突策略、Token 估算、MCP 环境变量键名与只读标定接入 `expertMode` 门控。
+  - `SessionInfo` 原始 Token 计数接入 `expertMode.tokenBill` 门控；`TaskPage` 步骤流与更多菜单默认使用大白话文案，仅开启专家模式后显示 `L0/L1/L2` 与 `tok` 估算；`NewTaskPage` 与 `KbContextBill` 在关闭 `ruleConflicts` 时隐藏重复设置徽标，并移除单任务卡片内静默翻转全局 `expertMode` 的按钮。
+  - `PluginsSection` 折叠「HTTPS 安装与开发者模式」与插件详情「签名与权限明细」「stderr 日志」，插件启用开关统一改为 `.switch`；`ConnectorsSection` 折叠 Grafana 查询限制、环境变量配置助手与 stdio 子进程变量名；`PersonalDocsAdvanced` 在单应用共用模式下默认折叠独立文档应用配置并隐藏 `17879` 回调端口；`SettingsPage` 折叠资料用量上限、任务运行保护阈值与规则冲突处理方式，隐藏「单次自动清理上限」。
+- **3. P2 入口合并、胶囊折叠与迁移去重（`TeamPage.tsx`、`FeishuSection.tsx`、`TeamStoragePanel.tsx`、`CapsulesPage.tsx`、`HubMigrationWizard.tsx`、`SyncSection.tsx`、`AgentsSection.tsx`、`store.ts`、`App.tsx`）**：
+  - 移除 `TeamPage` 重复的「飞书」页签，通讯录「绑定本人飞书 / 管理飞书绑定」携带 `spaceId` 直达「设置 → 飞书」唯一入口；合并 `TeamPage` 的「备份」与「存储治理」为「备份与存储」单页签，并默认折叠 `TeamStoragePanel` 的 6 项配额参数。
+  - `CapsulesPage` 新建弹窗默认折叠 Layer 2 交接信息四字段，内置启用超大图自动压缩与恢复前自动 `fetch` 并移除多余开关；`SyncSection` 隐藏同步仓历史压缩提示与手动按钮；`AgentsSection` 隐藏 `explorer_tier` 下拉与未安装行启用开关。
+  - `HubMigrationWizard` Step 3 自动复用 Step 1 已验证的新中心地址与加密口令（支持按需展开修改），默认折叠 Step 2 的 29 行计数矩阵 / SHA-256 哈希与 Step 1 / Step 3 高级迁移动作勾选项；新增 `tests/he_audit_p0_p2.test.tsx` 等全套前端回归测试（110 文件 625/625 全绿）。
+
 ## devpulse：简化 Bot 唤醒配置（配对自动带通知配置、默认单字段、高级项折叠）与界面文案清理（v0.2.167）（Hub 同步：可选同步升级，Schema 仍为 v13）
 
 - **Hub 同步说明（可选同步升级 · Schema 仍为 v13，无数据库迁移）**：Hub `POST /wake/{ticket}` 与 `wake/configure` 支持省略 `secret` 时自动生成 48 位随机签名密钥并在响应回传，省略 `allow_private` 时按目标地址自动识别本机/内网/Tailscale。无表结构变更；不升级 Hub 时桌面端配对自动带通知、自动生成密钥与同步 `bridge/wake/set` 均可正常工作。
