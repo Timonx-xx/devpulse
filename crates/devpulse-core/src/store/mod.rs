@@ -10,6 +10,7 @@ mod feishu;
 pub mod fork;
 pub mod highlights;
 pub mod hub_dispatch;
+pub mod imports;
 pub mod jobs;
 pub mod migrations;
 pub mod plugins;

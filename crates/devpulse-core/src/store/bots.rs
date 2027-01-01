@@ -69,6 +69,32 @@ CREATE TABLE IF NOT EXISTS bot_event_dedup(
  PRIMARY KEY(turn_id, event_id)
 );
 "#;
+
+/// 授权有效期与受信设备（手机签批、跨设备管理），仅本机使用。
+pub const SCHEMA_V3: &str = r#"
+ALTER TABLE external_bots ADD COLUMN grant_ttl_ms INTEGER;
+ALTER TABLE external_bots ADD COLUMN grant_expires INTEGER;
+ALTER TABLE external_bots ADD COLUMN expiry_settled INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE trusted_peers(
+ kind TEXT NOT NULL CHECK(kind IN ('device','phone')),
+ space TEXT NOT NULL,
+ id TEXT NOT NULL,
+ name TEXT NOT NULL,
+ sign_key TEXT NOT NULL,
+ seal_key TEXT NOT NULL DEFAULT '',
+ created_at INTEGER NOT NULL,
+ last_seen INTEGER,
+ PRIMARY KEY(kind,space,id)
+);
+"#;
+/// 可选授权有效期：7 / 30 / 90 天；其余取值一律视为非法，避免前端误传出永久授权。
+pub fn parse_ttl_days(days: Option<i64>) -> Result<Option<i64>> {
+    match days {
+        None | Some(0) => Ok(None),
+        Some(d @ (7 | 30 | 90)) => Ok(Some(d * 86_400_000)),
+        _ => Err(StoreError::Invalid("授权有效期仅支持 7 / 30 / 90 天或长期".into())),
+    }
+}
 /// 权限收紧或吊销后需要引擎即时收敛的对象。
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct BotStopTargets {
@@ -304,6 +330,7 @@ impl Store {
                   'profile',json(profile),'enabled',enabled,'seen',last_seen,'expires',expires,
                   'mode',mode,'device_id',coalesce(device_id,?2),'grant_version',grant_version,
                   'all_projects',all_projects,'remote_default',remote_default,
+                  'grant_ttl_ms',grant_ttl_ms,'grant_expires',grant_expires,'grant_expired',json(CASE WHEN enabled AND grant_expires<=?1 THEN 'true' ELSE 'false' END),
                   'allowed_agents',CASE WHEN allowed_agents IS NOT NULL THEN json(allowed_agents) ELSE NULL END,
                   'max_runtime_mode',max_runtime_mode,
                   'projects',json((SELECT json_group_array(json_object('id',project,'remote',remote,'slot',slot)) FROM external_bot_projects WHERE bot=b.id))
@@ -424,7 +451,10 @@ impl Store {
     pub fn bot_confirm(&self, id: &str, code: &str) -> Result<()> {
         let _ = self.bot_verify_sas(id, code)?;
         self.conn
-            .execute("UPDATE external_bots SET enabled=1 WHERE id=? AND enabled=0", [id])?;
+            .execute(
+                "UPDATE external_bots SET enabled=1,grant_expires=?1+grant_ttl_ms,expiry_settled=0 WHERE id=?2 AND enabled=0",
+                params![now_ms(), id],
+            )?;
         Ok(())
     }
     pub fn bot_rotate(&self, id: &str, digest: &str) -> Result<()> {
@@ -448,8 +478,8 @@ impl Store {
         self.conn.execute("UPDATE external_bots SET token_hash=next_hash,next_hash=NULL WHERE id=? AND enabled AND next_hash=?",params![id,hash(token)])?;
         self.conn
             .query_row(
-                "SELECT peer FROM external_bots WHERE id=? AND enabled AND token_hash=?",
-                params![id, hash(token)],
+                "SELECT peer FROM external_bots WHERE id=? AND enabled AND token_hash=? AND (grant_expires IS NULL OR grant_expires>?)",
+                params![id, hash(token), now_ms()],
                 |r| r.get(0),
             )
             .map_err(|_| denied())
@@ -478,7 +508,76 @@ impl Store {
         )?;
         Ok(())
     }
+    /// 授权是否已到期（到期后任何请求都拒绝，续期即恢复，不必重新配对）。
+    pub fn bot_grant_expired(&self, bot: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .prepare("SELECT 1 FROM external_bots WHERE id=? AND grant_expires<=?")?
+            .exists(params![bot, now_ms()])?)
+    }
+    /// 设置有效期：确认前只记时长，已绑定的从现在起算（即续期）。
+    pub fn bot_set_ttl(&self, bot: &str, ttl_ms: Option<i64>) -> Result<()> {
+        let n = self.conn.execute(
+            "UPDATE external_bots SET grant_ttl_ms=?1,grant_expires=CASE WHEN enabled THEN ?2+?1 END,expiry_settled=0 WHERE id=?3",
+            params![ttl_ms, now_ms(), bot],
+        )?;
+        if n == 0 { Err(denied()) } else { Ok(()) }
+    }
+    /// 取出刚到期、尚未收敛的授权：结束出站回合并返回需中断的反向任务，绑定本身保留以便续期。
+    pub fn bot_settle_expired(&mut self) -> Result<Vec<(String, String, BotStopTargets)>> {
+        let now = now_ms();
+        let due = self
+            .conn
+            .prepare("SELECT id,coalesce(json_extract(profile,'$.name'),'') FROM external_bots WHERE enabled AND grant_expires<=? AND NOT expiry_settled")?
+            .query_map([now], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut out = Vec::new();
+        for (id, name) in due {
+            let tx = self.conn.transaction()?;
+            let active_remote_tasks = tx
+                .prepare("SELECT bt.task FROM bot_tasks bt JOIN tasks t ON t.id=bt.task WHERE bt.bot=? AND bt.remote=1 AND t.deleted_at IS NULL AND t.archived_at IS NULL AND t.status IN ('active','attention')")?
+                .query_map([&id], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let stopped_turns = tx
+                .prepare("SELECT turn FROM bot_turn_state WHERE bot=? AND NOT terminal")?
+                .query_map([&id], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for turn in &stopped_turns {
+                state(&tx, turn, "interrupted", now)?;
+            }
+            tx.execute("UPDATE external_bots SET expiry_settled=1 WHERE id=?", [&id])?;
+            tx.commit()?;
+            out.push((id, name, BotStopTargets { stopped_turns, active_remote_tasks }));
+        }
+        Ok(out)
+    }
+    pub fn peer_trust(&self, kind: &str, space: &str, id: &str, name: &str, sign_key: &str, seal_key: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO trusted_peers(kind,space,id,name,sign_key,seal_key,created_at) VALUES(?,?,?,?,?,?,?)
+             ON CONFLICT(kind,space,id) DO UPDATE SET name=excluded.name,sign_key=excluded.sign_key,seal_key=excluded.seal_key,created_at=excluded.created_at,last_seen=NULL",
+            params![kind, space, id, name, sign_key, seal_key, now_ms()],
+        )?;
+        Ok(())
+    }
+    pub fn peer_untrust(&self, kind: &str, space: &str, id: &str) -> Result<bool> {
+        Ok(self.conn.execute("DELETE FROM trusted_peers WHERE kind=? AND space=? AND id=?", params![kind, space, id])? > 0)
+    }
+    pub fn peer_seen(&self, kind: &str, space: &str, id: &str) -> Result<()> {
+        self.conn.execute("UPDATE trusted_peers SET last_seen=? WHERE kind=? AND space=? AND id=?", params![now_ms(), kind, space, id])?;
+        Ok(())
+    }
+    pub fn trusted_peers(&self, kind: &str) -> Result<Vec<Value>> {
+        rows(
+            &mut self.conn.prepare(
+                "SELECT json_object('space',space,'id',id,'name',name,'sign_key',sign_key,'seal_key',seal_key,'created_at',created_at,'last_seen',last_seen) FROM trusted_peers WHERE kind=? ORDER BY created_at",
+            )?,
+            [kind],
+        )
+    }
     pub fn bot_grant(&self, bot: &str, project: &str, remote: bool) -> Result<String> {
+        if self.bot_grant_expired(bot)? {
+            return Err(StoreError::Invalid("该 Bot 的授权已到期，请在「设置 → Bot」续期".into()));
+        }
         self.ensure_active_project(project)?;
         if let Ok(slot) = self.conn.query_row(
             "SELECT slot FROM external_bot_projects JOIN external_bots ON bot=id WHERE enabled AND bot=? AND project=? AND remote>=?",

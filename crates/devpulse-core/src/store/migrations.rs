@@ -410,4 +410,8 @@ ALTER TABLE project_checkouts ADD COLUMN worktree_preflight_json TEXT;
     super::relay::SCHEMA,
     // 0025 —— 私人 Bot v2（身份拆分、6 态信箱与租约、Wake 历史、自动事件序号去重），仅本机使用
     super::bots::SCHEMA_V2,
+    // 0026 —— 私人 Bot 授权有效期与受信设备（手机签批、跨设备管理），仅本机使用
+    super::bots::SCHEMA_V3,
+    // 0027 —— 从本机 Claude Code / Codex 导入的原生会话登记，防止重复导入，仅本机使用
+    super::imports::SCHEMA,
 ];

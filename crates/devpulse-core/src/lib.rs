@@ -35,4 +35,5 @@ pub use store::{Store, StoreError};
 /// 当前数据库 schema 版本（与 `store::migrations::MIGRATIONS` 长度一致）。
 pub const SCHEMA_VERSION: i64 = store::migrations::MIGRATIONS.len() as i64;
 pub mod bot;
+pub mod phone;
 pub mod wake_page;

@@ -1097,3 +1097,40 @@ fn project_worktree_preflight_and_session_fallback_persist_locally() {
     assert_eq!(unbound.default_workspace_mode, None);
     assert!(unbound.worktree_preflight.is_none());
 }
+
+#[test]
+fn bot_grant_ttl_expires_settles_and_renews() {
+    let mut s = Store::open_in_memory().unwrap();
+    let p = s.add_project("p", "/tmp/ttl-p", None).unwrap().project.id;
+    s.bot_authorize_existing("b1", "https://h", "sp", &"a".repeat(128), &"b".repeat(128), "Muse", &[p.clone()], true, false, None, "auto").unwrap();
+    assert!(s.bots().unwrap()[0]["grant_expires"].is_null());
+    s.bot_set_ttl("b1", bots::parse_ttl_days(Some(7)).unwrap()).unwrap();
+    assert!(s.bot_grant("b1", &p, true).is_ok());
+    assert!(s.bot_settle_expired().unwrap().is_empty());
+    s.conn.execute("UPDATE external_bots SET grant_expires=1", []).unwrap();
+    assert!(s.bot_grant("b1", &p, true).unwrap_err().to_string().contains("到期"));
+    assert_eq!(s.bots().unwrap()[0]["grant_expired"], true);
+    assert_eq!(s.bot_settle_expired().unwrap().len(), 1);
+    assert!(s.bot_settle_expired().unwrap().is_empty());
+    s.bot_set_ttl("b1", None).unwrap();
+    assert!(s.bot_grant("b1", &p, true).is_ok());
+    assert!(bots::parse_ttl_days(Some(3650)).is_err());
+}
+
+#[test]
+fn imports_native_session_once_and_keeps_history_out_of_sync() {
+    let mut s = Store::open_in_memory().unwrap();
+    let p = s.add_project("p", "/tmp/imp-p", None).unwrap().project.id;
+    let before = s.changes_since(0, 1000).unwrap().len();
+    let turns = [imports::ImportedTurn { prompt: "修 bug".into(), replies: vec!["好了".into()], started_at: 10, ended_at: 20 }];
+    let imp = imports::ImportSession { engine: "claude", thread_id: "th", project_id: &p, cwd: "/tmp/imp-p", branch: None, title: "修 bug", turns: &turns };
+    let (task, fresh) = s.import_session(&imp).unwrap();
+    assert!(fresh);
+    assert_eq!(s.import_session(&imp).unwrap(), (task.clone(), false));
+    let d = s.task_detail(&task).unwrap();
+    assert_eq!(d.sessions[0].engine_thread_id.as_deref(), Some("th"));
+    assert_eq!(d.items.len(), 2);
+    assert_eq!(d.task.last_activity_at, 20);
+    // 只登记任务与会话元数据，历史正文不进同步日志
+    assert_eq!(s.changes_since(0, 1000).unwrap().len(), before + 2);
+}
