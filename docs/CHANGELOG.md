@@ -1,5 +1,15 @@
 # 变更记录
 
+## devpulse：新任务首页小猫玩毛线球主视觉重做与全 App 清理旧标语/「蜷」字文案（v0.2.169）（Hub 同步：无需升级，Schema 仍为 v13）
+
+- **Hub 同步说明（无需升级 Hub · Schema 仍为 v13）**：全部改动位于桌面端 UI 与文档配图，不涉及 Hub 协议或数据库迁移。
+- **1. 新任务首页主视觉延续桌面小组件形象重做（`WidgetCat.tsx`、`HomeCenterpiece.tsx`、`newTaskHome.css`）**：
+  - 从 `WidgetCat.tsx` 抽取 `KITTEN_PATHS` 原稿线条路径，与桌面状态小组件共享同一线条小猫与品牌蓝毛线球造型。
+  - `HomeCenterpiece` 移除旧版方形勋章图标与「蜷在静处，随时开工」标语，新增 `HomeKittenPlayArt` 小猫轻拍弹起蓝色毛线球主视觉（浅/深双主题分别延续 `#fef9f0`/`#393939`/`#4986db` 与 `#272934`/`#f8f7fc`/`#8bb8ff` 配色，默认 0 FPS 静态，悬停轻摇尾/抬爪/弹球并遵循 `prefers-reduced-motion`；仅空态与临时会话保留功能提示标题）。
+- **2. 清理小组件与全 App「蜷」字与旧标语文案（`CloudPopover.tsx`、`SettingsPage.tsx`、`UsageCard.tsx`、单测与手册截图）**：
+  - `CloudPopover` 空闲态由「Miaomo 蜷在静处 / 暂无进行中任务，随时开工」改为「Miaomo / 暂无进行中任务」配「空闲中 / 去派活 ↗」。
+  - 清理 `SettingsPage` 浮云形态提示（「呼应蜷云猫气质」→「云点指向毛线球」）及 `UsageCard` 插画无障碍文案（「蜷着尾巴小憩的 Miaomo」→「小憩中的 Miaomo」），同步更新 `newtask_canvas_layout.test.tsx`、`desktop_widget.test.tsx` 断言与 README / 手册双主题配图。
+
 ## devpulse：全 App 复杂配置 P0–P2 全面瘦身与安全交互修复（v0.2.168）（Hub 同步：无需升级，Schema 仍为 v13）
 
 - **Hub 同步说明（无需升级 Hub · Schema 仍为 v13）**：全部改动位于桌面端 UI 与交互状态层，不涉及 Hub 协议或数据库迁移。

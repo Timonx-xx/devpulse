@@ -55,7 +55,7 @@ A local-first desktop workbench for dispatching coding agents, picking up ticket
   <tr>
     <td width="50%">
       <img src="docs/assets/new-task-home-light.png" alt="New task home (light): Miaomo centerpiece and bottom-anchored monolith composer" />
-      <br /><sub><strong>New Task Home (Light)</strong>: serene curled-cat centerpiece with repository path and workspace mode, paired with a bottom-anchored single-layer composer.</sub>
+      <br /><sub><strong>New Task Home (Light)</strong>: playful kitten-and-yarn centerpiece (matching the desktop widget) with repository path and workspace mode, paired with a bottom-anchored single-layer composer.</sub>
     </td>
     <td width="50%">
       <img src="docs/assets/new-task-home-dark.png" alt="New task home (dark): Miaomo centerpiece and bottom-anchored monolith composer" />
@@ -146,7 +146,7 @@ It does not provide models or resell quota. Solo use needs no server. Teams can 
 ### Relay, split view, race mode and side chat
 
 - **Split view**: show up to 4 sessions side by side. Press `⌘\` / `Ctrl+\`, `Alt`-click a task in the sidebar, or drag it to an edge of the main area. Closing a pane only hides the view; the task keeps running.
-- **New task home**: pairs a quiet curled-cat centerpiece with a bottom-anchored single-layer composer—pick project (including scratch session), live branch, workspace mode, agent, and model in the fused top collar, choose security policy (**Read-Only / Ask Every Time / Workspace Auto / Allow All**) and race/relay modes in the footer, and expand requirement linking & project knowledge inside **Advanced** with zero duplicate toggles.
+- **New task home**: pairs a playful kitten-and-yarn centerpiece (matching the desktop widget) with a bottom-anchored single-layer composer—pick project (including scratch session), live branch, workspace mode, agent, and model in the fused top collar, choose security policy (**Read-Only / Ask Every Time / Workspace Auto / Allow All**) and race/relay modes in the footer, and expand requirement linking & project knowledge inside **Advanced** with zero duplicate toggles.
 - **Race mode** (「同题赛马」 on the new task page): give the same task to 2–4 agents or models. Every lane starts from the same commit in its own worktree. Three lanes sit side by side; four become a 2×2 grid. Compare changes file by file, pick one to merge, and clean up the rest; a merge can be undone and re-picked. Miaomo does not score or recommend. Each lane uses its own quota.
 - **Relay** (「接力」): type `@Gemini规划→@Claude执行→@Grok检查 fix the login timeout` (plan → execute → review) and several agents work through the task in turn, in the same workspace. It is fully automatic by default, including up to two rework rounds when the review fails. It stops for you on out-of-scope changes, exhausted quota, a plan that does not match the code, or failing verification. Semi-automatic mode pauses after every leg so you can read and edit the handoff first. Miaomo runs the verification commands itself, and you can roll back to before any leg. The overview and the desktop widget show which leg is running. Typing `@` lists agents and models, with brand names and fuzzy matching. See [relay mode](docs/relay.md) (Chinese).
 - **Side chat** (「边聊」): press `⌘⇧;` / `Ctrl+Shift+;` to ask about the code while a task runs. It is read-only and never interrupts the task. Bring an answer back to the main chat or turn it into a separate task.
