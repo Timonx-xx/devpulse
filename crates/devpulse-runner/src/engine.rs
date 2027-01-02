@@ -761,6 +761,40 @@ impl AcpThought {
     }
 }
 
+/// 当模型 ID 或名称自带明确推理强度后缀（如 `gemini-4-neon-high`、`Gemini Neon (XHigh)`）且驱动未单独上报强度时，提取规范强度值。
+/// 刻意不匹配 `max`/`ultra`/`mini` 等常见模型型号后缀，避免误判（如 `qwen-max`、`o3-mini`）。
+pub(crate) fn infer_effort_from_model(model: &str) -> Option<String> {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let canonical = |token: &str| -> Option<&'static str> {
+        match token.trim() {
+            "minimal" => Some("minimal"),
+            "low" => Some("low"),
+            "medium" => Some("medium"),
+            "high" => Some("high"),
+            "xhigh" | "x-high" | "extra_high" | "extra-high" => Some("xhigh"),
+            _ => None,
+        }
+    };
+    if let Some(open) = lower.rfind('(')
+        && lower.ends_with(')')
+        && open + 1 < lower.len() - 1
+        && let Some(hit) = canonical(&lower[open + 1..lower.len() - 1])
+    {
+        return Some(hit.to_string());
+    }
+    if let Some(idx) = lower.rfind(['-', '_', '/', ':', ' '])
+        && idx + 1 < lower.len()
+        && let Some(hit) = canonical(&lower[idx + 1..])
+    {
+        return Some(hit.to_string());
+    }
+    None
+}
+
 /// 按 ACP 服务端实际宣称的可用 mode 列表与当前阶段/权限档位挑选最匹配的模式值。
 pub(crate) fn pick_acp_mode(available: &[String], read_only: bool, mode: RuntimeMode) -> Option<String> {
     if available.is_empty() {
@@ -845,6 +879,8 @@ struct Runtime {
     session_efforts: HashMap<String, String>,
     /// 会话内固定的 MCP 服务别名映射（session_id → base_name -> assigned_name），保证 Prompt Cache 稳定。
     session_mcp_aliases: HashMap<String, BTreeMap<String, String>>,
+    /// 活跃任务的最新实时进度快照（task_id → TaskLiveProgress），供打开/切换任务页时立即还原实时模型与推理强度。
+    live_progress: HashMap<String, TaskLiveProgress>,
 }
 
 struct DispatchGuard {
@@ -1730,6 +1766,7 @@ impl Engine {
             rt.turn_guards.clear();
             rt.guardrail_paused_turns.clear();
             rt.session_efforts.clear();
+            rt.live_progress.clear();
             for (_, h) in rt.prep_watchdogs.drain() {
                 h.abort();
             }
@@ -2533,6 +2570,7 @@ impl Engine {
         let frozen_at = {
             let mut rt = lock(&self.rt);
             rt.interrupt_requested.remove(task_id);
+            rt.live_progress.remove(task_id);
             if let Some(h) = rt.prep_watchdogs.remove(task_id) {
                 h.abort();
             }
@@ -2592,6 +2630,11 @@ impl Engine {
         guardrail::format_read_only_phase_prompt(self.needs_exec_confirm(task_id))
     }
 
+    /// 读取指定活跃任务的实时进度快照（包含最新模型与推理强度）；非活跃任务返回 `None`。
+    pub fn live_progress_of(&self, task_id: &str) -> Option<TaskLiveProgress> {
+        lock(&self.rt).live_progress.get(task_id).cloned()
+    }
+
     fn emit_progress(
         &self,
         task_id: &str,
@@ -2600,25 +2643,46 @@ impl Engine {
         model: Option<&str>,
         effort: Option<&str>,
     ) {
-        let frozen_at = {
-            let rt = lock(&self.rt);
+        let label = label.into();
+        let now = devpulse_core::ids::now_ms();
+        let clean_model = model.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let clean_effort = effort.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let snapshot = {
+            let mut rt = lock(&self.rt);
             if stage != "stopping" && rt.stopping_since.contains_key(task_id) {
                 return;
             }
-            if stage == "stopping" {
-                rt.stopping_since.get(task_id).copied().or_else(|| Some(devpulse_core::ids::now_ms()))
+            let frozen_at = if stage == "stopping" {
+                rt.stopping_since.get(task_id).copied().or(Some(now))
             } else {
                 None
-            }
+            };
+            let prev = rt.live_progress.get(task_id);
+            let merged_model = clean_model.or_else(|| prev.and_then(|p| p.model.clone()));
+            let merged_effort = clean_effort
+                .or_else(|| prev.and_then(|p| p.effort.clone()))
+                .or_else(|| merged_model.as_deref().and_then(infer_effort_from_model));
+            let started_at = prev.map(|p| p.started_at).unwrap_or(now);
+            let snap = TaskLiveProgress {
+                stage: stage.to_string(),
+                label: label.clone(),
+                model: merged_model,
+                effort: merged_effort,
+                started_at,
+                last_activity_at: frozen_at.unwrap_or(now),
+                frozen_at,
+            };
+            rt.live_progress.insert(task_id.to_string(), snap.clone());
+            snap
         };
         self.emit(EngineEvent::TaskProgress {
             task_id: task_id.to_string(),
-            stage: stage.to_string(),
-            label: label.into(),
-            model: model.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
-            effort: effort.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
-            started_at: devpulse_core::ids::now_ms(),
-            frozen_at,
+            stage: snapshot.stage,
+            label: snapshot.label,
+            model: snapshot.model,
+            effort: snapshot.effort,
+            started_at: now,
+            frozen_at: snapshot.frozen_at,
         });
     }
 
@@ -3643,6 +3707,7 @@ impl Engine {
             let mut rt = lock(&self.rt);
             rt.interrupt_requested.remove(task_id);
             rt.stopping_since.remove(task_id);
+            rt.live_progress.remove(task_id);
             if let Some(h) = rt.stop_watchdogs.remove(task_id) {
                 h.abort();
             }
@@ -4284,12 +4349,18 @@ impl Engine {
         let kb_plan = if task.scratch {
             None
         } else {
+            let ctx_effort = lock(&handle.thought)
+                .current
+                .clone()
+                .or_else(|| input.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+                .or_else(|| agent_cfg.default_effort.clone())
+                .or_else(|| effective_model_hint.as_deref().and_then(infer_effort_from_model));
             self.emit_progress(
                 &task_id,
                 "context",
                 "正在装载项目知识库与上下文…",
                 effective_model_hint.as_deref(),
-                input.effort.as_deref().or(agent_cfg.default_effort.as_deref()),
+                ctx_effort.as_deref(),
             );
             let prep_rx = self.arm_prep_cancel(&task_id);
             let kb_res = tokio::select! {
@@ -4376,6 +4447,12 @@ impl Engine {
         let prompt_blocks = vec![json!({"type": "text", "text": full_text})];
 
         let effective_model = lock(&handle.model).clone().or(desired_model);
+        let effective_effort = lock(&handle.thought)
+            .current
+            .clone()
+            .or_else(|| input.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+            .or_else(|| agent_cfg.default_effort.clone())
+            .or_else(|| effective_model.as_deref().and_then(infer_effort_from_model));
         {
             let mut active = lock(&handle.active_turn);
             *active = Some(AcpActiveTurn {
@@ -4385,7 +4462,7 @@ impl Engine {
                 agent_delta_id: format!("acp-msg-{}", turn.id),
                 think_delta_id: format!("acp-think-{}", turn.id),
                 model: effective_model.clone(),
-                effort: lock(&handle.thought).current.clone(),
+                effort: effective_effort.clone(),
                 tool_titles: HashMap::new(),
                 observed_tool_calls: HashSet::new(),
                 tool_call_count: 0,
@@ -4399,11 +4476,6 @@ impl Engine {
         let s = lock(&self.store).set_session_status(&session.id, SessionStatus::Running)?;
         self.emit(EngineEvent::SessionUpdated { task_id: task_id.clone(), session: s });
         self.emit(EngineEvent::TurnUpdated { task_id: task_id.clone(), turn: turn.clone() });
-        let effective_effort = lock(&handle.thought)
-            .current
-            .clone()
-            .or_else(|| input.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
-            .or_else(|| agent_cfg.default_effort.clone());
         self.emit_progress(
             &task_id,
             "streaming",
@@ -4903,8 +4975,58 @@ impl Engine {
         let kind = upd.get("sessionUpdate").and_then(Value::as_str).unwrap_or("");
         match kind {
             "config_option_update" => {
+                let mut changed = false;
                 if let Some(t) = AcpThought::read(upd) {
-                    *lock(&h.thought) = t;
+                    let mut guard = lock(&h.thought);
+                    if guard.current != t.current {
+                        changed = true;
+                    }
+                    *guard = t;
+                }
+                if upd.get("configOptions").is_some_and(Value::is_array) {
+                    let caps = acp::parse_session_capabilities(upd, false);
+                    if let Some(next_model) = caps.current_model {
+                        let mut mguard = lock(&h.model);
+                        if mguard.as_deref() != Some(next_model.as_str()) {
+                            *mguard = Some(next_model);
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    let cur_model = lock(&h.model).clone();
+                    let cur_effort = lock(&h.thought)
+                        .current
+                        .clone()
+                        .or_else(|| cur_model.as_deref().and_then(infer_effort_from_model));
+                    let has_active = {
+                        let mut ag = lock(&h.active_turn);
+                        if let Some(at) = ag.as_mut() {
+                            if let Some(ref m) = cur_model {
+                                at.model = Some(m.clone());
+                            }
+                            if let Some(ref e) = cur_effort {
+                                at.effort = Some(e.clone());
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if has_active {
+                        let (stage, label) = lock(&self.rt)
+                            .live_progress
+                            .get(&h.task_id)
+                            .map(|p| (p.stage.clone(), p.label.clone()))
+                            .unwrap_or_else(|| ("streaming".into(), "正在生成输出…".into()));
+                        self.emit_progress(
+                            &h.task_id,
+                            &stage,
+                            label,
+                            cur_model.as_deref(),
+                            cur_effort.as_deref(),
+                        );
+                    }
                 }
             }
             "agent_message_chunk" => {
@@ -5688,7 +5810,9 @@ impl Engine {
         let stream_agent_id = session.engine.clone();
         tokio::spawn(async move {
             let mut detected_model = model.clone();
+            let mut detected_effort = effort.clone().or_else(|| model.as_deref().and_then(infer_effort_from_model));
             let latest_model = Mutex::new(model);
+            let latest_effort = Mutex::new(detected_effort.clone());
             let recorded_usage = AtomicBool::new(false);
             let recorded_agent_msg = AtomicBool::new(false);
             let mut pending_tools: HashMap<String, (ItemKind, String, String)> = HashMap::new();
@@ -5710,12 +5834,29 @@ impl Engine {
                 stream_cli::StreamCliEvent::Model(m) => {
                     detected_model = Some(m.clone());
                     *lock(&latest_model) = Some(m.clone());
+                    if detected_effort.is_none()
+                        && let Some(inferred) = infer_effort_from_model(&m)
+                    {
+                        detected_effort = Some(inferred.clone());
+                        *lock(&latest_effort) = Some(inferred);
+                    }
                     engine.emit_progress(
                         &task_id,
                         "streaming",
                         "正在生成输出…",
                         Some(m.as_str()),
-                        effort.as_deref(),
+                        detected_effort.as_deref(),
+                    );
+                }
+                stream_cli::StreamCliEvent::Effort(e) => {
+                    detected_effort = Some(e.clone());
+                    *lock(&latest_effort) = Some(e.clone());
+                    engine.emit_progress(
+                        &task_id,
+                        "streaming",
+                        "正在生成输出…",
+                        detected_model.as_deref(),
+                        Some(e.as_str()),
                     );
                 }
                 stream_cli::StreamCliEvent::Delta { item_id, kind, text } => {
@@ -5803,11 +5944,11 @@ impl Engine {
                     }
                     engine.track_tool(&turn_id, &id, true);
                     if kind == ItemKind::FileChange {
-                        if calls == 0 && (detected_model.is_some() || effort.is_some()) {
+                        if calls == 0 && (detected_model.is_some() || detected_effort.is_some()) {
                 let u = TurnUsage {
                     turn_id: turn_id.clone(),
                     model: detected_model.clone(),
-                    effort: effort.clone(),
+                    effort: detected_effort.clone(),
                     input: cum.input,
                     cached: cum.cache_read.unwrap_or(0),
                     output: cum.output,
@@ -5923,7 +6064,7 @@ impl Engine {
                     let u = TurnUsage {
                         turn_id: turn_id.clone(),
                         model: detected_model.clone(),
-                        effort: effort.clone(),
+                        effort: detected_effort.clone(),
                         input: cum.input,
                         cached: cum.cache_read.unwrap_or(0),
                         output: cum.output,
@@ -6227,11 +6368,12 @@ impl Engine {
             }
             if !recorded_usage.load(Ordering::Relaxed) {
                 let fallback_model = lock(&latest_model).clone();
-                if fallback_model.is_some() || effort.is_some() {
+                let fallback_effort = lock(&latest_effort).clone();
+                if fallback_model.is_some() || fallback_effort.is_some() {
                     let u = TurnUsage {
                         turn_id: turn_id.clone(),
                         model: fallback_model,
-                        effort: effort.clone(),
+                        effort: fallback_effort,
                         input: 0,
                         cached: 0,
                         output: 0,
@@ -8579,6 +8721,7 @@ impl Engine {
             rt.turn_last_activity.remove(turn_id);
             rt.open_tools.remove(turn_id);
             if !already_settled {
+                rt.live_progress.remove(task_id);
                 if let Some(h) = rt.prep_watchdogs.remove(task_id) {
                     h.abort();
                 }
@@ -12814,6 +12957,61 @@ print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "re
         assert!(lock(&store).list_tasks().unwrap().is_empty(), "未选 Agent 时不应落盘失败任务");
 
         engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn infer_effort_from_model_extracts_standard_suffix_without_false_positives() {
+        assert_eq!(infer_effort_from_model("gemini-4-neon-high").as_deref(), Some("high"));
+        assert_eq!(infer_effort_from_model("gemini-4-neon-xhigh").as_deref(), Some("xhigh"));
+        assert_eq!(infer_effort_from_model("Gemini Neon (High)").as_deref(), Some("high"));
+        assert_eq!(infer_effort_from_model("Gemini Carbon (Medium)").as_deref(), Some("medium"));
+        assert_eq!(infer_effort_from_model("gemini-helium-low").as_deref(), Some("low"));
+        assert_eq!(infer_effort_from_model("model_minimal").as_deref(), Some("minimal"));
+        assert_eq!(infer_effort_from_model("gpt-5.4"), None);
+        assert_eq!(infer_effort_from_model("claude-sonnet-4-5"), None);
+        assert_eq!(infer_effort_from_model("qwen-max"), None);
+        assert_eq!(infer_effort_from_model("o3-mini"), None);
+        assert_eq!(infer_effort_from_model("gemini-ultra"), None);
+    }
+
+    #[test]
+    fn emit_progress_caches_and_merges_live_model_and_effort_until_settled() {
+        let dir = std::env::temp_dir().join(format!("dp-live-progress-{}", devpulse_core::ids::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let events: Arc<Mutex<Vec<EngineEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let engine = Engine::new(store.clone(), dir.clone(), Arc::new(move |ev| sink.lock().unwrap().push(ev)));
+
+        engine.emit_progress("t-live", "agent_boot", "正在启动…", Some("gemini-4-neon-high"), None);
+        let snap1 = engine.live_progress_of("t-live").expect("应缓存实时进度");
+        assert_eq!(snap1.model.as_deref(), Some("gemini-4-neon-high"));
+        assert_eq!(snap1.effort.as_deref(), Some("high"));
+
+        // 后续阶段未重复传模型/强度时，自动保留已上报的值
+        engine.emit_progress("t-live", "streaming", "正在生成输出…", None, None);
+        let snap2 = engine.live_progress_of("t-live").expect("仍应保留实时快照");
+        assert_eq!(snap2.stage, "streaming");
+        assert_eq!(snap2.model.as_deref(), Some("gemini-4-neon-high"));
+        assert_eq!(snap2.effort.as_deref(), Some("high"));
+        assert_eq!(snap2.started_at, snap1.started_at);
+
+        // 回合中途切换模型与强度时立即更新
+        engine.emit_progress("t-live", "streaming", "正在生成输出…", Some("gpt-5.4"), Some("xhigh"));
+        let snap3 = engine.live_progress_of("t-live").expect("应更新为新模型与强度");
+        assert_eq!(snap3.model.as_deref(), Some("gpt-5.4"));
+        assert_eq!(snap3.effort.as_deref(), Some("xhigh"));
+
+        let last_ev = events.lock().unwrap().last().cloned().expect("应发出进度事件");
+        match last_ev {
+            EngineEvent::TaskProgress { model, effort, .. } => {
+                assert_eq!(model.as_deref(), Some("gpt-5.4"));
+                assert_eq!(effort.as_deref(), Some("xhigh"));
+            }
+            other => panic!("期望 TaskProgress，实际 {other:?}"),
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

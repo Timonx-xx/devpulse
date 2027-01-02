@@ -490,6 +490,21 @@ pub struct NewTask {
     pub engine: Option<String>,
 }
 
+/// 任务执行中的实时进度快照（仅驻留本机内存，用于打开/切换或刷新任务页时立即还原实时模型与推理强度）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TaskLiveProgress {
+    pub stage: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    pub started_at: i64,
+    pub last_activity_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frozen_at: Option<i64>,
+}
+
 /// 任务详情视图（任务 + 当前会话 + 回合 + 条目）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskDetail {
@@ -504,6 +519,9 @@ pub struct TaskDetail {
     /// 本任务单独指定的安全策略（`read_only` / `supervised` / `auto` / `full_access`；为空时跟随全局设置）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub security_policy: Option<String>,
+    /// 当前活跃回合的实时进度与模型/推理强度快照（仅本机内存态，回合结束后为空）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_progress: Option<TaskLiveProgress>,
     pub task: Task,
     pub sessions: Vec<Session>,
     pub turns: Vec<Turn>,
