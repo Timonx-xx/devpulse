@@ -745,7 +745,7 @@ async fn execute(e: &Arc<Engine>, binding: &Value, f: &Frame, v: &Value) -> Resu
             db(e).bot_rotate(bot, field(v, "next_hash")?)?;
             Ok(json!({"ok":true}))
         }
-        "wake/configure" => wake::configure(e, bot, v),
+        "wake/configure" => wake::configure(e, bot, v).await,
         op if op.starts_with("owner/") => owner::execute(e, binding, f, v).await,
         _ => Err("unknown".into()),
     }

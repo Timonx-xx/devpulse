@@ -60,7 +60,7 @@ pub fn spawn_poll_loop(app: tauri::AppHandle, svc: Handle) {
                         "body": first.title,
                         "project_id": first.project_id,
                     }));
-                    crate::notify::send_system_notification(&app, &title, &first.title);
+                    crate::notify::send_system_notification(&app, &title, &first.title, None);
                 }
             }
 

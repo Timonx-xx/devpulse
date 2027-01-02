@@ -332,6 +332,7 @@ function DesktopExperienceSection({ children }: { children: ReactNode }) {
   const [caps, setCaps] = useState<DesktopCapabilities | null>(null);
   const [autostart, setAutostart] = useState<AutostartState | null>(null);
   const [notifyEnabled, setNotifyEnabled] = useState<boolean>(true);
+  const [away, setAway] = useState<{ enabled: boolean; ready: boolean } | null>(null);
   const [savingAuto, setSavingAuto] = useState(false);
   const [savingNotify, setSavingNotify] = useState(false);
   const [testingNotify, setTestingNotify] = useState(false);
@@ -346,6 +347,7 @@ function DesktopExperienceSection({ children }: { children: ReactNode }) {
     }).catch(() => {});
     api.getAutostart?.().then((a) => setAutostart((prev) => prev ?? a)).catch(() => {});
     api.getNotificationsEnabled?.().then(setNotifyEnabled).catch(() => {});
+    api.getAwayFeishu?.().then(setAway).catch(() => {});
     api.widgetGetState?.().then((st) => setWidgetCfg(st.config)).catch(() => {});
     const un = listen<AutostartState>("dp-autostart-changed", (ev) => {
       setAutostart(ev.payload);
@@ -416,6 +418,15 @@ function DesktopExperienceSection({ children }: { children: ReactNode }) {
       toastError(e, "保存通知设置失败");
     } finally {
       setSavingNotify(false);
+    }
+  };
+
+  const toggleAway = async (next: boolean) => {
+    try {
+      const enabled = await api.setAwayFeishu(next);
+      setAway((prev) => (prev ? { ...prev, enabled } : prev));
+    } catch (e) {
+      toastError(e, "保存通知设置失败");
     }
   };
 
@@ -530,6 +541,26 @@ function DesktopExperienceSection({ children }: { children: ReactNode }) {
           onChange={(e) => toggleNotify(e.target.checked)}
         />
       </label>
+      {away && (
+        <label className="fr">
+          <div className="fr-t">
+            离开时转发到飞书
+            <small>
+              {away.ready
+                ? "键鼠 5 分钟没动后，把没看到的通知汇总发给你的个人飞书机器人，只含通知标题和任务名"
+                : "需先绑定个人飞书机器人"}
+            </small>
+          </div>
+          <input
+            type="checkbox"
+            className="switch"
+            aria-label="离开时转发到飞书"
+            disabled={!away.ready || !notifyEnabled}
+            checked={away.enabled && away.ready}
+            onChange={(e) => void toggleAway(e.target.checked)}
+          />
+        </label>
+      )}
       <Row label="通知与高 DPI 状态" desc={isWin ? "Windows PerMonitorV2 多屏高 DPI 与 AUMID 通知已启用" : "点击可立即测试系统通知横幅"}>
         <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
           <span className="pill">{caps?.tray_ready === false ? `${isMacUi() ? "菜单栏图标" : "托盘"}未就绪` : `${isMacUi() ? "菜单栏图标" : "托盘"}已就绪`}</span>

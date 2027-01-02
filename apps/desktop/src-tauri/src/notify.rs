@@ -2,9 +2,11 @@
 //! - Windows 10/11 启动时自动注册当前用户 AUMID（`HKCU\Software\Classes\AppUserModelId\<identifier>`）
 //!   并设置进程 AppUserModelID + 图标，确保 NSIS 安装包、便携版与自动更新后的版本均能可靠弹出系统横幅；
 //! - Windows 下显式指定 `"Default"` 通知音效，避免 `notify-rust` 默认写入 `<audio silent="true"/>` 导致静默丢感知；
+//! - 人在电脑前且主窗口在前台时静默；离开电脑后把没看到的通知汇总转发到本人的个人飞书机器人；
 //! - 注册通知点击回调，点击横幅时（即使已最小化到系统托盘）自动恢复并聚焦主窗口。
 
 use std::path::Path;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use tauri::Manager;
@@ -71,12 +73,140 @@ pub fn is_main_window_foreground(app: &tauri::AppHandle) -> bool {
     visible && !minimized && focused
 }
 
-/// 发送系统横幅通知（主窗口不在前台/已最小化/在系统托盘时触发）。
-pub fn send_system_notification(app: &tauri::AppHandle, title: &str, body: &str) {
-    if !is_enabled() || is_main_window_foreground(app) {
+/// 键鼠多久没动算离开电脑。
+const AWAY_MS: i64 = 5 * 60_000;
+/// 前台窗口在这段时间内有操作，视为正在看。
+const WATCHING_MS: i64 = 60_000;
+/// 没等到用户离开的通知最多保留多久。
+const PENDING_TTL_MS: i64 = 30 * 60_000;
+pub const META_AWAY_FEISHU: &str = "desktop_away_feishu";
+
+static PENDING: Mutex<Vec<(i64, String)>> = Mutex::new(Vec::new());
+static LAST_WATCHED: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// 距离上次键鼠操作的毫秒数；系统不提供时返回 None。
+fn system_idle_ms() -> Option<i64> {
+    #[cfg(target_os = "macos")]
+    {
+        #[link(name = "ApplicationServices", kind = "framework")]
+        unsafe extern "C" {
+            fn CGEventSourceSecondsSinceLastEventType(state: i32, event_type: u32) -> f64;
+        }
+        // 0 = 当前登录会话，u32::MAX = 任意输入事件；只读时长，不需要辅助功能权限
+        let secs = unsafe { CGEventSourceSecondsSinceLastEventType(0, u32::MAX) };
+        (secs.is_finite() && secs >= 0.0).then_some((secs * 1000.0) as i64)
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::SystemInformation::GetTickCount;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+        let mut info = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+        (unsafe { GetLastInputInfo(&mut info) } != 0).then(|| unsafe { GetTickCount() }.wrapping_sub(info.dwTime) as i64)
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        None
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Away {
+    /// 用户正在看主窗口，待转发的通知作废
+    Seen,
+    /// 已离开，立即转发
+    Forward,
+    /// 在电脑前但没看主窗口，继续等
+    Wait,
+}
+
+fn presence(idle_ms: i64, foreground: bool) -> Away {
+    if idle_ms >= AWAY_MS {
+        Away::Forward
+    } else if foreground && idle_ms < WATCHING_MS {
+        Away::Seen
+    } else {
+        Away::Wait
+    }
+}
+
+fn current_presence(app: &tauri::AppHandle) -> Away {
+    let foreground = is_main_window_foreground(app);
+    let now = devpulse_core::ids::now_ms();
+    if foreground {
+        LAST_WATCHED.store(now, Ordering::SeqCst);
+    }
+    // 取不到键鼠空闲时长的系统，以离开主窗口的时间代替
+    let idle = system_idle_ms().unwrap_or_else(|| now - LAST_WATCHED.load(Ordering::SeqCst));
+    presence(idle, foreground)
+}
+
+/// 发送系统横幅通知。`away` 为离开电脑时转发到飞书的一行摘要，不得包含正文、命令或本机路径；None 表示不转发。
+pub fn send_system_notification(app: &tauri::AppHandle, title: &str, body: &str, away: Option<String>) {
+    if !is_enabled() || current_presence(app) == Away::Seen {
         return;
     }
+    if let Some(line) = away {
+        let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        pending.push((devpulse_core::ids::now_ms(), line));
+        let extra = pending.len().saturating_sub(100);
+        pending.drain(..extra);
+    }
     let _ = show_notification_raw(app, title, body);
+}
+
+/// 飞书汇总卡正文：先脱敏再截断，最多列 10 条。
+fn digest(lines: &[(i64, String)]) -> String {
+    let mut out: Vec<String> = lines
+        .iter()
+        .rev()
+        .take(10)
+        .map(|(_, l)| {
+            let clean = devpulse_core::sanitize::scan_and_redact_text(l).redacted;
+            format!("- {}", clean.replace(['\n', '\r'], " ").chars().take(120).collect::<String>())
+        })
+        .collect();
+    if lines.len() > 10 {
+        out.push(format!("- 另有 {} 条", lines.len() - 10));
+    }
+    out.join("\n")
+}
+
+/// 每 15 秒检查一次：用户离开后把没看到的通知合并成一张飞书卡片，发送失败下次再试。
+pub fn spawn_away_forwarder(app: tauri::AppHandle, bot: crate::feishu::BotHandle, store: std::sync::Arc<Mutex<devpulse_core::store::Store>>) {
+    LAST_WATCHED.store(devpulse_core::ids::now_ms(), Ordering::SeqCst);
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+            let state = current_presence(&app);
+            let batch = {
+                let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+                let oldest = devpulse_core::ids::now_ms() - PENDING_TTL_MS;
+                pending.retain(|(at, _)| *at > oldest);
+                if state == Away::Seen {
+                    pending.clear();
+                }
+                if state != Away::Forward || pending.is_empty() {
+                    continue;
+                }
+                pending.clone()
+            };
+            if !is_enabled() || !away_feishu_enabled(&store.lock().unwrap_or_else(|e| e.into_inner())) || !bot.can_notify_owner() {
+                continue;
+            }
+            match bot.send_notice(&format!("你离开时有 {} 条新通知", batch.len()), &digest(&batch)).await {
+                Ok(()) => {
+                    let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+                    pending.retain(|p| !batch.contains(p));
+                }
+                Err(e) => devpulse_runner::oplog::warn("notify", &format!("离开通知转发飞书失败：{e}")),
+            }
+        }
+    });
+}
+
+/// 默认开启；没有绑定个人飞书机器人时不起作用。
+pub fn away_feishu_enabled(store: &devpulse_core::store::Store) -> bool {
+    store.meta_get(META_AWAY_FEISHU).ok().flatten().as_deref() != Some("0")
 }
 
 /// 立即发送一条测试系统通知（不受主窗口前台静默规则限制），用于验证系统通知横幅是否正常。
@@ -197,6 +327,31 @@ fn register_windows_aumid(identifier: &str, display_name: &str, config_dir: &Pat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn away_rules() {
+        assert_eq!(presence(1_000, true), Away::Seen);
+        // 窗口在前台但人已离开，仍要提醒
+        assert_eq!(presence(AWAY_MS, true), Away::Forward);
+        assert_eq!(presence(AWAY_MS, false), Away::Forward);
+        assert_eq!(presence(1_000, false), Away::Wait);
+        assert_eq!(presence(WATCHING_MS, true), Away::Wait);
+    }
+
+    #[test]
+    fn digest_is_bounded_and_single_line() {
+        let many: Vec<_> = (0..12).map(|i| (i, format!("第{i}条\n换行"))).collect();
+        let text = digest(&many);
+        assert_eq!(text.lines().count(), 11);
+        assert!(text.starts_with("- 第11条 换行") && text.ends_with("另有 2 条"));
+    }
+
+    #[test]
+    fn system_idle_is_readable_on_desktop() {
+        if cfg!(any(target_os = "macos", windows)) {
+            assert!(system_idle_ms().is_some_and(|ms| ms >= 0));
+        }
+    }
 
     #[test]
     fn hub_event_filter_skips_internal_approval_sync() {

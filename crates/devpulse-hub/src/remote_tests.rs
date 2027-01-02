@@ -275,6 +275,91 @@ async fn wake_update_keeps_hub_authorization_and_actually_sends_it() {
     assert!(r["status_code"].is_null() && r["error"].as_str().unwrap().contains("解密失败"), "{r}");
 }
 
+async fn drain(h: &Hub) {
+    let due = kernel::due_wakes(&h.db());
+    for w in due {
+        kernel::deliver(h.clone(), w).await;
+    }
+}
+
+#[tokio::test]
+async fn wake_link_tries_first_keeps_one_config_and_retries_with_history() {
+    use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+    let t = start().await;
+    let (bot, other) = (devpulse_core::ids::new_id(), devpulse_core::ids::new_id());
+    for id in [&bot, &other] {
+        t.hub.db().execute(
+            "INSERT INTO hub_account_bots(id,owner_user_id,creator_device_id,creator_device_pub,bot_pub_key,bot_name,expires,confirmed,created_at) VALUES(?1,'u1','d','p',?2,'Muse',0,1,0)",
+            rusqlite::params![id, Identity::generate().unwrap().public()],
+        ).unwrap();
+    }
+    let (up, hits) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicI64::new(0)));
+    let (u, n) = (up.clone(), hits.clone());
+    let sink = axum::Router::new().route("/wake", axum::routing::post(move |h: axum::http::HeaderMap, Json(b): Json<Value>| {
+        let (u, n) = (u.clone(), n.clone());
+        async move {
+            n.fetch_add(1, Ordering::SeqCst);
+            assert!(b["text"].is_string() && b["wake_id"].is_string() && b["waiting_count"] == b["pending_count"]);
+            if !u.load(Ordering::SeqCst) { return StatusCode::SERVICE_UNAVAILABLE; }
+            if h.get("authorization").is_some_and(|v| v == "Bearer good-token") { StatusCode::OK } else { StatusCode::UNAUTHORIZED }
+        }
+    }));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/wake", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, sink).await.unwrap() });
+    let list = || async { t.bridge("wake/list", json!({"bot": bot})).await.1 };
+
+    // 旧版按角色留下的第二份配置
+    t.bridge("wake/set", json!({"bot": bot, "as_role": "old", "url": url, "secret": "0123456789abcdef", "allow_private": true})).await;
+    let (_, k) = t.bridge("wake/ticket", json!({"bot": bot})).await;
+    let link = format!("/wake/{}", k["ticket"].as_str().unwrap());
+    // 试响失败：原配置不变，链接可再用
+    let (code, r) = t.post(&link, json!({"url": url, "key": "bad-token"})).await;
+    assert_eq!((code, &r["tested"]), (422, &json!(false)));
+    assert_eq!(list().await["wakes"][0]["as_role"], "old");
+    // 粘贴整段内容也能拆出地址与鉴权；保存后只剩一份
+    let (code, r) = t.post(&link, json!({"url": format!("curl -X POST '{url}' -H 'Authorization: Bearer good-token'")})).await;
+    assert_eq!((code, &r["has_auth_header"], &r["url"]), (200, &json!(true), &json!(url)));
+    assert_eq!(t.post(&link, json!({"url": url})).await.0, 410);
+    let v = list().await;
+    assert_eq!((v["wakes"].as_array().unwrap().len(), &v["shared"]), (1, &json!(true)));
+    assert_eq!(t.bridge("wake/test", json!({"bot": bot, "as_role": "old"})).await.1["ok"], true);
+
+    // 对方不可用时退避重试，恢复后送达
+    up.store(false, Ordering::SeqCst);
+    let ring = || t.hub.db().execute("INSERT OR REPLACE INTO wake_tickets VALUES(?1,'mesh','',1,0,'w1')", [&bot]).unwrap();
+    ring();
+    let left = |sql: &str| t.hub.db().query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+    drain(&t.hub).await;
+    assert_eq!(left("SELECT failed FROM hub_wake_retries WHERE ticket='w1'"), 1);
+    assert!(kernel::due_wakes(&t.hub.db()).is_empty(), "退避期内不重发");
+    t.hub.db().execute("UPDATE hub_wake_retries SET next_at=0", []).unwrap();
+    up.store(true, Ordering::SeqCst);
+    drain(&t.hub).await;
+    assert_eq!(left("SELECT (SELECT count(*) FROM wake_tickets)+(SELECT count(*) FROM hub_wake_retries)"), 0);
+    let h = list().await["history"].clone();
+    assert_eq!((&h[0]["ok"], &h[1]["ok"], &h[1]["status_code"]), (&json!(1), &json!(0), &json!(503)));
+
+    // 重试用尽后停止并提醒主人
+    up.store(false, Ordering::SeqCst);
+    ring();
+    t.hub.db().execute("INSERT INTO hub_wake_retries VALUES('w1',9,0)", []).unwrap();
+    drain(&t.hub).await;
+    assert_eq!(left("SELECT count(*) FROM wake_tickets"), 0);
+    assert_eq!(left("SELECT count(*) FROM events WHERE user_id='u1' AND kind='bot_wake_failed'"), 1);
+    // 没配地址的 Bot 直接出队，不重试也不打扰
+    let before = hits.load(Ordering::SeqCst);
+    t.hub.db().execute("INSERT INTO wake_tickets VALUES(?1,'mesh','',1,0,'w2')", [&other]).unwrap();
+    drain(&t.hub).await;
+    assert_eq!((left("SELECT count(*) FROM wake_tickets"), hits.load(Ordering::SeqCst)), (0, before));
+
+    // 改名：列表立即可见，不能改别人的或改成空
+    assert_eq!(t.bridge("bot/rename", json!({"bot": bot, "bot_name": " 小缪 "})).await.1["bot_name"], "小缪");
+    assert!(t.bridge("bot/list", json!({})).await.1["bots"].as_array().unwrap().iter().any(|b| b["bot_name"] == "小缪"));
+    assert_eq!(t.bridge("bot/rename", json!({"bot": bot, "bot_name": " "})).await.0, 400);
+    assert_eq!(t.bridge("bot/rename", json!({"bot": devpulse_core::ids::new_id(), "bot_name": "x"})).await.0, 404);
+}
+
 #[tokio::test]
 async fn members_can_bind_private_bots_but_mcp_requires_admin() {
     let t = start().await;

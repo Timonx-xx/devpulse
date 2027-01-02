@@ -589,6 +589,20 @@ test("第 2 台设备发现同账号已绑定 Bot 后须明确勾选本机项目
   );
 });
 
+test("已绑定的 Bot 可以改名，空名称不能保存", async () => {
+  await act(async () => root.render(<PrivateBots />));
+  await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="bot-rename-bot-1"]')!.click());
+  const input = document.body.querySelector<HTMLInputElement>('input[aria-label="Bot 名称"]')!;
+  const save = () => [...document.body.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "保存")!;
+  expect(input.value).toBe("QA-Bot");
+  await act(async () => setInputValue(input, "  "));
+  expect(save().disabled).toBe(true);
+  await act(async () => setInputValue(input, " 小缪 "));
+  await act(async () => save().click());
+  expect(mocks.invoke).toHaveBeenCalledWith("private_bot", expect.objectContaining({ action: "rename", data: { id: "bot-1", name: "小缪" } }));
+  expect(document.body.querySelector('input[aria-label="Bot 名称"]')).toBeNull();
+});
+
 test("Bot 唤醒配置简化：默认只填 Webhook 地址、高级项与一次性链接折叠，支持展开生成/复制/打开/作废链接，且不含对标 Hermesh 文案", async () => {
   await act(async () => {
     root.render(<PrivateBots />);

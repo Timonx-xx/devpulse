@@ -109,6 +109,11 @@ async fn fetch_hub_wake_summary(st: &AppState, bot_id: &str, space: &str) -> Opt
     let res = bridge_v2(&st.engine, &st.hub, space, "wake/list", json!({"bot": bot_id}))
         .await
         .ok()?;
+    // 每个 Bot 在 Hub 上只有一份配置：丢弃本机旧副本，其他设备的修改与清除在这里同样生效
+    if res["shared"] == true {
+        gw::wake::forget_local(bot_id);
+    }
+    let history = res["history"].clone();
     let first = res["wakes"]
         .as_array()
         .and_then(|arr| arr.iter().find(|w| w["state"].as_str().unwrap_or("active") == "active").or_else(|| arr.first()))
@@ -122,11 +127,17 @@ async fn fetch_hub_wake_summary(st: &AppState, bot_id: &str, space: &str) -> Opt
                 "last_status": w["last_status"],
                 "last_error": w["last_error"],
                 "last_ring_at": w["last_ring_at"],
+                "history": history,
                 "source": "hub",
             })
         });
     set_hub_wake_cache(bot_id, first.clone());
     Some(first)
+}
+
+/// 取出 Hub 随配置返回的响铃历史；旧版 Hub 没有时返回 None，由调用方改用本机记录。
+fn take_history(summary: &mut Option<Value>) -> Option<Value> {
+    summary.as_mut()?.as_object_mut()?.remove("history").filter(Value::is_array)
 }
 
 fn set_hub_health(bot_id: &str, ok: bool, reason: Option<String>) {
@@ -807,13 +818,14 @@ pub async fn private_bot(
                     } else {
                         None
                     };
-                    let effective_summary = hub_summary.or(local_summary);
+                    let mut effective_summary = hub_summary.or(local_summary);
                     let effective_configured = effective_summary.is_some() || local_configured;
+                    let hub_history = take_history(&mut effective_summary);
                     let s = store(&st);
                     b["wake_configured"] = json!(effective_configured);
                     b["wake_summary"] = effective_summary.unwrap_or(Value::Null);
                     b["pending_wake_summary"] = gw::wake::pending_summary(&bid).unwrap_or(Value::Null);
-                    b["wake_history"] = json!(s.bot_wake_history(&bid, 10).unwrap_or_default());
+                    b["wake_history"] = hub_history.unwrap_or_else(|| json!(s.bot_wake_history(&bid, 10).unwrap_or_default()));
                     b["wake_ticket_expires_at"] = json!(s.bot_wake_ticket_status(&bid).ok().flatten());
                 }
             }
@@ -1017,6 +1029,10 @@ pub async fn private_bot(
                 let in_grants = b["devices"]
                     .as_array()
                     .is_some_and(|ds| ds.iter().any(|d| d["device_id"] == did));
+                // 其他设备改过的名称同步到本机
+                if local_ok && let Some(name) = b["bot_name"].as_str().filter(|n| !n.is_empty()) {
+                    let _ = store(&st).bot_rename(bid, name);
+                }
                 if local_ok && in_grants {
                     if let Some(ts) = b["bot_last_seen_at"].as_i64()
                         && ts > 0
@@ -1495,11 +1511,31 @@ pub async fn private_bot(
             }
             Ok(json!(true))
         }
+        "rename" => {
+            let name: String = data["name"].as_str().unwrap_or("").trim().chars().take(64).collect();
+            if name.is_empty() {
+                return Err("请填写 Bot 名称".into());
+            }
+            let b = store(&st).bots().map_err(err)?.into_iter().find(|b| b["id"] == id).ok_or("未找到该 Bot 绑定记录")?;
+            // 先改 Hub，避免本机改了而其他设备没改
+            if b["mode"] == "hub_v2"
+                && let Some(space) = b["space"].as_str()
+            {
+                bridge_v2(&st.engine, &st.hub, space, "bot/rename", json!({"bot": id, "bot_name": name}))
+                    .await
+                    .map_err(|e| {
+                        if e.contains("404") || e.contains("Not Found") { "未改名：请先升级团队 Hub 到 v0.2.180 或更高版本".to_owned() } else { format!("未改名：{e}") }
+                    })?;
+            }
+            store(&st).bot_rename(id, &name).map_err(err)?;
+            Ok(json!({"ok": true, "name": name}))
+        }
         "wake_config" => {
             // Wake 2.0 桌面端图形直配：签名密钥可选（未填时自动沿用旧密钥或自动生成），私网地址自动识别
-            let url = data["url"].as_str().ok_or("请填写唤醒 Webhook 地址")?;
+            let pasted = devpulse_core::wake_page::split_webhook(data["url"].as_str().unwrap_or("")).0;
+            let url = Some(pasted.as_str()).filter(|s| !s.is_empty()).ok_or("请填写唤醒 Webhook 地址")?;
             let secret_opt = data["secret"].as_str();
-            let auth_input = devpulse_core::wake_page::normalize_auth(data["auth_header"].as_str().unwrap_or(""))?;
+            let auth_input = devpulse_core::wake_page::auth_from_json(&data)?;
             let auth_header = auth_input.as_deref();
             let keep_existing_auth = data["keep_existing_auth"] == true;
             let allow_private = data["allow_private"]
@@ -1764,8 +1800,9 @@ pub async fn private_bot(
             }
             let local_configured = gw::wake::is_configured(id);
             let local_summary = gw::wake::summary(id);
-            let effective_summary = hub_summary.or(local_summary);
+            let mut effective_summary = hub_summary.or(local_summary);
             let effective_configured = effective_summary.is_some() || local_configured;
+            let hub_history = take_history(&mut effective_summary);
             let (local_ticket_exp, wake_history) = {
                 let s = store(&st);
                 (
@@ -1777,7 +1814,7 @@ pub async fn private_bot(
             Ok(json!({
                 "wake_configured": effective_configured,
                 "wake_summary": effective_summary.unwrap_or(Value::Null),
-                "wake_history": wake_history,
+                "wake_history": hub_history.unwrap_or_else(|| json!(wake_history)),
                 "ticket_active": ticket_expires_at.is_some(),
                 "ticket_expires_at": ticket_expires_at,
             }))

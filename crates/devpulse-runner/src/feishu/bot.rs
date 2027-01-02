@@ -430,6 +430,35 @@ impl FeishuBotService {
         })
     }
 
+    /// 个人机器人是否已启用并绑定本人，可用于转发桌面通知。
+    pub fn can_notify_owner(&self) -> bool {
+        let s = self.lock_store();
+        let get = |k: &str| s.meta_get(k).ok().flatten().unwrap_or_default();
+        get(META_BOT_ENABLED) == "1" && !get(META_BOT_OWNER_OPEN_ID).trim().is_empty()
+    }
+
+    /// 给绑定的本人私聊发送一张只读通知卡。
+    pub async fn send_notice(&self, title: &str, markdown: &str) -> Result<(), String> {
+        let api = self.build_api_for_check()?;
+        let id = self
+            .lock_store()
+            .meta_get(META_BOT_OWNER_OPEN_ID)
+            .map_err(|e| e.to_string())?
+            .filter(|s| !s.trim().is_empty())
+            .ok_or("尚未绑定个人飞书账号")?;
+        let card = devpulse_feishu::card::CardOut {
+            title: Some(title.into()),
+            template: devpulse_feishu::card::CardTemplate::Blue,
+            markdown: markdown.into(),
+            buttons: Vec::new(),
+            muted: false,
+        };
+        api.send_card(&ChatPlace { kind: ChatKind::Dm, id, name: None }, None, &card)
+            .await
+            .map(|_| ())
+            .map_err(|e| api.format_availability_error(&e.to_string()))
+    }
+
     /// 查询个人版双向验证卡片回执状态。
     pub fn verify_ping_status(&self, ping_id: Option<&str>) -> FeishuVerifyPingView {
         let now = now_ms();

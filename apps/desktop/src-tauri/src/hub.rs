@@ -2276,7 +2276,7 @@ impl HubStreamManager {
                 } else {
                     format!("[{space_name}] {ev_title}")
                 };
-                crate::notify::send_system_notification(&self.app, &notif_title, ev_body);
+                crate::notify::send_system_notification(&self.app, &notif_title, ev_body, Some(notif_title.clone()));
             }
         }
     }

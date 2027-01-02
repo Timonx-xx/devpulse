@@ -139,7 +139,10 @@ miaomo-bot emit --turn <TURN_ID> --kind completed --text '已完成测试计划'
   - 在「设置 → Bot」每张已绑定 Bot 卡片顶层点击 **「唤醒配置」** 打开弹窗，默认展示 **Webhook 地址** 与可选的 **Authorization**（只粘贴 token 会自动补 `Bearer `；其他格式填写整行 `Authorization: 内容`；已配置时留空保持不变，可替换或点「清除鉴权」。Hub v2 的留空沿用需要同时升级 Hub，旧版 Hub 会提示重新填写）：首次保存自动生成 48 位安全密钥、修改地址自动沿用既有密钥与 Authorization、输入本机/内网/Tailscale 地址自动识别；支持一键「发送测试唤醒」与「清除」。
   - **高级选项默认折叠**：按需展开查看或修改 HMAC-SHA256 签名密钥（随机生成/复制）、可选角色过滤 `as_role` 与「允许本机回环 / 局域网 / Tailscale」开关。
   - **一次性网页配置链接（默认折叠，30 分钟单次有效）**：适合手机或其他设备浏览器填写——展开后一键签发 30 分钟单次有效链接（本机/局域网模式托管于本机网关 `/wake/{ticket}`；Hub v2 模式托管于团队 Hub HTTPS `/wake/{ticket}`，未升级 Hub 时自动降级为本机链接并同步至 Hub）；独立网页同样采用「Webhook 地址 + 高级选项折叠」，合法提交后原子保存并立即失效（桌面可随时点「重新生成链接」签发新的；网页中 Authorization 留空表示不携带），完成页支持一键复制自动生成的签名密钥；桌面弹窗自动感知生效。
-  - **直接 POST 一次性链接**：提交 JSON `{"url": "https://bot.example.com/wake", "auth_header": "Bearer <token>"}`；`auth_header` 也可写作 `authorization`（v0.2.178 起，Hub 链接需 Hub 同版本）。返回的 `has_auth_header` 为 `true` 表示鉴权已保存。
+  - **直接 POST 一次性链接**：提交 JSON `{"url": "https://bot.example.com/wake", "auth_header": "Bearer <token>"}`；鉴权字段也可写作 `authorization` 或 `key`，`url` 里可以直接粘贴整段 curl。v0.2.180 起先试响：对方返回 2xx 才保存并作废链接，失败返回 422 和原因，可用同一链接重新提交。返回的 `has_auth_header` 为 `true` 表示鉴权已保存。
+  - **所有设备共用一份（v0.2.180 起，需升级 Hub）**：走团队 Hub 的 Bot 只有一份唤醒配置，任一设备修改或清除后全部生效。本机直连的 Bot 仍需在每台电脑上分别配置。
+  - **失败重试**：按 2 秒、5 秒、15 秒、1 分钟、5 分钟退避，Hub 共试 10 次后提醒主人；有新消息时重新开始。
+  - **唤醒请求体**：`bot_id`、`device_id`、`as_role`、`intent`、`waiting_count`（同 `pending_count`）、`wake_id`、`timestamp`、`text`。`text` 可直接作为提示词，不含消息正文。
   - **Bot CLI 便捷唤醒**：Hub v2 模式下 `miaomo-bot wake` / `miaomo-bot wake --link` 可申请 30 分钟一次性链接转交主人填写；直接命令行配置时 `miaomo-bot wake --url <URL>` 亦支持省略 `--secret` 自动生成密钥。
   - 在 Hub v2 模式下，唤醒配置会加密同步至 Hub `hub_bot_wakes`：任意设备推送新信件或 `SessionNews` 到 `to_bot` 时，即便桌面随后休眠，也由 Hub 统一发送无明文 HMAC-SHA256 签名唤醒请求（附 `X-Miaomo-Signature`、`X-DevPulse-Signature`、`X-Miaomo-Timestamp`、`X-Miaomo-Wake-Id`）。
 

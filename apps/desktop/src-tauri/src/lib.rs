@@ -935,6 +935,19 @@ fn set_notifications_enabled(st: State<'_, AppState>, enabled: bool) -> CmdResul
     Ok(enabled)
 }
 
+/// `ready`：个人飞书机器人已启用并绑定本人，转发才会真正发出。
+#[tauri::command]
+fn get_away_feishu(st: State<'_, AppState>, bot: State<'_, feishu::BotHandle>) -> Value {
+    let enabled = notify::away_feishu_enabled(&store(&st));
+    json!({"enabled": enabled, "ready": bot.can_notify_owner()})
+}
+
+#[tauri::command]
+fn set_away_feishu(st: State<'_, AppState>, enabled: bool) -> CmdResult<bool> {
+    store(&st).meta_set(notify::META_AWAY_FEISHU, Some(if enabled { "1" } else { "0" })).map_err(err)?;
+    Ok(enabled)
+}
+
 #[tauri::command]
 fn notify_test(app: tauri::AppHandle) -> CmdResult<()> {
     notify::send_test_notification(&app)
@@ -3991,17 +4004,33 @@ fn task_read_result_page(
 
 // ---------------------------------------------------------------- 启动
 
+/// 离开电脑时转发的一行摘要：只含通知标题与任务名。飞书派来的任务已有结果卡，不重复转发。
+fn away_line(app: &tauri::AppHandle, task_id: &str, title: &str) -> Option<String> {
+    if task_id.is_empty() {
+        return Some(title.to_owned());
+    }
+    let st = app.try_state::<AppState>()?;
+    // 事件可能在持有数据库锁时发出，拿不到锁就只用标题
+    let Ok(s) = st.engine.store().try_lock() else {
+        return Some(title.to_owned());
+    };
+    if s.is_feishu_task(task_id) {
+        return None;
+    }
+    Some(s.get_task(task_id).map_or_else(|_| title.to_owned(), |t| format!("{title} · {}", t.title)))
+}
+
 fn on_engine_event(app: &tauri::AppHandle, e: EngineEvent) {
     match &e {
-        EngineEvent::Notify { title, body, additions, deletions, .. } => {
+        EngineEvent::Notify { task_id, title, body, additions, deletions, .. } => {
             let sys_title = match (additions, deletions) {
                 (Some(a), Some(d)) if *a > 0 || *d > 0 => format!("{title} · +{a} -{d}"),
                 _ => title.clone(),
             };
-            notify::send_system_notification(app, &sys_title, body);
+            notify::send_system_notification(app, &sys_title, body, away_line(app, task_id, title));
         }
         EngineEvent::AgentSetupRequired { title, reason, .. } => {
-            notify::send_system_notification(app, &format!("需先绑定 Agent · {title}"), reason);
+            notify::send_system_notification(app, &format!("需先绑定 Agent · {title}"), reason, Some(format!("需先绑定 Agent · {title}")));
         }
         _ => {}
     }
@@ -4356,6 +4385,7 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 bot_boot.sync_connection();
             });
+            notify::spawn_away_forwarder(app.handle().clone(), feishu_bot.clone(), engine.store().clone());
             app.manage(feishu_bot);
 
             let hub = hub::HubClient::new(feishu_svc.vault());
@@ -4498,6 +4528,8 @@ pub fn run() {
             onboarding_complete,
             get_notifications_enabled,
             set_notifications_enabled,
+            get_away_feishu,
+            set_away_feishu,
             notify_test,
             get_close_behavior,
             set_close_behavior,

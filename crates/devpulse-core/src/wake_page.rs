@@ -325,7 +325,7 @@ details.adv[open] summary::after {{ content: "收起"; }}
   <form id="wakeForm" novalidate>
     <div class="field">
       <label class="lbl" for="url">Webhook 地址</label>
-      <input id="url" class="mono" type="url" required placeholder="https://example.com/wake 或 http://127.0.0.1:8787/wake" autocomplete="off" />
+      <input id="url" class="mono" type="text" inputmode="url" required placeholder="https://example.com/wake，也可粘贴整段 curl 或说明" autocomplete="off" />
       <span class="hint">公网使用 HTTPS 域名；本机回环、局域网或 Tailscale 地址会自动放行。</span>
       <span id="privHint" class="priv-badge">已自动识别为本机 / 内网地址</span>
     </div>
@@ -468,7 +468,7 @@ details.adv[open] summary::after {{ content: "收起"; }}
     if (!url) {{ showErr('请填写唤醒 Webhook 地址'); return; }}
     if (secret.length < 16) {{ showErr('签名密钥至少需要 16 个字符'); return; }}
     submitBtn.disabled = true;
-    submitBtn.textContent = '保存中…';
+    submitBtn.textContent = '正在试响…';
     try {{
       const resp = await fetch(window.location.pathname, {{
         method: 'POST',
@@ -578,10 +578,11 @@ pub fn normalize_auth(raw: &str) -> Result<Option<String>, String> {
     Ok(Some(if v.contains(' ') { v.to_owned() } else { format!("Bearer {v}") }))
 }
 
-/// 从提交的 JSON 读取 Authorization。正式字段是 `auth_header`，同时接受 `authorization` / `Authorization`；
+/// 从提交的 JSON 读取 Authorization。正式字段是 `auth_header`，同时接受 `authorization` / `Authorization` / `key`；
+/// 都没填时从 `url` 粘贴内容里拆（见 [`split_webhook`]）。
 /// 类型不对时报错，避免丢掉鉴权却仍返回成功。只用于用户或 Bot 输入入口。
 pub fn auth_from_json(v: &serde_json::Value) -> Result<Option<String>, String> {
-    for key in ["auth_header", "authorization", "Authorization"] {
+    for key in ["auth_header", "authorization", "Authorization", "key"] {
         match v.get(key) {
             None | Some(serde_json::Value::Null) => {}
             Some(serde_json::Value::String(s)) => {
@@ -592,7 +593,60 @@ pub fn auth_from_json(v: &serde_json::Value) -> Result<Option<String>, String> {
             Some(_) => return Err(format!("{key} 需为字符串，例如 \"Bearer <token>\"")),
         }
     }
-    Ok(None)
+    Ok(v["url"].as_str().and_then(|raw| split_webhook(raw).1))
+}
+
+/// 把粘贴的整段内容（curl 命令、说明文字、JSON）拆成唤醒地址与 Authorization。
+/// 只有地址时原样返回，保证普通输入不受影响。
+pub fn split_webhook(raw: &str) -> (String, Option<String>) {
+    let raw = raw.trim();
+    let lower = raw.to_ascii_lowercase();
+    let Some(start) = [lower.find("https://"), lower.find("http://")].into_iter().flatten().min() else {
+        return (raw.to_owned(), None);
+    };
+    let stop = |c: char| c.is_whitespace() || "\"'<>`\\，。；、）".contains(c);
+    let rest = &raw[start..];
+    let url = rest[..rest.find(stop).unwrap_or(rest.len())].trim_end_matches([')', ',', '.', ';']);
+    let auth = ["bearer ", "basic "].into_iter().find_map(|scheme| {
+        lower.match_indices(scheme).find_map(|(at, _)| {
+            if lower[..at].chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric()) {
+                return None;
+            }
+            let token: String = raw[at + scheme.len()..]
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || "._~+/=-".contains(*c))
+                .collect();
+            let name = if scheme == "basic " { "Basic" } else { "Bearer" };
+            (token.len() >= 6).then(|| format!("{name} {token}"))
+        })
+    });
+    (url.to_owned(), auth)
+}
+
+/// 本机与 Hub 发出的唤醒请求使用同一份载荷。`text` 供直接把请求体当提示词的接收端使用，不含任何消息正文。
+pub fn wake_payload(bot_id: &str, device_id: Option<&str>, as_role: &str, intent: &str, waiting: i64, wake_id: &str, ts: i64) -> serde_json::Value {
+    let text = match intent {
+        "test" => "这是一条测试唤醒，无需处理。".to_owned(),
+        "room.speak" => "群聊轮到你发言，请运行 miaomo-bot pull 查看并回复。".to_owned(),
+        _ => format!("你有 {} 条新消息，请运行 miaomo-bot pull 查看，处理完用 miaomo-bot ack 确认。", waiting.max(1)),
+    };
+    serde_json::json!({
+        "bot_id": bot_id,
+        "device_id": device_id,
+        "as_role": (!as_role.is_empty()).then_some(as_role),
+        "intent": intent,
+        "waiting_count": waiting,
+        "pending_count": waiting,
+        "wake_id": wake_id,
+        "timestamp": ts,
+        "text": text,
+    })
+}
+
+/// 第 `failed` 次失败（从 1 起）后的等待毫秒数：2 秒起步，最长 5 分钟。
+pub fn retry_delay_ms(failed: usize) -> i64 {
+    [2_000, 5_000, 15_000, 60_000, 300_000][failed.saturating_sub(1).min(4)]
 }
 
 /// 唤醒被拒时说明是否带了鉴权，便于区分「没配」与「对方不认」。
@@ -623,13 +677,35 @@ mod tests {
     fn auth_field_aliases_are_accepted() {
         use serde_json::json;
         let f = |v| auth_from_json(&v);
-        for key in ["auth_header", "authorization", "Authorization"] {
+        for key in ["auth_header", "authorization", "Authorization", "key"] {
             assert_eq!(f(json!({ key: "tok" })).unwrap().as_deref(), Some("Bearer tok"), "{key}");
         }
         assert_eq!(f(json!({"auth_header": null, "authorization": "Bearer a"})).unwrap().as_deref(), Some("Bearer a"));
         assert_eq!(f(json!({"auth_header": "Bearer a", "authorization": "Bearer b"})).unwrap().as_deref(), Some("Bearer a"));
         assert_eq!(f(json!({"url": "https://example.com"})).unwrap(), None);
         assert!(f(json!({"authorization": {"token": "x"}})).is_err());
+        let pasted = "curl -X POST https://bot.example.com/wake -H 'Authorization: Bearer tok_123'";
+        assert_eq!(f(json!({"url": pasted})).unwrap().as_deref(), Some("Bearer tok_123"));
+        assert_eq!(f(json!({"url": pasted, "key": "other-key"})).unwrap().as_deref(), Some("Bearer other-key"));
+    }
+
+    #[test]
+    fn webhook_paste_is_split() {
+        let auth = Some("Bearer abc.def-1".to_owned());
+        for raw in [
+            "https://a.example.com/hook?x=1\nAuthorization: Bearer abc.def-1",
+            "地址：https://a.example.com/hook?x=1，密钥：bearer abc.def-1",
+            r#"{"url":"https://a.example.com/hook?x=1","authorization":"Bearer abc.def-1"}"#,
+        ] {
+            assert_eq!(split_webhook(raw), ("https://a.example.com/hook?x=1".into(), auth.clone()), "{raw}");
+        }
+        assert_eq!(split_webhook(" http://127.0.0.1:87/w "), ("http://127.0.0.1:87/w".into(), None));
+        assert_eq!(split_webhook("not a url"), ("not a url".into(), None));
+    }
+
+    #[test]
+    fn retry_backs_off_to_five_minutes() {
+        assert_eq!((1..=6).map(retry_delay_ms).collect::<Vec<_>>(), [2000, 5000, 15000, 60000, 300000, 300000]);
     }
 
     #[test]

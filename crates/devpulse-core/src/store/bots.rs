@@ -363,6 +363,16 @@ impl Store {
         )?;
         Ok(n > 0)
     }
+    /// 修改已绑定 Bot 的显示名称。
+    pub fn bot_rename(&self, id: &str, name: &str) -> Result<()> {
+        let name: String = name.trim().chars().take(64).collect();
+        if name.is_empty()
+            || self.conn.execute("UPDATE external_bots SET profile=json_set(profile,'$.name',?1) WHERE id=?2 AND enabled=1", params![name, id])? != 1
+        {
+            return Err(denied());
+        }
+        Ok(())
+    }
     /// 记录真实认证活跃时间（所有经过密钥签名与令牌校验的 Bot 请求均应刷新）。
     pub fn bot_touch_seen(&self, id: &str, ts: i64) -> Result<()> {
         self.conn.execute(

@@ -617,6 +617,8 @@ export function PrivateBots() {
   const [verifyingId, setVerifyingId] = useState<string | null>(null);
   const [expandedAdv, setExpandedAdv] = useState<Record<string, boolean>>({});
   const [wakeDialogBotId, setWakeDialogBotId] = useState<string | null>(null);
+  const [renameBot, setRenameBot] = useState<Binding | null>(null);
+  const [renameText, setRenameText] = useState("");
   const [wakeUrl, setWakeUrl] = useState("");
   const [wakeSecret, setWakeSecret] = useState("");
   const [wakeSecretVisible, setWakeSecretVisible] = useState(false);
@@ -1154,6 +1156,22 @@ export function PrivateBots() {
     setTimeout(() => setWakeCopied((cur) => (cur === kind ? null : cur)), 2000);
   };
 
+  async function saveRename() {
+    const name = renameText.trim();
+    if (!renameBot || !name) return;
+    setBusy(true);
+    try {
+      await request("rename", { id: renameBot.id, name });
+      toast("已改名", renameBot.mode === "hub_v2" ? "你的其他设备会自动同步" : "", "success");
+      setRenameBot(null);
+      await refresh();
+    } catch (e) {
+      toastError(e);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   const openWakeDialog = (b: Binding, expandLink = false) => {
     setWakeDialogBotId(b.id);
     setWakeUrl(b.wake_summary?.url ?? "");
@@ -1548,6 +1566,18 @@ export function PrivateBots() {
                 <div className="bot-card-head">
                   <div className="bot-card-title">
                     <span className="bot-card-name">{b.profile.name || "Bot"}</span>
+                    <button
+                      type="button"
+                      className="btn ghost small"
+                      disabled={busy}
+                      data-testid={`bot-rename-${b.id}`}
+                      onClick={() => {
+                        setRenameBot(b);
+                        setRenameText(b.profile.name || "");
+                      }}
+                    >
+                      改名
+                    </button>
                     <span className={"pill " + badge.cls} data-testid={`bot-status-${b.id}`}>
                       {badge.label}
                     </span>
@@ -2181,6 +2211,40 @@ export function PrivateBots() {
         </Dialog>
       )}
 
+      {renameBot && (
+        <Dialog
+          title="Bot 改名"
+          onClose={() => setRenameBot(null)}
+          actions={
+            <>
+              <button type="button" className="btn" onClick={() => setRenameBot(null)}>
+                取消
+              </button>
+              <button
+                type="button"
+                className="btn primary"
+                disabled={busy || !renameText.trim() || renameText.trim() === renameBot.profile.name}
+                onClick={() => void saveRename()}
+              >
+                保存
+              </button>
+            </>
+          }
+        >
+          <input
+            className="input"
+            aria-label="Bot 名称"
+            autoFocus
+            maxLength={64}
+            value={renameText}
+            onChange={(e) => setRenameText(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.nativeEvent.isComposing && !busy) void saveRename();
+            }}
+          />
+        </Dialog>
+      )}
+
       {/* Bot 唤醒配置弹窗（极简默认 + 高级项折叠） */}
       {wakeDialogBot && (
         <Dialog
@@ -2220,6 +2284,7 @@ export function PrivateBots() {
                     Bot 配对时带 <code>--wake-url</code> 会自动配置；也可直接填入下方 Webhook 地址。
                   </span>
                 )}
+                {wakeDialogBot.mode === "hub_v2" && <span className="pill">所有设备共用</span>}
                 {wakeLiveSummary?.allow_private && <span className="pill">内网</span>}
                 {wakeLiveSummary?.has_auth_header && <span className="pill">Auth</span>}
                 {wakeLiveSummary?.as_role && <span className="pill">角色 {wakeLiveSummary.as_role}</span>}

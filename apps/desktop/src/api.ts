@@ -3211,6 +3211,8 @@ export const api = {
   getNotificationsEnabled: () => invoke<boolean>("get_notifications_enabled"),
   setNotificationsEnabled: (enabled: boolean) =>
     invoke<boolean>("set_notifications_enabled", { enabled }),
+  getAwayFeishu: () => invoke<{ enabled: boolean; ready: boolean }>("get_away_feishu"),
+  setAwayFeishu: (enabled: boolean) => invoke<boolean>("set_away_feishu", { enabled }),
   notifyTest: () => invoke<void>("notify_test"),
   getCloseBehavior: () => invoke<CloseBehavior>("get_close_behavior"),
   setCloseBehavior: (behavior: CloseBehavior) => invoke<CloseBehavior>("set_close_behavior", { behavior }),

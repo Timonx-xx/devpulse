@@ -2,7 +2,7 @@ use super::*;
 use axum::http::header;
 use devpulse_core::bot::{hmac_sha256_hex, random};
 use devpulse_core::ids::new_id;
-use devpulse_core::wake_page::{auth_from_json, http_error};
+use devpulse_core::wake_page::{auth_from_json, http_error, retry_delay_ms, split_webhook, wake_payload};
 use std::collections::HashSet;
 
 static PENDING_HUB_SYNC: std::sync::LazyLock<Mutex<HashSet<String>>> =
@@ -37,12 +37,8 @@ pub fn stage_pending(bot_id: &str, wake: &Value) -> std::result::Result<Option<V
     let Some(obj) = wake.as_object() else {
         return Ok(None);
     };
-    let Some(url_raw) = obj
-        .get("url")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
+    let pasted = split_webhook(wake["url"].as_str().unwrap_or("")).0;
+    let Some(url_raw) = Some(pasted.as_str()).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
     let allow_private = obj
@@ -312,27 +308,24 @@ pub fn configure_direct_ex(
     Ok((effective_secret, effective_auth, secret_generated))
 }
 
-/// 通过 30 分钟一次性网页票据保存唤醒配置：参数不合法时不消费票据，合法时原子消费并落盘。
-pub fn submit_via_ticket(
+/// 通过 30 分钟一次性网页票据保存唤醒配置：先试响，对方确认收到后才原子消费票据并落盘；参数不合法或试响失败时链接仍可用。
+pub async fn submit_via_ticket(
     e: &Engine,
     ticket: &str,
     payload: &Value,
 ) -> std::result::Result<Value, (StatusCode, String)> {
     let trimmed = ticket.trim();
-    if trimmed.is_empty()
-        || db(e)
-            .bot_wake_ticket_lookup(trimmed)
-            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "读取票据失败".into()))?
-            .is_none()
-    {
+    let found = db(e)
+        .bot_wake_ticket_lookup(trimmed)
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "读取票据失败".into()))?;
+    let Some((target, ..)) = found else {
         return Err((
             StatusCode::GONE,
             "此一次性唤醒链接已过期、无效或已被使用".into(),
         ));
-    }
-    let url_raw = payload["url"]
-        .as_str()
-        .map(str::trim)
+    };
+    let pasted = split_webhook(payload["url"].as_str().unwrap_or("")).0;
+    let url_raw = Some(pasted.as_str())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| (StatusCode::BAD_REQUEST, "请填写唤醒 Webhook 地址".into()))?;
     let (secret, secret_generated) = match payload["secret"].as_str().map(str::trim) {
@@ -355,7 +348,15 @@ pub fn submit_via_ticket(
     let url = validate_direct_input(url_raw, &secret, allow_private)
         .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
 
-    // 先原子消费一次性票据，确保并发重放至多成功一次
+    let cfg = json!({"url": url.as_str(), "secret": secret, "auth_header": auth_header, "allow_private": allow_private});
+    let device = db(e).device_id().to_string();
+    let latency = ring(&cfg, &target, Some(&device), &json!({"as_role": as_role, "intent": "test"}))
+        .await
+        .map_err(|f| {
+            (StatusCode::UNPROCESSABLE_ENTITY, format!("试响失败，配置未保存：{}。修改后可用同一链接重新提交", f.reason))
+        })?;
+
+    // 原子消费一次性票据，确保并发重放至多成功一次
     let bot_id = db(e)
         .bot_wake_ticket_consume(trimmed)
         .map_err(|_| (StatusCode::GONE, "此一次性唤醒链接已被使用或已过期".into()))?;
@@ -377,6 +378,8 @@ pub fn submit_via_ticket(
         "allow_private": allow_private,
         "as_role": as_role,
         "has_auth_header": auth_header.is_some(),
+        "tested": true,
+        "latency_ms": latency.1 as i64,
         "secret": secret,
         "secret_generated": secret_generated,
     }))
@@ -452,7 +455,7 @@ pub(super) async fn submit_handler(
         )
             .into_response();
     }
-    match submit_via_ticket(&g.engine, &ticket, &body) {
+    match submit_via_ticket(&g.engine, &ticket, &body).await {
         Ok(v) => {
             g.fails.lock().unwrap().remove(&ip);
             (StatusCode::OK, Json(v)).into_response()
@@ -469,15 +472,24 @@ pub(super) async fn submit_handler(
     }
 }
 
-pub(super) fn configure(e: &Engine, bot: &str, v: &Value) -> Result<Value> {
+pub(super) async fn configure(e: &Engine, bot: &str, v: &Value) -> Result<Value> {
     // 远程 CLI 默认禁止私网地址，防止 SSRF；仅当桌面端主人显式通过 GUI 勾选时开放本机/Tailscale
-    let url = validate_url(field(v, "url")?, false)?;
+    let url = validate_url(&split_webhook(field(v, "url")?).0, false)?;
     let secret = field(v, "secret")?;
     if secret.len() < 16 {
         return Err("secret".into());
     }
     let auth = auth_from_json(v)?;
-    db(e).bot_use_ticket(bot, field(v, "ticket")?)?;
+    let ticket = field(v, "ticket")?;
+    if db(e).bot_wake_ticket_lookup(ticket)?.is_none_or(|t| t.0 != bot) {
+        return Err("ticket".into());
+    }
+    let cfg = json!({"url": url.as_str(), "secret": secret, "auth_header": auth});
+    let device = db(e).device_id().to_string();
+    ring(&cfg, bot, Some(&device), &json!({"as_role": v["as_role"], "intent": "test"}))
+        .await
+        .map_err(|f| format!("试响失败，配置未保存：{}", f.reason))?;
+    db(e).bot_use_ticket(bot, ticket)?;
     save_secret_0600(
         &format!("wake-{bot}"),
         &Zeroizing::new(
@@ -494,27 +506,25 @@ pub(super) fn configure(e: &Engine, bot: &str, v: &Value) -> Result<Value> {
     Ok(json!({"ok": true, "has_auth_header": auth.is_some()}))
 }
 
-pub async fn send_with_record(e: Option<&Engine>, v: &Value) -> Result<u128> {
-    let id = field(v, "bot_id")?;
-    let as_role = v["as_role"].as_str();
-    let intent = v["intent"].as_str().unwrap_or("unknown");
-    let cfg: Value = serde_json::from_str(&Zeroizing::new(
-        read_secret_compat(&format!("wake-{id}"))?,
-    ))?;
+struct RingFailure {
+    code: Option<i64>,
+    latency_ms: u128,
+    reason: String,
+}
+
+/// 按给定配置发出一次唤醒，不读写凭据与历史。成功返回（状态码，耗时毫秒）。
+async fn ring(cfg: &Value, bot: &str, device: Option<&str>, v: &Value) -> std::result::Result<(i64, u128), RingFailure> {
+    let start = std::time::Instant::now();
+    let fail = |code: Option<i64>, reason: String| RingFailure { code, latency_ms: start.elapsed().as_millis(), reason };
     let allow_private = cfg["allow_private"].as_bool().unwrap_or(false);
-    let url = validate_url(field(&cfg, "url")?, allow_private)?;
-    let host = url.host_str().ok_or("host")?;
+    let url = validate_url(cfg["url"].as_str().unwrap_or(""), allow_private).map_err(|_| fail(None, "唤醒地址不合法".into()))?;
+    let host = url.host_str().ok_or_else(|| fail(None, "缺少主机名".into()))?;
     let port = url.port_or_known_default().unwrap_or(443);
-    let addr = tokio::net::lookup_host((host, port))
-        .await?
-        .find(|a| {
-            if allow_private {
-                is_global_unicast(a.ip()) || is_private_or_tailscale(a.ip())
-            } else {
-                is_global_unicast(a.ip())
-            }
-        })
-        .ok_or("target host blocked by security policy")?;
+    let addr = tokio::net::lookup_host((host.trim_matches(['[', ']']), port))
+        .await
+        .map_err(|_| fail(None, "无法解析目标域名".into()))?
+        .find(|a| is_global_unicast(a.ip()) || (allow_private && is_private_or_tailscale(a.ip())))
+        .ok_or_else(|| fail(None, "目标地址未通过安全校验".into()))?;
     let mut builder = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -522,13 +532,25 @@ pub async fn send_with_record(e: Option<&Engine>, v: &Value) -> Result<u128> {
     if url.domain().is_some() {
         builder = builder.resolve(host, addr);
     }
-    let client = builder.build()?;
-    let ts = now_ms();
-    let wake_id = new_id();
-    let mut body = v.clone();
-    body["timestamp"] = json!(ts);
-    let bytes = serde_json::to_vec(&body)?;
-    let sig_hex = hmac_sha256_hex(field(&cfg, "secret")?, &bytes);
+    let client = builder.build().map_err(|_| fail(None, "创建 HTTP 客户端失败".into()))?;
+    let (ts, wake_id) = (now_ms(), new_id());
+    let mut body = wake_payload(
+        bot,
+        device,
+        v["as_role"].as_str().unwrap_or(""),
+        v["intent"].as_str().unwrap_or("unknown"),
+        v["pending_count"].as_i64().unwrap_or(0),
+        &wake_id,
+        ts,
+    );
+    // 本机直连额外附带的定位字段，旧接收端仍可使用
+    for k in ["route_slot", "target_kind", "latest_seq"] {
+        if !v[k].is_null() {
+            body[k] = v[k].clone();
+        }
+    }
+    let bytes = body.to_string().into_bytes();
+    let sig_hex = hmac_sha256_hex(cfg["secret"].as_str().unwrap_or(""), &bytes);
     let mut req = client
         .post(url)
         .header("content-type", "application/json")
@@ -540,45 +562,38 @@ pub async fn send_with_record(e: Option<&Engine>, v: &Value) -> Result<u128> {
     if let Some(auth) = auth {
         req = req.header("authorization", auth);
     }
-    let start = std::time::Instant::now();
     match req.body(bytes).send().await {
+        Ok(r) if r.status().is_success() => Ok((r.status().as_u16() as i64, start.elapsed().as_millis())),
         Ok(r) => {
-            let ms = start.elapsed().as_millis();
             let code = r.status().as_u16() as i64;
-            let ok = r.status().is_success();
-            if let Some(eng) = e {
-                let err_msg = (!ok).then(|| http_error(code, auth.is_some()));
-                let _ = db(eng).bot_record_wake_ring(
-                    id,
-                    as_role,
-                    intent,
-                    Some(code),
-                    Some(ms as i64),
-                    ok,
-                    err_msg.as_deref(),
-                );
-            }
-            if !ok {
-                return Err(http_error(code, auth.is_some()).into());
-            }
-            Ok(ms)
+            Err(fail(Some(code), http_error(code, auth.is_some())))
         }
-        Err(err) => {
-            let ms = start.elapsed().as_millis();
-            if let Some(eng) = e {
-                let _ = db(eng).bot_record_wake_ring(
-                    id,
-                    as_role,
-                    intent,
-                    None,
-                    Some(ms as i64),
-                    false,
-                    Some(&err.to_string()),
-                );
-            }
-            Err(err.into())
-        }
+        // 错误文本可能带完整地址（含查询参数里的密钥），只保留原因
+        Err(e) => Err(fail(None, if e.is_timeout() { "对方响应超时".into() } else { e.without_url().to_string() })),
     }
+}
+
+pub async fn send_with_record(e: Option<&Engine>, v: &Value) -> Result<u128> {
+    let id = field(v, "bot_id")?;
+    let cfg: Value = serde_json::from_str(&Zeroizing::new(read_secret_compat(&format!("wake-{id}"))?))?;
+    let device = e.map(|e| db(e).device_id().to_string());
+    let res = ring(&cfg, id, device.as_deref(), v).await;
+    if let Some(eng) = e {
+        let (code, ms, error) = match &res {
+            Ok((code, ms)) => (Some(*code), *ms, None),
+            Err(f) => (f.code, f.latency_ms, Some(f.reason.as_str())),
+        };
+        let _ = db(eng).bot_record_wake_ring(
+            id,
+            v["as_role"].as_str(),
+            v["intent"].as_str().unwrap_or("unknown"),
+            code,
+            Some(ms as i64),
+            res.is_ok(),
+            error,
+        );
+    }
+    res.map(|r| r.1).map_err(|f| f.reason.into())
 }
 
 pub async fn send(v: &Value) -> Result<u128> {
@@ -612,8 +627,8 @@ impl WakeRetryTracker {
         let key = (bot_id.to_owned(), intent.to_owned());
         let (next, index, last_seq) = self.entries.entry(key).or_insert((0, 0, latest_seq));
         *last_seq = latest_seq;
-        *next = now + [2000, 5000, 15000, 60000, 300000][*index];
-        *index = (*index + 1).min(4);
+        *index += 1;
+        *next = now + retry_delay_ms(*index);
     }
 }
 
@@ -830,11 +845,25 @@ mod tests {
         assert_eq!(r_bad.status(), StatusCode::BAD_REQUEST);
         assert!(db(&e).bot_wake_ticket_lookup(raw_ticket).unwrap().is_some());
 
+        // 接收端只认正确的 token
+        let sink = Router::new().route("/hook", post(|h: HeaderMap| async move {
+            if h.get("authorization").is_some_and(|v| v == "Bearer one-time-demo") { StatusCode::OK } else { StatusCode::UNAUTHORIZED }
+        }));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hook = format!("http://{}/hook", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, sink).await.unwrap() });
+        // 试响失败：不保存，链接仍可用
+        let r_401 = client.post(&link).json(&json!({"url": hook, "key": "wrong-token"})).send().await.unwrap();
+        assert_eq!(r_401.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(r_401.json::<Value>().await.unwrap()["error"].as_str().unwrap().contains("401"));
+        assert!(!is_configured(&bot_id));
+        assert!(db(&e).bot_wake_ticket_lookup(raw_ticket).unwrap().is_some());
+
         // 3. 合法提交返回 200、落盘配置并原子消费票据
         let r_ok = client
             .post(&link)
             .json(&json!({
-                "url": "http://127.0.0.1:8787/hook",
+                "url": hook,
                 "secret": "0123456789abcdef0123456789abcdef",
                 "authorization": "Bearer one-time-demo",
                 "as_role": "ops",
@@ -847,7 +876,7 @@ mod tests {
         assert_eq!(r_ok.json::<Value>().await.unwrap()["has_auth_header"], true);
         assert!(is_configured(&bot_id));
         let sum = summary(&bot_id).unwrap();
-        assert_eq!(sum["url"], "http://127.0.0.1:8787/hook");
+        assert_eq!(sum["url"], hook);
         assert_eq!(sum["allow_private"], true);
         assert_eq!(sum["has_auth_header"], true);
         assert_eq!(sum["as_role"], "ops");
