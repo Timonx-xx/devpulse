@@ -33,6 +33,7 @@ mod patch_store;
 mod plugins;
 #[path = "domains/projects.rs"]
 mod projects;
+mod pairing;
 mod recovery;
 mod replica;
 #[path = "domains/requirements.rs"]
@@ -96,6 +97,12 @@ CREATE TABLE IF NOT EXISTS users (
 CREATE TABLE IF NOT EXISTS tokens (
   token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), device TEXT,
   created_at INTEGER NOT NULL, last_seen INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS personal_hub (singleton INTEGER PRIMARY KEY CHECK(singleton=1));
+CREATE TABLE IF NOT EXISTS pairing_codes (
+  user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  code_hash TEXT NOT NULL UNIQUE, issuer TEXT REFERENCES tokens(token_hash) ON DELETE CASCADE,
+  expires_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS invites (
   code TEXT PRIMARY KEY, created_by TEXT NOT NULL, role TEXT NOT NULL, max_uses INTEGER NOT NULL,
@@ -516,7 +523,10 @@ fn valid_username(u: &str) -> Result<String, ApiError> {
 
 #[derive(Deserialize)]
 struct SetupReq {
+    #[serde(default)]
+    personal: bool,
     username: String,
+    #[serde(default)]
     password: String,
     #[serde(default)]
     display_name: String,
@@ -531,7 +541,12 @@ struct SetupReq {
 
 fn create_user(hub: &Hub, req: &SetupReq, setup: bool) -> Result<Json<Value>, ApiError> {
     let username = valid_username(&req.username)?;
-    let hash = hash_password(&req.password)?;
+    let hash = if req.password.is_empty() {
+        // No valid PHC verifier exists for an account created without a password.
+        "disabled".to_owned()
+    } else {
+        hash_password(&req.password)?
+    };
     let display = if req.display_name.trim().is_empty() { username.clone() } else { req.display_name.trim().to_string() };
     let mut conn = hub.db();
     let db = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -541,12 +556,16 @@ fn create_user(hub: &Hub, req: &SetupReq, setup: bool) -> Result<Json<Value>, Ap
         if db.query_row("SELECT EXISTS(SELECT 1 FROM users)", [], |r| r.get::<_,bool>(0))? {
             return Err(ApiError(StatusCode::FORBIDDEN, "团队中心已初始化".into()));
         }
+        if req.personal {
+            db.execute("INSERT INTO personal_hub VALUES (1)", [])?;
+        }
         let team_name = req.team_name.trim();
         if !team_name.is_empty() && team_name.chars().count() <= 64 {
             db.execute("UPDATE team_meta SET name=?1, updated_at=?2 WHERE id=1", params![team_name, now])?;
         }
         ("admin".into(), Vec::new())
     } else {
+        pairing::require_team(&db)?;
         let (r, pj): (String, Option<String>) = db.query_row(
             "UPDATE invites SET used=used+1 WHERE code=?1 AND revoked_at IS NULL AND used<max_uses AND expires_at>?2 RETURNING role, project_ids_json",
             params![req.invite_code.trim(), now],
@@ -594,7 +613,7 @@ fn create_user(hub: &Hub, req: &SetupReq, setup: bool) -> Result<Json<Value>, Ap
 }
 
 /// 本程序具备的可选能力，桌面端据此判断功能是否可用；新增能力时追加。
-const FEATURES: &[&str] = &["attachment_binary_v1","mesh_rooms_v1", "private_bots", "private_bots_v2", "bot_wake_link", "owner", "audit", "store", "store_mcp", "store_scan", "store_history", "store_layouts", "store_plugins", "replica_backup", "backup_restore", "hub_migration", "feishu_intake_mapping", "dispatch_hold", "agent_readiness_guard", "capsule_subtasks", "password_reset", "remote_mcp", "device_rpc", "phone_approval"];
+const FEATURES: &[&str] = &["pairing_v1","attachment_binary_v1","mesh_rooms_v1", "private_bots", "private_bots_v2", "bot_wake_link", "owner", "audit", "store", "store_mcp", "store_scan", "store_history", "store_layouts", "store_plugins", "replica_backup", "backup_restore", "hub_migration", "feishu_intake_mapping", "dispatch_hold", "agent_readiness_guard", "capsule_subtasks", "password_reset", "remote_mcp", "device_rpc", "phone_approval"];
 
 /// 双读环境变量：优先新命名 `MIAOMO_*`，兼容回退旧命名 `DEVPULSE_*`。
 pub(crate) fn env_dual(miaomo_key: &str, legacy_key: &str) -> Option<String> {
@@ -862,6 +881,7 @@ async fn admin_reset_member_password(
             return Err(bad("该成员已停用，请先启用后再重置密码"));
         }
         tx.execute("UPDATE users SET password_hash=?1, last_seen=NULL WHERE id=?2", params![hash, id])?;
+        tx.execute("DELETE FROM pairing_codes WHERE user_id=?1", [&id])?;
         tx.execute("DELETE FROM tokens WHERE user_id=?1", [&id])?;
         tx.execute(
             "DELETE FROM login_failures WHERE username=?1 OR substr(username,1,length(?1)+1)=?1||':' COLLATE NOCASE",
@@ -946,6 +966,7 @@ async fn change_own_password(
         return Err(ApiError(StatusCode::CONFLICT, "密码已被其他操作修改，请重新登录".into()));
     }
     tx.execute("UPDATE users SET password_hash=?1 WHERE id=?2", params![new_hash, me.id])?;
+    tx.execute("DELETE FROM pairing_codes WHERE user_id=?1", [&me.id])?;
     tx.execute("DELETE FROM tokens WHERE user_id=?1 AND token_hash<>?2", params![me.id, current_token_hash])?;
     tx.execute("DELETE FROM login_failures WHERE username=?1", [&attempt_key])?;
     tx.execute(
@@ -982,6 +1003,7 @@ fn reset_password_from_cli(hub: &Hub, username: &str) -> Result<(String, String)
         return Err(bad("账号已停用，请先启用后再重置密码"));
     }
     tx.execute("UPDATE users SET password_hash=?1, last_seen=NULL WHERE id=?2", params![hash, id])?;
+    tx.execute("DELETE FROM pairing_codes WHERE user_id=?1", [&id])?;
     tx.execute("DELETE FROM tokens WHERE user_id=?1", [&id])?;
     tx.execute(
         "DELETE FROM login_failures WHERE username=?1 OR substr(username,1,length(?1)+1)=?1||':' COLLATE NOCASE",
@@ -1037,6 +1059,7 @@ async fn update_member(State(hub): State<Hub>, headers: HeaderMap, Path(id): Pat
         None => {}
     }
     if req.disabled == Some(true) || role != old || req.revoke {
+        tx.execute("DELETE FROM pairing_codes WHERE user_id=?1", [&id])?;
         tx.execute("DELETE FROM tokens WHERE user_id=?1", [&id])?;
         tx.execute("UPDATE users SET last_seen=NULL WHERE id=?1", [&id])?;
     }
@@ -1120,6 +1143,7 @@ async fn close_team(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
     let now = now_ms();
     tx.execute("INSERT INTO team_closure VALUES(1,?1)", [now])?;
     tx.execute("INSERT OR IGNORE INTO disabled_users SELECT id FROM users", [])?;
+    tx.execute("DELETE FROM pairing_codes", [])?;
     tx.execute("DELETE FROM tokens", [])?;
     tx.execute("UPDATE invites SET revoked_at=?1 WHERE revoked_at IS NULL", [now])?;
     tx.execute("DELETE FROM feishu_oauth_states", [])?;
@@ -1139,6 +1163,7 @@ fn remove_account(hub: &Hub, tx: rusqlite::Transaction<'_>, actor: &User, id: St
     let now = now_ms();
     let mut after = handover::After::default();
     let released = handover::release_member_work(&tx, actor, &id, None, now, &mut after)?;
+    tx.execute("DELETE FROM pairing_codes WHERE user_id=?1", [&id])?;
     tx.execute("DELETE FROM tokens WHERE user_id=?1", [&id])?;
     tx.execute("DELETE FROM disabled_users WHERE user_id=?1", [&id])?;
     tx.execute("DELETE FROM hub_project_members WHERE user_id=?1", [&id])?;
@@ -1301,6 +1326,7 @@ async fn create_invite(State(hub): State<Hub>, headers: HeaderMap, Json(req): Js
     let db = hub.db();
     let u = hub.auth_db(&db, &headers)?;
     require_admin(&u)?;
+    pairing::require_team(&db)?;
     if !["admin", "member"].contains(&req.role.as_str()) {
         return Err(bad("未知角色"));
     }
@@ -1392,7 +1418,7 @@ async fn list_invites(State(hub): State<Hub>, headers: HeaderMap) -> ApiResult {
             }))
         })?
         .collect::<Result<_, _>>()?;
-    Ok(Json(json!({"invites": v})))
+    Ok(Json(json!({"invites": v, "personal": pairing::personal(&db)?})))
 }
 
 async fn revoke_invite(State(hub): State<Hub>, headers: HeaderMap, Path(code): Path<String>) -> ApiResult {
@@ -3590,6 +3616,10 @@ fn app(hub: Hub) -> Router {
     Router::new()
         .route("/api/health", get(health))
         .route("/api/setup", post(setup))
+        .route("/api/pair", post(pairing::redeem))
+        .route("/api/pairing", post(pairing::issue).delete(pairing::cancel))
+        .route("/api/auth/sessions", get(pairing::sessions))
+        .route("/api/auth/sessions/{id}", delete(pairing::revoke))
         .route("/api/register", post(register))
         .route("/api/login", post(login))
         .route("/api/team", get(projects::get_team_meta).put(projects::update_team_meta))
@@ -3842,6 +3872,7 @@ async fn main() {
         .unwrap_or_else(|| PathBuf::from("hub-data"));
     let mut run_healthcheck = false;
     let mut new_owner = None;
+    let mut pair_user = None;
     let mut reset_pw_user = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -3853,6 +3884,7 @@ async fn main() {
                 assert_eq!(args.next().as_deref(), Some("set"), "用法：miaomo-hub [--data 目录] owner set <用户名>");
                 new_owner = Some(args.next().expect("owner set 需要用户名"));
             }
+            "pair" => pair_user = Some(args.next().expect("pair 需要用户名")),
             "password" => {
                 assert_eq!(args.next().as_deref(), Some("reset"), "用法：miaomo-hub [--data 目录] password reset <用户名>");
                 reset_pw_user = Some(args.next().expect("password reset 需要用户名"));
@@ -3860,6 +3892,7 @@ async fn main() {
             "-h" | "--help" => {
                 println!(
                     "miaomo-hub (兼容别名 devpulse-hub) [--listen 0.0.0.0:7878] [--data ./hub-data] [--healthcheck]\n\
+                     miaomo-hub [--data ./hub-data] pair <用户名>              生成一次性设备配对码\n\
                      miaomo-hub [--data ./hub-data] owner set <用户名>         停服并备份后重设超级管理员\n\
                      miaomo-hub [--data ./hub-data] password reset <用户名>    停服并备份后重置指定账号密码\n\
                      环境变量支持 MIAOMO_HUB_*（优先）与 DEVPULSE_HUB_*（兼容）"
@@ -3876,6 +3909,21 @@ async fn main() {
         if let Err(e) = healthcheck(listen).await {
             eprintln!("{e}");
             std::process::exit(1);
+        }
+        return;
+    }
+    if let Some(name) = pair_user {
+        let path = data.join("hub.db");
+        if !path.is_file() {
+            eprintln!("未找到 Hub 数据库");
+            std::process::exit(1);
+        }
+        match Hub::open(&path).and_then(|hub| pairing::from_cli(&hub, &name).map_err(|e| e.1)) {
+            Ok(code) => println!("仅供本人使用，5 分钟内有效：{code}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
         }
         return;
     }

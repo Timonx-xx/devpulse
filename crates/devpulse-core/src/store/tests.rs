@@ -1180,3 +1180,14 @@ fn reopen_settles_finished_read_only_tasks_except_feishu() {
     let waiting: Vec<_> = s.task_briefs().unwrap().into_iter().filter(|b| b.awaiting_confirmation).map(|b| b.task_id).collect();
     assert_eq!(waiting, [feishu]);
 }
+
+#[test]
+fn multi_team_reused_url_never_rebinds_a_known_identity() {
+    let mut s = Store::open_in_memory().unwrap();
+    let first = s.upsert_team_space("https://example.test", Some("a"), "个人").unwrap();
+    let second = s.upsert_team_space("https://example.test", Some("b"), "团队").unwrap();
+    assert_ne!(first.id, second.id);
+    assert_eq!(s.get_space(&first.id).unwrap().team_id.as_deref(), Some("a"));
+    let moved = s.upsert_team_space("https://new.test", Some("a"), "个人").unwrap();
+    assert_eq!(first.id, moved.id);
+}

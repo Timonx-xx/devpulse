@@ -948,6 +948,7 @@ pub async fn recovery_finalize(
 
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // 作废一切旧会话令牌与旧邀请码
+        tx.execute("DELETE FROM pairing_codes", [])?;
         tx.execute("DELETE FROM tokens", [])?;
         tx.execute("DELETE FROM invites", [])?;
         tx.execute("DELETE FROM login_failures", [])?;
@@ -1245,6 +1246,7 @@ pub async fn offboard_rotate(
             "UPDATE replica_key_directory SET revoked_epoch=?1, updated_at=?2 WHERE user_id=?3 AND revoked_epoch IS NULL",
             params![new_epoch as i64, now, req.target_user_id],
         )?;
+        tx.execute("DELETE FROM pairing_codes WHERE user_id=?1", [&req.target_user_id])?;
         tx.execute("DELETE FROM tokens WHERE user_id=?1", [&req.target_user_id])?;
 
         // 管理员或持片骨干离职：强制推进 recovery_gen + 1，并轮换全新 Hub 运行态签名子钥以作废旧快照内 Hub 签名密钥

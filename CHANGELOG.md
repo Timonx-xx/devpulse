@@ -4,6 +4,12 @@
 
 ## 近期重点版本速览
 
+### [v0.2.183](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.183) devpulse：个人与团队 Hub 免密配对
+
+- **新电脑免密接入**。在已连接电脑的「设备授权」生成一次性配对码，5 分钟内输入即可连接。可以逐个撤销设备授权。
+- **个人 Hub 与多个团队共存**。个人 Hub 仅允许自己的设备，团队新成员凭邀请码加入。纯单机使用无需部署、注册或连接。
+- 请先升级自托管 Hub 至 Schema 17。全部设备离线时，可从服务器生成配对码。详见[设备配对指南](docs/hub-deploy.md#pairing)。
+
 ### [v0.2.182](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.182) devpulse：核验交付，没有证据不算完成
 
 - **新任务可打开「核验」**：Miaomo 把需求拆成清单，任务结束后自己运行测试，再由另一个 Agent 只读审查，逐条给出依据。Agent 说「全部完成」不再等于完成。

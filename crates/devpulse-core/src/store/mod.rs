@@ -325,7 +325,7 @@ impl Store {
         let existing_id: Option<String> = if let Some(tid) = clean_team_id {
             self.conn
                 .query_row(
-                    "SELECT id FROM spaces WHERE kind='team' AND deleted_at IS NULL AND (team_id=?1 OR lower(hub_url)=lower(?2))
+                    "SELECT id FROM spaces WHERE kind='team' AND deleted_at IS NULL AND (team_id=?1 OR (NULLIF(team_id,'') IS NULL AND lower(hub_url)=lower(?2)))
                      ORDER BY (team_id=?1) DESC, created_at ASC LIMIT 1",
                     params![tid, url],
                     |r| r.get(0),

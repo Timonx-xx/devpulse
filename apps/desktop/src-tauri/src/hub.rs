@@ -376,9 +376,9 @@ fn is_valid_hub_service(service: Option<&str>) -> bool {
         Ok(())
     }
 
-    /// `kind`：`setup`（首个管理员）/ `login` / `register`（邀请码）。
+    /// `kind`：`setup`（首个管理员）/ `login` / `register`（邀请码）/ `pair`（设备配对码）。
     pub async fn auth(&self, url: &str, kind: &str, mut body: Value, device: &str) -> Result<HubAuthResult, String> {
-        if !["setup", "login", "register"].contains(&kind) {
+        if !["setup", "login", "register", "pair"].contains(&kind) {
             return Err("未知鉴权方式".into());
         }
         let base = normalize(url)?;

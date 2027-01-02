@@ -142,6 +142,7 @@ fn switch(db: &Connection, to: &str) -> rusqlite::Result<Option<String>> {
     let old = owner_id(db)?;
     set_owner(db, to)?;
     db.execute("UPDATE users SET role='admin' WHERE id=?1", [to])?;
+    db.execute("DELETE FROM pairing_codes WHERE user_id IN (?1,?2)", params![to, old])?;
     db.execute("DELETE FROM tokens WHERE user_id IN (?1,?2)", params![to, old])?;
     db.execute(
         "UPDATE invites SET revoked_at=?1, expires_at=MIN(expires_at,?1) WHERE role='admin' AND revoked_at IS NULL AND used<max_uses",

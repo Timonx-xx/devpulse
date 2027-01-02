@@ -2803,3 +2803,55 @@ async fn change_own_password_and_cli_reset_work_end_to_end() {
         .unwrap();
     assert_eq!(cli_cnt, 1);
 }
+
+async fn claim(h: &Hub, code: &str) -> ApiResult {
+    let body = serde_json::from_value(json!({"device":"laptop","code":code})).unwrap();
+    pairing::redeem(State(h.clone()), Json(body)).await
+}
+
+#[tokio::test]
+async fn pairing_is_one_time_scoped_and_revocable() {
+    let h = hub();
+    let first = seed(&h, "alice", "admin");
+    let other = seed(&h, "bob", "member");
+    let code = pairing::issue(State(h.clone()), first.clone()).await.unwrap().0;
+    let key = code["code"].as_str().unwrap();
+    assert!(claim(&hub(), key).await.is_err());
+    let result = claim(&h, key).await.unwrap().0;
+    assert_eq!(result["user"]["id"], "alice");
+    assert!(claim(&h, key).await.is_err());
+    let paired = headers(result["token"].as_str().unwrap());
+    assert!(h.auth(&paired).is_ok());
+    let pending = pairing::issue(State(h.clone()), paired.clone()).await.unwrap().0;
+    let list = pairing::sessions(State(h.clone()), first.clone()).await.unwrap().0;
+    let devices = list["devices"].as_array().unwrap();
+    assert_eq!(devices.len(), 2);
+    let id = |current: bool| devices.iter().find(|d| d["current"] == current).unwrap()["id"].as_str().unwrap().to_owned();
+    assert!(pairing::revoke(State(h.clone()), other, Path(id(false))).await.is_err());
+    assert!(pairing::revoke(State(h.clone()), first.clone(), Path(id(true))).await.is_err());
+    let _ = pairing::revoke(State(h.clone()), first.clone(), Path(id(false))).await.unwrap();
+    assert!(h.auth(&first).is_ok());
+    assert!(h.auth(&paired).is_err());
+    assert!(claim(&h, pending["code"].as_str().unwrap()).await.is_err());
+}
+
+#[tokio::test]
+async fn pairing_personal_setup_recovery_expiry_and_cancel() {
+    let h = hub();
+    let req = serde_json::from_value(json!({"username":"owner","personal":true})).unwrap();
+    let result = create_user(&h, &req, true).unwrap().0;
+    let auth = headers(result["token"].as_str().unwrap());
+    assert!(pairing::personal(&h.db()).unwrap());
+    let invite = serde_json::from_value(json!({"role":"member","max_uses":1,"ttl_hours":24})).unwrap();
+    assert!(create_invite(State(h.clone()), auth.clone(), Json(invite)).await.is_err());
+    let old = pairing::from_cli(&h,"owner").unwrap();
+    let next = pairing::from_cli(&h,"owner").unwrap();
+    assert!(claim(&h,&old).await.is_err());
+    h.db().execute("UPDATE pairing_codes SET expires_at=?1",[now_ms()]).unwrap();
+    assert!(claim(&h,&next).await.is_err());
+    let cancelled = pairing::from_cli(&h,"owner").unwrap();
+    let _ = pairing::cancel(State(h.clone()), auth).await.unwrap();
+    assert!(claim(&h,&cancelled).await.is_err());
+    let valid = pairing::from_cli(&h,"owner").unwrap();
+    assert!(claim(&h,&valid).await.is_ok());
+}

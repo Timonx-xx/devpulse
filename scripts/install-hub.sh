@@ -101,7 +101,7 @@ for _ in {1..45}; do
       echo '在 Miaomo「自己部署中心」创建管理员。请勿分享初始化口令'
       cut -d= -f2 hub.env
     elif [[ $health == *'"initialized":true'* ]]; then
-      echo '已初始化，其他设备请选择「加入已有团队」并登录同一账号'
+      echo '已初始化，在已连接设备的「设备授权」生成配对码，或执行 docker compose exec hub devpulse-hub pair 用户名'
     else
       die '未确认初始化保护，请检查 hub.env'
     fi

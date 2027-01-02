@@ -168,7 +168,7 @@ function HttpWarning({ url }: { url: string }) {
   try {
     const { protocol, hostname } = new URL(url);
     if (protocol === "http:" && !["localhost", "[::1]"].includes(hostname) && !/^127[.]\d+[.]\d+[.]\d+$/.test(hostname)) {
-      return <div className="banner warn">HTTP 会明文传输密码和令牌，建议使用 HTTPS。</div>;
+      return <div className="banner warn">HTTP 会明文传输配对码和令牌，建议使用 HTTPS。</div>;
     }
   } catch { /* 地址尚未填完 */ }
   return null;
@@ -209,7 +209,7 @@ export function TeamPage({ connectMode = false, storeItem, initialTab }: { conne
         } else if (completed) {
           toast(completed, "本机项目与对话已保留", "success");
         } else {
-          toast("团队登录已失效", "请重新登录", "info");
+          toast("Hub 授权已失效", "请重新配对", "info");
         }
         localStorage.removeItem(`dp.hubCursor.${activeTeam.space_id}`);
         await actions.refreshSpaces();
@@ -263,15 +263,16 @@ function Connect({
   onDone: (h: HubSpaceState) => Promise<void> | void;
   onBack: () => void;
 }) {
-  const hasSavedUrl = !!(initialUrl && initialUrl.trim() && initialUrl.trim() !== "http://");
+  const [code, setCode] = useState("");
+  const [personal, setPersonal] = useState(false);
   const [guide, setGuide] = useState<GuideMode>("join");
-  const [joinTab, setJoinTab] = useState<"login" | "register">(hasSavedUrl ? "login" : "register");
+  const [joinTab, setJoinTab] = useState<"pair" | "register">("pair");
   const [cmdKind, setCmdKind] = useState<"auto" | "docker" | "binary" | "cargo">("auto");
   const [domain, setDomain] = useState("");
   const [copiedCmd, setCopiedCmd] = useState(false);
 
   const [url, setUrl] = useState(initialUrl ?? "http://");
-  const [f, setF] = useState({ username: reconnectSpace?.user?.username ?? "", password: "", display_name: "", invite_code: "", setup_token: "", team_name: "" });
+  const [f, setF] = useState({ username: reconnectSpace?.user?.username ?? "", display_name: "", invite_code: "", setup_token: "", team_name: "" });
   const [busy, setBusy] = useState(false);
   const [connectErr, setConnectErr] = useState<string | null>(null);
   const [probing, setProbing] = useState(false);
@@ -309,7 +310,7 @@ function Connect({
         if (res.closed) {
           toast("该团队中心已关闭", clean, "warn");
         } else if (res.initialized) {
-          toast("该团队中心已初始化", "如需加入请切回「加入已有团队」", "info");
+          toast("该团队中心已初始化", "如需加入请切回「连接已有 Hub」", "info");
         } else if (res.setup_token_required === true) {
           toast("已检测到初始化口令保护", "请填写服务器配置的初始化口令", "info");
         } else if (res.setup_token_required === false) {
@@ -377,7 +378,7 @@ function Connect({
     }
   };
 
-  const validateAndSubmit = async (authKind: "login" | "register" | "setup") => {
+  const validateAndSubmit = async (authKind: "pair" | "register" | "setup") => {
     setConnectErr(null);
     setSetupTokenErr(null);
     const cleanUrl = url.trim().replace(/\/+$/, "");
@@ -390,16 +391,12 @@ function Connect({
       return;
     }
     const username = f.username.trim();
-    if (username.length < 2) {
+    if (authKind !== "pair" && username.length < 2) {
       toast("请填写用户名", "用户名需 2-32 位字母、数字或 . _ -", "warn");
       return;
     }
     if (authKind === "register" && !f.invite_code.trim()) {
       toast("请填写邀请码", "向团队管理员索取邀请码后再提交", "warn");
-      return;
-    }
-    if (f.password.length < 6) {
-      toast("密码太短", "密码至少 6 位", "warn");
       return;
     }
     if (authKind === "setup" && setupTokenMode === "required" && !f.setup_token.trim()) {
@@ -413,15 +410,23 @@ function Connect({
 
     setBusy(true);
     try {
-      // 重连已有团队且修改了 Hub 地址时，走 hubChangeUrl 强制校验 team_id 并原地保留空间与本地仓库绑定
-      const savedClean = reconnectSpace?.url?.trim().replace(/\/+$/, "") ?? "";
-      if (authKind === "login" && reconnectSpace && savedClean && cleanUrl.toLowerCase() !== savedClean.toLowerCase()) {
-        const switched = await api.hubChangeUrl(reconnectSpace.space_id, cleanUrl, username, f.password);
-        await onDone(switched.space);
-        toast("已切换团队中心并重新登录", switched.message, "success");
+      if (authKind === "pair") {
+        const cleanCode = code.trim().replaceAll("-", "");
+        if (!/^[a-f0-9]{16}$/i.test(cleanCode)) {
+          setConnectErr("请填写完整的 16 位设备配对码");
+          return;
+        }
+        const target = await api.hubProbe(cleanUrl, reconnectSpace?.team_id ?? null);
+        if (!target.features.includes("pairing_v1")) throw new Error("请先升级 Hub 以使用设备配对");
+        if (reconnectSpace?.team_id && target.team_id !== reconnectSpace.team_id) {
+          throw new Error("Hub 标识不一致，请从空间切换器添加新的 Hub");
+        }
+        const space = await api.hubAuth(cleanUrl, "pair", { code: cleanCode });
+        setCode("");
+        await onDone(space);
+        toast("设备已配对", space.name, "success");
         return;
       }
-
       let effectiveSetupMode: SetupTokenFieldMode = setupTokenMode;
       if (authKind === "setup") {
         let latestProbe = setupProbeState?.url === cleanUrl ? setupProbeState.result : null;
@@ -432,6 +437,7 @@ function Connect({
             setSetupProbeState({ url: cleanUrl, result: latestProbe });
           }
         }
+        if (!latestProbe.features.includes("pairing_v1")) throw new Error("请升级 Hub 后再免密初始化");
         if (latestProbe.closed) {
           const msg = "该团队中心已关闭，无法创建团队";
           setConnectErr(msg);
@@ -457,20 +463,19 @@ function Connect({
 
       const payload = {
         username,
-        password: f.password,
         display_name: f.display_name.trim(),
-        invite_code: f.invite_code.trim(),
-        setup_token: authKind === "setup" && effectiveSetupMode !== "hidden" ? f.setup_token : undefined,
-        team_name: authKind === "setup" ? f.team_name.trim() : undefined,
+        ...(authKind === "register" ? { invite_code: f.invite_code.trim() } : {
+          personal,
+          setup_token: effectiveSetupMode !== "hidden" ? f.setup_token : undefined,
+          team_name: f.team_name.trim() || (personal ? "个人 Hub" : ""),
+        }),
       };
       const space = await api.hubAuth(cleanUrl, authKind, payload);
       await onDone(space);
       const okMsg =
         authKind === "setup"
           ? "管理员已创建并连接成功"
-          : authKind === "register"
-            ? "注册成功，已加入团队"
-            : "已连接团队中心";
+          : "注册成功，已加入团队";
       toast(okMsg, `${space.name}（${cleanUrl}）`, "success");
     } catch (e) {
       const raw = errText(e);
@@ -480,7 +485,7 @@ function Connect({
         setTimeout(() => setupTokenInputRef.current?.focus(), 0);
       }
       const hint = humanizePilotError(raw, "team");
-      toast(authKind === "setup" ? "初始化失败" : authKind === "register" ? "加入失败" : "登录失败", hint.title, "error");
+      toast(authKind === "setup" ? "初始化失败" : authKind === "register" ? "加入失败" : "配对失败", hint.title, "error");
     } finally {
       setBusy(false);
     }
@@ -522,9 +527,9 @@ function Connect({
       <div className="page-body team-body">
         <div className="team-wrap join">
           <header className="team-hero">
-            <h2>{reconnectSpace ? `重新登录「${reconnectSpace.name}」` : "连接团队中心"}</h2>
+            <h2>{reconnectSpace ? `重新连接「${reconnectSpace.name}」` : "连接个人或团队 Hub"}</h2>
             <p className="muted">
-              可加入多个团队，各团队的项目、动态和胶囊互相独立。
+              可加入多个团队，也可连接个人 Hub。各 Hub 相互独立，单机使用无需连接。
             </p>
             <div className="team-safe-note">
               <Icon name="shield" size={14} />
@@ -555,10 +560,10 @@ function Connect({
             >
               <div className="team-mode-top">
                 <span className="team-mode-ic"><Icon name="team" size={16} /></span>
-                <b>加入已有团队</b>
+                <b>连接已有 Hub</b>
                 <span className="pill">无需本地仓库</span>
               </div>
-              <p>输入团队地址和邀请码即可加入，无需本地仓库。</p>
+              <p>用配对码添加自己的设备，新成员凭邀请码加入团队。</p>
             </button>
 
             <button
@@ -598,27 +603,22 @@ function Connect({
             <section className="card team-panel">
               <div className="team-panel-h">
                 <div>
-                  <h3>加入已有团队</h3>
+                  <h3>连接已有 Hub</h3>
                   <p className="muted small">
-                    {joinTab === "register"
-                      ? "请向管理员索取团队地址和邀请码。"
-                      : "已有账号？输入团队地址、用户名和密码。"}
+                    {joinTab === "pair"
+                      ? "在已连接设备的「设备授权」生成配对码，或在服务器运行 devpulse-hub pair 用户名。"
+                      : "请向管理员索取团队地址和邀请码。"}
                   </p>
                 </div>
                 <div className="seg">
+                  <button type="button" className={joinTab === "pair" ? "on" : ""}
+                    onClick={() => { setConnectErr(null); setJoinTab("pair"); }}>设备配对</button>
                   <button
                     type="button"
                     className={joinTab === "register" ? "on" : ""}
                     onClick={() => { setConnectErr(null); setJoinTab("register"); }}
                   >
                     用邀请码加入
-                  </button>
-                  <button
-                    type="button"
-                    className={joinTab === "login" ? "on" : ""}
-                    onClick={() => { setConnectErr(null); setJoinTab("login"); }}
-                  >
-                    已有账号登录
                   </button>
                 </div>
               </div>
@@ -671,7 +671,14 @@ function Connect({
                 {reconnectSpace && <TeamRestore spaceId={reconnectSpace.space_id} onDone={() => onDone(reconnectSpace)} />}
 
                 <HttpWarning url={url} />
-                {joinTab === "register" && (
+                {joinTab === "pair" ? (
+                  <label className="field">
+                    <span>设备配对码</span>
+                    <input className="input team-mono-input" autoComplete="off" spellCheck={false}
+                      value={code} placeholder="xxxx-xxxx-xxxx-xxxx" onChange={e => setCode(e.target.value)}
+                      onKeyDown={e => e.key === "Enter" && !busy && validateAndSubmit("pair")} />
+                  </label>
+                ) : (<>
                   <label className="field">
                     <span>邀请码</span>
                     <input
@@ -681,7 +688,6 @@ function Connect({
                       placeholder="粘贴管理员提供的邀请码"
                     />
                   </label>
-                )}
 
                 <div className="team-form-grid">
                   <label className="field">
@@ -693,7 +699,6 @@ function Connect({
                       placeholder="2-32 位字母、数字或 . _ -"
                     />
                   </label>
-                  {joinTab === "register" && (
                     <label className="field">
                       <span>你的称呼（选填）</span>
                       <input
@@ -703,20 +708,8 @@ function Connect({
                         placeholder="同事看到的名字，例如 张三"
                       />
                     </label>
-                  )}
                 </div>
-
-                <label className="field">
-                  <span>密码</span>
-                  <input
-                    className="input"
-                    type="password"
-                    value={f.password}
-                    onChange={(e) => setF({ ...f, password: e.target.value })}
-                    onKeyDown={(e) => e.key === "Enter" && !busy && validateAndSubmit(joinTab)}
-                    placeholder="至少 6 位"
-                  />
-                </label>
+                </>)}
 
                 {connectErr && (
                   <HumanErrorCard
@@ -734,7 +727,7 @@ function Connect({
                     disabled={busy}
                     onClick={() => validateAndSubmit(joinTab)}
                   >
-                    {busy ? "正在连接…" : joinTab === "register" ? "注册并加入团队" : "登录并连接"}
+                    {busy ? "正在连接…" : joinTab === "pair" ? "配对并连接" : "注册并加入团队"}
                   </button>
                   <div className="spacer" />
                   <span className="muted small">团队还没搭中心？</span>
@@ -773,7 +766,7 @@ function Connect({
                         setDomain(next);
                         setCopiedCmd(false);
                         setUrl(hubInstallCommand(next) ? `https://${next}` : "");
-                        setF((cur) => ({ ...cur, setup_token: "", password: "" }));
+                        setF((cur) => ({ ...cur, setup_token: "" }));
                         setSetupTokenErr(null);
                       }} />
                   </label>
@@ -791,7 +784,7 @@ function Connect({
                 <div className="team-step-h">
                   <span className="team-step-no">2</span>
                   <div className="team-step-t">
-                    <h3>创建团队和首位管理员账号</h3>
+                    <h3>创建个人或团队 Hub</h3>
                     <p className="muted small">在服务器执行命令后，点击「检查状态」，按提示填写终端显示的口令。</p>
                   </div>
                 </div>
@@ -829,12 +822,13 @@ function Connect({
                       />
                     </label>
                   </div>
+                  <label className="check"><input type="checkbox" checked={personal} onChange={e => setPersonal(e.target.checked)} /> 个人 Hub（仅本人设备，禁止邀请成员）</label>
                   <HttpWarning url={url} />
                   {activeSetupProbe?.initialized && (
                     <div className="banner warn">
                       <Icon name="alert" />
-                      <span className="banner-t">这台团队中心已经初始化过了，如需加入请使用账号登录或邀请码注册。</span>
-                      <button type="button" className="btn small" onClick={() => setGuide("join")}>切到加入已有团队</button>
+                      <span className="banner-t">此 Hub 已初始化，请使用设备配对码或团队邀请码连接。</span>
+                      <button type="button" className="btn small" onClick={() => setGuide("join")}>切到连接已有 Hub</button>
                     </div>
                   )}
                   {activeSetupProbe?.closed && (
@@ -916,17 +910,7 @@ function Connect({
                       <input className="input" value={f.display_name} onChange={(e) => setF({ ...f, display_name: e.target.value })} placeholder="同事看到的名字，例如 李四" />
                     </label>
                   </div>
-                  <label className="field">
-                    <span>管理员密码</span>
-                    <input
-                      className="input"
-                      type="password"
-                      value={f.password}
-                      onChange={(e) => setF({ ...f, password: e.target.value })}
-                      onKeyDown={(e) => e.key === "Enter" && !busy && validateAndSubmit("setup")}
-                      placeholder="至少 6 位，请妥善记住"
-                    />
-                  </label>
+                  <p className="muted small">无需设置登录密码。请记住用户名，所有设备都断开时可在服务器生成配对码。</p>
                   {connectErr && (
                   <HumanErrorCard
                     hint={humanizePilotError(connectErr, "team")}
@@ -938,7 +922,7 @@ function Connect({
 
                 <div className="team-panel-acts">
                     <button type="button" className="btn primary" disabled={busy} onClick={() => validateAndSubmit("setup")}>
-                      {busy ? "正在初始化…" : "创建团队并连接"}
+                      {busy ? "正在初始化…" : personal ? "创建个人 Hub 并连接" : "创建团队并连接"}
                     </button>
                   </div>
                 </div>
@@ -948,7 +932,7 @@ function Connect({
                   <span className="team-step-no">3</span>
                   <div className="team-step-t">
                     <h3>连接其他设备与同步唤醒配置</h3>
-                    <p className="muted small">其他电脑选择「加入已有团队」，用同一地址和账号登录。在「设置 → Bot」为同一个 Hub v2 Bot 逐台授权，打开「唤醒配置」填写 Hub 能访问的 Webhook，保存后发送测试唤醒。所有设备共用，直连 Bot 仅本机生效。</p>
+                    <p className="muted small">其他电脑选择「连接已有 Hub」，用同一地址和设备配对码连接。在「设置 → Bot」为同一个 Hub v2 Bot 逐台授权，打开「唤醒配置」填写 Hub 能访问的 Webhook，保存后发送测试唤醒。所有设备共用，直连 Bot 仅本机生效。</p>
                   </div>
                 </div>
               </div>
@@ -960,7 +944,7 @@ function Connect({
   );
 }
 
-type TeamTab = "projects" | "contacts" | "store" | "backup" | "invites" | "activity";
+type TeamTab = "devices" | "projects" | "contacts" | "store" | "backup" | "invites" | "activity";
 
 const STREAM_CONNECTING = { dot: "dot-off", label: "连接中", hint: "正在建立实时推送连接…" };
 const STREAM_VIEW: Record<string, typeof STREAM_CONNECTING | undefined> = {
@@ -1058,6 +1042,7 @@ function TeamHome({
   const [activityMenu, setActivityMenu] = useState<HTMLElement | null>(null);
   const [activityProjectFilter, setActivityProjectFilter] = useState<string>("");
   const [activityScope, setActivityScope] = useState<ActivityScope>("mine");
+  const [personalHub, setPersonalHub] = useState(false);
   const [invites, setInvites] = useState<HubInvite[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -1105,6 +1090,7 @@ function TeamHome({
       }
       if (isAdmin) {
         const inv = await api.hub("GET", "/api/invites", undefined, spaceId);
+        setPersonalHub(inv.personal === true);
         setInvites(inv.invites ?? []);
       }
       if (manual) {
@@ -1460,7 +1446,7 @@ function TeamHome({
   const disconnect = async () => {
     const ok = await confirmDialog(
       `断开「${team.name}」`,
-      <p>仅退出当前团队，本机数据和其他团队不受影响。</p>,
+      <p>仅退出当前 Hub，本机数据和其他 Hub 不受影响。若没有其他已连接设备，需在服务器生成配对码才能重新连接。</p>,
       { okText: "断开", danger: true },
     );
     if (ok) onLogout(false, undefined, false);
@@ -1490,10 +1476,11 @@ function TeamHome({
 
   const tabs: [TeamTab, string, number?][] = [
     ["projects", "项目", hubProjects.length],
+    ["devices", "设备授权"],
     ["contacts", "通讯录", memberStats.total],
     ["store", "共享中心"],
     ["backup", isAdmin ? "备份与存储" : "备份"],
-    ...(isAdmin ? ([["invites", "邀请码", inviteView.active]] as [TeamTab, string, number?][]) : []),
+    ...(isAdmin && !personalHub ? ([["invites", "邀请码", inviteView.active]] as [TeamTab, string, number?][]) : []),
     ["activity", "动态"],
   ];
   const stream = STREAM_VIEW[streamMode] ?? STREAM_CONNECTING;
@@ -1561,6 +1548,7 @@ function TeamHome({
               <button key={k} className={tab === k ? "on" : ""} aria-pressed={tab === k} onClick={() => setTab(k)}>{label}{!!count && <span>{count}</span>}</button>
             ))}
           </div>
+          {tab === "devices" && <HubDevices team={team} />}
           {tab === "projects" && (
             <>
               <div className="team-bar">
@@ -1816,7 +1804,7 @@ function TeamHome({
                   {memberStats.disabled > 0 ? ` · ${memberStats.disabled} 位已停用` : ""}
                 </span>
                 <div className="spacer" />
-                {isAdmin && (
+                {isAdmin && !personalHub && (
                   <button className="btn small" onClick={() => setTab("invites")}>
                     <Icon name="plus" size={14} />邀请新同事
                   </button>
@@ -1973,7 +1961,7 @@ function TeamHome({
             </>
           )}
 
-          {tab === "invites" && isAdmin && (
+          {tab === "invites" && isAdmin && !personalHub && (
             <>
               <section className="card team-inv-create">
                 <div className="team-panel-h">
@@ -3643,4 +3631,80 @@ function ProjectEnvsDialog({
       )}
     </Dialog>
   );
+}
+
+interface DeviceSession {
+  id: string;
+  device: string | null;
+  current: boolean;
+  created_at: number;
+  last_seen: number;
+}
+
+function HubDevices({ team }: { team: HubSpaceState }) {
+  const [devices, setDevices] = useState<DeviceSession[]>([]);
+  const [issued, setIssued] = useState<{ code: string; expires_at: number } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [personal, setPersonal] = useState(false);
+  const sid = team.space_id;
+  const refresh = async () => {
+    const data = await api.hub("GET", "/api/auth/sessions", undefined, sid);
+    setDevices(data.devices ?? []);
+    setPersonal(data.personal === true);
+  };
+  const run = async (action: () => Promise<void>) => {
+    setBusy(true);
+    setError("");
+    try { await action(); }
+    catch (e) { setError(errText(e)); }
+    finally { setBusy(false); }
+  };
+  useEffect(() => { void run(refresh); }, [sid]);
+  useEffect(() => {
+    if (!issued) return;
+    const timer = setTimeout(() => setIssued(null), Math.max(0, issued.expires_at - Date.now()));
+    return () => clearTimeout(timer);
+  }, [issued]);
+
+  return <section className="card team-panel">
+    <div className="team-panel-h">
+      <div>
+        <h3>{personal ? "个人 Hub" : team.name} · @{team.user?.username}</h3>
+        <p className="muted small">{team.url}</p>
+      </div>
+      <button className="btn small" disabled={busy} onClick={() => run(refresh)}>刷新设备</button>
+    </div>
+    <p>在自己的另一台电脑选择「设备配对」，输入上方地址和配对码。配对后可使用你的全部账号权限，请勿发给他人。</p>
+    <div className="team-panel-acts">
+      <button className="btn primary" disabled={busy} onClick={() => run(async () => {
+        setIssued(await api.hub("POST", "/api/pairing", undefined, sid));
+      })}>{issued ? "重新生成" : "生成配对码"}</button>
+      {issued && <>
+        <strong><code>{issued.code}</code></strong>
+        <button className="btn small" onClick={() => copyText(issued.code, "已复制配对码")}>复制</button>
+        <span className="muted small">仅限一次 · {new Date(issued.expires_at).toLocaleTimeString()} 到期</span>
+      </>}
+      <button className="btn small" disabled={busy} onClick={() => run(async () => {
+        await api.hub("DELETE", "/api/pairing", undefined, sid);
+        setIssued(null);
+        toast("已作废未用配对码", team.name, "success");
+      })}>作废未用配对码</button>
+    </div>
+    {error && <div className="banner warn" role="alert">{error} · 请确认 Hub 支持设备配对。</div>}
+    <p className="muted small">配对码 5 分钟内有效，生成新码会作废旧码。授权会话自连接起有效 30 天。</p>
+    {devices.map(d => <div key={d.id} className="team-panel-h">
+      <div>
+        <b>{d.current && "本机 · "}{d.device || "未命名设备"}</b>
+        <p className="muted small">授权于 {formatDateTime(d.created_at)} · 最近使用 {timeAgo(d.last_seen)}</p>
+      </div>
+      {!d.current && <button className="btn small danger" disabled={busy} onClick={async () => {
+        if (!await confirmDialog("撤销设备授权", <p>断开 {d.device || "此设备"} 与当前 Hub 的会话？</p>, { danger: true, okText: "撤销" })) return;
+        await run(async () => {
+          await api.hub("DELETE", "/api/auth/sessions/" + d.id, undefined, sid);
+          await refresh();
+        });
+      }}>撤销</button>}
+    </div>)}
+  </section>;
 }

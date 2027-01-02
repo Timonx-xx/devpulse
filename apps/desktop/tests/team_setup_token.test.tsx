@@ -21,7 +21,7 @@ const makeProbe = (overrides: Partial<HubProbeResult> = {}): HubProbeResult => (
   version: "0.2.0",
   schema: 8,
   commit: "abc1234",
-  features: ["owner", "hub_migration"],
+  features: ["pairing_v1", "owner", "hub_migration"],
   has_migration_feature: true,
   protocol_ok: true,
   protocol_error: null,
@@ -120,7 +120,6 @@ test("服务器未设置初始化口令时，创建团队表单完全隐藏该�
   expect(el.textContent).not.toContain("初始化口令");
 
   await setInput(findInputByLabel(/管理员用户名/)!, "admin");
-  await setInput(findInputByLabel(/管理员密码/)!, "Pass123456");
   await act(async () => findBtn("创建团队并连接")!.click());
 
   expect(authMock).toHaveBeenCalledWith(
@@ -128,7 +127,7 @@ test("服务器未设置初始化口令时，创建团队表单完全隐藏该�
     "setup",
     expect.objectContaining({
       username: "admin",
-      password: "Pass123456",
+      personal: false,
       setup_token: undefined,
     }),
   );
@@ -149,7 +148,6 @@ test("服务器要求初始化口令时显示必填字段，留空拦截并人�
 
   // 填完账号密码但口令留空 -> 拦截提交并显示行内与人话错误
   await setInput(findInputByLabel(/管理员用户名/)!, "admin");
-  await setInput(findInputByLabel(/管理员密码/)!, "Pass123456");
   await act(async () => findBtn("创建团队并连接")!.click());
 
   expect(authMock).not.toHaveBeenCalled();
@@ -178,7 +176,6 @@ test("未等自动探测完成就提交且服务器要求口令时，先探测�
   await openDeployTab();
   await setInput(findInputByLabel(/团队中心地址/)!, "https://hub-fast.example.com");
   await setInput(findInputByLabel(/管理员用户名/)!, "admin");
-  await setInput(findInputByLabel(/管理员密码/)!, "Pass123456");
   await act(async () => findBtn("创建团队并连接")!.click());
 
   expect(probeMock).toHaveBeenCalledWith("https://hub-fast.example.com", null);
@@ -196,7 +193,6 @@ test("服务端返回初始化口令错误时，显示人话错误提示且不�
   await act(async () => findBtn("检查状态")!.click());
   await setInput(el.querySelector<HTMLInputElement>('input[aria-label="初始化口令"]')!, "wrong-token");
   await setInput(findInputByLabel(/管理员用户名/)!, "admin");
-  await setInput(findInputByLabel(/管理员密码/)!, "Pass123456");
   await act(async () => findBtn("创建团队并连接")!.click());
 
   expect(el.textContent).toContain("初始化口令不正确");
@@ -218,7 +214,6 @@ test("兼容旧版 Hub（无 setup_token_required 标记）：按旧行为显示
   expect(el.textContent).toContain("旧版中心兼容");
 
   await setInput(findInputByLabel(/管理员用户名/)!, "admin");
-  await setInput(findInputByLabel(/管理员密码/)!, "Pass123456");
   await act(async () => findBtn("创建团队并连接")!.click());
 
   expect(authMock).toHaveBeenCalledWith(
@@ -247,7 +242,6 @@ test("从需要口令的地址切换到无需口令的地址后，字段重新�
 
   expect(el.querySelector('input[aria-label="初始化口令"]')).toBeNull();
   await setInput(findInputByLabel(/管理员用户名/)!, "admin");
-  await setInput(findInputByLabel(/管理员密码/)!, "Pass123456");
   await act(async () => findBtn("创建团队并连接")!.click());
 
   expect(authMock).toHaveBeenCalledWith(
@@ -282,4 +276,17 @@ test("一键部署只接受域名，自动填写 HTTPS 并拒绝 shell 注入", 
   expect(el.querySelector(".team-cmd code")!.textContent).toContain("bash install-hub.sh hub.example.com");
   expect(findInputByLabel(/团队中心地址/)!.value).toBe("https://hub.example.com");
   expect(el.textContent).toContain("同步唤醒配置");
+});
+
+test("个人 Hub 初始化不提交登录密码", async () => {
+  vi.spyOn(api, "hubProbe").mockResolvedValue(makeProbe({ schema: 17 }));
+  const auth = vi.spyOn(api, "hubAuth").mockResolvedValue(createdSpace);
+  await openDeployTab();
+  await setInput(findInputByLabel(/团队中心地址/)!, "https://hub.example.com");
+  await act(async () => findBtn("检查状态")!.click());
+  await act(async () => findInputByLabel(/个人 Hub/)!.click());
+  await setInput(findInputByLabel(/管理员用户名/)!, "owner");
+  await act(async () => findBtn("创建个人 Hub 并连接")!.click());
+  expect(auth.mock.calls[0][2]).toMatchObject({ personal: true, username: "owner" });
+  expect(auth.mock.calls[0][2]).not.toHaveProperty("password");
 });

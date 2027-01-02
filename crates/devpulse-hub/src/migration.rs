@@ -786,7 +786,8 @@ pub async fn import_bundle(
 
         // 清理不应跨中心复用的瞬态表，并在新中心重置迁移状态为 active
         staged.execute_batch(
-            "DELETE FROM tokens;
+            "DELETE FROM pairing_codes;
+             DELETE FROM tokens;
              DELETE FROM login_failures;
              DELETE FROM feishu_oauth_states;
              DELETE FROM feishu_member_bind_codes;

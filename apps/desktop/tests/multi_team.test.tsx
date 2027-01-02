@@ -56,12 +56,12 @@ test("已在一个团队时可从空间切换器加入第二个团队，并来�
   await openSwitcher();
   await click("加入或部署团队");
   expect(el.textContent).toContain("可加入多个团队");
+  await click("用邀请码加入");
   const inputs = [...el.querySelectorAll<HTMLInputElement>(".page input")];
   const by = (re: RegExp) => inputs.find((i) => re.test(`${i.closest("label")?.textContent} ${i.placeholder}`))!;
   await type(by(/中心地址/), "https://b.example");
   await type(by(/邀请码/), "INV");
   await type(by(/用户名/), "me2");
-  await type(inputs.find((i) => i.type === "password")!, "secret1");
   await click("注册并加入团队");
   expect(auth).toHaveBeenCalledWith("https://b.example", "register", expect.objectContaining({ invite_code: "INV" }));
   expect(getState().hubSpaces.map((h) => h.name)).toEqual(["研发一组", "专项二组"]);
@@ -92,4 +92,37 @@ test("成员只读团队名称；管理员改名后同步到本机", async () =>
   expect(hub).toHaveBeenCalledWith("PUT", "/api/team", { name: "平台组" }, "a");
   expect(el.querySelector(".team-name-v")!.textContent).toBe("平台组");
   expect(el.querySelector(".space-sw-name")!.textContent).toBe("平台组");
+});
+
+test("配对第二个 Hub 只提交配对码，保留原空间", async () => {
+  const auth = vi.spyOn(api, "hubAuth").mockImplementation(async () => {
+    hubs = [...hubs, hubOf("b", "个人 Hub")];
+    return hubs[1];
+  });
+  vi.spyOn(api, "hubProbe").mockResolvedValue({ features: ["pairing_v1"] } as Awaited<ReturnType<typeof api.hubProbe>>);
+  await openSwitcher();
+  await click("加入或部署团队");
+  expect(el.querySelector('.page input[type="password"]')).toBeNull();
+  const inputs = [...el.querySelectorAll<HTMLInputElement>(".page input")];
+  await type(inputs.find(i => i.closest("label")?.textContent?.includes("中心地址"))!, "https://b.example");
+  await type(inputs.find(i => i.closest("label")?.textContent?.includes("配对码"))!, "abcd-1234-efab-5678");
+  await click("配对并连接");
+  expect(auth).toHaveBeenCalledWith("https://b.example", "pair", { code: "abcd1234efab5678" });
+  expect(getState().activeSpaceId).toBe("b");
+  expect(getState().hubSpaces.map(h => h.space_id)).toEqual(["a", "b"]);
+});
+
+test("设备授权只操作当前 Hub，配对码不进入本地存储", async () => {
+  const request = vi.spyOn(api, "hub").mockImplementation(async (m, path) => {
+    if (m === "POST" && path === "/api/pairing") return { code: "abcd-1234-abcd-1234", expires_at: Date.now() + 300000 };
+    return {};
+  });
+  await click("设备授权");
+  await click("生成配对码");
+  expect(request).toHaveBeenCalledWith("POST", "/api/pairing", undefined, "a");
+  expect(el.textContent).toContain("abcd-1234-abcd-1234");
+  expect(JSON.stringify(localStorage)).not.toContain("abcd-1234-abcd-1234");
+  await click("作废未用配对码");
+  expect(request).toHaveBeenCalledWith("DELETE", "/api/pairing", undefined, "a");
+  expect(el.textContent).not.toContain("abcd-1234-abcd-1234");
 });
