@@ -433,13 +433,23 @@ fn is_kb_file(f: &str) -> bool {
 
 /// 合并 `branch` 到当前分支前的钩子检查：提交信息规范、疑似密钥、docs/.ai 同步、项目自定义钩子。
 pub fn pre_merge_check(repo: &Path, branch: &str) -> Vec<HookFinding> {
+    pre_merge_check_into(repo, branch, None)
+}
+
+/// 合并 `branch` 到指定目标分支（省略时为当前 `HEAD`）前的钩子检查。
+pub fn pre_merge_check_into(repo: &Path, branch: &str, target_branch: Option<&str>) -> Vec<HookFinding> {
     let mut out = Vec::new();
-    let range = format!("HEAD..{branch}");
+    let target = target_branch.map(str::trim).filter(|s| !s.is_empty());
+    let base_ref = target
+        .filter(|t| git::valid_ref_name(t).is_ok() && git::branch_exists(repo, t))
+        .unwrap_or("HEAD");
+    let target_label = target.unwrap_or("当前分支");
+    let range = format!("{base_ref}..{branch}");
     let subjects = git::run(repo, &["log", "--format=%s", &range]).unwrap_or_default();
     let conv = Regex::new(r"^(feat|fix|docs|refactor|test|chore|perf|build|ci|style|revert)(\([^)]+\))?!?: .+").unwrap();
     let bad: Vec<&str> = subjects.lines().filter(|s| !s.is_empty() && !conv.is_match(s) && !s.starts_with("Merge ")).collect();
-    if subjects.trim().is_empty() {
-        out.push(HookFinding { level: "warn".into(), rule: "empty".into(), message: format!("{branch} 相对当前分支没有新提交") });
+    if subjects.trim().is_empty() || git::is_branch_merged_into(repo, branch, base_ref) {
+        out.push(HookFinding { level: "warn".into(), rule: "empty".into(), message: format!("{branch} 相对 {target_label} 没有待合并的新提交（改动已包含在目标分支）") });
     }
     if !bad.is_empty() {
         out.push(HookFinding {
@@ -448,7 +458,7 @@ pub fn pre_merge_check(repo: &Path, branch: &str) -> Vec<HookFinding> {
             message: format!("{} 条提交信息不符合 Conventional Commits，例如：{}", bad.len(), bad[0]),
         });
     }
-    let Ok(diff) = git::run(repo, &["diff", "--no-ext-diff", "-U0", &format!("HEAD...{branch}")]) else {
+    let Ok(diff) = git::run(repo, &["diff", "--no-ext-diff", "-U0", &format!("{base_ref}...{branch}")]) else {
         out.push(HookFinding {
             level: "block".into(),
             rule: "secret".into(),
@@ -460,7 +470,7 @@ pub fn pre_merge_check(repo: &Path, branch: &str) -> Vec<HookFinding> {
     if diff.lines().any(|l| l.starts_with('+') && secret.is_match(l)) {
         out.push(HookFinding { level: "block".into(), rule: "secret".into(), message: "新增代码中疑似包含明文密钥或私钥".into() });
     }
-    let files = git::run(repo, &["diff", "--name-only", &format!("HEAD...{branch}")]).unwrap_or_default();
+    let files = git::run(repo, &["diff", "--name-only", &format!("{base_ref}...{branch}")]).unwrap_or_default();
     let code_changed = files.lines().any(|f| !is_kb_file(f) && !f.ends_with(".md"));
     let docs_changed = files.lines().any(is_kb_file);
     let state = docs_state(repo);

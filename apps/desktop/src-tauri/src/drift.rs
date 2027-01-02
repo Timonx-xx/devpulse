@@ -1069,6 +1069,7 @@ pub fn pre_merge_drift_findings(
     project_id: &str,
     repo: &Path,
     branch: &str,
+    target_branch: Option<&str>,
 ) -> Vec<project::HookFinding> {
     let Ok(Some(task_id)) = s.find_task_by_project_branch(project_id, branch) else {
         return Vec::new();
@@ -1077,14 +1078,18 @@ pub fn pre_merge_drift_findings(
         return Vec::new();
     };
     let policy = resolve_effective_policy(s, settings, Some(project_id));
-    let subjects: Vec<String> = git::run(repo, &["log", "--format=%s", &format!("HEAD..{branch}")])
+    let base_ref = target_branch
+        .map(str::trim)
+        .filter(|t| !t.is_empty() && git::branch_exists(repo, t))
+        .unwrap_or("HEAD");
+    let subjects: Vec<String> = git::run(repo, &["log", "--format=%s", &format!("{base_ref}..{branch}")])
         .unwrap_or_default()
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .map(str::to_string)
         .collect();
-    let files: Vec<String> = git::run(repo, &["diff", "--name-only", &format!("HEAD...{branch}")])
+    let files: Vec<String> = git::run(repo, &["diff", "--name-only", &format!("{base_ref}...{branch}")])
         .unwrap_or_default()
         .lines()
         .map(str::trim)
@@ -1140,6 +1145,21 @@ pub fn enforce_mandatory_gate(
     commit_message: Option<&str>,
     merge_branch: Option<&str>,
 ) -> Result<(), String> {
+    enforce_mandatory_gate_with_target(s, settings, target, repo, trigger, commit_message, merge_branch, None)
+}
+
+/// 后端强制门禁兜底（支持指定合并目标分支）。
+#[allow(clippy::too_many_arguments)]
+pub fn enforce_mandatory_gate_with_target(
+    s: &Store,
+    settings: &EngineSettings,
+    target: &str,
+    repo: &Path,
+    trigger: &str,
+    commit_message: Option<&str>,
+    merge_branch: Option<&str>,
+    merge_target: Option<&str>,
+) -> Result<(), String> {
     let (project_id, task_id) = if let Some(tid) = target.strip_prefix("task:") {
         let pid = s.get_task(tid).ok().and_then(|t| t.project_id);
         (pid, Some(tid.to_string()))
@@ -1178,14 +1198,18 @@ pub fn enforce_mandatory_gate(
     let (changed_files, commit_subjects) = if trigger == "pre_merge"
         && let Some(br) = merge_branch
     {
-        let files = git::run(repo, &["diff", "--name-only", &format!("HEAD...{br}")])
+        let base_ref = merge_target
+            .map(str::trim)
+            .filter(|t| !t.is_empty() && git::branch_exists(repo, t))
+            .unwrap_or("HEAD");
+        let files = git::run(repo, &["diff", "--name-only", &format!("{base_ref}...{br}")])
             .unwrap_or_default()
             .lines()
             .map(str::trim)
             .filter(|l| !l.is_empty())
             .map(str::to_string)
             .collect::<Vec<_>>();
-        let subjects = git::run(repo, &["log", "--format=%s", &format!("HEAD..{br}")])
+        let subjects = git::run(repo, &["log", "--format=%s", &format!("{base_ref}..{br}")])
             .unwrap_or_default()
             .lines()
             .map(str::trim)

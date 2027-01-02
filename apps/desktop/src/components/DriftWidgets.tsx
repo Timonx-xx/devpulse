@@ -15,6 +15,7 @@ import {
 } from "../api";
 import { actions, toast, toastError } from "../store";
 import { Menu, MenuItem } from "./Menu";
+import type { MergeTargetOption } from "../mergeTarget";
 import { Select } from "./Select";
 import { Dialog } from "./Dialog";
 import { Icon } from "./Icon";
@@ -923,7 +924,10 @@ export function DriftPreActionDialog({
   projectId,
   branch,
   targetBranch,
+  targetOptions,
+  currentBranch,
   hookFindings,
+  onChangeTargetBranch,
   onProceed,
   onClose,
 }: {
@@ -932,10 +936,15 @@ export function DriftPreActionDialog({
   projectId: string | null;
   branch?: string | null;
   targetBranch?: string | null;
+  targetOptions?: MergeTargetOption[];
+  currentBranch?: string | null;
   hookFindings?: HookFinding[];
-  onProceed: (commitMessage?: string) => Promise<void>;
+  onChangeTargetBranch?: (nextTarget: string) => Promise<HookFinding[] | void>;
+  onProceed: (commitMessage?: string, targetBranch?: string) => Promise<void>;
   onClose: () => void;
 }) {
+  const [selectedTarget, setSelectedTarget] = useState<string>(targetBranch ?? "当前分支");
+  const [switchingTarget, setSwitchingTarget] = useState(false);
   const [spec, setSpec] = useState<TaskRequirementSpec | null>(null);
   const [policy, setPolicy] = useState<EffectiveDriftPolicy | null>(null);
   const [agents, setAgents] = useState<QaAgentInfo[]>([]);
@@ -1018,8 +1027,27 @@ export function DriftPreActionDialog({
   const hardBlocked = (policy?.mode === "block" || report?.enforcement_mode === "block") && isDrifted;
   const hookBlocked = (hookFindings ?? []).some((f) => f.level === "block" && !f.rule.startsWith("drift-"));
 
+  useEffect(() => {
+    setSelectedTarget(targetBranch ?? "当前分支");
+  }, [targetBranch]);
+
+  const handleTargetSwitch = async (next: string) => {
+    if (next === selectedTarget) return;
+    setSelectedTarget(next);
+    if (!onChangeTargetBranch) return;
+    setSwitchingTarget(true);
+    try {
+      await onChangeTargetBranch(next);
+    } catch (e) {
+      toastError(e, "切换目标分支检查失败");
+    } finally {
+      setSwitchingTarget(false);
+    }
+  };
+
   const canSubmit =
     !checking &&
+    !switchingTarget &&
     !proceeding &&
     !hardBlocked &&
     (mode !== "pre_commit" || commitMsg.trim().length > 0) &&
@@ -1059,7 +1087,10 @@ export function DriftPreActionDialog({
           ackNote.trim() || "用户已阅读偏离证据并明确确认继续",
         );
       }
-      await onProceed(mode === "pre_commit" ? commitMsg.trim() : undefined);
+      await onProceed(
+        mode === "pre_commit" ? commitMsg.trim() : undefined,
+        mode === "pre_merge" ? selectedTarget : undefined,
+      );
       window.dispatchEvent(new CustomEvent("dp-drift-updated", { detail: { taskId } }));
       onClose();
     } catch (e) {
@@ -1094,7 +1125,7 @@ export function DriftPreActionDialog({
   const title =
     mode === "pre_commit"
       ? `提交前偏离检查 · ${branch ?? "当前分支"}`
-      : `合并前偏离检查 · ${branch ?? "源分支"} → ${targetBranch ?? "当前分支"}`;
+      : `合并前偏离检查 · ${branch ?? "源分支"} → ${selectedTarget || targetBranch || "当前分支"}`;
 
   return (
     <Dialog
@@ -1131,6 +1162,30 @@ export function DriftPreActionDialog({
               placeholder="feat(scope): 中文摘要 (REQ-102)"
             />
           </label>
+        )}
+
+        {mode === "pre_merge" && targetOptions && targetOptions.length > 1 && (
+          <div className="merge-target-row">
+            <span className="merge-target-label">目标分支</span>
+            <Select
+              label="合并目标分支"
+              icon="branch"
+              value={selectedTarget}
+              disabled={checking || switchingTarget || proceeding}
+              onChange={(v) => void handleTargetSwitch(v)}
+              options={targetOptions.map((t) => ({
+                value: t.name,
+                label: t.name,
+                badges: [
+                  ...(t.current ? ["当前检出"] : []),
+                  ...(t.checkedOutElsewhere ? ["其他工作区使用中"] : []),
+                ],
+              }))}
+            />
+            {currentBranch && selectedTarget !== "当前分支" && selectedTarget !== currentBranch && (
+              <span className="muted small">将先从 <code>{currentBranch}</code> 切到 <code>{selectedTarget}</code></span>
+            )}
+          </div>
         )}
 
         <div className="drift-pre-toolbar">

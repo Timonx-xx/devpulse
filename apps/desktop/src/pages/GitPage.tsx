@@ -8,7 +8,8 @@ import { Loading, Avatar } from "../components/Status";
 import { DiffView } from "../components/DiffView";
 import { CommitDialog, PushConfirmDialog } from "../components/CommitDialog";
 import { DriftPreActionDialog } from "../components/DriftWidgets";
-import { confirmMerge, needsDriftGate } from "../components/MergeConfirm";
+import { confirmMergeWithTarget, needsDriftGate } from "../components/MergeConfirm";
+import { candidateMergeTargets, type MergeTargetOption } from "../mergeTarget";
 import { addProjectFlow } from "./NewTaskPage";
 import { Icon, type IconName } from "../components/Icon";
 import { GitRunBar } from "../components/GitRunBar";
@@ -155,6 +156,8 @@ export function GitPage({ initialProject }: { initialProject?: string }) {
     taskId: string;
     branch: BranchInfo;
     targetBranch: string;
+    currentBranch: string | null;
+    targets: MergeTargetOption[];
     findings: HookFinding[];
   } | null>(null);
   const seq = useRef(0);
@@ -212,11 +215,17 @@ export function GitPage({ initialProject }: { initialProject?: string }) {
   const undoInBar = !!undo && cur?.undoRef === undo.ref;
 
   const merge = async (b: BranchInfo) => {
-    const into = ov?.status.branch ?? "当前分支";
+    const currentBranch = ov?.status.branch ?? null;
+    const into = currentBranch ?? "当前分支";
+    const targets = candidateMergeTargets(ov?.branches ?? [], b.name, { currentBranch });
+    const fetchFindings = async (nextTarget: string) => [
+      ...(await api.gitPreMergeCheck(target, b.name, nextTarget !== currentBranch && nextTarget !== "当前分支" ? nextTarget : undefined)),
+      ...acceptanceFindings(acceptanceTaskForBranch(pid, b.name)),
+    ];
     let findings: HookFinding[] = [];
     let linkedTaskId: string | null = null;
     try {
-      findings = [...await api.gitPreMergeCheck(target, b.name), ...acceptanceFindings(acceptanceTaskForBranch(pid, b.name))];
+      findings = await fetchFindings(into);
       linkedTaskId = pid ? await api.driftFindTaskForBranch(pid, b.name).catch(() => null) : null;
       if (linkedTaskId && !(await needsDriftGate(linkedTaskId))) linkedTaskId = null;
     } catch (e) {
@@ -224,11 +233,21 @@ export function GitPage({ initialProject }: { initialProject?: string }) {
       return;
     }
     if (linkedTaskId) {
-      setMergeGate({ taskId: linkedTaskId, branch: b, targetBranch: into, findings });
+      setMergeGate({ taskId: linkedTaskId, branch: b, targetBranch: into, currentBranch, targets, findings });
       return;
     }
-    const ok = await confirmMerge(b.name, into, findings);
-    if (ok) run(`合并 ${b.name}`, { op: "merge", branch: b.name });
+    const chosen = await confirmMergeWithTarget(b.name, into, findings, {
+      currentBranch,
+      targets,
+      onTargetChange: fetchFindings,
+    });
+    if (chosen) {
+      const op: GitOpArgs =
+        chosen !== "当前分支" && chosen !== currentBranch
+          ? { op: "merge", branch: b.name, target_branch: chosen }
+          : { op: "merge", branch: b.name };
+      run(`合并 ${b.name}`, op);
+    }
   };
 
   const showCommit = picked ?? (picked === undefined && docked ? ov?.commits[0] ?? null : null);
@@ -377,9 +396,28 @@ export function GitPage({ initialProject }: { initialProject?: string }) {
           projectId={pid || null}
           branch={mergeGate.branch.name}
           targetBranch={mergeGate.targetBranch}
+          targetOptions={mergeGate.targets}
+          currentBranch={mergeGate.currentBranch}
           hookFindings={mergeGate.findings}
-          onProceed={async () => {
-            await run(`合并 ${mergeGate.branch.name}`, { op: "merge", branch: mergeGate.branch.name });
+          onChangeTargetBranch={async (nextTarget) => {
+            const nextFindings = [
+              ...(await api.gitPreMergeCheck(
+                target,
+                mergeGate.branch.name,
+                nextTarget !== mergeGate.currentBranch && nextTarget !== "当前分支" ? nextTarget : undefined,
+              )),
+              ...acceptanceFindings(acceptanceTaskForBranch(pid, mergeGate.branch.name)),
+            ];
+            setMergeGate((cur) => (cur ? { ...cur, targetBranch: nextTarget, findings: nextFindings } : cur));
+            return nextFindings;
+          }}
+          onProceed={async (_msg, chosenTarget) => {
+            const dest = chosenTarget ?? mergeGate.targetBranch;
+            const op: GitOpArgs =
+              dest && dest !== "当前分支" && dest !== mergeGate.currentBranch
+                ? { op: "merge", branch: mergeGate.branch.name, target_branch: dest }
+                : { op: "merge", branch: mergeGate.branch.name };
+            await run(`合并 ${mergeGate.branch.name}`, op);
           }}
           onClose={() => setMergeGate(null)}
         />

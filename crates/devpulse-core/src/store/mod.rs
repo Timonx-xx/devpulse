@@ -935,19 +935,34 @@ impl Store {
         self.meta_set(&key, Some(&raw))
     }
 
+    /// 读取本机任务用户显式选择的合并目标分支（未指定时为 `None`，回退项目当前检出分支或默认主干）。
+    pub fn task_merge_target(&self, task_id: &str) -> Result<Option<String>> {
+        let key = format!("task_merge_target:{task_id}");
+        Ok(self.meta_get(&key)?.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
+    }
+
+    /// 设置或清除本机任务的合并目标分支偏好（仅本机持久化，不进同步负载）。
+    pub fn set_task_merge_target(&mut self, task_id: &str, branch: Option<&str>) -> Result<()> {
+        let key = format!("task_merge_target:{task_id}");
+        let clean = branch.map(str::trim).filter(|s| !s.is_empty());
+        self.meta_set(&key, clean)
+    }
+
     /// 本机执行的所有未删除任务的最新会话 Git 定位信息（供侧栏批量计算已推送/已合并图标）。
     pub fn local_task_git_targets(&self) -> Result<Vec<LocalTaskGitTarget>> {
         let mut st = self.conn.prepare(
-            "SELECT s.task_id, c.path, s.workspace_mode, s.cwd, s.branch, s.base_commit
+            "SELECT s.task_id, c.path, s.workspace_mode, s.cwd, s.branch, s.base_commit, m.value
              FROM tasks k
              JOIN sessions s ON s.id=(SELECT id FROM sessions WHERE task_id=k.id AND deleted_at IS NULL
                                       ORDER BY created_at DESC, id DESC LIMIT 1)
              LEFT JOIN project_checkouts c ON c.project_id=k.project_id AND c.device_id=?1
+             LEFT JOIN meta m ON m.key='task_merge_target:' || k.id
              WHERE k.deleted_at IS NULL AND s.exec_device=?1",
         )?;
         let rows = st.query_map(params![self.device_id], |r| {
             let mode_raw: String = r.get(2)?;
             let workspace_mode = WorkspaceMode::parse(&mode_raw).ok_or_else(|| bad_enum(2, mode_raw))?;
+            let target_branch: Option<String> = r.get(6)?;
             Ok(LocalTaskGitTarget {
                 task_id: r.get(0)?,
                 project_path: r.get(1)?,
@@ -955,6 +970,7 @@ impl Store {
                 cwd: r.get(3)?,
                 branch: r.get(4)?,
                 base_commit: r.get(5)?,
+                target_branch: target_branch.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
             })
         })?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)

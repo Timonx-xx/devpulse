@@ -385,6 +385,9 @@ export interface TaskGlance {
   dirty_files?: number;
   commits_ahead?: number;
   target_ref?: string | null;
+  project_branch?: string | null;
+  target_pinned?: boolean;
+  merged_into?: string | null;
   git_state?: TaskGitState;
 }
 /** 一个回合的 Token；cached 含在 input 内，reasoning 含在 output 内；last_context/peak_context 为单次调用上下文占用（仅账单展示，不做闸门）。 */
@@ -3519,7 +3522,10 @@ export const api = {
   listTasks: () => invoke<Task[]>("list_tasks"),
   taskBriefs: () => invoke<TaskBrief[]>("task_briefs"),
   taskReport: (id: string) => invoke<TaskReport>("task_report", { id }),
-  taskGlance: (id: string) => invoke<TaskGlance | null>("task_glance", { id }),
+  taskGlance: (id: string, targetBranch?: string | null) =>
+    invoke<TaskGlance | null>("task_glance", targetBranch ? { id, targetBranch } : { id }),
+  taskSetMergeTarget: (id: string, targetBranch: string | null) =>
+    invoke<void>("task_set_merge_target", { id, targetBranch }),
   taskGitMarks: () => invoke<Record<string, TaskGitMark>>("task_git_marks"),
   taskDiffTotals: (taskIds?: string[]) =>
     invoke<Record<string, DiffLineTotals>>("task_diff_totals", { taskIds: taskIds ?? null }),
@@ -3618,7 +3624,8 @@ export const api = {
   diffFile: (taskId: string, path: string) => invoke<string>("diff_file", { taskId, path }),
   gitCurrentBranch: (target: string) => invoke<string | null>("git_current_branch", { target }),
   gitOverview: (target: string, rev?: string | null, limit?: number, sessions = false) => invoke<GitOverview>("git_overview", { target, rev, limit, sessions }),
-  gitPreMergeCheck: (target: string, branch: string) => invoke<HookFinding[]>("git_pre_merge_check", { target, branch }),
+  gitPreMergeCheck: (target: string, branch: string, targetBranch?: string | null) =>
+    invoke<HookFinding[]>("git_pre_merge_check", targetBranch ? { target, branch, targetBranch } : { target, branch }),
   gitOp: (target: string, op: Record<string, unknown>) => invoke<OpResult>("git_op", { target, op }),
   gitCommitDiff: (target: string, hash: string) => invoke<string>("git_commit_diff", { target, hash }),
   gitCommitPrepare: (target: string, opts?: { taskTitle?: string | null; selectedPaths?: string[] | null }) =>

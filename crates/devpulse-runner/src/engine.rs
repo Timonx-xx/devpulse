@@ -8071,24 +8071,54 @@ impl Engine {
 
     /// 任务工作区一瞥。会话不在本机执行、没有 git 基线或目录已释放时为空，不算错误。
     pub fn glance(&self, task_id: &str) -> Result<Option<git::Glance>> {
-        let s = {
+        self.glance_for_target(task_id, None)
+    }
+
+    /// 任务工作区一瞥（支持按指定目标分支评估已合并状态与目标分支展示）。
+    pub fn glance_for_target(&self, task_id: &str, target_override: Option<&str>) -> Result<Option<git::Glance>> {
+        let (s, project_repo, saved_target) = {
             let store = lock(&self.store);
             let s = store.current_session(task_id)?;
             if s.exec_device != store.device_id() {
                 return Ok(None);
             }
-            s
+            let project_repo = store
+                .get_task(task_id)
+                .ok()
+                .and_then(|t| t.project_id)
+                .and_then(|pid| store.get_project(&pid).ok())
+                .and_then(|p| p.local_path)
+                .map(PathBuf::from)
+                .filter(|p| p.is_dir());
+            let saved_target = store.task_merge_target(task_id).ok().flatten();
+            (s, project_repo, saved_target)
         };
         let (Some(cwd), Some(base)) = (s.cwd.map(PathBuf::from), s.base_commit) else { return Ok(None) };
         if !cwd.is_dir() {
             return Ok(None);
         }
-        Ok(Some(git::glance_with_context(
+        let preferred = target_override
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .or(saved_target.as_deref());
+        Ok(Some(git::glance_with_targets(
             &cwd,
             &base,
             s.branch.as_deref(),
             s.workspace_mode == WorkspaceMode::InPlace,
+            project_repo.as_deref(),
+            preferred,
         )?))
+    }
+
+    /// 设置或清除任务的本机合并目标分支偏好。
+    pub fn set_task_merge_target(&self, task_id: &str, target_branch: Option<&str>) -> Result<()> {
+        let clean = target_branch.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(br) = clean {
+            git::valid_ref_name(br)?;
+        }
+        lock(&self.store).set_task_merge_target(task_id, clean)?;
+        Ok(())
     }
 
     /// 批量计算本机任务的侧栏 Git 交付状态（仅本机只读 Git 查询，不上传任何仓库数据）。

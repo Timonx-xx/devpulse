@@ -41,6 +41,12 @@ html[data-os] .taskpage .sp-files { padding: 8px 10px; }
 .branch-box code { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .branch-box > div:first-child > code { margin-right: auto; }
 .branch-box > div.muted { justify-content: space-between; gap: 8px; } .branch-box > div.muted > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.branch-target-btn { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; min-width: 0; padding: 1px 5px; margin-left: -5px; border: 0; border-radius: var(--r-sm); background: transparent; color: inherit; font: inherit; cursor: pointer; text-align: left; }
+.branch-target-btn > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.branch-target-btn:hover:where(:not(:disabled)) { background: var(--fill-hover); color: var(--text-primary); }
+.branch-target-btn:disabled { opacity: 0.6; cursor: default; }
+.merge-target-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+.merge-target-label { font-size: var(--fs-caption); color: var(--text-secondary); white-space: nowrap; }
 .ic-row { display: flex; align-items: center; gap: 9px; min-width: 0; min-height: 22px; font-size: var(--fs-body); line-height: 20px; }
 .ic-row > .btn { margin: -1px 0; }
 .ic-lead { flex: none; width: 18px; height: 18px; display: inline-flex; align-items: center; justify-content: center; color: var(--text-tertiary); }
