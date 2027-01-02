@@ -25,7 +25,7 @@ export function ProjectDot({ id }: { id: string | null }) {
   return <i aria-hidden="true" className="project-dot" style={{ background: `var(--series-${1 + hash % 8})` }} />;
 }
 
-const icons = { private_bot: "device", desktop: "device", capsule: "link", requirement: "list", snapshot: "archive" } as const;
+const icons = { desktop: "device", capsule: "link", requirement: "list", snapshot: "archive" } as const;
 export function SourceMark({ source }: { source?: TaskSource | null }) {
   if (!source) return null;
   if (source.kind === "feishu") {
@@ -38,6 +38,20 @@ export function SourceMark({ source }: { source?: TaskSource | null }) {
         aria-label={sourceLabels.feishu}
       >
         <FeishuLogo size={14} title={sourceLabels.feishu} />
+      </span>
+    );
+  }
+  if (source.kind === "private_bot") {
+    const label = source.name?.trim() ? `来自 ${source.name.trim()}` : sourceLabels.private_bot;
+    return (
+      <span
+        className="source-mark source-mark-bot"
+        data-source="private_bot"
+        title={label}
+        role="img"
+        aria-label={label}
+      >
+        <AgentMark engine="bot:" name={source.name ?? undefined} />
       </span>
     );
   }

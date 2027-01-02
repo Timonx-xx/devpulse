@@ -129,9 +129,11 @@ html[data-os="mac"] .side-drag { padding-left: 78px; }   /* 让位给红绿灯 *
 .row-top { height: 18px; } .row-bot { height: 15px; margin-top: 2px; }
 .row-t { flex: 1; min-width: 0; font-size: var(--fs-reading); line-height: 18px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .row-t > span { display: inline; }
-.row-t .source-mark { display: inline-flex; align-items: center; justify-content: center; flex: none; margin-right: 6px; vertical-align: -2px; }
-.row-t .source-mark .icon, .row-t .source-mark .feishu-logo { width: 13px !important; height: 13px !important; }
-.row-s { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; font-size: var(--fs-caption); line-height: 15px; color: var(--text-tertiary); } .row-s > span:last-child { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.row-s { flex: 1; min-width: 0; display: flex; align-items: center; gap: 4px; font-size: var(--fs-caption); line-height: 15px; color: var(--text-tertiary); }
+.row-place { flex: 0 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.row-origin-sep { flex: none; color: var(--text-tertiary); }
+.row-origin { flex: none; display: inline-flex; align-items: center; gap: 4px; min-width: 0; white-space: nowrap; }
+.row-origin-name { min-width: 0; max-width: 72px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .row-s :is(.agent-mark,.source-mark,.project-dot) { margin: 0; flex: none; } .row-s .agent-mark { --mark-size: 12px; } .row-s .source-mark .icon, .row-s .source-mark .feishu-logo { width: 12px !important; height: 12px !important; } .row-s .project-dot { width: 6px; height: 6px; }
 .row-remote { flex: none; display: inline-flex; align-items: center; color: var(--text-tertiary); margin-right: -3px; }
 .row-remote .icon { width: 13px; height: 13px; stroke-width: 1.35; }
@@ -2720,8 +2722,10 @@ button.kbh-row:hover:not(:disabled), button.kbh-stale:hover:where(:not(:disabled
 /* 飞书官方 Logo 与统一来源标识徽标 */
 .feishu-logo { display: inline-flex; align-items: center; justify-content: center; flex: none; line-height: 0; vertical-align: middle; }
 .feishu-logo > img { display: block; width: 100%; height: 100%; min-width: 0; min-height: 0; max-width: 100%; max-height: 100%; object-fit: contain; object-position: center; }
-.source-mark-feishu { color: inherit; }
+.source-mark-feishu, .source-mark-bot { color: inherit; }
+.source-mark-bot .agent-mark { --mark-size: 13px; margin-right: 0; }
 .row-s .source-mark-feishu .feishu-logo { width: 12px !important; height: 12px !important; }
+.row-s .source-mark-bot .agent-mark { --mark-size: 12px; }
 .source-badge { display: inline-flex; align-items: center; gap: 4px; flex: none; vertical-align: middle; }
 .source-badge-feishu { background: var(--feishu-badge-bg); color: var(--feishu-badge-text); }
 .kb-src-badge { padding: 0 6px; font-size: var(--fs-micro); line-height: 17px; }

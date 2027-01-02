@@ -27,6 +27,16 @@ describe("Feishu official logo & unified source badges", () => {
       expect(html).toContain("<svg");
       expect(html).not.toContain("feishu-logo");
     }
+
+    const museHtml = renderToStaticMarkup(<SourceMark source={{ kind: "private_bot", name: "Muse" }} />);
+    expect(museHtml).toContain('data-source="private_bot"');
+    expect(museHtml).toContain('data-engine="muse"');
+    expect(museHtml).toContain('title="来自 Muse"');
+
+    const genericBotHtml = renderToStaticMarkup(<SourceMark source={{ kind: "private_bot", name: "值班助手" }} />);
+    expect(genericBotHtml).toContain('data-source="private_bot"');
+    expect(genericBotHtml).toContain("<svg");
+    expect(genericBotHtml).toContain('title="来自 值班助手"');
   });
 
   it("renders Feishu logo on Feishu source badges and distinct identifiers on non-Feishu sources", () => {

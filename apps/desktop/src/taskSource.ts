@@ -13,6 +13,18 @@ export function capsuleSource(c: CapsuleItem): TaskSource {
 
 export const sourceLabels = { private_bot: "来自 Bot", feishu: "飞书提单", desktop: "手动发起", capsule: "来自协作胶囊", requirement: "由需求文档拆出", snapshot: "从本机快照继续" };
 
+/** 任务列表副行里跟在设备名后的简短来源文案。 */
+export function sourceShortLabel(s: TaskSource): string {
+  switch (s.kind) {
+    case "private_bot": return s.name?.trim() || "Bot";
+    case "feishu": return "飞书";
+    case "capsule": return "胶囊";
+    case "requirement": return "需求";
+    case "snapshot": return "快照";
+    case "desktop": return "";
+  }
+}
+
 /** 来源的一句话说明：飞书群写出群名，其余用日常说法。 */
 export const sourceCaption = (s: TaskSource) => s.kind === "feishu" && s.group ? `飞书群「${s.group}」` : sourceLabels[s.kind];
 

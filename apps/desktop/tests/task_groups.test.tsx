@@ -282,26 +282,56 @@ test("待处理只接受实际确认信号，终态优先于旧审批", async ()
   expect(needsConfirmation({...t, archived_at:1}, b)).toBe(false);
 });
 
-test("飞书群聊任务列表显示飞书icon+任务名，悬浮卡显示飞书icon+群聊名+提单人+任务名", async () => {
-  localStorage.setItem("dp.taskMetadata", "0");
-  const tasks = [task("订单提交偶发 502", "solo", 1, { status: "active" })];
-  data.briefs = [{
-    task_id: tasks[0].id,
-    engine: "codex",
-    exec_device: "d",
-    turn_status: "running",
-    source: { kind: "feishu", group: "支付研发群", name: "产品小美（飞书未绑定）" },
-  }];
+test("任务列表来源统一置于副行本机后面，去除标题「来自 Muse」前缀，悬浮卡完整展示来源", async () => {
+  const tasks = [
+    task("修复登录超时", "solo", 4, { status: "active" }),
+    task("订单提交偶发 502", "solo", 3, { status: "active" }),
+    task("承接支付回调方案", "solo", 2),
+    task("手动整理脚本", "solo", 1),
+  ];
+  data.briefs = [
+    { task_id: tasks[0].id, engine: "codex", exec_device: "d", turn_status: "running", source: { kind: "private_bot", name: "Muse" } },
+    { task_id: tasks[1].id, engine: "codex", exec_device: "d", turn_status: "running", source: { kind: "feishu", group: "支付研发群", name: "产品小美（飞书未绑定）" } },
+    { task_id: tasks[2].id, engine: "codex", exec_device: "d", turn_status: "completed", source: { kind: "capsule", name: "爱丽丝" } },
+    { task_id: tasks[3].id, engine: "codex", exec_device: "d", turn_status: "completed", source: { kind: "desktop" } },
+  ];
   const ui = await open(tasks);
-  const rowEl = [...container.querySelectorAll(".row")].find((el) => el.querySelector(".row-t")?.textContent === "订单提交偶发 502")!;
-  expect(rowEl).toBeTruthy();
-  // 即使隐藏元数据行，标题行仍显示官方飞书 Logo + 清洗后的纯任务名，且整行仅渲染一次飞书图标（与 v0.2.72 去重）
-  expect(rowEl.querySelector(".row-t .source-mark[data-source=feishu] .feishu-logo")).toBeTruthy();
-  expect(rowEl.querySelectorAll(".source-mark[data-source=feishu]").length).toBe(1);
-  expect(rowEl.querySelector(".row-t")?.textContent).toBe("订单提交偶发 502");
+  const rowOf = (title: string) => [...container.querySelectorAll(".row")].find((el) => el.querySelector(".row-t")?.textContent === title)!;
 
-  // 触发悬浮卡：必须同时展示官方飞书 Logo、群聊名称、提单人、任务名，且不在 thc-place 重复渲染
-  await ui.run(() => rowEl.dispatchEvent(new KeyboardEvent("keyup", { key: "Tab", bubbles: true })));
+  // 1. Muse 派发任务：标题不含「[来自 Muse]」前缀，也不在标题行插图标；来源放在副行「本机」后面
+  const museRow = rowOf("修复登录超时");
+  expect(museRow).toBeTruthy();
+  expect(museRow.querySelector(".row-t")?.textContent).toBe("修复登录超时");
+  expect(museRow.querySelector(".row-t")?.textContent).not.toContain("来自");
+  expect(museRow.querySelector(".row-t .source-mark")).toBeNull();
+  const museSub = museRow.querySelector(".row-s")!;
+  expect(museSub.textContent).toBe("devpulse · 本机·Muse");
+  const museKids = [...museSub.children];
+  expect(museKids[0].className).toBe("row-place");
+  expect(museKids[0].textContent).toBe("devpulse · 本机");
+  expect(museKids[2].className).toBe("row-origin");
+  expect(museKids[2].querySelector(".source-mark[data-source=private_bot] .agent-mark[data-engine=muse]")).toBeTruthy();
+
+  // 2. 飞书任务：标题行保持纯粹（不再前置飞书图标），官方飞书 Logo 与短标签统一放到副行「本机」后面
+  const feishuRow = rowOf("订单提交偶发 502");
+  expect(feishuRow).toBeTruthy();
+  expect(feishuRow.querySelector(".row-t .source-mark")).toBeNull();
+  expect(feishuRow.querySelector(".row-t")?.textContent).toBe("订单提交偶发 502");
+  expect(feishuRow.querySelector(".row-s .row-place")?.textContent).toBe("devpulse · 本机");
+  expect(feishuRow.querySelector(".row-s .row-origin .source-mark[data-source=feishu] .feishu-logo")).toBeTruthy();
+  expect(feishuRow.querySelector(".row-s .row-origin-name")?.textContent).toBe("飞书");
+  expect(feishuRow.querySelectorAll(".source-mark[data-source=feishu]").length).toBe(1);
+
+  // 3. 协作胶囊与桌面手动任务：胶囊在「本机」后展示，桌面手动任务不显示多余来源
+  const capRow = rowOf("承接支付回调方案");
+  expect(capRow.querySelector(".row-s .row-place")?.textContent).toBe("devpulse · 本机");
+  expect(capRow.querySelector(".row-s .row-origin-name")?.textContent).toBe("胶囊");
+  const deskRow = rowOf("手动整理脚本");
+  expect(deskRow.querySelector(".row-s")?.textContent).toBe("devpulse · 本机");
+  expect(deskRow.querySelector(".row-origin")).toBeNull();
+
+  // 4. 触发悬浮卡：飞书任务仍完整展示官方飞书 Logo、群聊名称、提单人、任务名，且不在 thc-place 重复渲染
+  await ui.run(() => feishuRow.dispatchEvent(new KeyboardEvent("keyup", { key: "Tab", bubbles: true })));
   const cardEl = document.querySelector<HTMLElement>('[role="tooltip"]')!;
   expect(cardEl).toBeTruthy();
   expect(cardEl.querySelector(".thc-feishu .source-mark[data-source=feishu] .feishu-logo")).toBeTruthy();
@@ -309,6 +339,12 @@ test("飞书群聊任务列表显示飞书icon+任务名，悬浮卡显示飞书
   expect(cardEl.querySelector(".thc-feishu-group")?.textContent).toBe("支付研发群");
   expect(cardEl.querySelector(".thc-feishu-reporter")?.textContent).toBe("产品小美（飞书未绑定）");
   expect(cardEl.querySelector(".thc-t")?.textContent).toBe("订单提交偶发 502");
+
+  // 5. 切到按项目分组时，副行精简为「本机」且来源仍在「本机」后面
+  await ui.pick("按项目分组");
+  const museProjRow = rowOf("修复登录超时");
+  expect(museProjRow.querySelector(".row-s .row-place")?.textContent).toBe("本机");
+  expect(museProjRow.querySelector(".row-s .row-origin-name")?.textContent).toBe("Muse");
 
   // capsuleSource 正确透传未绑定飞书提单人与群名
   const { capsuleSource } = await import("../src/taskSource");

@@ -1,7 +1,7 @@
 import { acceptanceOpen } from "../acceptance";
 import { useBotTimes } from "./PrivateBots";
 import { liveRace, openRace, raceOpen } from "../race";
-import { sourceOf } from "../taskSource";
+import { sourceCaption, sourceOf, sourceShortLabel } from "../taskSource";
 import { SourceMark } from "./SessionInfo";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { agentOf } from "../agent";
@@ -293,8 +293,7 @@ export function Sidebar() {
           {brief?.engine && <span className="row-agent" title={agentOf(brief, agents)?.name}><AgentMark engine={brief.engine} name={agentOf(brief, agents)?.name} /></span>}
           <div className="row-t">
             {pin && <Icon name="pin" size={12} className="row-pin" role="img" aria-hidden={undefined} aria-label="已置顶" />}
-            {origin?.kind === "feishu" && <SourceMark source={origin} />}
-            <span className="row-tx">{origin?.kind==="private_bot" && `[来自 ${origin.name}] `}{lane ? `#${lane} ${agentOf(brief, agents)?.name ?? "未知 Agent"}` : t.title}</span>
+            <span className="row-tx">{lane ? `#${lane} ${agentOf(brief, agents)?.name ?? "未知 Agent"}` : t.title}</span>
           </div>
           <div className="row-ind">
             {paneNo.has(t.id) && <span className={"row-pane" + (view.kind === "task" && view.id === t.id ? " on" : "")} role="img" aria-label={`已在第 ${paneNo.get(t.id)} 格打开`} title={`已在第 ${paneNo.get(t.id)} 格打开`}>{paneNo.get(t.id)}</span>}
@@ -314,7 +313,25 @@ export function Sidebar() {
           </div>
         </div>
         {metadata && <div className={"row-bot" + (brief?.engine ? " in" : "")}>
-          <div className="row-s">{origin && origin.kind !== "desktop" && origin.kind !== "feishu" && <SourceMark source={origin} />}{lane && changes ? changes : <span>{whereOf(t, place)}</span>}</div>
+          <div className="row-s">
+            {lane && changes ? changes : (
+              <>
+                <span className="row-place">{whereOf(t, place)}</span>
+                {origin && origin.kind !== "desktop" && (
+                  <>
+                    <span className="row-origin-sep" aria-hidden="true">·</span>
+                    <span
+                      className="row-origin"
+                      title={origin.kind === "private_bot" && origin.name?.trim() ? `来自 ${origin.name.trim()}` : sourceCaption(origin)}
+                    >
+                      <SourceMark source={origin} />
+                      <span className="row-origin-name">{sourceShortLabel(origin)}</span>
+                    </span>
+                  </>
+                )}
+              </>
+            )}
+          </div>
           {isRemote && (
             <span className="row-remote" role="img" aria-label="在其他设备执行" title="在其他设备执行">
               <Icon name="cloud" size={13} />
