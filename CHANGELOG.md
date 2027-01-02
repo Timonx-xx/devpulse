@@ -4,10 +4,12 @@
 
 ## 近期重点版本速览
 
-### [Unreleased] devpulse：新手入门手册图片全量更新与文档全量核对重写
+### [v0.2.188](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.188) devpulse：知识库静态标题索引、按模型修正上下文窗口分母与手册/README 同步（**无需升级 Hub，Schema 仍为 v17**）
 
-- **新手图文入门手册全量重拍与重写（`gh-pages` + `docs/assets/` + `apps/desktop/tests/visual/manual.mjs`）**：按 `v0.2.187` 实机界面重拍并替换在线手册全部 83 张 WebP 截图（新增待审批吸底卡、核验交付、Bot 唤醒配置、设置 → Hub 与团队设备授权 5 张核心图，重绘 2 张无历史品牌残留的 Miaomo 飞书交互卡片 × 多维表示意图），同步刷新仓库 `docs/assets/` 下 19 张 README 与文档配图。
-- **全章内容与界面字典对齐源码**：清理残留旧品牌/旧版本字样与错位章节交叉引用；修正 Claude Code 原生双向审批支持与私人 Bot 默认 `0600` 文件凭据说明；对齐团队管理真实 7 页签（新增「设备授权」、合并「备份与存储」、飞书归口设置页）与设置页真实 12 子页（补齐「Hub」子页说明、专家模式收口为 4 项开关并标明旧多设备同步入口暂隐藏）。
+- **项目知识库升级为 Skills 范式静态标题索引与 Agent 自主选读**：取代词法预猜正文注入，静态前缀仅保留极薄硬规范（≤ 500 tok）与确定性静态标题目录（跨任务字节级稳定命中 Prompt Cache，附“无关任务可 0 读取”防盲读条款）；支持可选 `description`/`when` 选读线索、三级容量自适应目录折叠（设置页合并为单一「知识目录预算上限」600 / 1200 / 2000 tok，默认 1,200 tok）、折叠区 `covers` 暗坑精确提权（≤ 3 条）与手动排除严禁自动加回；`devpulse_kb` 新增 `list_project_docs` 二级钻取并补齐 Claude / ACP 选读追踪；「问知识库」、需求拆解、上下文账单与健康度（新增「可索引性体检」）全面对齐。
+- **按模型配置上下文窗口长度（修复 Opus 1M 误报 87%）**：前后端统一按模型家族与显式上下文变体后缀（如 `[1m]`）解析上下文窗口分母（Opus 4.x 统一按 1,000,000，Sonnet/Haiku 默认 200,000，并覆盖 Gemini、Codex/GPT、Grok、DeepSeek、Qwen、Kimi、GLM、MiniMax、Mistral、Llama、Doubao 等主流模型，未知模型兜底 128,000），修复 Opus 1M 实际占用 ~17.5% 却按 200k 误报 87% 压缩阈值的问题。
+- **中英文 README 重写与新手图文手册全量重拍同步**：按开源项目规范重写中英文 README；全量重拍 83 张 `v0.2.187` 实机截图并逐章重写在线新手手册（`gh-pages`），同步刷新仓库 `docs/assets/` 配图并更新 `v0.2.188` 知识库与上下文窗口说明。
+- **Hub 同步说明**：本次变更全部位于桌面端、`devpulse-core` 与 `devpulse-runner`，**无需升级 Hub**（Schema 保持 v17 零迁移），桌面端直接升级即可。
 
 ### [v0.2.187](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.187) devpulse：设置页补齐个人与团队 Hub 配置入口、多 Hub 免密配对并暂隐藏旧多设备同步入口（**Hub 可选升级，Schema 仍为 v17**）
 

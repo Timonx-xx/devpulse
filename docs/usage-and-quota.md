@@ -21,6 +21,7 @@
 
 ### 口径
 - 输入 = 普通输入 + 缓存读取 + 缓存写入，输出含推理，合计 = 输入 + 输出。各 Agent 的字段口径不同，统一换算在 [`usage.rs`](../crates/devpulse-runner/src/usage.rs)。
+- 上下文窗口占比（分母）优先取引擎上报的有效窗口，并与按模型配置的窗口表对齐（[`context_window.rs`](../crates/devpulse-core/src/context_window.rs) 与前端 `contextWindow.ts`）：显式上下文变体后缀（如 `[1m]`、`-32k`）最高优先；Claude Opus 4.x 统一按 1,000,000（旧版 `claude-3-opus` 与 Sonnet/Haiku 默认 200,000），覆盖 Gemini、Codex/GPT、Grok、DeepSeek、Qwen、Kimi、GLM、MiniMax、Mistral、Llama、Doubao 等主流家族，未知模型统一兜底 128,000，避免 1M 模型按 200k 误报上下文告警。
 - 缓存命中率 = 缓存读取 ÷ 上报了缓存读取的输入。上游没有上报的字段显示「—」，不按 0 计算。
 - 请求为模型调用次数。Codex 与 Claude 逐次计数，ACP 等只在结尾汇总的 Agent 按工具调用次数估算，明细里标 `*`。
 - 思考强度以 Agent 回报为准；只有发起时的设置值时标 `*`，都没有时为「未上报」。

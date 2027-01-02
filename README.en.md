@@ -85,7 +85,7 @@ Running Codex, Claude Code, or Gemini CLI directly in a terminal is great for si
 
 - **Desktop status widget (macOS + Windows)**: A click-through animated cat-and-yarn widget showing active agents, pending approvals, failures, and completed tasks at a glance; hover to inspect progress and click to jump straight into the task.
 - **Global search & notifications**: Press `⌘K` / `Ctrl+K` to search across tasks, capsules, Feishu items, knowledge docs, and Shared Center listings; time-grouped notifications include `+/-` line counts.
-- **Overview, usage sharing & diagnostics**: Track real-time activity, local token usage (exportable as a 5× high-res masked PNG card), local Git commits, and supported official agent quotas, plus one-click redacted diagnostic bundles. See [Usage & Quota (Chinese)](docs/usage-and-quota.md).
+- **Overview, usage sharing & diagnostics**: Track real-time activity, per-model context window occupancy (e.g., 1M window for Opus 4.x), local token usage (exportable as a 5× high-res masked PNG card), local Git commits, and supported official agent quotas, plus one-click redacted diagnostic bundles. See [Usage & Quota (Chinese)](docs/usage-and-quota.md).
 
 ---
 
