@@ -11,9 +11,11 @@ export const BOT_BRANDS: { value: BotBrand; label: string; hint?: string }[] = [
 ];
 
 const RAW = "https://raw.githubusercontent.com/Timonx-xx/miaomo/main/scripts";
+export const INSTALL_SCRIPT_SH = `curl -fsSL ${RAW}/install-bot.sh | sh`;
+export const INSTALL_SCRIPT_PS = `irm ${RAW}/install-bot.ps1 | iex`;
 // 旧版没有 update 命令，会直接报错退出，从而走安装脚本升级；用不存在的 profile 避免旧版读取真实凭据
-export const INSTALL_SH = `miaomo-bot update --profile __update >/dev/null 2>&1 || curl -fsSL ${RAW}/install-bot.sh | sh; export PATH="$HOME/.local/bin:$PATH"`;
-export const INSTALL_PS = `$ok = $false; try { miaomo-bot update --profile __update 2>&1 | Out-Null; $ok = $LASTEXITCODE -eq 0 } catch {}; if (-not $ok) { irm ${RAW}/install-bot.ps1 | iex }`;
+export const INSTALL_SH = `miaomo-bot update --profile __update >/dev/null 2>&1 || ${INSTALL_SCRIPT_SH}; export PATH="$HOME/.local/bin:$PATH"`;
+export const INSTALL_PS = `$d = Join-Path $env:LOCALAPPDATA 'miaomo-bot'; if ((Test-Path $d) -and (($env:Path -split ';') -notcontains $d)) { $env:Path = "$d;$env:Path" }; $ok = $false; try { miaomo-bot update --profile __update 2>&1 | Out-Null; $ok = $LASTEXITCODE -eq 0 } catch {}; if (-not $ok) { ${INSTALL_SCRIPT_PS} }`;
 
 /** 安装与配对合成一条命令；已是最新版时跳过下载，旧版先升级。 */
 export function pairCommand(command: string, brand: BotBrand, windows = false): string {

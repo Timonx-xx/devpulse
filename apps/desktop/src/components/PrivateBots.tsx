@@ -3,7 +3,18 @@ import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, type TaskDetail } from "../api";
 import { actions, toast, toastError, useStore } from "../store";
-import { BOT_BRANDS, TTL_OPTIONS, buildBotPrompt, grantText, pairCommand, parseWakePaste, ttlOf, type BotBrand } from "../botConnect";
+import {
+  BOT_BRANDS,
+  INSTALL_SCRIPT_PS,
+  INSTALL_SCRIPT_SH,
+  TTL_OPTIONS,
+  buildBotPrompt,
+  grantText,
+  pairCommand,
+  parseWakePaste,
+  ttlOf,
+  type BotBrand,
+} from "../botConnect";
 import { Dialog } from "./Dialog";
 import { Group, Row } from "./Form";
 import { Icon } from "./Icon";
@@ -564,10 +575,28 @@ function ConfirmationCodeInput({
   );
 }
 
+type BotCliStatus = {
+  installed: boolean;
+  in_path?: boolean;
+  path?: string | null;
+  default_path?: string | null;
+  version?: string | null;
+  os?: string;
+};
+
+function detectWindowsHost(osHint?: string | null): boolean {
+  const ds = typeof document !== "undefined" ? document.documentElement.dataset.os : "";
+  const probe = osHint || ds;
+  if (probe) return probe.toLowerCase().includes("win");
+  if (typeof navigator === "undefined") return false;
+  return /win/i.test(navigator.platform || navigator.userAgent || "");
+}
+
 export function PrivateBots() {
   const projects = useStore((s) => s.projects) ?? [];
   const spaces = useStore((s) => s.spaces) ?? [];
   const agents = useStore((s) => s.agents) ?? [];
+  const isWinHost = detectWindowsHost();
   const teamSpaces = spaces.filter((s) => s.kind === "team");
   const botTeam = useStore(botTeamOf);
   const defaultChannel: ChannelMode = botTeam ? `relay:${botTeam}` : "local";
@@ -582,6 +611,8 @@ export function PrivateBots() {
   const [bindings, setBindings] = useState<Binding[]>([]);
   const [accountBots, setAccountBots] = useState<AccountBot[]>([]);
   const [deviceSlug, setDeviceSlug] = useState<string>("");
+  const [cliStatus, setCliStatus] = useState<BotCliStatus | null>(null);
+  const [cliInstalling, setCliInstalling] = useState(false);
   const [busy, setBusy] = useState(false);
   const [verifyingId, setVerifyingId] = useState<string | null>(null);
   const [expandedAdv, setExpandedAdv] = useState<Record<string, boolean>>({});
@@ -624,6 +655,7 @@ export function PrivateBots() {
   const [wizCommand, setWizCommand] = useState("");
   const [wizExpiresAt, setWizExpiresAt] = useState<number>(0);
   const [wizCopyMode, setWizCopyMode] = useState<"prompt" | "cli">("prompt");
+  const [wizShell, setWizShell] = useState<"unix" | "win">(() => (detectWindowsHost() ? "win" : "unix"));
   const [wizCopied, setWizCopied] = useState<"prompt" | "cli" | "verify" | null>(null);
   const [wizCode, setWizCode] = useState("");
   const [wizCodeError, setWizCodeError] = useState("");
@@ -663,6 +695,40 @@ export function PrivateBots() {
       setAccountBots(results.flat().filter((b) => b && b.confirmed && b.bot_pub_key));
     }
     return safeList;
+  };
+
+  const refreshCliStatus = async () => {
+    const res = await request<BotCliStatus>("cli-status").catch(() => null);
+    if (res && typeof res === "object" && typeof res.installed === "boolean") {
+      setCliStatus(res);
+    }
+  };
+
+  useEffect(() => {
+    void refreshCliStatus();
+  }, []);
+
+  useEffect(() => {
+    if (cliStatus?.os) setWizShell(detectWindowsHost(cliStatus.os) ? "win" : "unix");
+  }, [cliStatus?.os]);
+
+  const installBotCli = async () => {
+    if (cliInstalling) return;
+    setCliInstalling(true);
+    try {
+      const res = await request<{ version?: string | null; path?: string; path_updated?: boolean }>("cli-install");
+      await refreshCliStatus();
+      const ver = res?.version ? ` v${res.version.replace(/^v/, "")}` : "";
+      const note =
+        res?.path_updated || isWinHost
+          ? "已写入用户 PATH，新开终端窗口即可直接运行 miaomo-bot"
+          : res?.path || undefined;
+      toast(`miaomo-bot${ver} 已安装`, note, "success");
+    } catch (e) {
+      toastError(e, "安装 miaomo-bot 失败");
+    } finally {
+      setCliInstalling(false);
+    }
   };
 
   useEffect(() => {
@@ -1291,8 +1357,11 @@ export function PrivateBots() {
   ];
 
   const wizardPromptText = wizCommand ? buildBotPrompt(wizCommand, wizBrand, deviceSlug || undefined) : "";
+  const wizardCliText = wizCommand ? pairCommand(wizCommand, wizBrand, wizShell === "win") : "";
   const wizardRemainingMs = wizExpiresAt > 0 ? Math.max(0, wizExpiresAt - nowTick) : activeWizBinding?.expires_in_ms;
   const stepIndex = wizardStep === "scope" ? 1 : wizardStep === "command" ? 2 : 3;
+  const cliIsWindows = cliStatus?.os ? cliStatus.os.toLowerCase().includes("win") : isWinHost;
+  const manualInstallCmd = cliIsWindows ? INSTALL_SCRIPT_PS : INSTALL_SCRIPT_SH;
 
   return (
     <div className="bot-page">
@@ -1315,6 +1384,45 @@ export function PrivateBots() {
           <span>连接 Bot</span>
         </button>
       </div>
+
+      {cliStatus && !cliStatus.installed && (
+        <div className="banner warn" data-testid="bot-cli-missing-banner" role="status">
+          <Icon name="alert" size={14} />
+          <span className="banner-t">
+            本机尚未安装 <code>miaomo-bot</code> CLI。
+            {cliIsWindows
+              ? "安装后会自动放到 %LOCALAPPDATA%\\miaomo-bot 并加入用户 PATH，便于本机 Bot 与群聊收发。"
+              : "安装后放到 ~/.local/bin，便于本机 Bot 配对、收信与群聊。"}
+          </span>
+          <button type="button" className="btn small primary" disabled={cliInstalling} onClick={() => void installBotCli()}>
+            {cliInstalling ? (
+              <>
+                <span className="spin" />
+                安装中…
+              </>
+            ) : (
+              "一键安装 miaomo-bot"
+            )}
+          </button>
+          <button
+            type="button"
+            className="btn small"
+            onClick={() =>
+              void copyText(manualInstallCmd).then((ok) => {
+                if (ok) {
+                  toast(
+                    "已复制安装命令",
+                    cliIsWindows ? "在 PowerShell 中粘贴运行即可安装" : "在终端粘贴运行即可安装",
+                    "success",
+                  );
+                }
+              })
+            }
+          >
+            复制安装命令
+          </button>
+        </div>
+      )}
 
       {pendingInvites.length > 0 && (
         <Group
@@ -1867,18 +1975,43 @@ export function PrivateBots() {
                       </button>
                     </div>
 
+                    {wizCopyMode === "cli" && (
+                      <div className="bot-copy-tabs" role="radiogroup" aria-label="终端平台">
+                        <button
+                          type="button"
+                          role="radio"
+                          aria-checked={wizShell === "unix"}
+                          className={"team-chip" + (wizShell === "unix" ? " on" : "")}
+                          onClick={() => setWizShell("unix")}
+                        >
+                          macOS / Linux
+                        </button>
+                        <button
+                          type="button"
+                          role="radio"
+                          aria-checked={wizShell === "win"}
+                          className={"team-chip" + (wizShell === "win" ? " on" : "")}
+                          onClick={() => setWizShell("win")}
+                        >
+                          Windows PowerShell
+                        </button>
+                      </div>
+                    )}
+
                     <div className="bot-cmd-card" data-testid="bot-guide-box">
                       <div className="bot-guide-head">
                         <span className="small">
                           {wizCopyMode === "prompt"
                             ? "直接粘贴到 Bot 对话框，缺少 miaomo-bot 时会先自动安装"
-                            : "在 Bot 所在终端执行（macOS / Linux），会先安装再配对"}
+                            : wizShell === "win"
+                              ? "在 Windows PowerShell 执行，会自动安装或升级 miaomo-bot 并配对"
+                              : "在 Bot 所在终端执行（macOS / Linux），会先安装再配对"}
                         </span>
                         <button
                           type="button"
                           className="btn primary small"
                           onClick={() =>
-                            void copyText(wizCopyMode === "prompt" ? wizardPromptText : pairCommand(wizCommand, wizBrand)).then((ok) => {
+                            void copyText(wizCopyMode === "prompt" ? wizardPromptText : wizardCliText).then((ok) => {
                               if (ok) {
                                 markCopied(wizCopyMode);
                                 toast("已复制", "发给 Bot 运行后核对返回的 6 位确认码", "success");
@@ -1901,7 +2034,7 @@ export function PrivateBots() {
                         readOnly
                         rows={wizCopyMode === "prompt" ? 6 : 3}
                         aria-label="Bot 配对或唤醒命令"
-                        value={wizCopyMode === "prompt" ? wizardPromptText : pairCommand(wizCommand, wizBrand)}
+                        value={wizCopyMode === "prompt" ? wizardPromptText : wizardCliText}
                         onFocus={(e) => e.target.select()}
                       />
                     </div>

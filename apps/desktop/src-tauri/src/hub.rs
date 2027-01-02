@@ -503,6 +503,9 @@ fn is_valid_hub_service(service: Option<&str>) -> bool {
         }
         let hook_update = body.as_ref().and_then(|v| v["require_commit_hook"].as_bool())
             .filter(|_| path == "/api/team" && method.eq_ignore_ascii_case("PUT"));
+        let mesh_list_op = path == "/api/mesh"
+            && method.eq_ignore_ascii_case("POST")
+            && body.as_ref().and_then(|v| v["op"].as_str()) == Some("list");
         let drift_update = body.as_ref().and_then(|v| v["drift_policy"].as_str())
             .filter(|_| path.starts_with("/api/projects/") && method.eq_ignore_ascii_case("PUT"))
             .map(str::to_owned);
@@ -524,6 +527,11 @@ fn is_valid_hub_service(service: Option<&str>) -> bool {
             return Err(EXPIRED.into());
         }
         let status = response.status();
+        if path == "/api/mesh" && matches!(status.as_u16(), 404 | 405) {
+            let v: Value = response.json().await.unwrap_or(Value::Null);
+            let server_err = v.get("error").and_then(Value::as_str);
+            return Err(mesh_error_for_status(status, server_err, mesh_list_op));
+        }
         if hook_update.is_some() && matches!(status.as_u16(), 404 | 405 | 422) {
             return Err(format!("团队中心不支持提交钩子策略，请管理员升级 Hub 后重试（HTTP {status}）"));
         }
@@ -647,6 +655,20 @@ fn normalize(url: &str) -> Result<String, String> {
 
 fn net_err(e: reqwest::Error) -> String {
     format!("无法连接团队中心：{e}")
+}
+
+const HUB_MESH_UPGRADE_MSG: &str =
+    "当前团队中心版本较旧，暂不支持跨设备群聊。请管理员升级团队中心到最新版（Schema 15）后再试；本机群聊不受影响。";
+
+fn mesh_error_for_status(status: reqwest::StatusCode, server_err: Option<&str>, is_list: bool) -> String {
+    if matches!(status.as_u16(), 404 | 405)
+        && (server_err.is_none() || (is_list && server_err == Some("房间或成员不可用")))
+    {
+        return HUB_MESH_UPGRADE_MSG.into();
+    }
+    server_err
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("团队中心返回 {status}"))
 }
 
 async fn parse(resp: reqwest::Response) -> Result<Value, String> {
@@ -3499,6 +3521,7 @@ async fn sync_scheduler_pulls_projects_and_kb_without_pushing_local_tasks() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+
 #[tokio::test]
 async fn dispatch_bridge_applies_feishu_cancel_action_and_stops_local_task() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -3608,6 +3631,7 @@ async fn dispatch_bridge_applies_feishu_cancel_action_and_stops_local_task() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+
 /// B1 回归：护栏暂停上报 paused 并保留派活关联；用户继续后上报 running，完成后仍能回写结果。
 #[tokio::test]
 async fn guardrail_pause_reports_paused_and_keeps_dispatch_until_real_result() {
@@ -3683,6 +3707,7 @@ async fn guardrail_pause_reports_paused_and_keeps_dispatch_until_real_result() {
     srv.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
 
 #[test]
 fn extract_oauth_code_and_state_parses_url_and_raw_code() {
@@ -3808,6 +3833,7 @@ async fn hub_feishu_oauth_loopback_and_manual_complete_flow() {
     srv.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
 
 #[tokio::test]
 async fn p0_paginated_kb_pull_650_docs_and_zero_prune_on_page2_failure() {
@@ -3950,4 +3976,22 @@ async fn p0_paginated_kb_pull_650_docs_and_zero_prune_on_page2_failure() {
 
     srv.abort();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mesh_old_hub_404_returns_human_upgrade_hint() {
+    let old_404 = mesh_error_for_status(reqwest::StatusCode::NOT_FOUND, None, true);
+    assert!(old_404.contains("暂不支持跨设备群聊"));
+    assert!(old_404.contains("Schema 15"));
+
+    let old_405 = mesh_error_for_status(reqwest::StatusCode::METHOD_NOT_ALLOWED, None, false);
+    assert!(old_405.contains("暂不支持跨设备群聊"));
+
+    let pre_personal_list =
+        mesh_error_for_status(reqwest::StatusCode::NOT_FOUND, Some("房间或成员不可用"), true);
+    assert!(pre_personal_list.contains("暂不支持跨设备群聊"));
+
+    let send_missing =
+        mesh_error_for_status(reqwest::StatusCode::NOT_FOUND, Some("房间或成员不可用"), false);
+    assert_eq!(send_missing, "房间或成员不可用");
 }

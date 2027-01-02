@@ -697,6 +697,10 @@ pub async fn private_bot(
 ) -> Result<Value, String> {
     let id = data["id"].as_str().unwrap_or_default();
     match action.as_str() {
+        "cli-status" => tokio::task::spawn_blocking(miaomo_bot::update::inspect_installed)
+            .await
+            .map_err(err),
+        "cli-install" => miaomo_bot::update::ensure_installed().await,
         "personal-room" => {
             use devpulse_core::mesh::{field,encrypt_event,decrypt_events};
             let space=field(&data,"space")?;

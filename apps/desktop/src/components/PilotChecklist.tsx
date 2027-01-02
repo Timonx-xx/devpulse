@@ -49,9 +49,13 @@ export function HumanErrorCard({
 
   const canInlineAgentProbe =
     Boolean(agentId) &&
+    !agentId?.startsWith("bot:") &&
     (stage === "dispatch" || stage === "agent") &&
     hint.category !== "git_missing" &&
     hint.category !== "git_clt_missing";
+  const hasDistinctRaw = Boolean(
+    hint.raw && hint.raw.trim() && hint.raw.trim() !== hint.summary.trim(),
+  );
 
   const handleRecheck = async (relaxTimeout = false) => {
     if (canInlineAgentProbe && agentId) {
@@ -185,7 +189,7 @@ export function HumanErrorCard({
         <button type="button" className="btn small" onClick={openFeedback}>
           <Icon name="info" size={13} />反馈与诊断
         </button>
-        {(hint.raw || details) && (
+        {(hasDistinctRaw || details) && (
           <button
             type="button"
             className="link small"
@@ -215,7 +219,7 @@ export function HumanErrorCard({
         />
       )}
       {showRaw && details}
-      {showRaw && hint.raw && <pre className="out pilot-err-raw">{hint.raw}</pre>}
+      {showRaw && hasDistinctRaw && <pre className="out pilot-err-raw">{hint.raw}</pre>}
     </div>
   );
 }

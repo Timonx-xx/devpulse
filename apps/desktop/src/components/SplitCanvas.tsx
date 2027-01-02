@@ -209,8 +209,10 @@ export function BackToSplit() {
   if (!split || onCanvas) return null;
   const n = slotsOf(split).length;
   return (
-    <button type="button" className="split-back" title={`回到分屏（${keys("Mod", "\\")}）`} onClick={actions.backToSplit}>
-      <Icon name="columns" size={13} />返回分屏 · {n} 格{running > 0 && `（${running} 个运行中）`}
-    </button>
+    <div className="split-back-bar">
+      <button type="button" className="split-back" title={`回到分屏（${keys("Mod", "\\")}）`} onClick={actions.backToSplit}>
+        <Icon name="columns" size={13} />返回分屏 · {n} 格{running > 0 && `（${running} 个运行中）`}
+      </button>
+    </div>
   );
 }

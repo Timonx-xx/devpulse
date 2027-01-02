@@ -4133,20 +4133,35 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<CheckMenuItem<tauri::Wry>> {
     Ok(autostart_item)
 }
 
-/// 每天把安装在本机默认位置的 `miaomo-bot` 升级到最新正式版；旧版不会自己升级。
+/// 每天检查本机 `miaomo-bot` CLI：Windows 缺失时自动安装并加入用户 PATH，其余平台自动升级已安装旧版。
 fn spawn_bot_cli_upgrade() {
     let off = std::env::var("MIAOMO_BOT_AUTO_UPDATE").is_ok_and(|v| matches!(v.trim(), "0" | "false" | "no" | "off"));
     if cfg!(debug_assertions) || off {
         return;
     }
     tauri::async_runtime::spawn(async {
+        // 避开启动高峰
+        tokio::time::sleep(std::time::Duration::from_secs(15)).await;
         loop {
-            // 避开启动高峰
-            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-            match miaomo_bot::update::upgrade_installed().await {
-                Ok(Some(v)) => diagnostics::log_global("info", "bot", &format!("本机 miaomo-bot 已升级到 {v}")),
-                Ok(None) => {}
-                Err(e) => devpulse_runner::oplog::warn("bot", &format!("本机 miaomo-bot 升级失败，明天重试：{e}")),
+            if cfg!(windows) {
+                match miaomo_bot::update::ensure_installed().await {
+                    Ok(v) if v["updated"] == true => diagnostics::log_global(
+                        "info",
+                        "bot",
+                        &format!(
+                            "本机 miaomo-bot 已安装/升级到 {}",
+                            v["version"].as_str().unwrap_or("最新版")
+                        ),
+                    ),
+                    Ok(_) => {}
+                    Err(e) => devpulse_runner::oplog::warn("bot", &format!("本机 miaomo-bot 自动安装/升级失败，明天重试：{e}")),
+                }
+            } else {
+                match miaomo_bot::update::upgrade_installed().await {
+                    Ok(Some(v)) => diagnostics::log_global("info", "bot", &format!("本机 miaomo-bot 已升级到 {v}")),
+                    Ok(None) => {}
+                    Err(e) => devpulse_runner::oplog::warn("bot", &format!("本机 miaomo-bot 升级失败，明天重试：{e}")),
+                }
             }
             tokio::time::sleep(miaomo_bot::update::CHECK_EVERY).await;
         }

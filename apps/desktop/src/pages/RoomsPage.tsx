@@ -27,6 +27,26 @@ type Entry = { room: Room; keys?: Record<string, string> };
 type PersonalList = { rooms: Entry[]; bots: Bot[] };
 const request = <T,>(action: string, data: object = {}) => invoke<T>("private_bot", { action, data });
 
+const HUB_ROOM_UPGRADE_MSG =
+  "当前团队中心版本较旧，暂不支持跨设备群聊。请管理员升级团队中心到最新版（Schema 15）后再试；本机群聊不受影响。";
+
+export function humanizeRoomError(raw: unknown): { message: string; needsHubUpgrade: boolean } {
+  const text = (raw instanceof Error ? raw.message : String(raw ?? "")).trim();
+  const low = text.toLowerCase();
+  if (
+    text.includes("暂不支持跨设备群聊") ||
+    text.includes("请升级团队中心") ||
+    text.includes("请管理员升级") ||
+    low.includes("404") ||
+    low.includes("405") ||
+    low.includes("not found") ||
+    text.includes("房间或成员不可用")
+  ) {
+    return { message: HUB_ROOM_UPGRADE_MSG, needsHubUpgrade: true };
+  }
+  return { message: text || "加载群聊失败，请稍后重试。", needsHubUpgrade: false };
+}
+
 export function RoomsPage() {
   const projects = useStore(scopedProjectsOf);
   const hubs = useStore((s) => s.hubSpaces);
@@ -68,10 +88,11 @@ function Chat({
   const [rounds, setRounds] = useState(2);
   const [localProject, setLocalProject] = useState("");
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const [errorInfo, setErrorInfo] = useState<{ message: string; needsHubUpgrade: boolean } | null>(null);
   const [card, setCard] = useState("");
   const scroll = useRef<HTMLDivElement>(null);
   const seq = useRef(0);
+  const pausePoll = useRef(false);
   const current = entries.find((x) => x.room.id === selected) ?? entries[0];
   const r = current?.room;
   const label = (id: string) => bots.find((b) => b.id === id)?.name ?? "已解绑的 Bot";
@@ -79,6 +100,7 @@ function Chat({
   const pending = r?.pending.filter((t) => t.expires > Date.now()) ?? [];
   const recent = r?.history.slice(-12) ?? [];
   const usage = recent.reduce((n, m) => n + Math.min(450, Array.from(m.text).length), 0);
+  const hubNeedsUpgrade = remote && Boolean(errorInfo?.needsHubUpgrade);
   async function load() {
     const n = ++seq.current;
     try {
@@ -95,12 +117,17 @@ function Chat({
         setEntries(rooms.map((room) => ({ room })));
         select((old) => old || rooms[0]?.id || "");
       }
-      setError("");
+      pausePoll.current = false;
+      setErrorInfo(null);
     } catch (e) {
-      setError(String(e));
+      if (n !== seq.current) return;
+      const parsed = remote ? humanizeRoomError(e) : { message: String(e), needsHubUpgrade: false };
+      pausePoll.current = parsed.needsHubUpgrade;
+      setErrorInfo(parsed);
     }
   }
   useEffect(() => {
+    pausePoll.current = false;
     if (!remote)
       void request<
         {
@@ -123,7 +150,7 @@ function Chat({
     void load();
     const timer = setInterval(
       () => {
-        if (!document.hidden) void load();
+        if (!document.hidden && !pausePoll.current) void load();
       },
       remote ? 5000 : 1800,
     );
@@ -158,7 +185,7 @@ function Chat({
       show("");
       await load();
     } catch (e) {
-      toastError(e, "群聊操作失败");
+      toastError(remote ? humanizeRoomError(e).message : e, "群聊操作失败");
     } finally {
       setBusy(false);
     }
@@ -184,8 +211,13 @@ function Chat({
       <aside>
         <div className="room-line">
           <strong>我的群聊</strong>
-          <button className="btn small" onClick={() => settings(true)}>
-            新建群聊
+          <button
+            className="btn small"
+            disabled={hubNeedsUpgrade}
+            title={hubNeedsUpgrade ? "请先将团队中心升级到最新版（Schema 15）" : undefined}
+            onClick={() => settings(true)}
+          >
+            {remote ? "新建跨设备群聊" : "新建群聊"}
           </button>
         </div>
         {hubs.some((h) => h.connected && h.user) && (
@@ -210,12 +242,27 @@ function Chat({
         ))}
       </aside>
       <section>
-        {error && <div role="alert">{error}</div>}
+        {errorInfo && (
+          <div className="banner warn room-alert" role="alert">
+            <Icon name="alert" size={14} />
+            <span className="banner-t">{errorInfo.message}</span>
+            {hubNeedsUpgrade && (
+              <button type="button" className="btn small primary" onClick={() => setProject("")}>
+                切回本机群聊
+              </button>
+            )}
+            <button type="button" className="btn small" onClick={() => void load()}>
+              重试
+            </button>
+          </div>
+        )}
         {!r ? (
           <div className="room-empty">
             <Icon name="chat" size={32} />
-            <h2>开始群聊</h2>
-            仅你和你邀请的私人 Bot 可参与。团队成员和管理员看不到讨论。
+            <h2>{remote ? "开始跨设备群聊" : "开始群聊"}</h2>
+            {hubNeedsUpgrade
+              ? "当前团队中心暂不支持跨设备群聊，可先切回本机群聊，或联系管理员升级团队中心后再试。"
+              : "仅你和你邀请的 Bot 可参与。团队成员和管理员看不到讨论。"}
           </div>
         ) : (
           <>
@@ -336,7 +383,7 @@ function Chat({
       </section>
       {(modal === "create" || modal === "configure") && (
         <Dialog
-          title={modal === "create" ? "新建群聊" : "群设置"}
+          title={modal === "create" ? (remote ? "新建跨设备群聊" : "新建群聊") : "群设置"}
           onClose={() => show("")}
           actions={
             <button
@@ -344,7 +391,7 @@ function Chat({
               disabled={busy || !lead || (modal === "create" && !name.trim())}
               onClick={() => act(modal, { name, members, lead, rounds, project: localProject || null })}
             >
-              保存
+              {modal === "create" ? "创建" : "保存"}
             </button>
           }
         >
@@ -370,8 +417,15 @@ function Chat({
                     ]}
                   />
                 )}
-                <small>仅所选私人 Bot 可接收群消息。关联项目不会将讨论分享给团队。</small>
-                {!bots.length && "请先在设置中绑定自己的 Bot。"}
+                <small>
+                  {remote
+                    ? "仅所选 Bot 可接收跨设备群消息，正文端到端加密，团队成员和管理员看不到讨论。请勿在群名中填写敏感信息。"
+                    : "仅所选 Bot 可接收群消息。关联项目不会将讨论分享给团队。"}
+                </small>
+                {!bots.length &&
+                  (remote
+                    ? "请先在「设置 → Bot」通过当前团队中心绑定自己的 Bot。"
+                    : "请先在「设置 → Bot」绑定自己的 Bot。")}
                 {bots.map((b) => (
                   <label key={b.id}>
                     <input

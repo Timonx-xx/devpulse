@@ -1,7 +1,6 @@
 .room-layout {
   display: grid;
   grid-template-columns: clamp(174px, 22%, 268px) minmax(0, 1fr);
-  height: 100%;
   flex: 1;
   min-height: 0;
   min-width: 0;
@@ -174,8 +173,12 @@
   gap: 14px;
 }
 .room-layout [role="alert"] {
-  padding: 8px;
+  padding: 8px 12px;
   overflow-wrap: anywhere;
+}
+.room-layout .room-alert {
+  margin: 12px 16px 0;
+  border-radius: 10px;
 }
 @media (max-width: 760px) {
   .room-layout {

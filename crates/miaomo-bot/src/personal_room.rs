@@ -12,6 +12,7 @@ pub async fn exchange(
         v["key"] = json!(key.public());
         v["bot"] = json!(true);
         v["project"] = json!("personal");
+        let is_list = v["op"] == "list";
         let req = http_client(30).map(|c| {
             c.post(format!("{}/api/mesh", hub.trim_end_matches('/')))
                 .header("X-Miaomo-Protocol", "1")
@@ -19,9 +20,17 @@ pub async fn exchange(
                 .json(&v)
         });
         async move {
-            Ok::<Value, Box<dyn std::error::Error>>(
-                req?.send().await?.error_for_status()?.json().await?,
-            )
+            let resp = req?.send().await?;
+            let status = resp.status();
+            if matches!(status.as_u16(), 404 | 405) {
+                let body: Value = resp.json().await.unwrap_or(Value::Null);
+                let msg = body.get("error").and_then(Value::as_str);
+                if msg.is_none() || (is_list && msg == Some("房间或成员不可用")) {
+                    return Err("当前团队中心版本较旧，暂不支持跨设备群聊，请管理员升级团队中心到最新版（Schema 15）后再试".into());
+                }
+                return Err(msg.unwrap_or("房间或成员不可用").into());
+            }
+            Ok::<Value, Box<dyn std::error::Error>>(resp.error_for_status()?.json().await?)
         }
     };
     let action = args.get(1).map(String::as_str).unwrap_or("list");

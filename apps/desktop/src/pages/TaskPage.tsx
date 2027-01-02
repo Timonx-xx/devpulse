@@ -1383,9 +1383,50 @@ function groupSummary(items: TurnItem[]): string {
   return parts.join("、");
 }
 
-function dispatchFailure(message: string, agentId: string) {
-  const agent = getState().discoveredAgents.find((a) => a.id === agentId);
-  return humanizePilotError(message, "dispatch", { agentName: agent?.name ?? agentId, installHint: agent?.install_hint, loginHint: agent?.login_hint });
+export function extractErrorItemText(p: any): string {
+  if (!p) return "";
+  const text = p?.error?.message ?? p?.message ?? p?.text;
+  if (typeof text === "string" && text.trim()) return text.trim();
+  return JSON.stringify(p).slice(0, 400);
+}
+
+const normErr = (s: string) => s.replace(/\s+/g, " ").trim().toLowerCase();
+
+/** 失败回合已经由底部失败卡展示完整报错时，去掉步骤流里内容重复的 error 条目。 */
+export function filterDuplicateErrorItems(items: TurnItem[], turn: Turn, showFailureCard: boolean): TurnItem[] {
+  const failNorm = showFailureCard && turn.failure_message ? normErr(turn.failure_message) : "";
+  const seen = new Set<string>();
+  return items.filter((item) => {
+    if (item.kind !== "error") return true;
+    const raw = extractErrorItemText(item.payload);
+    const key = normErr(raw);
+    if (!key) return !showFailureCard;
+    if (
+      failNorm &&
+      (key === failNorm ||
+        (key.length >= 8 && failNorm.includes(key)) ||
+        (failNorm.length >= 8 && key.includes(failNorm)) ||
+        item.payload?.type === "bot_failed")
+    ) {
+      return false;
+    }
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+export function dispatchFailure(message: string, agentId: string, agentName?: string) {
+  const st = getState();
+  const agent = st.discoveredAgents.find((a) => a.id === agentId);
+  const resolvedName = agentName || agentDisplayName(agentId, st.agents) || agent?.name || agentId;
+  const hostOs = typeof document !== "undefined" ? document.documentElement.dataset.os : undefined;
+  return humanizePilotError(message, "dispatch", {
+    os: hostOs,
+    agentName: resolvedName,
+    installHint: agent?.install_hint,
+    loginHint: agent?.login_hint,
+  });
 }
 
 function TurnView({
@@ -1445,7 +1486,12 @@ function TurnView({
   live: ReturnType<typeof liveOf>;
 }) {
   const hasUser = items.some((i) => i.kind === "user_message");
-  const blocks = useMemo(() => groupItems(items), [items]);
+  const showFailureCard = turn.status === "failed" && Boolean(turn.failure_message || canRetry);
+  const visibleItems = useMemo(
+    () => filterDuplicateErrorItems(items, turn, showFailureCard),
+    [items, turn, showFailureCard],
+  );
+  const blocks = useMemo(() => groupItems(visibleItems), [visibleItems]);
   const resolved = useMemo(() => {
     const m: Record<string, string> = {};
     for (const i of items) if (i.kind === "notice" && i.payload?.type === "approvalResolved") m[i.payload.approvalId] = i.payload.decision;
@@ -1470,7 +1516,7 @@ function TurnView({
   }, [live.plan]);
   const deltas = Object.entries(live.deltas).filter(([, d]) => d.turnId === turn.id);
   const runningItems = Object.values(live.running);
-  const failHint = dispatchFailure(turn.failure_message || "Agent 没有返回失败原因", agentId);
+  const failHint = dispatchFailure(turn.failure_message || "Agent 没有返回失败原因", agentId, agentName);
   const dur = turn.ended_at && turn.started_at ? Math.round((turn.ended_at - turn.started_at) / 1000) : null;
 
   return (
@@ -1547,7 +1593,7 @@ function TurnView({
         <LiveStatusCard
           external={agentId.startsWith("bot:")}
           taskId={taskId}
-          agentName={agentDisplayName(agentId, getState().agents)}
+          agentName={agentName}
           startedAt={turn.started_at}
           live={live}
           usage={usage}
@@ -1577,7 +1623,7 @@ function TurnView({
           }}
         />
       )}
-      {turn.status === "failed" && (turn.failure_message || canRetry) && (
+      {showFailureCard && (
         <div className="pilot-inline-err">
           <HumanErrorCard
             agentId={agentId}
@@ -1798,7 +1844,7 @@ function ItemView({
       if (dockedApprovalIds?.has(p.approvalId)) return null;
       return <ApprovalCard taskId={taskId} payload={p} active={pending.has(p.approvalId)} decision={resolved[p.approvalId]} />;
     case "error":
-      return <div className="err-card"><Icon name="alert" /><span>{p?.error?.message ?? p?.message ?? JSON.stringify(p).slice(0, 400)}</span></div>;
+      return <div className="err-card"><Icon name="alert" /><span>{extractErrorItemText(p)}</span></div>;
     case "notice":
       if (p.type === "approvalResolved") return null;
       if (p.type === "attachments") return <div className="att-msg"><AttachStrip list={p.files ?? []} /></div>;

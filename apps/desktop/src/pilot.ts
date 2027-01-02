@@ -183,8 +183,9 @@ export function humanizePilotError(
   const isWin = (opts?.os ?? "").toLowerCase().includes("win");
   const isMac = (opts?.os ?? "").toLowerCase().includes("mac") || (opts?.os ?? "").toLowerCase().includes("darwin");
   const agentName = opts?.agentName || "当前 Agent";
-  const installHint = opts?.installHint || "npm i -g @openai/codex";
-  const loginHint = opts?.loginHint || "codex login";
+  const isCodexLike = !opts?.agentName || opts.agentName.toLowerCase() === "codex";
+  const installHint = opts?.installHint || (isCodexLike ? "npm i -g @openai/codex" : undefined);
+  const loginHint = opts?.loginHint || (isCodexLike ? "codex login" : undefined);
 
   // 0. Codex config.toml 类型错误（常见：features / mcp_servers.*.enabled 被写成表而非布尔）
   if (
@@ -502,8 +503,8 @@ export function humanizePilotError(
       title: `本机未找到 ${agentName} 命令行工具`,
       summary: "Miaomo 会直接调用你本机已装好的 CLI，当前在系统 PATH 和常见安装目录里还没找到它。",
       steps: [
-        `先在终端安装：${installHint}`,
-        `装完后执行登录：${loginHint}`,
+        ...(installHint ? [`先在终端安装：${installHint}`] : [`到「设置 → Agent」查看 ${agentName} 的安装命令或手动指定可执行路径`]),
+        ...(loginHint ? [`装完后执行登录：${loginHint}`] : []),
         isWin
           ? "若终端刚装完仍扫不到，请重启 Miaomo 让新版用户 PATH 生效，或到「设置 → Agent」手动指定路径"
           : "装完后点「重新检测」，或到「设置 → Agent」换一个本机已装好的 Agent（支持 Codex / Claude / Gemini / Grok / OpenCode 等）",
@@ -531,7 +532,9 @@ export function humanizePilotError(
       title: `${agentName} 还没有完成登录（或登录态已过期）`,
       summary: "Miaomo 不保存模型密钥，完全复用本机 CLI 的官方登录状态。",
       steps: [
-        `打开系统终端，运行 ${loginHint} 按提示完成浏览器/账号登录`,
+        loginHint
+          ? `打开系统终端，运行 ${loginHint} 按提示完成浏览器/账号登录`
+          : `打开系统终端启动 ${agentName}，按提示完成账号登录`,
         "确认在终端里单独能跑通一次提问后，回到 Miaomo 点「重新检测」",
       ],
       command: loginHint,
