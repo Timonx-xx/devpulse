@@ -1,5 +1,19 @@
 # 变更记录
 
+## devpulse：知识库升级为 Skills 范式静态标题汇总、Agent 自主选读与超大库分层折叠（Unreleased，Hub 同步：无需升级，Schema 仍为 v17）
+
+- **静态标题目录核心与手动排除保护（`devpulse-runner/src/knowledge.rs`、`engine.rs`、`agents/mod.rs`、`prompts/base.md`）**：
+  - 取代程序词法预猜正文注入，将项目知识库重构为 Skills 范式三层渐进披露：静态前缀 `<devpulse-kb-project-prefix>` 内仅极薄保留未被 `AGENTS.md`/`CLAUDE.md`/`GEMINI.md` 覆盖的硬规范（≤ 500 tok）与确定性静态标题目录 `<devpulse-kb-index>`（按固定分组与路径 ASCII 字典序排列，跨任务字节级稳定命中 Prompt Cache，附显式“无关任务可 0 读取”防盲读条款）；`overview.md`、`sop` 与常规文档不再预塞正文。
+  - 新增可选 frontmatter `description`/`when`（≤ 36 字）选读线索，无声明时仅对 `pitfall`/`contract`/`rule` 附带最多 2 个最短 `covers` 路径前缀，不再机械截取正文首句。
+  - 实现三级容量自适应分层折叠（默认 1,200 tok，支持 600/1200/2000 预设与老配置 v1/v2 → v3 平滑迁移）：小型库（≤ 60 篇）全量平铺，中型库先折叠参考文档，超大型库按目录前缀聚合；变更流水、历史快照与 > 10 条 `@apifox/` 接口自动归入折叠桶；仅当被折叠的暗坑/契约其 `covers` 精确命中任务代码路径时在动态区提权 ≤ 3 条。
+  - 严格保证用户手动排除（`excluded`）在 L0、静态目录、折叠桶与暗坑提权槽全部生效且永不自动加回（兼容 `./` 与 `docs/` 前缀有无），手动 Pin 始终直注 L0。
+- **L2 目录钻取工具与全引擎选读追踪（`devpulse-runner/src/kb_mcp.rs`、`engine.rs`）**：
+  - `devpulse_kb` 只读 MCP 新增 `list_project_docs(prefix?, category?, scope?, limit?)` 工具承接折叠目录二级钻取；
+  - 升级 `extract_local_kb_paths` 兼容绝对路径与子项目作用域，补齐 Claude 与 ACP `read_file`/`view_file` 等读取工具的本地选读追踪。
+- **问答、需求拆解、健康度与桌面端 UI 统一（`knowledge.rs`、`kb_health.rs`、`api.ts`、`KbContextBill.tsx`、`KbHealthPanel.tsx`、`SettingsPage.tsx`、`NewTaskPage.tsx`）**：
+  - 本机可读仓库的「问知识库」与需求拆解统一复用静态标题汇总（仅「问这篇」与手动勾选直带正文，免仓库模式保留共享检索兜底）；
+  - 上下文账单适配展示静态目录数、折叠目录桶预览、一键固定必读与本轮实际查阅数；设置页合并双上限为单一「知识目录预算上限」；健康度新增「可索引性体检」（标题笼统、重复标题、超长缺少二级标题）。
+
 ## devpulse：新手入门手册图片全量重拍与全章核对重写（Unreleased，Hub 同步：无需升级，Schema 仍为 v17）
 
 - **全量截图场景升级（`apps/desktop/tests/visual/manual.mjs`、`run.mjs`）**：清理模拟数据中的旧版 `DevPulse` / `v0.2.135` 残留，修复默认 `relay_view` 串入任务详图的干扰，补齐 `03b`（Agent 默认模型与思考强度）、`04-home`（新任务小猫玩毛线球主视觉）、`05b`（审批吸底卡与单对话安全策略）、`05c`（核验交付卡片）、`50`/`50b`（备份与存储 / 设备授权）、`58`（设置 → Hub）、`65`/`65b`/`65c`（独立 Bot 设置 / 唤醒配置 / 远程使用）、`66`（插件）、`67`（群聊）与 `69`（小组件配置）场景，并在 `run.mjs` 支持 `--theme` 参数；同步更新 `docs/assets/` 下 19 张 README 与手册配图。

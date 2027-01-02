@@ -68,7 +68,7 @@ Running Codex, Claude Code, or Gemini CLI directly in a terminal is great for si
 
 ### 4. Project Knowledge Base, Requirement Splitting & Drift Detection
 
-- **Versioned Markdown KB**: Indexes `docs/` and `.ai/` right inside your repositories with full-text search, in-app editing, tiered context injection, cited read-only Q&A, and automatic staleness alerts when covered code changes. See [Knowledge Base Conventions (Chinese)](docs/knowledge-base.md).
+- **Versioned Markdown KB**: Indexes `docs/` and `.ai/` right inside your repositories using a Skills-style static title catalog with agent-driven on-demand reading (cache-stable static prefix, hierarchical directory folding for large KBs, strict manual exclusion without re-adding), plus full-text search, in-app editing, indexability health checks, cited read-only Q&A, and automatic staleness alerts when covered code changes. See [Knowledge Base Conventions (Chinese)](docs/knowledge-base.md).
 - **Requirement splitting & drift detection**: Import local or Feishu documents, split them locally in read-only mode into structured acceptance criteria, and run deterministic (ID, path scope, baseline SHA-256) + read-only AI diff audits before committing or merging.
 
 ### 5. Optional Team Collaboration: Self-Hosted Hub & Feishu Integration
