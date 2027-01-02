@@ -261,10 +261,13 @@ pnpm --dir apps/desktop test
 
 ### Deploy a Team Hub (optional)
 
+Miaomo offers no hosted Hub. Local use needs no server. For multiple devices, point a domain at your Linux server with Docker Compose v2 and open TCP ports 80 and 443. Replace the example domain below.
+
 ```bash
-docker compose up -d --build
-curl http://127.0.0.1:7878/api/health
+curl -fsSL https://raw.githubusercontent.com/Timonx-xx/miaomo/main/scripts/install-hub.sh -o install-hub.sh && bash install-hub.sh hub.example.com
 ```
+
+The installer sets up HTTPS and prints the setup token. Create the first administrator in the desktop app, then sign in to the same Hub account on each computer. Grant each device access to the same Hub v2 Bot. Its wake webhook is shared across devices. See [deployment](docs/hub-deploy.md#quick) and [wake settings](docs/private-bots.md#shared-wake).
 
 Native static binaries are also published on [Releases](https://github.com/Timonx-xx/miaomo/releases/latest). `MIAOMO_HUB_SETUP_TOKEN` (legacy alias `DEVPULSE_HUB_SETUP_TOKEN`) is optional: **you may leave it unset for trusted intranet deployments**, and **setting a strong random token is recommended for public-facing deployments or before server migration**. See [Hub deployment](docs/hub-deploy.md).
 

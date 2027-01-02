@@ -56,6 +56,10 @@ export type WakeTicketResult = {
   note?: string;
 };
 
+function wakeSettingsKey(summary?: WakeSummary | null) {
+  return JSON.stringify([summary?.url, summary?.as_role || "", !!summary?.allow_private, !!summary?.has_auth_header]);
+}
+
 export type WakeStatusResult = {
   wake_configured: boolean;
   wake_summary?: WakeSummary | null;
@@ -619,6 +623,9 @@ export function PrivateBots() {
   const [wakeDialogBotId, setWakeDialogBotId] = useState<string | null>(null);
   const [renameBot, setRenameBot] = useState<Binding | null>(null);
   const [renameText, setRenameText] = useState("");
+  const wakeDraftDirty = useRef(false);
+  const wakeBaseline = useRef("");
+  const [wakeConflict, setWakeConflict] = useState(false);
   const [wakeUrl, setWakeUrl] = useState("");
   const [wakeSecret, setWakeSecret] = useState("");
   const [wakeSecretVisible, setWakeSecretVisible] = useState(false);
@@ -1108,12 +1115,29 @@ export function PrivateBots() {
 
   // 唤醒配置弹窗打开时定时轮询状态，自动感知浏览器提交一次性链接后的即时生效
   useEffect(() => {
-    if (!wakeDialogBotId) return;
+    if (!wakeDialogBotId || busy) return;
     let cancelled = false;
+    let polling = false;
     const pollWake = async () => {
+      if (polling) return;
+      polling = true;
       try {
         const res = await request<WakeStatusResult>("wake_status", { id: wakeDialogBotId });
         if (cancelled || !res || typeof res !== "object") return;
+        if (wakeDialogBot?.mode === "hub_v2" && res.wake_summary !== undefined) {
+          const key = wakeSettingsKey(res.wake_summary);
+          const changed = key !== wakeBaseline.current;
+          setWakeConflict(changed && wakeDraftDirty.current);
+          if (changed && !wakeDraftDirty.current) {
+            wakeBaseline.current = key;
+            setWakeUrl(res.wake_summary?.url ?? "");
+            setWakeRole(res.wake_summary?.as_role ?? "");
+            setWakeAllowPrivate(!!res.wake_summary?.allow_private);
+            setWakeSecret(res.wake_summary ? "" : genWakeSecret());
+            setWakeAuth("");
+            setWakeAuthDirty(false);
+          }
+        }
         if (typeof res.wake_configured === "boolean") setWakeLiveConfigured(res.wake_configured);
         if (res.wake_summary !== undefined) setWakeLiveSummary(res.wake_summary ?? null);
         if (Array.isArray(res.wake_history)) setWakeLiveHistory(res.wake_history);
@@ -1127,6 +1151,9 @@ export function PrivateBots() {
           res.wake_configured
         ) {
           setWakeTicketDone(true);
+          wakeDraftDirty.current = false;
+          wakeBaseline.current = wakeSettingsKey(res.wake_summary);
+          setWakeConflict(false);
           // 同步网页填写的结果，避免再次保存时用旧地址覆盖
           setWakeUrl(res.wake_summary?.url ?? "");
           setWakeRole(res.wake_summary?.as_role ?? "");
@@ -1138,6 +1165,8 @@ export function PrivateBots() {
         }
       } catch {
         // 静默重试
+      } finally {
+        polling = false;
       }
     };
     void pollWake();
@@ -1149,7 +1178,7 @@ export function PrivateBots() {
       cancelled = true;
       clearInterval(timer);
     };
-  }, [wakeDialogBotId, wakeTicket, wakeTicketDone]);
+  }, [wakeDialogBotId, wakeDialogBot?.mode, wakeTicket, wakeTicketDone, busy]);
 
   const markWakeCopied = (kind: "url" | "cli" | "ticket" | "secret") => {
     setWakeCopied(kind);
@@ -1173,6 +1202,9 @@ export function PrivateBots() {
   }
 
   const openWakeDialog = (b: Binding, expandLink = false) => {
+    wakeDraftDirty.current = false;
+    wakeBaseline.current = wakeSettingsKey(b.wake_summary);
+    setWakeConflict(false);
     setWakeDialogBotId(b.id);
     setWakeUrl(b.wake_summary?.url ?? "");
     // 已配置时默认留空（保存时自动沿用旧密钥）；未配置时预生成 48 位密钥供展开高级项时随时复制
@@ -1254,6 +1286,8 @@ export function PrivateBots() {
         as_role: wakeRole.trim(),
         allow_private: effectiveAllowPrivate,
       });
+      wakeDraftDirty.current = false;
+      wakeBaseline.current = "";
       setWakeAllowPrivate(effectiveAllowPrivate);
       setWakeLiveConfigured(true);
       setWakeLiveSummary({
@@ -1283,6 +1317,7 @@ export function PrivateBots() {
   async function deleteWakeConfig(b: Binding) {
     const ok = await confirmDialog(
       "清除唤醒配置？",
+      (b.mode === "hub_v2" ? "这会同时清除所有设备共用的配置。" : "") +
       "会移除当前 Bot 的 Webhook 唤醒地址与签名密钥；之后收到新消息时不再主动推送唤醒，可随时重新配置。",
       { danger: true, okText: "确认清除" },
     );
@@ -1290,6 +1325,9 @@ export function PrivateBots() {
     setBusy(true);
     try {
       await request("wake_delete", { id: b.id });
+      wakeDraftDirty.current = false;
+      wakeBaseline.current = "";
+      setWakeConflict(false);
       setWakeLiveConfigured(false);
       setWakeLiveSummary(null);
       setWakeUrl("");
@@ -2269,7 +2307,9 @@ export function PrivateBots() {
             </>
           }
         >
-          <div className="bot-wiz-body" data-testid="bot-wake-dialog">
+          <div className="bot-wiz-body" data-testid="bot-wake-dialog"
+            onChangeCapture={() => { wakeDraftDirty.current = true; }}>
+            {wakeConflict && <p role="alert">其他设备已修改唤醒配置。已保留当前草稿，请复制需要的内容后重新打开查看最新配置。</p>}
             <div className="bot-wake-status-bar">
               <div className="bot-wake-status-main">
                 <span className={"pill " + (wakeLiveConfigured ? "team-st-ok" : "team-st-muted")}>
@@ -2321,6 +2361,7 @@ export function PrivateBots() {
                       const hit = parseWakePaste(e.clipboardData.getData("text"));
                       if (!hit) return;
                       e.preventDefault();
+                      wakeDraftDirty.current = true;
                       setWakeUrl(hit.url);
                       setWakeAuth(hit.auth);
                       setWakeAuthDirty(true);
@@ -2338,7 +2379,7 @@ export function PrivateBots() {
                   <button
                     type="button"
                     className="btn primary small"
-                    disabled={busy || !wakeUrl.trim()}
+                    disabled={busy || wakeConflict || !wakeUrl.trim()}
                     onClick={() => void saveWakeConfig(wakeDialogBot)}
                   >
                     保存唤醒配置

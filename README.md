@@ -329,10 +329,13 @@ pnpm --dir apps/desktop test
 
 ### 部署团队中心（可选）
 
+Miaomo 不提供官方 Hub。单机使用无需部署。跨设备使用时，在「加入或部署团队 → 自己部署中心 → 一键部署」输入域名，复制命令到自己的 Linux 服务器。需要 Docker Compose v2、指向该服务器的域名和空闲的 TCP 80、443 端口。将示例域名换成你的域名。
+
 ```bash
-docker compose up -d --build
-curl http://127.0.0.1:7878/api/health
+curl -fsSL https://raw.githubusercontent.com/Timonx-xx/miaomo/main/scripts/install-hub.sh -o install-hub.sh && bash install-hub.sh hub.example.com
 ```
+
+脚本自动配置 HTTPS，终端显示地址和初始化口令。首台电脑点「检查状态」并创建管理员。其他电脑选「加入已有团队」，用同一地址和账号登录。在「设置 → Bot」逐台授权同一 Hub v2 Bot，保存一次唤醒 Webhook 即可共用。详见[部署与排错](docs/hub-deploy.md#quick)和[多端唤醒](docs/private-bots.md#shared-wake)。
 
 也支持直接从 [Releases](https://github.com/Timonx-xx/miaomo/releases/latest) 下载免 Docker 的 Linux 静态二进制运行。`MIAOMO_HUB_SETUP_TOKEN`（兼容旧 `DEVPULSE_HUB_SETUP_TOKEN`，初始化口令）为可选项：**团队内网部署可不设**，**公网部署或换机迁移前建议设置**；在可信内网之外使用时请配置 HTTPS，详见 [团队中心部署](docs/hub-deploy.md)。
 

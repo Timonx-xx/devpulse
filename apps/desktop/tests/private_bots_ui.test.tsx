@@ -855,3 +855,35 @@ test("授权所有项目：无需逐个勾选，保存后包含以后新增的�
     data: expect.objectContaining({ all_projects: true, projects: [] }),
   }));
 });
+
+test("Hub 其他设备修改和清除唤醒配置时更新表单，有草稿时阻止覆盖", async () => {
+  const base = mocks.invoke.getMockImplementation()!;
+  let url = "https://one.example.com/";
+  mocks.invoke.mockImplementation(async (cmd: string, args: { action: string }) => {
+    if (args?.action === "wake_status") return { wake_configured: !!url, wake_summary: url ? { url } : null };
+    const result = await base(cmd, args);
+    if (args?.action === "list") result[0].mode = "hub_v2";
+    return result;
+  });
+  vi.useFakeTimers();
+  try {
+    await act(async () => root.render(<PrivateBots />));
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="bot-wake-entry-bot-1"]')!.click());
+    const field = document.querySelector<HTMLInputElement>("#bot-wake-url-input")!;
+    expect(field.value).toBe(url);
+    url = "";
+    await act(async () => { await vi.advanceTimersByTimeAsync(2100); });
+    expect(field.value).toBe("");
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(field, "https://draft.example.com/");
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    url = "https://two.example.com/";
+    await act(async () => { await vi.advanceTimersByTimeAsync(2100); });
+    expect(field.value).toBe("https://draft.example.com/");
+    expect(document.body.textContent).toContain("其他设备已修改唤醒配置");
+    expect(field.parentElement!.querySelector("button")!.disabled).toBe(true);
+  } finally {
+    vi.useRealTimers();
+  }
+});

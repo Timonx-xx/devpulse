@@ -17,6 +17,8 @@ Miaomo在本机 Git 仓库中调用已安装的 Agent CLI。个人使用无需 H
 
 ## 主要能力
 
+- [一键部署自托管 Hub](hub-deploy.md#quick) 与 [多端 Bot 唤醒配置](private-bots.md#shared-wake)。Miaomo 不提供官方 Hub。
+
 - 多 Agent 派活有 [21 个内置定义](../crates/devpulse-runner/src/agents/mod.rs)。Codex、Claude Code、Grok 走原生驱动。WorkBuddy Code 对应 CodeBuddy，默认以 `codebuddy --acp` 启动。也可在设置添加自定义 ACP。各驱动的审批、续接与用量能力不同。
 - 全局搜索用 Ctrl+K 或 ⌘K 打开，按任务、胶囊、飞书待处理、知识库和共享中心分组。可筛选项目、Agent、环境、状态、时间和胶囊类别，支持「只看与我相关」「包含已归档」。
 - 派活前可核对上下文账单，运行中有无进展检测和只读分析调用上限。统计口径见[用量与行为熔断](usage-and-quota.md)。

@@ -270,3 +270,16 @@ test("humanizePilotError 准确翻译初始化口令缺失、错误与已初始�
   expect(inited.category).toBe("team_already_initialized");
   expect(inited.title).toContain("已经初始化过了");
 });
+
+test("一键部署只接受域名，自动填写 HTTPS 并拒绝 shell 注入", async () => {
+  await openDeployTab();
+  const domain = findInputByLabel(/Hub 域名/)!;
+  for (const raw of ["x.com;id", "x.com\u0024(user)", "-x.com", "a..com", "x.com:80", "https://x.com", "127.0.0.1"]) {
+    await setInput(domain, raw);
+    expect(findBtn("复制命令")!.disabled).toBe(true);
+  }
+  await setInput(domain, "Hub.Example.com");
+  expect(el.querySelector(".team-cmd code")!.textContent).toContain("bash install-hub.sh hub.example.com");
+  expect(findInputByLabel(/团队中心地址/)!.value).toBe("https://hub.example.com");
+  expect(el.textContent).toContain("同步唤醒配置");
+});

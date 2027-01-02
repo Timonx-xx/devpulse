@@ -107,6 +107,12 @@ const TTL_PRESETS: { hours: number; label: string }[] = [
   { hours: 720, label: "30 天" },
 ];
 
+export function hubInstallCommand(raw: string) {
+  const domain = raw.trim().toLowerCase();
+  if (domain.length > 253 || !/^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(domain)) return "";
+  return `curl -fsSL https://raw.githubusercontent.com/Timonx-xx/miaomo/main/scripts/install-hub.sh -o install-hub.sh && bash install-hub.sh ${domain}`;
+}
+
 const CMD_DOCKER = "docker compose up -d --build";
 const CMD_BINARY = "miaomo-hub --listen 0.0.0.0:7878 --data ./hub-data";
 const CMD_CARGO = "cargo miaomo-hub --listen 0.0.0.0:7878 --data ./hub-data";
@@ -260,7 +266,8 @@ function Connect({
   const hasSavedUrl = !!(initialUrl && initialUrl.trim() && initialUrl.trim() !== "http://");
   const [guide, setGuide] = useState<GuideMode>("join");
   const [joinTab, setJoinTab] = useState<"login" | "register">(hasSavedUrl ? "login" : "register");
-  const [cmdKind, setCmdKind] = useState<"docker" | "binary" | "cargo">("docker");
+  const [cmdKind, setCmdKind] = useState<"auto" | "docker" | "binary" | "cargo">("auto");
+  const [domain, setDomain] = useState("");
   const [copiedCmd, setCopiedCmd] = useState(false);
 
   const [url, setUrl] = useState(initialUrl ?? "http://");
@@ -479,7 +486,7 @@ function Connect({
     }
   };
 
-  const cmdText = cmdKind === "docker" ? CMD_DOCKER : cmdKind === "binary" ? CMD_BINARY : CMD_CARGO;
+  const cmdText = cmdKind === "auto" ? hubInstallCommand(domain) : cmdKind === "docker" ? CMD_DOCKER : cmdKind === "binary" ? CMD_BINARY : CMD_CARGO;
   const copyDeployCmd = async () => {
     const ok = await copyText(cmdText, "已复制启动命令", "粘贴到服务器终端运行即可");
     if (ok) {
@@ -565,7 +572,7 @@ function Connect({
                 <b>自己部署中心</b>
                 <span className="pill">首次搭建</span>
               </div>
-              <p>在内网或云服务器上部署团队中心。</p>
+              <p>一键部署自托管 Hub。Miaomo 不提供官方 Hub。</p>
             </button>
           </section>
 
@@ -747,18 +754,33 @@ function Connect({
                   <div className="team-step-t">
                     <h3>在服务器上启动团队中心</h3>
                     <p className="muted small">
-                      无需单独安装数据库。
+                      {cmdKind === "auto" ? "准备 Linux 服务器和 Docker Compose v2，域名解析到服务器，开放 80 和 443。自动配置 HTTPS。" : "手动部署请自行配置 HTTPS 和首次创建保护。"}
                     </p>
                   </div>
                   <div className="seg">
-                    <button type="button" className={cmdKind === "docker" ? "on" : ""} onClick={() => setCmdKind("docker")}>Docker（推荐）</button>
+                    <button type="button" className={cmdKind === "auto" ? "on" : ""} onClick={() => setCmdKind("auto")}>一键部署</button>
+                    <button type="button" className={cmdKind === "docker" ? "on" : ""} onClick={() => setCmdKind("docker")}>源码 Docker</button>
                     <button type="button" className={cmdKind === "binary" ? "on" : ""} onClick={() => setCmdKind("binary")}>直接运行</button>
                     <button type="button" className={cmdKind === "cargo" ? "on" : ""} onClick={() => setCmdKind("cargo")}>源码运行</button>
                   </div>
                 </div>
+                {cmdKind === "auto" && (
+                  <label className="field">
+                    <span>Hub 域名</span>
+                    <input className="input" placeholder="hub.example.com" value={domain}
+                      onChange={(e) => {
+                        const next = e.target.value.trim().toLowerCase();
+                        setDomain(next);
+                        setCopiedCmd(false);
+                        setUrl(hubInstallCommand(next) ? `https://${next}` : "");
+                        setF((cur) => ({ ...cur, setup_token: "", password: "" }));
+                        setSetupTokenErr(null);
+                      }} />
+                  </label>
+                )}
                 <div className="team-cmd">
-                  <code>{cmdText}</code>
-                  <button type="button" className="btn small" onClick={copyDeployCmd}>
+                  <code>{cmdText || "请输入完整域名，不带协议、端口或路径"}</code>
+                  <button type="button" className="btn small" disabled={!cmdText} onClick={copyDeployCmd}>
                     <Icon name={copiedCmd ? "check" : "copy"} size={13} />
                     {copiedCmd ? "已复制" : "复制命令"}
                   </button>
@@ -770,7 +792,7 @@ function Connect({
                   <span className="team-step-no">2</span>
                   <div className="team-step-t">
                     <h3>创建团队和首位管理员账号</h3>
-                    <p className="muted small">创建后可在「项目」中添加团队项目。</p>
+                    <p className="muted small">在服务器执行命令后，点击「检查状态」，按提示填写终端显示的口令。</p>
                   </div>
                 </div>
                 <div className="team-form">
@@ -918,6 +940,15 @@ function Connect({
                     <button type="button" className="btn primary" disabled={busy} onClick={() => validateAndSubmit("setup")}>
                       {busy ? "正在初始化…" : "创建团队并连接"}
                     </button>
+                  </div>
+                </div>
+              </div>
+              <div className="card team-step">
+                <div className="team-step-h">
+                  <span className="team-step-no">3</span>
+                  <div className="team-step-t">
+                    <h3>连接其他设备与同步唤醒配置</h3>
+                    <p className="muted small">其他电脑选择「加入已有团队」，用同一地址和账号登录。在「设置 → Bot」为同一个 Hub v2 Bot 逐台授权，打开「唤醒配置」填写 Hub 能访问的 Webhook，保存后发送测试唤醒。所有设备共用，直连 Bot 仅本机生效。</p>
                   </div>
                 </div>
               </div>

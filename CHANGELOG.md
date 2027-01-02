@@ -4,6 +4,12 @@
 
 ## 近期重点版本速览
 
+### [v0.2.181](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.181) devpulse：一键部署自托管 Hub 与多端唤醒配置
+
+- 在「加入或部署团队 → 自己部署中心」输入域名，复制一条命令即可安装 Linux Hub、自动配置 HTTPS 和初始化保护。Miaomo 不提供官方 Hub。
+- 其他电脑登录同一账号，逐台授权同一 Hub v2 Bot 后共用唤醒配置。打开的表单会同步其他设备的修改和清除，检测到编辑冲突时保留草稿。
+- 已有 Hub 请先备份并升级至 Schema v16，详见[部署手册](docs/hub-deploy.md#quick)。
+
 ### [v0.2.180](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.180)（通知更可靠、离开电脑转飞书、Bot 可改名 · **需升级 Hub，Schema v16**）
 
 - **离开电脑也能收到通知**：键鼠 5 分钟没动后，没看到的通知会汇总发到你的个人飞书机器人，只含标题和任务名；在设置中可关闭。正在看窗口时不打扰。

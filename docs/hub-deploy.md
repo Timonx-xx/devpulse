@@ -1,5 +1,26 @@
 # Miaomo Hub（原 DevPulse Hub）部署与管理教程
 
+<a id="quick"></a>
+## 一键部署自托管 Hub
+
+Miaomo 不提供官方 Hub。单机使用无需部署。跨设备使用时，在「加入或部署团队 → 自己部署中心 → 一键部署」输入域名，复制命令到自己的 Linux 服务器。需要 Docker Compose v2、指向该服务器的域名和空闲的 TCP 80、443 端口。将示例域名换成你的域名。
+
+适用于全新 x86_64 或 aarch64 主机。请准备 Bash、curl、tar、sha256sum、openssl、flock 和 Docker 操作权限。在空目录下载，可先查阅[脚本源码](../scripts/install-hub.sh)。已有部署请按原方式升级。
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Timonx-xx/miaomo/main/scripts/install-hub.sh -o install-hub.sh && bash install-hub.sh hub.example.com
+```
+
+脚本自动配置 HTTPS，终端显示地址和初始化口令。首台电脑点「检查状态」并创建管理员。其他电脑选「加入已有团队」，用同一地址和账号登录。在「设置 → Bot」逐台授权同一 Hub v2 Bot，保存一次唤醒 Webhook 即可共用。 口令仅供首位管理员使用，不要发给其他成员。团队任务按设置同步标题和状态，普通对话、仓库和本机路径留在执行设备。
+
+- 安装器下载最新正式版 Hub，核对 SHA-256，以非 root 身份启动。Caddy 自动签发和续期证书，转发 API、实时事件与唤醒链接。7878 只在 Compose 网络内监听。
+- 在服务器执行 `cd ~/miaomo-hub && docker compose ps` 查看服务，访问 `https://hub.example.com/api/health` 核对版本。首次应看到 `initialized=false` 和 `setup_token_required=true`。多端共用唤醒配置请核对 `schema` 至少为 16。
+- 证书失败先检查 A/AAAA 记录、端口占用、防火墙及 `docker compose logs proxy`。同一用户同域名重跑可恢复启动，保留口令和数据，不会自动升级。初始化前遗失口令可在服务器私下查看 `~/miaomo-hub/hub.env`，请保护此目录和 Docker 管理权限。
+- 停机备份时在该目录执行 `docker compose stop`，保留整个目录与命名卷 `miaomo-hub_state`（数据库、附件、密钥）、`miaomo-hub_certificates`（证书），再执行 `docker compose start`。不要执行 `down -v`。升级时先备份，按第 2 节核验新包，替换 `server/devpulse-hub` 并执行 `docker compose up -d --build`。跨 Schema 回退须同时恢复备份。
+- 验收时在第二台设备查看[共享唤醒配置](private-bots.md#shared-wake)，发送测试并核对最近记录。Webhook 必须从 Hub 容器可达，127.0.0.1 指向容器自身。
+
+部署流程参考 [Hermesh 自托管说明](https://github.com/hermeshai/hermesh#run-your-own-server) 的 Docker、自动 TLS 和首次认领步骤。Miaomo 使用自己的团队账号、设备授权和 Bot 协议。
+
 > **更名兼容与升级说明（v0.2.144+）**　产品更名为 **Miaomo** 后，Hub 数据库 Schema 仍为 **v12**（无需改库迁移）、`/api/health` 保留 `"service": "devpulse-hub"` 并追加 `"product": "miaomo-hub"`，同时识别 `X-Miaomo-Protocol` 与 `X-DevPulse-Protocol` 请求头。**旧版 Hub 与新版 Miaomo 客户端双向兼容，无需强制同步升级，推荐择机升级**以启用 `MIAOMO_HUB_*` 环境变量与双域名零停机切换模板。
 >
 > **标准插件与私人 Bot 中继升级**　单机使用本机插件或私人 Bot 直连均无需部署或同步 Hub。若团队需在共享中心上架标准插件（`.mpkg`）、启用风险插件联动停用或托管团队渠道插件，请先备份数据库再升级 Hub 至 **v0.2.143 或更新版本**（启动前自动备份 `hub.db.pre-v12-<毫秒>.bak` 并迁至 **Schema v12**，通信协议仍为 `1`；反向代理请求体建议允许至少 `22 MiB`）。启用私人 Bot 跨网中继需 v0.2.142+（Schema v11+）：反向代理保留 HTTPS、Authorization、X-Miaomo-Protocol / X-DevPulse-Protocol 和 X-Bot-Token-Hash，允许 `POST /api/bot/v1/` 下的子路径、`/api/plugins/channels/` 渠道回调和 `/api/stream` 长连接，避免记录请求体及认证头。降级前还原升级前的数据库。详见[插件开发指南](plugin-api.md)与[私人 Bot 说明](private-bots.md)。

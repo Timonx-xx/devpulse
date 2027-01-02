@@ -1,5 +1,11 @@
 # 变更记录
 
+## devpulse：一键部署自托管 Hub 与多端唤醒配置（v0.2.181）（Hub 同步：Schema v16）
+
+- 在「加入或部署团队 → 自己部署中心」输入域名，复制一条命令即可安装 Linux Hub、自动配置 HTTPS 和初始化保护。Miaomo 不提供官方 Hub。
+- 其他电脑登录同一账号，逐台授权同一 Hub v2 Bot 后共用唤醒配置。打开的表单会同步其他设备的修改和清除，检测到编辑冲突时保留草稿。
+- 已有 Hub 请先备份并升级至 Schema v16，详见[部署手册](hub-deploy.md#quick)。
+
 ## devpulse：通知机制补齐：先试响再保存、Hub 重试与历史、离开转飞书，Bot 可改名，多设备共用唤醒配置（v0.2.180）（Hub 同步：需升级，Schema v16）
 
 - **Hub 同步说明（Schema v15 → v16）**：新增 `hub_bot_wake_history` 与 `hub_wake_retries` 两张表，升级前自动备份；升级后不能直接换回旧版 Hub。先升级 Hub，再升级桌面端。

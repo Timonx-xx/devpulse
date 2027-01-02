@@ -107,6 +107,15 @@ jobs:
       - name: Run full-chain simulation & verify zero sandbox residue
         run: ./scripts/run-e2e-sim.sh --no-low-prio --keep-target --verify-clean --allow-low-disk -- --nocapture
 
+  hub-install:
+    name: Hub one-click deployment (HTTPS + restart)
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - run: shellcheck scripts/install-hub.sh scripts/tests/hub-install-smoke.sh
+      - run: scripts/tests/hub-install-smoke.sh
+
   hub-upgrade-script:
     name: Hub Upgrade Scripts (shellcheck + test)
     runs-on: ubuntu-latest
