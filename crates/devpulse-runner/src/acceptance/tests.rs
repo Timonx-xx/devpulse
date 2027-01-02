@@ -665,3 +665,117 @@ async fn open_items_carry_over_close_with_evidence_and_stay_local() {
     let sent: Vec<String> = rig.db().changes_since(0, 10_000).unwrap().into_iter().map(|c| c.entity).collect();
     assert!(!sent.is_empty() && sent.iter().all(|e| !e.contains("acceptance")), "{sent:?}");
 }
+
+/// 一个已配对、能在本机开任务的私人 Bot。
+struct Bot {
+    id: String,
+    owner: devpulse_core::bot::Identity,
+    peer: devpulse_core::bot::Identity,
+}
+
+impl Bot {
+    fn pair(rig: &Rig) -> Self {
+        use devpulse_core::bot::{Identity, hash};
+        let (id, owner, peer) = (devpulse_core::ids::new_id(), Identity::generate().unwrap(), Identity::generate().unwrap());
+        let s = rig.db();
+        s.bot_invite(&id, "127.0.0.1", None, &owner.public(), "ticket", std::slice::from_ref(&rig.project), true).unwrap();
+        let code = s.bot_claim(&id, "ticket", &peer.public(), &hash("token"), &json!({"name": "Bot"})).unwrap();
+        s.bot_confirm(&id, &code).unwrap();
+        drop(s);
+        Bot { id, owner, peer }
+    }
+
+    async fn call(&self, rig: &Rig, op: &str, body: serde_json::Value) -> std::result::Result<serde_json::Value, String> {
+        let binding = rig.db().bots().unwrap().remove(0);
+        let f = self.peer.seal(&self.id, &self.owner.public(), op, &body).unwrap();
+        crate::bot_gateway::owner_call(&rig.engine, &binding, &f, &body).await.map_err(|e| e.to_string())
+    }
+
+    fn news(&self, rig: &Rig) -> Vec<serde_json::Value> {
+        rig.db().bot_inbox_unpushed(&self.id, 50).unwrap().into_iter().filter(|n| n["kind"] == "news.turn_done").collect()
+    }
+}
+
+#[tokio::test]
+async fn bot_starts_verified_tasks_and_hears_back_only_after_the_verdict() {
+    let rig = Rig::new(EDIT);
+    let bot = Bot::pair(&rig);
+    let start = json!({"project_id": rig.project, "agent": "mock-worker", "text": "1. 设置页加一个导出入口\n2. 首页加一个导入入口", "verify": true, "trace": "t1"});
+    let hold = crate::verify::GATE.write().await;
+    let r = bot.call(&rig, "owner/start", start.clone()).await.unwrap();
+    assert_eq!(r["verify_enabled"], true);
+    let id = r["task_id"].as_str().unwrap().to_string();
+    for _ in 0..400 {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        if rig.engine.acceptance_view(&id).await.unwrap().unwrap().acceptance.state == AcceptanceState::Verifying {
+            break;
+        }
+    }
+    assert_eq!(rig.engine.acceptance_view(&id).await.unwrap().unwrap().acceptance.state, AcceptanceState::Verifying);
+    assert!(bot.news(&rig).is_empty(), "核验没结束就告诉 Bot 完成了");
+    drop(hold);
+    rig.settle(&id).await;
+    for _ in 0..200 {
+        if !bot.news(&rig).is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let news = bot.news(&rig);
+    assert_eq!(news.len(), 1);
+    let text = news[0]["body"]["result_excerpt"].as_str().unwrap();
+    let first = text.lines().next().unwrap();
+    assert!(first.contains("缺口") && first.contains("导出入口") && first.contains("导入入口"), "{text}");
+    assert_eq!(news[0]["body"]["acceptance"]["gaps"].as_array().unwrap().len(), 2);
+
+    // 不带 verify 就是普通任务
+    let mut plain = start;
+    plain["verify"] = json!(false);
+    plain["trace"] = json!("t2");
+    let r = bot.call(&rig, "owner/start", plain).await.unwrap();
+    assert_eq!(r["verify_enabled"], false);
+    assert!(rig.db().acceptance(r["task_id"].as_str().unwrap()).unwrap().is_none());
+}
+
+/// Bot 不能替主人免验、确认实测、收下或关闭挂账；挂账数量也不告诉它。
+#[tokio::test]
+async fn s11_bot_cannot_waive_or_close_anything() {
+    let rig = Rig::new(EDIT);
+    let bot = Bot::pair(&rig);
+    let r = bot.call(&rig, "owner/start", json!({"project_id": rig.project, "agent": "mock-worker", "text": "1. 设置页加一个导出入口\n2. 首页加一个导入入口", "verify": true})).await.unwrap();
+    let id = r["task_id"].as_str().unwrap().to_string();
+    let before = rig.settle(&id).await;
+    let items = || serde_json::to_string(&rig.db().acceptance_items(&id).unwrap()).unwrap();
+    let snapshot = items();
+    let ids: Vec<&str> = before.items.iter().map(|i| i.item.id.as_str()).collect();
+    for action in ["waive", "waived", "tested", "drop", "dropped", "dismiss", "accept", "defer", "close", "acceptance", "verify"] {
+        for (op, body) in [
+            (format!("owner/{action}"), json!({"task_id": id, "items": ids, "decision": action})),
+            ("rpc".to_string(), json!({"action": action, "task_id": id, "items": ids})),
+        ] {
+            let e = bot.call(&rig, &op, body).await.unwrap_err();
+            assert!(e.contains("桌面端"), "{op} {action}: {e}");
+        }
+    }
+    assert_eq!(items(), snapshot);
+    assert_eq!(rig.engine.acceptance_view(&id).await.unwrap().unwrap().acceptance.state, AcceptanceState::Gap);
+
+    rig.engine.acceptance_accept(&id).await.unwrap();
+    let open = rig.engine.acceptance_open(&rig.project).unwrap();
+    assert_eq!(open.len(), 2);
+    assert!(bot.call(&rig, "owner/close", json!({"task_id": id, "items": [open[0].item.id]})).await.is_err());
+    assert_eq!(rig.engine.acceptance_open(&rig.project).unwrap().len(), 2, "挂账仍在");
+    let st = bot.call(&rig, "owner/status", json!({"task_id": id})).await.unwrap();
+    assert_eq!(st["acceptance"]["headline"], "已收下");
+    assert!(!st["acceptance"].to_string().contains("挂账"));
+}
+
+#[tokio::test]
+async fn bot_start_fails_instead_of_silently_dropping_verification() {
+    let rig = Rig::new(EDIT);
+    let bot = Bot::pair(&rig);
+    std::fs::remove_dir_all(rig.dir.path().join("repo/.git")).unwrap();
+    let n = rig.db().list_tasks().unwrap().len();
+    assert!(bot.call(&rig, "owner/start", json!({"project_id": rig.project, "agent": "mock-worker", "text": "做一件事", "verify": true})).await.is_err());
+    assert_eq!(rig.db().list_tasks().unwrap().len(), n, "不该留下任务");
+}

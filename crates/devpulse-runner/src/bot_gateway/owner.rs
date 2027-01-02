@@ -141,6 +141,7 @@ pub(super) async fn execute(
             .map(str::to_owned);
         let bot_cap = binding["max_runtime_mode"].as_str().unwrap_or("auto");
         e.validate_bot_requested_security_policy("", Some(bot_cap), security_policy.as_deref())?;
+        let verify = v["verify"].as_bool().unwrap_or(false);
         let (task, device_id, device_slug) = {
             let mut s = db(e);
             let dev_id = s.device_id().to_string();
@@ -195,6 +196,7 @@ pub(super) async fn execute(
                         "handle": format_task_handle(&dev_id, &existing_task),
                         "device_id": dev_id,
                         "device_slug": dev_slug,
+                        "verify_enabled": s.acceptance(&existing_task)?.is_some(),
                         "deduplicated": true
                     }));
                 }
@@ -203,6 +205,12 @@ pub(super) async fn execute(
             let input: NewTask = serde_json::from_value(
                 json!({"project_id":resolved_project,"engine":agent,"workspace_mode":"worktree","title":crate::engine::auto_title(&prompt),"source":{"kind":"private_bot","name":binding["profile"]["name"]}}),
             )?;
+            if verify {
+                // 先查能不能核验，不能就不建任务，免得悄悄变成普通任务
+                drop(s);
+                e.acceptance_check_new(&input)?;
+                s = db(e);
+            }
             let t = s.create_task(&input)?.task;
             s.bot_mark_remote_with_as(&t.id, bot, &trace, v["as"].as_str())?;
             (t, dev_id, dev_slug)
@@ -211,6 +219,10 @@ pub(super) async fn execute(
             || security_policy.as_deref() == Some("read_only");
         // 只读是整个任务的约束：记住它，后续回复不会悄悄变成可写
         let security_policy = if read_only { Some("read_only".into()) } else { security_policy };
+        if verify {
+            e.acceptance_enable(&task.id, prompt.trim())?;
+            e.acceptance_draft(&task.id, prompt.trim(), vec![], false);
+        }
         let input = DispatchInput {
             text: prompt,
             model: v["model"].as_str().map(str::to_owned),
@@ -222,6 +234,7 @@ pub(super) async fn execute(
         e.dispatch(&task.id, input).await?;
         return Ok(json!({
             "task_id": task.id,
+            "verify_enabled": verify,
             "handle": format_task_handle(&device_id, &task.id),
             "device_id": device_id,
             "device_slug": device_slug
@@ -352,6 +365,7 @@ pub(super) async fn execute(
             let pending_approvals = e.pending_approvals_for_task(id);
             return Ok(json!({
                 "task_id": id,
+                "acceptance": e.acceptance_for_bot(id),
                 "status": detail.task.status,
                 "archived": detail.task.archived_at.is_some(),
                 "archived_at": detail.task.archived_at,
@@ -384,6 +398,7 @@ pub(super) async fn execute(
         "status" => {
             return Ok(json!({
                 "task_id": id,
+                "acceptance": e.acceptance_for_bot(id),
                 "title": clean(&detail.task.title),
                 "status": detail.task.status,
                 "archived": detail.task.archived_at.is_some(),
@@ -508,6 +523,9 @@ pub(super) async fn execute(
                 ..Default::default()
             };
             e.dispatch(id, input).await?;
+        }
+        "waive" | "waived" | "tested" | "drop" | "dropped" | "dismiss" | "accept" | "defer" | "close" | "acceptance" | "verify" => {
+            return Err("免验、实测确认、收下与关闭挂账只能由主人在桌面端操作".into());
         }
         _ => return Err("operation".into()),
     }

@@ -8863,6 +8863,7 @@ impl Engine {
                 _ => return,
             }
         };
+        let acceptance = self.acceptance_for_bot(task_id);
         let stat = self.diff_stat(task_id).unwrap_or_default();
         let additions: i64 = stat.iter().map(|i| i.additions).sum();
         let deletions: i64 = stat.iter().map(|i| i.deletions).sum();
@@ -8887,6 +8888,16 @@ impl Engine {
                     .and_then(|it| it.payload["text"].as_str().map(str::to_owned))
             })
             .unwrap_or_default();
+        // 结论与缺口写在最前面：Agent 自己说的「全部完成」不能当成结果
+        let last_text = match &acceptance {
+            Some(a) => {
+                let gaps: Vec<&str> = a["gaps"].as_array().into_iter().flatten().filter_map(|g| g["text"].as_str()).collect();
+                let head = a["headline"].as_str().unwrap_or_default();
+                let head = if gaps.is_empty() { head.to_string() } else { format!("{head}：{}", gaps.join("；")) };
+                format!("【{head}】\n{last_text}")
+            }
+            None => last_text,
+        };
         let truncated = last_text.chars().count() > 2000;
         let excerpt: String = last_text.chars().take(2000).collect();
         let (news_kind, short_kind) = match status {
@@ -8894,7 +8905,7 @@ impl Engine {
             TurnStatus::Failed => ("news.turn_failed", "turn_failed"),
             _ => ("news.turn_interrupted", "turn_interrupted"),
         };
-        let body = json!({
+        let mut body = json!({
             "kind": short_kind,
             "task_id": task_id,
             "handle": devpulse_core::bot::format_task_handle(&device_id, task_id),
@@ -8916,6 +8927,9 @@ impl Engine {
             "changed_files": changed_files,
             "failure": failure.map(|(k, m)| json!({"code": k, "message": m})),
         });
+        if let Some(a) = acceptance {
+            body["acceptance"] = a;
+        }
         if s.bot_enqueue_news(&bot_id, task_id, turn_id, news_kind, &body).is_ok() {
             crate::bot_gateway::notify_inbox();
         }

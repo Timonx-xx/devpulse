@@ -447,6 +447,21 @@ fn arg(name: &str) -> Option<String> {
         })
 }
 
+/// 等回执的上限；对方在线时通常几秒内返回。
+const VERIFY_REPLY_WAIT: Duration = Duration::from_secs(90);
+
+/// 旧版电脑会忽略不认识的参数，任务照跑但不核验；没有明确回显就报错。
+fn check_verify_reply(v: &Value) -> Result<()> {
+    if let Some(e) = v["error"].as_str() {
+        return Err(e.to_owned().into());
+    }
+    if v["verify_enabled"] == true {
+        return Ok(());
+    }
+    let task = v["handle"].as_str().or_else(|| v["task_id"].as_str()).unwrap_or("未知");
+    Err(format!("核验没有开启：对方电脑的 Miaomo 版本较旧，任务 {task} 正按普通方式执行。请升级后重新派活，或先停止它").into())
+}
+
 fn has_flag(name: &str) -> bool {
     env::args().any(|a| a == name)
 }
@@ -923,12 +938,34 @@ impl Profile {
         Err("存在多台授权设备，请通过 --device 或 --project <device>/<project> 指定目标设备".into())
     }
 
+    /// 等对方对某条请求的回执。只查看不取走，之后仍可正常收取。
+    async fn await_reply(&mut self, request: &str, wait: Duration) -> Result<Value> {
+        let (deadline, mut after) = (tokio::time::Instant::now() + wait, 0);
+        while tokio::time::Instant::now() < deadline {
+            let got = self.pull_hub_v2_from(after, 5_000, true, false).await?;
+            let items = got.as_array().cloned().unwrap_or_default();
+            if let Some(r) = items.iter().find(|i| i["request"] == request) {
+                return Ok(r["result"].clone());
+            }
+            let last = items.iter().filter_map(|i| i["mail_seq"].as_i64()).max().unwrap_or(after);
+            if last <= after {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            after = after.max(last);
+        }
+        Err("没有收到「核验已开启」的回执：对方电脑可能离线或版本较旧。任务已发出，请先用 remote status 查看，不要当成已核验".into())
+    }
+
     async fn pull_hub_v2(&mut self, wait: i64, peek: bool, take: bool) -> Result<Value> {
-        let role = current_as_role();
         let after = arg("--after")
             .map(|s| s.parse::<i64>())
             .transpose()?
             .unwrap_or(0);
+        self.pull_hub_v2_from(after, wait, peek, take).await
+    }
+
+    async fn pull_hub_v2_from(&mut self, after: i64, wait: i64, peek: bool, take: bool) -> Result<Value> {
+        let role = current_as_role();
         let limit = arg("--limit")
             .map(|s| s.parse::<i64>())
             .transpose()?
@@ -1842,6 +1879,10 @@ pub async fn run() -> Result<()> {
                 if has_flag("--read-only") {
                     payload["read_only"] = json!(true);
                 }
+                let verify = action == "start" && has_flag("--verify");
+                if verify {
+                    payload["verify"] = json!(true);
+                }
                 if let Some(idem) = arg("--idempotency-key") {
                     payload["idempotency_key"] = json!(idem);
                 }
@@ -1875,7 +1916,7 @@ pub async fn run() -> Result<()> {
                     let ttl_ms = payload["expire_if_unclaimed_ms"]
                         .as_i64()
                         .unwrap_or(24 * 3_600_000);
-                    p.hub_v2_post(
+                    let sent = p.hub_v2_post(
                         "mail/send",
                         json!({
                             "bot": p.bot,
@@ -1885,9 +1926,20 @@ pub async fn run() -> Result<()> {
                             "frame": frame
                         }),
                     )
-                    .await?
+                    .await?;
+                    if verify {
+                        let reply = p.await_reply(&frame.id, VERIFY_REPLY_WAIT).await?;
+                        check_verify_reply(&reply)?;
+                        reply
+                    } else {
+                        sent
+                    }
                 } else {
-                    p.call(&format!("owner/{action}"), payload).await?
+                    let reply = p.call(&format!("owner/{action}"), payload).await?;
+                    if verify {
+                        check_verify_reply(&reply)?;
+                    }
+                    reply
                 }
             }
         }
@@ -2204,6 +2256,15 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn verify_needs_an_explicit_echo() {
+        assert!(check_verify_reply(&json!({"task_id": "t", "verify_enabled": true})).is_ok());
+        let old = check_verify_reply(&json!({"task_id": "t-1"})).unwrap_err().to_string();
+        assert!(old.contains("核验没有开启") && old.contains("t-1"));
+        assert!(check_verify_reply(&json!({"task_id": "t", "verify_enabled": false})).is_err());
+        assert!(check_verify_reply(&json!({"error": "核验需要项目绑定本机 Git 仓库"})).unwrap_err().to_string().contains("Git"));
     }
 
     #[test]

@@ -32,7 +32,7 @@ use tokio::sync::watch;
 
 pub use self::examine::AcceptanceCommands;
 use crate::engine::{DispatchInput, Engine, EngineError, EngineEvent, Result};
-use crate::{git, snapshot};
+use crate::{git, project, snapshot};
 
 /// 清单生成最多等这么久，超时后用整段原话核验。
 const DRAFT_WAIT: Duration = Duration::from_secs(150);
@@ -397,6 +397,27 @@ impl Engine {
     fn acceptance_bot_news(&self, task_id: &str, turn_id: &str) {
         let (Ok(task), Ok(session)) = ({ self.acceptance_db().get_task(task_id) }, { self.acceptance_db().current_session(task_id) }) else { return };
         self.enqueue_bot_turn_news(task_id, turn_id, &session, &task, TurnStatus::Completed, None);
+    }
+
+    /// 给 Bot 看的结论与当前任务自己的缺口；不含挂账数量，也不含命令、日志与路径。
+    pub(crate) fn acceptance_for_bot(&self, task_id: &str) -> Option<serde_json::Value> {
+        let headline = self.acceptance_headline(task_id)?;
+        let s = self.acceptance_db();
+        let a = s.acceptance(task_id).ok()??;
+        let clean = |t: &str| project::safe_title(t).chars().take(200).collect::<String>();
+        let gaps: Vec<serde_json::Value> = if a.state == AcceptanceState::Gap {
+            s.acceptance_items(task_id)
+                .ok()?
+                .iter()
+                .filter(|i| i.required && matches!(i.standing(a.tree.as_deref()), Standing::Gap | Standing::Pending))
+                .take(20)
+                .map(|i| json!({"text": clean(&i.text), "reason": clean(&i.reason)}))
+                .collect()
+        } else {
+            vec![]
+        };
+        let headline = if a.state == AcceptanceState::Accepted { "已收下".to_string() } else { headline };
+        Some(json!({"state": a.state, "headline": headline, "gaps": gaps}))
     }
 
     // ------------------------------------------------------------ 查看

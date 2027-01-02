@@ -447,7 +447,7 @@ fn tools() -> Value {
     let (device, task) = (s("电脑名称或编号；只有一台时可省略"), s("任务编号，由 start_task 或 list_tasks 返回"));
     json!([
         tool("list_devices", "列出可用的电脑，以及每台电脑上可派活的项目和 Agent", json!({}), &[], true),
-        tool("start_task", "在指定电脑的项目里新建任务并交给 Agent 执行，返回任务编号。执行需要时间，请随后用 watch_task 查看", json!({"text": s("任务说明"), "project": s("项目名称或编号"), "agent": s("Agent 编号，如 codex、claude；可省略"), "device": device, "read_only": {"type": "boolean", "description": "只读模式，不改代码"}}), &["text", "project"], false),
+        tool("start_task", "在指定电脑的项目里新建任务并交给 Agent 执行，返回任务编号。执行需要时间，请随后用 watch_task 查看", json!({"text": s("任务说明"), "project": s("项目名称或编号"), "agent": s("Agent 编号，如 codex、claude；可省略"), "device": device, "read_only": {"type": "boolean", "description": "只读模式，不改代码"}, "verify": {"type": "boolean", "description": "核验：逐条核对需求，没有证据不算完成。免验与实测确认只能由主人在电脑上操作"}}), &["text", "project"], false),
         tool("list_tasks", "列出由此连接器创建的任务", json!({"device": device}), &[], true),
         tool("watch_task", "查看任务状态与新消息；待审批的操作须由主人在电脑或手机上处理", json!({"task_id": task, "after": {"type": "integer", "description": "只返回此序号之后的消息"}, "device": device}), &["task_id"], true),
         tool("reply_task", "给任务补充说明；运行中为纠偏，已结束则继续下一轮", json!({"task_id": task, "text": s("补充内容"), "device": device}), &["task_id", "text"], false),
@@ -506,6 +506,15 @@ fn pick(list: Vec<Target>, wanted: Option<&str>, task: Option<&str>) -> Result<T
         })
         .ok_or_else(|| format!("请用 device 指定电脑：{names}"))?;
     if t.online { Ok(t) } else { Err(format!("电脑「{}」当前离线，请先打开喵陌桌面端", t.name)) }
+}
+
+/// 旧版电脑会忽略核验参数；没有明确回显就报错，不让调用方误以为已开启。
+fn verify_echo(asked: bool, reply: Value) -> Result<Value, String> {
+    if !asked || reply["verify_enabled"] == true {
+        return Ok(reply);
+    }
+    let task = reply["task_id"].as_str().unwrap_or("未知");
+    Err(format!("核验没有开启：这台电脑的 Miaomo 版本较旧，任务 {task} 正按普通方式执行。请升级后重新派活，或先停止它"))
 }
 
 async fn ask(h: &Hub, c: &Connector, t: &Target, body: Value) -> Result<Value, String> {
@@ -598,6 +607,9 @@ async fn call(h: &Hub, c: &Connector, name: &str, a: &Value) -> Result<Value, St
             if let Some(agent) = a["agent"].as_str().filter(|s| !s.is_empty()) {
                 b["agent"] = json!(agent);
             }
+            if a["verify"] == true {
+                b["verify"] = json!(true);
+            }
             b
         }
         "list_tasks" => json!({"action": "owner/tasks"}),
@@ -609,7 +621,9 @@ async fn call(h: &Hub, c: &Connector, name: &str, a: &Value) -> Result<Value, St
         _ => return Err("未知工具".into()),
     };
     let target = pick(list, a["device"].as_str(), task)?;
-    ask(h, c, &target, body).await
+    let verify = body["verify"] == true;
+    let reply = ask(h, c, &target, body).await?;
+    verify_echo(verify, reply)
 }
 
 pub async fn not_allowed() -> StatusCode {
@@ -651,4 +665,11 @@ pub async fn endpoint(State(h): State<Hub>, headers: HeaderMap, Json(v): Json<Va
         _ => return fail(-32601, "Method not found"),
     };
     Json(json!({"jsonrpc": "2.0", "id": id, "result": result})).into_response()
+}
+
+#[test]
+fn verify_must_be_echoed_by_the_computer() {
+    assert!(verify_echo(false, json!({"task_id": "t"})).is_ok());
+    assert!(verify_echo(true, json!({"task_id": "t", "verify_enabled": true})).is_ok());
+    assert!(verify_echo(true, json!({"task_id": "t"})).unwrap_err().contains("核验没有开启"));
 }

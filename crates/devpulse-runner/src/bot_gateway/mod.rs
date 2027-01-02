@@ -751,6 +751,12 @@ async fn execute(e: &Arc<Engine>, binding: &Value, f: &Frame, v: &Value) -> Resu
     }
 }
 
+/// 供其他模块的测试走真实的 Bot 操作入口。
+#[cfg(test)]
+pub(crate) async fn owner_call(e: &Arc<Engine>, binding: &Value, f: &Frame, v: &Value) -> Result<Value> {
+    owner::execute(e, binding, f, v).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
