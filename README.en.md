@@ -20,7 +20,7 @@ A local-first desktop workbench for dispatching coding agents, picking up ticket
 
 ## Group chat
 
-Invite bound bots, choose a lead, or start a roundtable. Follow-up mentions default to two rounds per room. Personal rooms require explicit approval before opening a task draft. All rooms are private to their owner. Teammates and administrators cannot join or read them. Members can bind their own bots. Only accessible projects registered locally in the current team are preselected. Local rooms work offline. Cross-device rooms require Hub schema 15 and use end-to-end encrypted messages (older Hubs show a clear upgrade prompt with a one-click return to local rooms). See the [illustrated guide](docs/rooms.md).
+Invite bound bots, see participating bot logos stacked next to the room name, choose a lead (unmentioned messages default to the lead bot, and typing `@` opens a quick-pick bot menu), or start a roundtable. Follow-up mentions default to two rounds per room. Personal rooms require explicit approval before opening a task draft. All rooms are private to their owner. Teammates and administrators cannot join or read them. Members can bind their own bots. Only accessible projects registered locally in the current team are preselected. Local rooms work offline. Cross-device rooms require Hub schema 15 and use end-to-end encrypted messages (older Hubs show a clear upgrade prompt with a one-click return to local rooms). See the [illustrated guide](docs/rooms.md).
 
 ## Private bots & standard plugins
 

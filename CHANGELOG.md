@@ -4,6 +4,12 @@
 
 ## 近期重点版本速览
 
+### [v0.2.179](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.179)（devpulse：群聊参与 Bot 叠放 logo、输入 `@` 快捷选 Bot 与默认主 Bot 回复修复 · **跨设备群聊建议同步升级 Hub，Schema 仍为 v15**）
+
+- **群名右侧显示参与 Bot 叠放 logo**：群聊顶栏与左侧群列表名称右侧均展示参与 Bot 叠放图标（主 Bot 置顶高亮；已知引擎显示品牌图标，自定义 Bot 显示专属首字母徽章），一眼看清群内成员。
+- **输入 `@` 快捷选 Bot 菜单**：群聊输入框输入 `@` 立即弹出群内 Bot 快捷菜单（支持关键词筛选、方向键/回车/Tab 选取与 Esc 关闭），选中后自动填入 `@Bot名 ` 并将本条消息路由给该 Bot。
+- **未 `@` 默认主 Bot 回复与唤醒防阻塞**：修复发送空 `target` 或上条手动指定后粘滞导致未 `@` 消息未走主 Bot 的问题，发送后自动复位为默认主 Bot；同时在 `room.speak` 上下文中显式标注主 Bot 身份、放开 `bot_pull` 角色过滤对 `room.speak` 的拦截、隔离唤醒退避队列避免旧事件阻塞新群消息，并在待回复 Bot 存在唤醒异常时给出直观提示。
+
 ### [v0.2.178](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.178)（修复 Bot 唤醒配置保存后仍报 401 · **使用团队 Hub 一次性链接需升级 Hub，Schema 仍为 v15**）
 
 - **唤醒鉴权不再丢失**：直接向一次性链接提交 `authorization` 时会正确保存，此前会被忽略却仍显示成功，测试唤醒报「未配置 Authorization」。
