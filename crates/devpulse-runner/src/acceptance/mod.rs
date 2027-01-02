@@ -9,6 +9,7 @@ mod actions;
 mod checklist;
 mod examine;
 mod facts;
+mod review;
 pub(crate) mod model;
 #[cfg(test)]
 mod tests;

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { acceptanceStatus } from "../acceptance";
+import { agentDisplayName } from "../agent";
 import { api, type AcceptanceDecision, type AcceptanceItem, type AcceptanceItemKind, type AcceptanceView, type NewAcceptanceItem } from "../api";
 import { toast, toastError, useStore } from "../store";
 import { Icon, type IconName } from "./Icon";
@@ -154,6 +155,7 @@ type Act = (f: () => Promise<AcceptanceView | void>, failed: string) => Promise<
 /** 测试部分：要用户确认时直接给出按钮，其余收在「测试详情」里。 */
 function Tests({ taskId, view, settled, acting, act }: { taskId: string; view: AcceptanceView; settled: boolean; acting: boolean; act: Act }) {
   const r = view.report;
+  const agents = useStore((s) => s.agents);
   const [editing, setEditing] = useState(false);
   const [open, setOpen] = useState(false);
   useEffect(() => { setEditing(false); setOpen(false); }, [taskId, r.at]);
@@ -174,6 +176,8 @@ function Tests({ taskId, view, settled, acting, act }: { taskId: string; view: A
           {bad ? `测试没有通过 · ${bad} 条命令失败` : r.cases === null ? "测试通过 · 用例数量未知" : r.cases === 0 ? "没有运行到任何用例" : `测试通过 · ${r.cases} 个用例`}
         </button>
       )}
+      {(r.review === "failed" || r.review === "unavailable") && <p className="acpt-bad"><Icon name="alert" size={13} />{r.review === "failed" ? "独立审查没有完成" : "没有可用的审查 Agent"}{r.review_note && ` · ${r.review_note}`}</p>}
+      {open && r.review === "done" && r.reviewer && <p className="acpt-note">独立审查：{agentDisplayName(r.reviewer, agents)}{r.truncated.length > 0 && `；${r.truncated.length} 个文件没有看全`}</p>}
       {open && r.commands.map((c) => (
         <div key={c.command} className="acpt-cmd"><div><code>{c.command}</code><span>{c.note ?? (c.exit_code === 0 ? "通过" : `退出码 ${c.exit_code}`)} · {Math.max(1, Math.round(c.duration_ms / 1000))} 秒</span></div>
           {c.output.trim() && <pre tabIndex={0}>{c.output.trim().split("\n").slice(-60).join("\n")}</pre>}</div>

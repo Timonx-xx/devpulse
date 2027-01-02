@@ -3153,3 +3153,4 @@ button.kbh-row:hover:not(:disabled), button.kbh-stale:hover:where(:not(:disabled
 .acpt-cmd code { overflow-wrap: anywhere; }
 .acpt-cmd pre { margin: 4px 0 0; padding: 8px; max-height: 200px; overflow: auto; border-radius: var(--r-md); background: var(--bg-code); font-size: var(--fs-caption); white-space: pre-wrap; overflow-wrap: anywhere; }
 .nt-verify { margin: 0 12px 4px; color: var(--text-secondary); font-size: var(--fs-caption); }
+.acpt-note { margin: 0; color: var(--text-secondary); font-size: var(--fs-caption); }

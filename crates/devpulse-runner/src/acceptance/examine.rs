@@ -1,12 +1,15 @@
 //! 逐项核验：先跑项目确认过的测试命令，再查 Git；每个结论都绑定同一份内容。
 
 use super::*;
-use super::facts;
+use super::model::Ask;
+use super::{facts, review};
 use crate::engine::RuntimeMode;
 use crate::verify;
 
 /// 供查找用例名的输出上限；落库只留末尾。
 const KEEP_OUTPUT: usize = 8 * 1024 * 1024;
+/// 审查要通读 Diff，比拆清单慢。
+const REVIEW_TIMEOUT: Duration = Duration::from_secs(300);
 const MIN_DISK: u64 = 15 * 1024 * 1024 * 1024;
 
 fn commands_key(project_id: &str) -> String {
@@ -264,7 +267,76 @@ impl Engine {
         }
         out.note = if out.items.is_empty() { NO_ITEMS.into() } else { note.into() };
         out.report = rep;
-        let _ = full;
+        if why.is_empty() && !out.report.blocked {
+            let runs: Vec<(String, String)> = out.report.commands.iter().map(|c| c.command.clone()).zip(full).collect();
+            tokio::select! {
+                r = self.acceptance_review(run, a, sc, runs, out) => r?,
+                _ = cancel.changed() => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// 测试通过后做一次独立审查；每次核验最多一次，不自动重试。
+    async fn acceptance_review(self: &Arc<Self>, run: &Run, a: &Acceptance, sc: &Scene, runs: Vec<(String, String)>, out: &mut Outcome) -> Result<()> {
+        let id = run.task_id.as_str();
+        // 功能条目都由用户处理过了，就不花这次调用
+        if !out.items.iter().any(|i| i.kind == ItemKind::Feature && matches!(i.standing(Some(&sc.tree)), Standing::Gap | Standing::Pending)) {
+            out.report.review = Some("skipped".into());
+            return Ok(());
+        }
+        let (used, project) = {
+            let s = self.acceptance_db();
+            let d = s.task_detail(id)?;
+            (d.sessions.iter().map(|s| s.engine.clone()).collect::<Vec<_>>(), d.task.project_id)
+        };
+        let me = self.clone();
+        let agents = blocking(move || Ok(me.acceptance_agents())).await?;
+        let failed = (a.report.review.as_deref() == Some("failed")).then(|| a.report.reviewer.clone()).flatten();
+        // 优先没参与过执行的，其次避开上次没跑成的
+        let pick = agents.iter().min_by_key(|x| (failed.as_ref() == Some(*x), used.contains(x))).cloned();
+        let stop = |kind: &str, reason: &str, note: String, out: &mut Outcome| {
+            (out.report.review, out.report.review_note) = (Some(kind.into()), note);
+            for i in out.items.iter_mut().filter(|i| i.kind == ItemKind::Feature) {
+                i.reason = reason.into();
+            }
+            out.note = if kind == "failed" { "独立审查没有完成".into() } else { "还没有独立审查".into() };
+        };
+        let Some(agent) = pick else {
+            stop("unavailable", "未审查：没有可用的只读 Agent", "需要启用 Codex、Claude Code、OpenCode 或 Gemini 之一".into(), out);
+            return Ok(());
+        };
+        out.report.reviewer = Some(agent.clone());
+        let s = sc.clone();
+        let pack = blocking(move || review::pack(&s.root, &s.base, &s.tree).map_err(invalid)).await?;
+        out.report.truncated = pack.truncated.clone();
+        let prompt = review::prompt(&a.sources, &out.items, &pack, &runs);
+        let _ = self.acceptance_db().log_acceptance(id, None, Some(&run.run_id), Some(&sc.tree), "review_started", &json!({"agent": agent, "truncated": pack.truncated}));
+        let reply = self.acceptance_ask(Ask { agent, project_id: project, task_id: id.into(), system: review::SYSTEM, prompt, timeout: REVIEW_TIMEOUT }).await.and_then(|r| review::parse(&r));
+        let reply = match reply {
+            Ok(r) => r,
+            Err(e) => {
+                stop("failed", "审查没有完成，无法确认", e.chars().take(200).collect(), out);
+                return Ok(());
+            }
+        };
+        out.report.review = Some("done".into());
+        let (s, mut items, sources) = (sc.clone(), std::mem::take(&mut out.items), a.sources.clone());
+        let (items, more) = blocking(move || {
+            let ground = review::Ground { root: &s.root, tree: &s.tree, changed: facts::changed_files(&s.root, &s.base, &s.tree).into_iter().collect(), truncated: &pack.truncated, runs: &runs };
+            review::apply(&mut items, &reply, &ground);
+            let more = review::omitted(&reply, &sources, &items);
+            Ok((items, more))
+        })
+        .await?;
+        out.items = items;
+        if !more.is_empty() {
+            let mut s = self.acceptance_db();
+            // 新条目还没有结论，落库时会算作缺口
+            let ids = s.add_acceptance_items(id, &more)?;
+            s.log_acceptance(id, None, Some(&run.run_id), Some(&sc.tree), "items_omitted", &json!({"ids": ids, "texts": more.iter().map(|m| &m.text).collect::<Vec<_>>()}))?;
+            out.note = "清单漏了要求，已补上".into();
+        }
         Ok(())
     }
 }

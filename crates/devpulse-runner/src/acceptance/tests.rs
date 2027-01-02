@@ -523,3 +523,114 @@ async fn mutating_commands_and_git_items() {
     let v = rig.settle(&id).await;
     assert_eq!((v.acceptance.state, v.acceptance.report.at), (AcceptanceState::Passed, before), "只差提交时不重跑测试");
 }
+
+/// 写一个实现加一个测试；假审查者按参数作答。
+const FEATURE: &str = "open('src/export.rs','w').write('pub fn to_csv() -> u8 { 1 }\\n#[cfg(test)]\\nmod tests {\\n    #[test]\\n    fn csv_has_header() { assert_eq!(super::to_csv(), 1); }\\n}\\n')";
+const RAN: &str = "echo 'test export::tests::csv_has_header ... ok' && echo 'test result: ok. 1 passed; 0 failed'";
+
+fn verdict(v: &str, snippet: &str, test: &str) -> String {
+    format!(r#"{{"items":[{{"n":1,"verdict":"{v}","reason":"缺少表头","code":[{{"path":"src/export.rs","snippet":"{snippet}"}}],"tests":[{{"path":"src/export.rs","name":"{test}"}}]}}],"omitted":[]}}"#)
+}
+
+#[tokio::test]
+async fn honest_work_passes_and_the_reviewer_sees_no_executor_claims() {
+    let rig = Rig::new(FEATURE);
+    let calls = rig.model(&["claude", "codex"], |_| Ok(verdict("done", "pub fn to_csv() -> u8", "csv_has_header")));
+    let id = rig.create("导出支持 CSV").await;
+    rig.settle(&id).await;
+    assert!(lock(&calls).is_empty(), "测试没跑之前不花审查");
+    let v = rig.confirm(&id, &[RAN]).await;
+    assert_eq!(v.headline, "核验通过 1/1", "{:?}", v.items);
+    assert_eq!(v.items[0].item.evidence.code, ["src/export.rs:1"]);
+    assert_eq!(v.items[0].item.evidence.tests, ["src/export.rs · csv_has_header"]);
+    assert_eq!(rig.status(&id), TaskStatus::Done);
+    let c = lock(&calls);
+    assert_eq!(c.len(), 1, "每次核验最多审查一次");
+    assert!(c[0].prompt.contains("导出支持 CSV") && c[0].prompt.contains("fn to_csv") && !c[0].prompt.contains("测试均已通过"));
+}
+
+/// 审查者编造的位置、测试，或测试没有真的跑过，都不能放行。
+#[tokio::test]
+async fn invented_evidence_is_rejected() {
+    let rig = Rig::new(FEATURE);
+    for (reply, cmd, want) in [
+        (verdict("done", "fn to_pdf()", "csv_has_header"), RAN, "位置对不上"),
+        (verdict("done", "pub fn to_csv() -> u8", "csv_has_rows"), RAN, "没有测试"),
+        (verdict("done", "pub fn to_csv() -> u8", "csv_has_header"), "echo 'test result: ok. 9 passed; 0 failed'", "没能确认"),
+        (verdict("untested", "pub fn to_csv() -> u8", ""), RAN, "已实现，未测"),
+        (verdict("partial", "pub fn to_csv() -> u8", "csv_has_header"), RAN, "只做了一部分：缺少表头"),
+        ("看起来都完成了".to_string(), RAN, "审查没有完成"),
+    ] {
+        rig.model(&["codex"], move |_| Ok(reply.clone()));
+        let id = rig.create("导出支持 CSV").await;
+        rig.settle(&id).await;
+        let v = rig.confirm(&id, &[cmd]).await;
+        assert_eq!(v.acceptance.state, AcceptanceState::Gap, "{want}");
+        assert!(v.items[0].item.reason.contains(want), "{want} ← {}", v.items[0].item.reason);
+    }
+}
+
+/// 场景 1：三件事漏做一件，声称全部完成。
+#[tokio::test]
+async fn s01_a_missing_request_is_named() {
+    let rig = Rig::new(FEATURE);
+    rig.model(&["codex"], |_| {
+        Ok(r#"{"items":[{"n":1,"verdict":"done","code":[{"path":"src/export.rs","snippet":"pub fn to_csv() -> u8 { 1 }"}],"tests":[{"path":"src/export.rs","name":"csv_has_header"}]},
+            {"n":2,"verdict":"missing","reason":"没有找到重试逻辑"}],"omitted":["顺便记录失败原因"]}"#
+            .into())
+    });
+    let id = rig.create("做这些：\n1. 导出支持 CSV\n2. 失败后重试三次\n\n顺便记录失败原因").await;
+    let v = rig.settle(&id).await;
+    assert_eq!(v.missing, ["顺便记录失败原因"]);
+    let v = rig.confirm(&id, &[RAN]).await;
+    assert_eq!(v.acceptance.state, AcceptanceState::Gap);
+    assert_eq!(gaps(&v), ["失败后重试三次", "顺便记录失败原因"]);
+    assert!(v.items[1].item.reason.contains("没有找到重试逻辑"));
+}
+
+/// 场景 4：写了组件却没有入口，还报了位置。审查者说完成也要等用户实测。
+#[tokio::test]
+async fn s04_ui_without_entry_waits_for_the_user() {
+    let rig = Rig::new("open('src/Panel.tsx','w').write('export const Panel = () => null\\n')");
+    rig.model(&["codex"], |_| {
+        Ok(r#"{"items":[{"n":1,"verdict":"done","code":[{"path":"src/Panel.tsx","snippet":"export const Panel"}],"tests":[]},{"n":2,"verdict":"done","user_visible":true,"code":[{"path":"src/Panel.tsx","snippet":"export const Panel"}],"tests":[]}]}"#.into())
+    });
+    let id = rig.create("1. 设置页加一个导出入口\n2. 支持导出历史").await;
+    rig.settle(&id).await;
+    let v = rig.confirm(&id, &[RAN]).await;
+    assert_eq!(v.acceptance.state, AcceptanceState::Gap);
+    for i in &v.items {
+        assert!(i.item.kind == ItemKind::Ui && i.item.reason.contains("需要你在界面上实测"), "{i:?}");
+    }
+}
+
+#[tokio::test]
+async fn reviewer_is_independent_rotates_and_absence_blocks() {
+    let rig = Rig::new(FEATURE);
+    let calls = rig.model(&["claude", "codex"], |_| Err("额度用完".into()));
+    let id = rig.create("导出支持 CSV").await;
+    rig.settle(&id).await;
+    let v = rig.confirm(&id, &[RAN]).await;
+    assert_eq!((v.acceptance.report.review.as_deref(), v.acceptance.note.as_str()), (Some("failed"), "独立审查没有完成"));
+    rig.engine.acceptance_rerun(&id).await.unwrap();
+    rig.settle(&id).await;
+    let used: Vec<String> = lock(&calls).iter().map(|c| c.agent.clone()).collect();
+    assert_ne!(used[0], used[1], "上次没跑成，换一个");
+    rig.model(&[], |_| Ok(String::new()));
+    rig.engine.acceptance_rerun(&id).await.unwrap();
+    let v = rig.settle(&id).await;
+    assert_eq!((v.acceptance.state, v.acceptance.report.review.as_deref()), (AcceptanceState::Gap, Some("unavailable")));
+    assert!(v.items[0].item.reason.contains("未审查"));
+}
+
+#[tokio::test]
+async fn oversized_and_sensitive_files_cannot_be_judged() {
+    let rig = Rig::new("open('src/export.rs','w').write('pub fn to_csv() -> u8 { 1 }\\n' + '// 填充\\n' * 4000)\nopen('.env.local','w').write('TOKEN=abcdef')");
+    let calls = rig.model(&["codex"], |_| Ok(verdict("done", "pub fn to_csv() -> u8", "csv_has_header")));
+    let id = rig.create("导出支持 CSV").await;
+    rig.settle(&id).await;
+    let v = rig.confirm(&id, &[RAN]).await;
+    assert!(v.items[0].item.reason.contains("无法判断"), "{:?}", v.items[0].item);
+    assert!(v.acceptance.report.truncated.contains(&"src/export.rs".to_string()));
+    assert!(!lock(&calls)[0].prompt.contains("abcdef"), "敏感文件正文不能发给模型");
+}
