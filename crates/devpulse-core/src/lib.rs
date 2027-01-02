@@ -29,6 +29,7 @@ pub mod store_pkg;
 pub mod agent_layouts;
 pub mod store_scan;
 pub mod sync;
+pub mod title;
 pub mod usage_model;
 
 pub use store::{Store, StoreError};

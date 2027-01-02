@@ -10066,12 +10066,18 @@ fn acp_tool_observation(
     }
 }
 
-/// 由首条消息生成任务标题。
+/// 由首条消息生成任务标题（自动剥离行首模型 / Agent 前缀并做凭据脱敏）。
 pub fn auto_title(prompt: &str) -> String {
-    let line = prompt.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("新任务");
-    let line = crate::project::safe_title(line);
+    let extracted = devpulse_core::title::extract_title_line(prompt);
+    let line = crate::project::safe_title(&extracted);
     let t: String = line.chars().take(40).collect();
     if line.chars().count() > 40 { format!("{t}…") } else { t }
+}
+
+/// 规范化调用方显式传入的独立任务标题（脱敏 + 单行收敛，不剥离用户显式内容）。
+pub fn normalize_explicit_title(raw: &str) -> Option<String> {
+    let safe = crate::project::safe_title(raw);
+    devpulse_core::title::normalize_explicit_title(&safe, 80)
 }
 
 fn slugify(name: &str) -> String {
@@ -10174,6 +10180,14 @@ mod tests {
     #[test]
     fn titles_and_slugs() {
         assert_eq!(auto_title("\n  修复登录页白屏\n细节……"), "修复登录页白屏");
+        assert_eq!(auto_title("[gpt-5.4] 修复登录页白屏\n细节……"), "修复登录页白屏");
+        assert_eq!(auto_title("模型：claude-opus-4-6\n补齐单测"), "补齐单测");
+        assert_eq!(auto_title("Codex 额度页显示异常"), "Codex 额度页显示异常");
+        assert_eq!(
+            normalize_explicit_title("  Codex 额度页\n显示异常  ").as_deref(),
+            Some("Codex 额度页 显示异常")
+        );
+        assert_eq!(normalize_explicit_title("   "), None);
         assert!(!auto_title(&format!("修复 https://u:{}@host", "x".repeat(90))).contains("xxx"));
         assert!(auto_title(&"长".repeat(50)).ends_with('…'));
         assert_eq!(slugify("My App!"), "my-app");

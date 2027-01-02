@@ -488,6 +488,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--project",
     "--agent",
     "--task",
+    "--title",
     "--text",
     "--approval-id",
     "--decision",
@@ -542,6 +543,12 @@ fn positional_after(index: usize) -> Vec<String> {
 
 fn profile_name() -> String {
     arg("--profile").unwrap_or_else(|| "default".into())
+}
+
+fn apply_remote_title(payload: &mut Value, title: Option<String>) {
+    if let Some(t) = title.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        payload["title"] = json!(t);
+    }
 }
 
 fn env_non_empty(keys: &[&str]) -> Option<String> {
@@ -1863,6 +1870,7 @@ pub async fn run() -> Result<()> {
                 if let Some(task) = arg("--task") {
                     payload["task_id"] = json!(task);
                 }
+                apply_remote_title(&mut payload, arg("--title"));
                 if let Some(aid) = arg("--approval-id") {
                     payload["approval_id"] = json!(aid);
                 }
@@ -2301,6 +2309,19 @@ mod tests {
         assert!(wants_help(&v("rotate --help")));
         assert!(wants_help(&v("auth status -h")));
         assert!(!wants_help(&v("emit --text -h")));
+        assert!(!wants_help(&v("remote start --title -h --text ok")));
+    }
+
+    #[test]
+    fn remote_title_option_sets_separate_payload_field_when_non_empty() {
+        let mut p = json!({"text": "[gpt-5.4] 详细说明"});
+        apply_remote_title(&mut p, Some("  补齐标题字段  ".into()));
+        assert_eq!(p["title"], json!("补齐标题字段"));
+        assert_eq!(p["text"], json!("[gpt-5.4] 详细说明"));
+
+        let mut p2 = json!({"title": "来自json", "text": "内容"});
+        apply_remote_title(&mut p2, Some("   ".into()));
+        assert_eq!(p2["title"], json!("来自json"));
     }
 
     #[test]

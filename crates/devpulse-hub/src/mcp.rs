@@ -447,7 +447,7 @@ fn tools() -> Value {
     let (device, task) = (s("电脑名称或编号；只有一台时可省略"), s("任务编号，由 start_task 或 list_tasks 返回"));
     json!([
         tool("list_devices", "列出可用的电脑，以及每台电脑上可派活的项目和 Agent", json!({}), &[], true),
-        tool("start_task", "在指定电脑的项目里新建任务并交给 Agent 执行，返回任务编号。执行需要时间，请随后用 watch_task 查看", json!({"text": s("任务说明"), "project": s("项目名称或编号"), "agent": s("Agent 编号，如 codex、claude；可省略"), "device": device, "read_only": {"type": "boolean", "description": "只读模式，不改代码"}, "verify": {"type": "boolean", "description": "核验：逐条核对需求，没有证据不算完成。免验与实测确认只能由主人在电脑上操作"}}), &["text", "project"], false),
+        tool("start_task", "在指定电脑的项目里新建任务并交给 Agent 执行，返回任务编号。执行需要时间，请随后用 watch_task 查看", json!({"text": s("任务说明"), "title": s("任务标题；可选，留空时自动从任务说明提取并去除模型前缀"), "project": s("项目名称或编号"), "agent": s("Agent 编号，如 codex、claude；可省略"), "device": device, "read_only": {"type": "boolean", "description": "只读模式，不改代码"}, "verify": {"type": "boolean", "description": "核验：逐条核对需求，没有证据不算完成。免验与实测确认只能由主人在电脑上操作"}}), &["text", "project"], false),
         tool("list_tasks", "列出由此连接器创建的任务", json!({"device": device}), &[], true),
         tool("watch_task", "查看任务状态与新消息；待审批的操作须由主人在电脑或手机上处理", json!({"task_id": task, "after": {"type": "integer", "description": "只返回此序号之后的消息"}, "device": device}), &["task_id"], true),
         tool("reply_task", "给任务补充说明；运行中为纠偏，已结束则继续下一轮", json!({"task_id": task, "text": s("补充内容"), "device": device}), &["task_id", "text"], false),
@@ -604,6 +604,9 @@ async fn call(h: &Hub, c: &Connector, name: &str, a: &Value) -> Result<Value, St
                 return Err("缺少 text".into());
             }
             let mut b = json!({"action": "owner/start", "project": project, "text": text, "read_only": a["read_only"] == true, "idempotency_key": new_id()});
+            if let Some(title) = a["title"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                b["title"] = json!(title);
+            }
             if let Some(agent) = a["agent"].as_str().filter(|s| !s.is_empty()) {
                 b["agent"] = json!(agent);
             }

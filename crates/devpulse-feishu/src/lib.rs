@@ -499,7 +499,9 @@ pub fn clean_feishu_title(raw: &str, max_chars: usize) -> String {
     let mut chosen = String::new();
 
     for raw_line in sanitized.lines() {
-        let mut line = strip_feishu_title_prefix(raw_line).trim().to_string();
+        let mut line = devpulse_core::title::strip_model_prefix(strip_feishu_title_prefix(raw_line))
+            .trim()
+            .to_string();
         if line.is_empty() {
             continue;
         }
@@ -512,7 +514,7 @@ pub fn clean_feishu_title(raw: &str, max_chars: usize) -> String {
                 let rest = line[prefix_end..].trim_start();
                 if rest.is_empty() || line[prefix_end..].starts_with(char::is_whitespace) {
                     capsule_prefix = Some(line[..prefix_end].to_string());
-                    line = rest.to_string();
+                    line = devpulse_core::title::strip_model_prefix(rest).trim().to_string();
                 }
             }
         }
@@ -579,6 +581,14 @@ mod tests {
         );
         assert_eq!(
             clean_feishu_title("[团队飞书] #H-42 <p>https://example.com/issue/1</p> 修复导出卡死", 48),
+            "#H-42 修复导出卡死"
+        );
+        assert_eq!(
+            clean_feishu_title("[飞书] [gpt-5.4] 修复登录页白屏", 48),
+            "修复登录页白屏"
+        );
+        assert_eq!(
+            clean_feishu_title("[团队飞书] #H-42 [Claude Opus 4.6] 修复导出卡死", 48),
             "#H-42 修复导出卡死"
         );
         assert_eq!(

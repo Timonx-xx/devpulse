@@ -122,8 +122,8 @@ async fn remote_mcp_connects_with_pkce_and_dispatches_through_granted_device_onl
     };
     assert_eq!(rpc("initialize", json!({"protocolVersion": "2025-06-18"})).await["result"]["protocolVersion"], "2025-06-18");
     let names = rpc("tools/list", json!({})).await["result"]["tools"].to_string();
-    assert!(names.contains("start_task") && !names.contains("approve"));
-    let start = json!({"name": "start_task", "arguments": {"project": "demo", "text": "修复"}});
+    assert!(names.contains("start_task") && names.contains("\"title\"") && !names.contains("approve"));
+    let start = json!({"name": "start_task", "arguments": {"project": "demo", "title": "独立任务标题", "text": "修复"}});
     assert!(rpc("tools/call", start.clone()).await["result"]["content"][0]["text"].as_str().unwrap().contains("还没有电脑授权"));
 
     let catalog = desk.seal_v2(&bot, "mac", &peer, "catalog", &json!({"projects": [{"id": "p", "name": "demo", "remote": true}, {"id": "q", "name": "secret", "remote": false}], "agents": ["codex"]})).unwrap();
@@ -139,7 +139,10 @@ async fn remote_mcp_connects_with_pkce_and_dispatches_through_granted_device_onl
                 let raw = if item["frame"].is_object() { &item["frame"] } else { &item["e2ee_frame"] };
                 let f: Frame = serde_json::from_value(raw.clone()).unwrap();
                 let req = desk.open_v2(&f, "mac", &peer, 60_000).unwrap();
-                assert_eq!((req["action"].as_str(), req["project"].as_str()), (Some("owner/start"), Some("demo")));
+                assert_eq!(
+                    (req["action"].as_str(), req["project"].as_str(), req["title"].as_str()),
+                    (Some("owner/start"), Some("demo"), Some("独立任务标题"))
+                );
                 let reply = desk.seal_v2(&bot, "mac", &peer, "reply", &json!({"request": f.id, "result": {"task_id": "t1"}})).unwrap();
                 assert_eq!(t.bridge("mail/push", json!({"bot": bot, "device_id": "mac", "frame": reply})).await.0, 200);
                 return;

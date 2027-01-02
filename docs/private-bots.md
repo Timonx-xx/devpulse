@@ -91,7 +91,8 @@ miaomo-bot auth migrate
 miaomo-bot remote devices
 
 # 按 <device>/<project> 精准派活（若项目全网唯一可省略设备前缀）；设备休眠时立即返回 queued_offline=true
-miaomo-bot remote start --project timonx-pc/miaomo --agent codex --text '运行单测并汇报结果' --ttl 24h --idempotency-key run-001
+# 可用 --title 单独指定任务标题；留空时从 --text 自动提取并去掉开头模型/Agent 前缀
+miaomo-bot remote start --project timonx-pc/miaomo --agent codex --title '运行单测' --text '运行单测并汇报结果' --ttl 24h --idempotency-key run-001
 
 # 开启核验交付：由对方电脑自己跑测试、独立审查后再回报。对方没有回显 verify_enabled 时命令直接报错（旧版桌面端不支持）
 miaomo-bot remote start --project timonx-pc/miaomo --agent codex --text '给导出加上 CSV 格式' --verify

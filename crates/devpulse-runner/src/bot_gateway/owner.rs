@@ -1,6 +1,6 @@
 use super::*;
 use crate::DispatchInput;
-use devpulse_core::{ids::new_id, model::NewTask};
+use devpulse_core::{ids::new_id, model::{NewTask, TitleSource}};
 
 /// 标记为「密钥由 Hub 托管」的连接器。
 pub fn is_hosted(e: &Engine, bot: &str) -> bool {
@@ -190,8 +190,10 @@ pub(super) async fn execute(
                 .unwrap_or_else(new_id);
             if let Some(existing_task) = s.bot_trace(&trace)? {
                 if v["idempotency_key"].is_string() {
+                    let existing_title = s.get_task(&existing_task).ok().map(|t| clean(&t.title));
                     return Ok(json!({
                         "task_id": existing_task,
+                        "title": existing_title,
                         "handle": format_task_handle(&dev_id, &existing_task),
                         "device_id": dev_id,
                         "device_slug": dev_slug,
@@ -201,16 +203,27 @@ pub(super) async fn execute(
                 }
                 return Err("LoopDetected".into());
             }
-            let input: NewTask = serde_json::from_value(
-                json!({"project_id":resolved_project,"engine":agent,"workspace_mode":"worktree","title":crate::engine::auto_title(&prompt),"source":{"kind":"private_bot","name":binding["profile"]["name"]}}),
-            )?;
+            let explicit_title = v["title"]
+                .as_str()
+                .map(clean)
+                .and_then(|t| crate::engine::normalize_explicit_title(&t));
+            let input: NewTask = serde_json::from_value(json!({
+                "project_id": resolved_project,
+                "engine": agent,
+                "workspace_mode": "worktree",
+                "title": explicit_title,
+                "source": {"kind": "private_bot", "name": binding["profile"]["name"]}
+            }))?;
             if verify {
                 // 先查能不能核验，不能就不建任务，免得悄悄变成普通任务
                 drop(s);
                 e.acceptance_check_new(&input)?;
                 s = db(e);
             }
-            let t = s.create_task(&input)?.task;
+            let mut t = s.create_task(&input)?.task;
+            if explicit_title.is_none() {
+                t = s.rename_task(&t.id, &crate::engine::auto_title(&prompt), TitleSource::Auto)?;
+            }
             s.bot_mark_remote_with_as(&t.id, bot, &trace, v["as"].as_str())?;
             (t, dev_id, dev_slug)
         };
@@ -233,6 +246,7 @@ pub(super) async fn execute(
         e.dispatch(&task.id, input).await?;
         return Ok(json!({
             "task_id": task.id,
+            "title": clean(&task.title),
             "verify_enabled": verify,
             "handle": format_task_handle(&device_id, &task.id),
             "device_id": device_id,
@@ -2041,5 +2055,147 @@ async fn bot_gateway_http_errors_distinguish_rate_limit_from_auth_failure() {
     }
 
     server.abort();
+    e.shutdown().await;
+}
+
+#[tokio::test]
+async fn bot_start_supports_separate_title_and_strips_model_prefix_when_auto_extracted() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        bot_start_supports_separate_title_and_strips_model_prefix_when_auto_extracted_inner().await;
+    })
+    .await
+    .expect("bot_start_supports_separate_title_and_strips_model_prefix_when_auto_extracted timed out");
+}
+
+#[cfg(test)]
+async fn bot_start_supports_separate_title_and_strips_model_prefix_when_auto_extracted_inner() {
+    use devpulse_core::bot::hash;
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo_dir = dir.path().join("repo-title");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    assert!(std::process::Command::new("git").args(["init", "-q"]).current_dir(&repo_dir).status().unwrap().success());
+    assert!(std::process::Command::new("git").args(["config", "user.email", "t@e.c"]).current_dir(&repo_dir).status().unwrap().success());
+    assert!(std::process::Command::new("git").args(["config", "user.name", "T"]).current_dir(&repo_dir).status().unwrap().success());
+    std::fs::write(repo_dir.join("README.md"), "hi\n").unwrap();
+    assert!(std::process::Command::new("git").args(["add", "."]).current_dir(&repo_dir).status().unwrap().success());
+    assert!(std::process::Command::new("git").args(["commit", "-q", "-m", "init"]).current_dir(&repo_dir).status().unwrap().success());
+
+    let mut s = Store::open_in_memory().unwrap();
+    let project = s
+        .add_project("myproj", &repo_dir.to_string_lossy(), None)
+        .unwrap()
+        .project
+        .id;
+    let bot = new_id();
+    let owner = Identity::generate().unwrap();
+    let peer = Identity::generate().unwrap();
+    s.bot_invite(&bot, "127.0.0.1", None, &owner.public(), "ticket", std::slice::from_ref(&project), true).unwrap();
+    let code = s.bot_claim(&bot, "ticket", &peer.public(), &hash("token"), &json!({"name":"Muse"})).unwrap();
+    s.bot_confirm(&bot, &code).unwrap();
+    let binding = s.bots().unwrap().remove(0);
+
+    let e = Engine::new(Arc::new(Mutex::new(s)), dir.path().to_owned(), Arc::new(|_| {}));
+
+    // 注册一个立即结束的轻量假 ACP Agent
+    let mock_bin = dir.path().join("mock-acp-title.py");
+    std::fs::write(
+        &mock_bin,
+        r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    m = msg.get("method")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1,"agentCapabilities":{}}}) + "\n")
+    elif m == "session/new":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"s-title"}}) + "\n")
+    elif m == "session/prompt":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}) + "\n")
+    sys.stdout.flush()
+"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let cfg: crate::agents::AgentConfig = serde_json::from_value(json!({
+        "id": "mock-acp-title",
+        "name": "Mock Title ACP",
+        "driver": "acp",
+        "command": mock_bin,
+        "enabled": true,
+        "builtin": false
+    }))
+    .unwrap();
+    e.agents_save(cfg).unwrap();
+
+    // 1. 显式传入独立 title 字段：直接使用独立标题（TitleSource::User），不改动 prompt 正文
+    let f1 = peer.seal(&bot, &owner.public(), "owner/start", &json!({})).unwrap();
+    let res1 = execute(
+        &e,
+        &binding,
+        &f1,
+        &json!({
+            "project_id": project,
+            "agent": "mock-acp-title",
+            "title": "独立标题：支持 Bot 标题字段",
+            "text": "[gpt-5.4] 详细任务正文\n请按规范实现"
+        }),
+    )
+    .await
+    .unwrap();
+    let tid1 = res1["task_id"].as_str().unwrap();
+    assert_eq!(res1["title"], json!("独立标题：支持 Bot 标题字段"));
+    let t1 = db(&e).get_task(tid1).unwrap();
+    assert_eq!(t1.title, "独立标题：支持 Bot 标题字段");
+    assert_eq!(t1.title_source, TitleSource::User);
+
+    // 2. 不传 title 字段且正文带模型前缀：自动剥离模型前缀并标记 TitleSource::Auto
+    let f2 = peer.seal(&bot, &owner.public(), "owner/start", &json!({})).unwrap();
+    let res2 = execute(
+        &e,
+        &binding,
+        &f2,
+        &json!({
+            "project_id": project,
+            "agent": "mock-acp-title",
+            "text": "[Claude Opus 4.6] 修复登录页白屏\n补充单测"
+        }),
+    )
+    .await
+    .unwrap();
+    let tid2 = res2["task_id"].as_str().unwrap();
+    assert_eq!(res2["title"], json!("修复登录页白屏"));
+    let t2 = db(&e).get_task(tid2).unwrap();
+    assert_eq!(t2.title, "修复登录页白屏");
+    assert_eq!(t2.title_source, TitleSource::Auto);
+
+    // 3. 传空白 title 且首行仅为模型元数据行：回退自动提取并跳过模型元数据行
+    let f3 = peer.seal(&bot, &owner.public(), "owner/start", &json!({})).unwrap();
+    let res3 = execute(
+        &e,
+        &binding,
+        &f3,
+        &json!({
+            "project_id": project,
+            "agent": "mock-acp-title",
+            "title": "   ",
+            "text": "模型：gpt-5.4\n用 codex 排查审批阻塞"
+        }),
+    )
+    .await
+    .unwrap();
+    let tid3 = res3["task_id"].as_str().unwrap();
+    assert_eq!(res3["title"], json!("排查审批阻塞"));
+    let t3 = db(&e).get_task(tid3).unwrap();
+    assert_eq!(t3.title, "排查审批阻塞");
+    assert_eq!(t3.title_source, TitleSource::Auto);
+
     e.shutdown().await;
 }

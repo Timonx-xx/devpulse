@@ -29,7 +29,7 @@ auth migrate [--remove-keyring]  把系统钥匙串里的旧凭据迁到本地�
 outbox cancel <消息 ID>"),
     ("emit", "回报任务进展或结果", "emit --turn ID --kind KIND --text 内容 [--seq N] [--event-id ID] [--device 设备] [--json JSON]"),
     ("remote", "在已授权的电脑上开任务、看进度、审批", "remote devices
-remote start --project <设备/项目> --text 内容 [--agent A] [--policy read_only|supervised|auto|full_access] [--ttl 30m] [--verify] [--idempotency-key K]
+remote start --project <设备/项目> --text 内容 [--title 标题] [--agent A] [--policy read_only|supervised|auto|full_access] [--ttl 30m] [--verify] [--idempotency-key K]
 remote status --task <任务>              查看状态，以及是否已归档
 remote watch|events|diff|approvals|stop|archive --task <任务>
 remote steer|answer --task <任务> --text 内容
