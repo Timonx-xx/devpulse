@@ -290,7 +290,7 @@ export function Sidebar() {
         }}
       >
         <div className="row-top">
-          {brief?.engine && <span className="row-agent" title={agentOf(brief, agents)?.name}><AgentMark engine={brief.engine} /></span>}
+          {brief?.engine && <span className="row-agent" title={agentOf(brief, agents)?.name}><AgentMark engine={brief.engine} name={agentOf(brief, agents)?.name} /></span>}
           <div className="row-t">
             {pin && <Icon name="pin" size={12} className="row-pin" role="img" aria-hidden={undefined} aria-label="已置顶" />}
             {origin?.kind === "feishu" && <SourceMark source={origin} />}

@@ -215,7 +215,7 @@ export function SessionInfo({ detail, project, glance, remoteUrl, close, act = {
         <Row icon="device" lead={src && <SourceMark source={src} />} title={src ? `来源：${sourceCaption(src)}` : "来源未记录"} action={task.last_activity_at ? <span className="ic-suf">{timeAgo(task.last_activity_at)}</span> : null}>
           <b>{src && src.kind !== "desktop" ? sourceCaption(src) : "桌面端"}</b>{(!src || src.kind === "desktop" || src.kind === "feishu") && <span className="ic-suf">发起</span>}</Row>
         {name && <Row icon="user"><b>{name}</b><span className="ic-suf">发起人</span></Row>}
-        <Row lead={<AgentMark engine={s.engine} />}><b>{agentDisplayName(s.engine, agents)}</b><span className="ic-suf">执行</span></Row>
+        <Row lead={<AgentMark engine={s.engine} name={agentDisplayName(s.engine, agents)} />}><b>{agentDisplayName(s.engine, agents)}</b><span className="ic-suf">执行</span></Row>
         <Row icon="device" title={local ? "本机" : "在其他设备上执行，这里只同步状态"} action={act.sync && <RowBtn icon="gear" label="多设备同步设置" onClick={act.sync} />}>
           <b>{machine}</b>{local ? <i className="ic-dot" title="本机" /> : <span className="ic-suf">同步</span>}</Row>
         <Row icon="folder" action={act.openProject && <RowBtn icon="external" label="打开项目目录" onClick={act.openProject} />}><b>{project}</b></Row>

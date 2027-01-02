@@ -17,10 +17,34 @@ export interface RoomMentionOption {
   isLead: boolean;
 }
 
-/** 根据 Bot 显示名识别已知品牌图标（如 "Claude Code" -> "claude"、"我的 Codex" -> "codex"）。 */
+const BOT_BRAND_RULES: [RegExp, string][] = [
+  [/\bgrok[\s._-]*bot\b/i, "grokbot"],
+  [/open[\s._-]*claw|clawd[\s._-]*bot|molt[\s._-]*bot|小龙虾/i, "openclaw"],
+  [/\bmuse\b/i, "muse"],
+  [/hermes[\s._-]*agent|\bhermes\b|nous[\s._-]*research/i, "hermesagent"],
+  [/claude[\s._-]*code|\bclaude\b/i, "claude"],
+  [/\bcodex\b/i, "codex"],
+  [/chat[\s._-]*gpt|\bopenai\b/i, "openai"],
+  [/\bgrok\b/i, "grok"],
+  [/code[\s._-]*buddy|work[\s._-]*buddy/i, "codebuddy"],
+  [/\bantigravity\b/i, "antigravity"],
+  [/\bgemini\b/i, "gemini"],
+  [/deep[\s._-]*seek/i, "deepseek"],
+  [/\bqwen\b|通义/i, "qwen"],
+  [/\bkimi\b|moonshot/i, "kimi"],
+  [/\bdoubao\b|豆包/i, "doubao"],
+  [/\bminimax\b/i, "minimax"],
+  [/\bzhipu\b|chat[\s._-]*glm|\bglm\b|智谱/i, "zhipu"],
+];
+
+/** 根据 Bot 显示名识别官方品牌图标（如 "OpenClaw"、"Muse"、"Grok Bot"、"Hermes Agent"、"Claude Code"）。 */
 export function botBrandEngine(name: string): string | null {
-  const tokens = name
-    .trim()
+  const trimmed = name.trim();
+  if (!trimmed) return null;
+  for (const [re, engine] of BOT_BRAND_RULES) {
+    if (re.test(trimmed) && marks.has(engine)) return engine;
+  }
+  const tokens = trimmed
     .toLowerCase()
     .split(/[\s._\-/()（）:：]+/)
     .filter(Boolean);

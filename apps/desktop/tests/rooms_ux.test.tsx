@@ -6,12 +6,13 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 const { mocks, storeState } = vi.hoisted(() => ({
   mocks: {
     invoke: vi.fn(),
+    toast: vi.fn(),
     toastError: vi.fn(),
     go: vi.fn(),
   },
   storeState: {
     projects: [{ id: "p1", name: "demo-repo", space_id: "personal" }],
-    hubSpaces: [],
+    hubSpaces: [] as any[],
   } as any,
 }));
 
@@ -20,6 +21,7 @@ vi.mock("../src/store", () => ({
   useStore: (sel: (s: any) => any) => sel(storeState),
   scopedProjectsOf: (s: any) => s.projects,
   actions: { go: mocks.go },
+  toast: mocks.toast,
   toastError: mocks.toastError,
 }));
 
@@ -58,8 +60,10 @@ function setNativeTextareaValue(el: HTMLTextAreaElement, value: string, caret = 
 
 beforeEach(() => {
   mocks.invoke.mockReset();
+  mocks.toast.mockReset();
   mocks.toastError.mockReset();
   mocks.go.mockReset();
+  storeState.hubSpaces = [];
   host = document.body.appendChild(document.createElement("div"));
   root = createRoot(host);
 });
@@ -72,7 +76,13 @@ afterEach(() => {
 test("roomMentions 纯逻辑：品牌识别、排序、@ 触发筛选、替换与默认主 Bot 路由", () => {
   expect(botBrandEngine("Claude Code")).toBe("claude");
   expect(botBrandEngine("我的 Codex")).toBe("codex");
-  expect(botBrandEngine("Muse")).toBeNull();
+  expect(botBrandEngine("Muse")).toBe("muse");
+  expect(botBrandEngine("OpenClaw")).toBe("openclaw");
+  expect(botBrandEngine("OpenClaw 助手")).toBe("openclaw");
+  expect(botBrandEngine("Grok Bot")).toBe("grokbot");
+  expect(botBrandEngine("Grok")).toBe("grok");
+  expect(botBrandEngine("Hermes Agent")).toBe("hermesagent");
+  expect(botBrandEngine("自定义小助手")).toBeNull();
 
   expect(orderRoomMembers([CLAUDE_ID, MUSE_ID, CLAUDE_ID], MUSE_ID)).toEqual([MUSE_ID, CLAUDE_ID]);
 
@@ -176,7 +186,7 @@ test("群聊页：名称右侧叠放参与 Bot logo、输入 @ 弹菜单快速�
   expect(headerItems).toHaveLength(2);
   expect(headerItems[0].getAttribute("data-lead")).toBe("true");
   expect(headerItems[0].title).toContain("Muse");
-  expect(headerItems[0].textContent).toBe("M");
+  expect(headerItems[0].querySelector('.agent-mark[data-engine="muse"]')).toBeTruthy();
   expect(headerItems[1].title).toContain("Claude Code");
   expect(headerItems[1].querySelector('.agent-mark[data-engine="claude"]')).toBeTruthy();
 
@@ -205,7 +215,7 @@ test("群聊页：名称右侧叠放参与 Bot logo、输入 @ 弹菜单快速�
   });
   await vi.waitFor(() => expect(document.body.querySelector('[role="listbox"][aria-label="选择群内 Bot"]')).toBeTruthy());
   const opts = [...document.body.querySelectorAll<HTMLButtonElement>('[role="listbox"][aria-label="选择群内 Bot"] [role="option"]')];
-  expect(opts.map((o) => o.textContent)).toEqual(["MMuse主 Bot", "Claude Code"]);
+  expect(opts.map((o) => o.textContent)).toEqual(["Muse主 Bot", "Claude Code"]);
 
   // 继续输入 cl 筛选并点击选择 Claude Code
   await act(async () => {
@@ -333,6 +343,137 @@ test("群聊页：支持归档、取消归档与带二次确认的删除入口",
     (b) => b.textContent?.trim() === "确认删除",
   )!;
   await act(async () => confirmDeleteBtn.click());
+  await vi.waitFor(() => expect(ops).toContain("delete:room-1"));
+  await vi.waitFor(() => expect(host.querySelector("header strong")?.textContent).toBe("产品脑暴"));
+});
+
+test("群聊列表右键菜单：参考任务列表右键支持对任意群聊归档、取消归档与确认删除", async () => {
+  const ops: string[] = [];
+  let rooms = [
+    {
+      id: "room-1",
+      name: "研发讨论",
+      members: [MUSE_ID, CLAUDE_ID],
+      lead: MUSE_ID,
+      rounds: 2,
+      topic: "t1",
+      pending: [],
+      history: [{ text: "大家好", author: "", conclusion: false, at: Date.now() }],
+      conclusion: "",
+      archived: false,
+    },
+    {
+      id: "room-2",
+      name: "产品脑暴",
+      members: [MUSE_ID],
+      lead: MUSE_ID,
+      rounds: 2,
+      topic: "t2",
+      pending: [],
+      history: [],
+      conclusion: "",
+      archived: false,
+    },
+    {
+      id: "room-3",
+      name: "运维值守",
+      members: [CLAUDE_ID],
+      lead: CLAUDE_ID,
+      rounds: 1,
+      topic: "t3",
+      pending: [],
+      history: [],
+      conclusion: "",
+      archived: false,
+    },
+  ];
+
+  mocks.invoke.mockImplementation(async (_cmd: string, args: any) => {
+    if (args?.action === "list") {
+      return [
+        { id: MUSE_ID, enabled: 1, peer: "pk-m", grant_expired: false, profile: { name: "Muse" } },
+        { id: CLAUDE_ID, enabled: 1, peer: "pk-c", grant_expired: false, profile: { name: "Claude Code" } },
+      ];
+    }
+    if (args?.action === "rooms") return rooms.map((x) => ({ ...x }));
+    if (args?.action === "room/archive") {
+      ops.push(`archive:${args.data.id}`);
+      rooms = rooms.map((x) => (x.id === args.data.id ? { ...x, archived: true, pending: [] } : x));
+      return true;
+    }
+    if (args?.action === "room/unarchive") {
+      ops.push(`unarchive:${args.data.id}`);
+      rooms = rooms.map((x) => (x.id === args.data.id ? { ...x, archived: false } : x));
+      return true;
+    }
+    if (args?.action === "room/delete") {
+      ops.push(`delete:${args.data.id}`);
+      rooms = rooms.filter((x) => x.id !== args.data.id);
+      return true;
+    }
+    return true;
+  });
+
+  const findRow = (name: string) =>
+    [...host.querySelectorAll<HTMLButtonElement>(".room-row")].find((b) => b.textContent?.includes(name))!;
+  const openContextMenu = async (row: HTMLElement) => {
+    await act(async () => {
+      row.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 120, clientY: 180 }));
+    });
+  };
+  const menuItems = () => [...document.body.querySelectorAll<HTMLButtonElement>('[role="menu"] [role="menuitem"]')];
+
+  await act(async () => {
+    root.render(<RoomsPage />);
+  });
+  await vi.waitFor(() => expect(host.querySelector("header strong")?.textContent).toBe("研发讨论"));
+
+  // 1) 右键未选中的「产品脑暴」-> 行进入 menu-open 高亮，菜单含「归档」与危险态「删除…」
+  const row2 = findRow("产品脑暴");
+  await openContextMenu(row2);
+  expect(row2.classList.contains("menu-open")).toBe(true);
+  expect(menuItems().map((x) => x.textContent?.trim())).toEqual(["归档", "删除…"]);
+  expect(menuItems()[1].classList.contains("danger")).toBe(true);
+
+  // 点击「归档」-> 仅归档「产品脑暴」，右侧保持选中「研发讨论」不切走
+  await act(async () => menuItems()[0].click());
+  await vi.waitFor(() => expect(ops).toContain("archive:room-2"));
+  expect(host.querySelector("header strong")?.textContent).toBe("研发讨论");
+  expect(host.textContent).toContain("已归档（1）");
+  expect(mocks.toast).toHaveBeenCalledWith("已归档", "产品脑暴", "info");
+
+  // 2) 右键已归档分组里的「产品脑暴」-> 菜单显示「取消归档」和「删除…」，点击「取消归档」恢复
+  const archivedRow2 = [...host.querySelectorAll<HTMLButtonElement>(".room-row.archived")].find((b) =>
+    b.textContent?.includes("产品脑暴"),
+  )!;
+  await openContextMenu(archivedRow2);
+  expect(menuItems().map((x) => x.textContent?.trim())).toEqual(["取消归档", "删除…"]);
+  await act(async () => menuItems()[0].click());
+  await vi.waitFor(() => expect(ops).toContain("unarchive:room-2"));
+  await vi.waitFor(() => expect(host.querySelectorAll(".room-row.archived")).toHaveLength(0));
+  expect(mocks.toast).toHaveBeenCalledWith("已取消归档", "产品脑暴", "success");
+
+  // 3) 右键未选中的「运维值守」点「删除…」-> 确认弹窗显示目标群名，确认后删除且当前「研发讨论」仍保持选中
+  await openContextMenu(findRow("运维值守"));
+  await act(async () => menuItems()[1].click());
+  await vi.waitFor(() => expect(document.body.textContent).toContain("确定删除群聊「运维值守」吗？"));
+
+  const confirmDeleteBtn3 = [...document.body.querySelectorAll<HTMLButtonElement>(".dialog button")].find(
+    (b) => b.textContent?.trim() === "确认删除",
+  )!;
+  await act(async () => confirmDeleteBtn3.click());
+  await vi.waitFor(() => expect(ops).toContain("delete:room-3"));
+  expect(host.querySelector("header strong")?.textContent).toBe("研发讨论");
+  expect(mocks.toast).toHaveBeenCalledWith("已删除群聊", "运维值守", "info");
+
+  // 4) 右键当前选中的「研发讨论」点「删除…」并确认 -> 自动切换到剩余群聊「产品脑暴」
+  await openContextMenu(findRow("研发讨论"));
+  await act(async () => menuItems()[1].click());
+  await vi.waitFor(() => expect(document.body.textContent).toContain("确定删除群聊「研发讨论」吗？"));
+  const confirmDeleteBtn1 = [...document.body.querySelectorAll<HTMLButtonElement>(".dialog button")].find(
+    (b) => b.textContent?.trim() === "确认删除",
+  )!;
+  await act(async () => confirmDeleteBtn1.click());
   await vi.waitFor(() => expect(ops).toContain("delete:room-1"));
   await vi.waitFor(() => expect(host.querySelector("header strong")?.textContent).toBe("产品脑暴"));
 });

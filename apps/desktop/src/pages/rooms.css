@@ -45,10 +45,12 @@
   margin: 4px 0;
   cursor: pointer;
 }
-.room-row:hover {
+.room-row:hover,
+.room-row.menu-open {
   background: var(--bg-control);
 }
 .room-row[aria-pressed="true"],
+.room-row[aria-pressed="true"].menu-open,
 .mine .room-bubble {
   background: var(--accent-subtle);
 }
@@ -213,7 +215,8 @@
 .room-row.archived {
   opacity: 0.72;
 }
-.room-row.archived[aria-pressed="true"] {
+.room-row.archived[aria-pressed="true"],
+.room-row.archived.menu-open {
   opacity: 1;
 }
 .room-delete-btn {

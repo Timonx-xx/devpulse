@@ -1,5 +1,6 @@
 import { useState, type CSSProperties, type ReactNode } from "react";
 import type { Task, TaskBrief } from "../api";
+import { agentOf } from "../agent";
 import { AgentMark } from "../components/AgentMark";
 import { DiffCount } from "../components/DeliveryCard";
 import { Icon } from "../components/Icon";
@@ -20,6 +21,7 @@ export function planProgress(plan: unknown): { done: number; total: number } | n
 /** 进行中任务：Agent 与项目、用时、改动去向、当前进展，以及所属空间与执行设备。 */
 export function RunCard({ t, b, project, place, list, now, onOpen }: { t: Task; b?: TaskBrief; project: string; place: string; list?: boolean; now: number; onOpen: () => void }) {
   const live = useStore((s) => liveOf(s, t.id));
+  const agents = useStore((s) => s.agents);
   const local = useStore((s) => !!b && b.exec_device === s.deviceId);
   const stamp = `${b?.turns}-${b?.turn_status}`;
   const progress = useProgress(t.id, local, stamp);
@@ -36,7 +38,7 @@ export function RunCard({ t, b, project, place, list, now, onOpen }: { t: Task; 
   const phase = relay && relayPhase(relay, blocked);
   const tone = phase === "broken" ? "bad" : still ? "wait" : "run";
   const chip = relay && <em className={`rl-chip ${tone}`}>接力 {relayStep(relay)} · {phaseLabel(relay, blocked)}</em>;
-  const head = <span className="rc-h"><AgentMark engine={b?.engine} /><span>{project}</span></span>;
+  const head = <span className="rc-h"><AgentMark engine={b?.engine} name={agentOf(b, agents)?.name} /><span>{project}</span></span>;
   const time = <time>{b?.started_at ? clockHms(Math.max(0, end - b.started_at)) : ""}</time>;
   if (list) return (
     <button type="button" className="run-card" title={step} onClick={onOpen}>{head}<b>{t.title}</b>{chip}<small className="rc-w">{place}</small>{time}</button>

@@ -11,10 +11,11 @@ import {
   type RefObject,
 } from "react";
 import { createPortal } from "react-dom";
-import { actions, scopedProjectsOf, toastError, useStore } from "../store";
+import { actions, scopedProjectsOf, toast, toastError, useStore } from "../store";
 import { AgentMark } from "../components/AgentMark";
 import { Dialog } from "../components/Dialog";
 import { Icon } from "../components/Icon";
+import { Menu, MenuItem } from "../components/Menu";
 import {
   applyRoomMention,
   botBrandEngine,
@@ -274,6 +275,8 @@ function Chat({
   const [round, setRound] = useState(false);
   const [modal, show] = useState("");
   const [showArchived, setShowArchived] = useState(false);
+  const [roomMenu, setRoomMenu] = useState<{ roomId: string; x: number; y: number } | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<Entry | null>(null);
   const [name, setName] = useState("");
   const [members, setMembers] = useState<string[]>([]);
   const [lead, setLead] = useState("");
@@ -292,6 +295,7 @@ function Chat({
   const activeEntries = entries.filter((x) => !x.room.archived);
   const archivedEntries = entries.filter((x) => Boolean(x.room.archived));
   const current = entries.find((x) => x.room.id === selected) ?? activeEntries[0] ?? entries[0];
+  const menuEntry = roomMenu ? entries.find((x) => x.room.id === roomMenu.roomId) ?? null : null;
   const r = current?.room;
   const label = (id: string) => bots.find((b) => b.id === id)?.name ?? "已解绑的 Bot";
   const proposal = cloud ? cloudDraft : r?.proposal;
@@ -426,25 +430,37 @@ function Chat({
     setCaret(-1);
     setMentionClosedAt(null);
   }, [r?.id]);
-  async function act(op: string, body: object = {}) {
+  async function act(op: string, body: object = {}, targetEntry?: Entry) {
     if (busy) return;
     setBusy(true);
     try {
-      const data = { id: r?.id, ...body };
+      const subject = targetEntry ?? current;
+      const targetId = subject?.room.id;
+      const data = { id: targetId, ...body };
       if (cloud && cloudDraft && (op === "approve" || op === "stop")) {
         if (op === "approve") actions.go({ kind: "new", prompt: cloudDraft });
         setCloudDraft("");
         return;
       }
       const result = remote
-        ? await request<string>("personal-room", { ...data, ...routing, op, keys: current?.keys })
+        ? await request<string>("personal-room", { ...data, ...routing, op, keys: subject?.keys })
         : await request<string | { prompt: string; project?: string }>("room/" + op, data);
       if (op === "create" && typeof result === "string") select(result);
-      if (op === "delete") select("");
+      if (op === "delete") {
+        if (targetId && targetId === r?.id) select("");
+        setDeleteTarget(null);
+        if (subject) toast("已删除群聊", subject.room.name, "info");
+      }
       if (op === "archive") {
-        const nextActive = entries.find((x) => x.room.id !== r?.id && !x.room.archived);
-        select(nextActive ? nextActive.room.id : "");
+        if (targetId && targetId === r?.id) {
+          const nextActive = entries.find((x) => x.room.id !== targetId && !x.room.archived);
+          select(nextActive ? nextActive.room.id : "");
+        }
         setShowArchived(true);
+        if (subject) toast("已归档", subject.room.name, "info");
+      }
+      if (op === "unarchive" && subject) {
+        toast("已取消归档", subject.room.name, "success");
       }
       if (op === "approve" && typeof result === "object")
         actions.go({ kind: "new", prompt: result.prompt, projectId: result.project ?? undefined });
@@ -508,6 +524,30 @@ function Chat({
     }
   };
 
+  const renderRoomRow = (entry: Entry, archived: boolean) => {
+    const { room } = entry;
+    const isMenuOpen = roomMenu?.roomId === room.id;
+    return (
+      <button
+        type="button"
+        className={"room-row" + (archived ? " archived" : "") + (isMenuOpen ? " menu-open" : "")}
+        key={room.id}
+        aria-pressed={room.id === r?.id}
+        onClick={() => select(room.id)}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          setRoomMenu({ roomId: room.id, x: e.clientX, y: e.clientY });
+        }}
+      >
+        <span className="room-row-head">
+          <strong>{room.name}</strong>
+          <BotLogoStack members={room.members} lead={room.lead} label={label} size="xs" />
+        </span>
+        <small>{room.history.at(-1)?.text || (archived ? "已归档" : "暂无消息")}</small>
+      </button>
+    );
+  };
+
   return (
     <div className="room-layout">
       <aside>
@@ -536,15 +576,7 @@ function Chat({
             ]}
           />
         )}
-        {activeEntries.map(({ room }) => (
-          <button className="room-row" key={room.id} aria-pressed={room.id === r?.id} onClick={() => select(room.id)}>
-            <span className="room-row-head">
-              <strong>{room.name}</strong>
-              <BotLogoStack members={room.members} lead={room.lead} label={label} size="xs" />
-            </span>
-            <small>{room.history.at(-1)?.text || "暂无消息"}</small>
-          </button>
-        ))}
+        {activeEntries.map((entry) => renderRoomRow(entry, false))}
         {archivedEntries.length > 0 && (
           <div className="room-archived-group">
             <button
@@ -556,21 +588,7 @@ function Chat({
               <span>已归档（{archivedEntries.length}）</span>
               <Icon name={showArchived ? "chevronDown" : "chevron"} size={13} />
             </button>
-            {showArchived &&
-              archivedEntries.map(({ room }) => (
-                <button
-                  className="room-row archived"
-                  key={room.id}
-                  aria-pressed={room.id === r?.id}
-                  onClick={() => select(room.id)}
-                >
-                  <span className="room-row-head">
-                    <strong>{room.name}</strong>
-                    <BotLogoStack members={room.members} lead={room.lead} label={label} size="xs" />
-                  </span>
-                  <small>{room.history.at(-1)?.text || "已归档"}</small>
-                </button>
-              ))}
+            {showArchived && archivedEntries.map((entry) => renderRoomRow(entry, true))}
           </div>
         )}
       </aside>
@@ -626,7 +644,7 @@ function Chat({
                   type="button"
                   className="btn ghost small room-delete-btn"
                   disabled={busy}
-                  onClick={() => show("delete")}
+                  onClick={() => current && setDeleteTarget(current)}
                 >
                   删除
                 </button>
@@ -701,7 +719,7 @@ function Chat({
                       type="button"
                       className="btn small ghost room-delete-btn"
                       disabled={busy}
-                      onClick={() => show("delete")}
+                      onClick={() => current && setDeleteTarget(current)}
                     >
                       删除群聊
                     </button>
@@ -873,7 +891,10 @@ function Chat({
                   type="button"
                   className="btn small ghost room-delete-btn"
                   disabled={busy}
-                  onClick={() => show("delete")}
+                  onClick={() => {
+                    show("");
+                    if (current) setDeleteTarget(current);
+                  }}
                 >
                   删除群聊
                 </button>
@@ -882,20 +903,46 @@ function Chat({
           </div>
         </Dialog>
       )}
-      {modal === "delete" && r && (
+      {roomMenu && menuEntry && (
+        <Menu anchor={{ x: roomMenu.x, y: roomMenu.y }} onClose={() => setRoomMenu(null)}>
+          <MenuItem
+            icon="archive"
+            disabled={busy}
+            onClick={() => {
+              setRoomMenu(null);
+              void act(menuEntry.room.archived ? "unarchive" : "archive", {}, menuEntry);
+            }}
+          >
+            {menuEntry.room.archived ? "取消归档" : "归档"}
+          </MenuItem>
+          <hr />
+          <MenuItem
+            icon="trash"
+            danger
+            disabled={busy}
+            onClick={() => {
+              setRoomMenu(null);
+              setDeleteTarget(menuEntry);
+            }}
+          >
+            删除…
+          </MenuItem>
+        </Menu>
+      )}
+      {deleteTarget && (
         <Dialog
           title="删除群聊"
-          onClose={() => show("")}
+          onClose={() => setDeleteTarget(null)}
           actions={
             <>
-              <button type="button" className="btn ghost" disabled={busy} onClick={() => show("")}>
+              <button type="button" className="btn ghost" disabled={busy} onClick={() => setDeleteTarget(null)}>
                 取消
               </button>
               <button
                 type="button"
                 className="btn danger"
                 disabled={busy}
-                onClick={() => act("delete")}
+                onClick={() => act("delete", {}, deleteTarget)}
               >
                 确认删除
               </button>
@@ -904,8 +951,8 @@ function Chat({
         >
           <p className="room-delete-copy">
             {remote
-              ? `确定删除跨设备群聊「${r.name}」吗？团队中心上的群聊记录与加密消息将被永久清除，无法恢复；已绑定的 Bot 不受影响。`
-              : `确定删除群聊「${r.name}」吗？本机保存的群聊记录与待处理讨论将被永久清除，无法恢复；已绑定的 Bot 不受影响。`}
+              ? `确定删除跨设备群聊「${deleteTarget.room.name}」吗？团队中心上的群聊记录与加密消息将被永久清除，无法恢复；已绑定的 Bot 不受影响。`
+              : `确定删除群聊「${deleteTarget.room.name}」吗？本机保存的群聊记录与待处理讨论将被永久清除，无法恢复；已绑定的 Bot 不受影响。`}
           </p>
         </Dialog>
       )}

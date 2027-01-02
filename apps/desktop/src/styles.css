@@ -1275,6 +1275,7 @@ mark.dp-hl.dp-hl-flash { box-shadow: 0 0 0 2px var(--accent), 0 0 0 5px var(--ac
 .bot-pending-card { background: var(--fill-subtle); }
 .bot-card-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 .bot-card-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.bot-card-title .agent-mark, .team-chip .agent-mark { --mark-size: 16px; margin-right: 0; }
 .bot-card-name { font-size: var(--fs-body); font-weight: var(--fw-strong); color: var(--text-primary); }
 .bot-card-acts { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .bot-health-note { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 12px; border-radius: var(--r-md); font-size: var(--fs-caption); line-height: 1.5; }

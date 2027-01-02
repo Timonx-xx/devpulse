@@ -15,6 +15,7 @@ import {
   ttlOf,
   type BotBrand,
 } from "../botConnect";
+import { AgentMark } from "./AgentMark";
 import { Dialog } from "./Dialog";
 import { Group, Row } from "./Form";
 import { Icon } from "./Icon";
@@ -1493,6 +1494,7 @@ export function PrivateBots() {
               <div key={p.id} className="bot-card bot-pending-card" data-testid={`bot-pending-${p.id}`}>
                 <div className="bot-card-head">
                   <div className="bot-card-title">
+                    <AgentMark engine="bot:pending" name={isConfirm ? p.profile.name : ""} />
                     <span className="bot-card-name">
                       {isConfirm ? p.profile.name || "外部 Bot" : "等待 Bot 执行配对命令"}
                     </span>
@@ -1543,6 +1545,7 @@ export function PrivateBots() {
             <div key={`${ab.space}:${ab.id}`} className="bot-card" data-testid={`account-bot-${ab.id}`}>
               <div className="bot-card-head">
                 <div className="bot-card-title">
+                  <AgentMark engine={`bot:${ab.id}`} name={ab.bot_name} />
                   <span className="bot-card-name">{ab.bot_name || "Bot"}</span>
                   {ab.fingerprint && <span className="pill">指纹 {ab.fingerprint}</span>}
                   {ab.devices.map((d) => (
@@ -1603,6 +1606,7 @@ export function PrivateBots() {
               <div key={b.id} className="bot-card" data-testid={`bot-card-${b.id}`}>
                 <div className="bot-card-head">
                   <div className="bot-card-title">
+                    <AgentMark engine={`bot:${b.id}`} name={b.profile.name} />
                     <span className="bot-card-name">{b.profile.name || "Bot"}</span>
                     <button
                       type="button"
@@ -2018,6 +2022,7 @@ export function PrivateBots() {
                           className={"team-chip" + (wizBrand === brand.value ? " on" : "")}
                           onClick={() => setWizBrand(brand.value)}
                         >
+                          <AgentMark engine={brand.value === "custom" ? "bot:custom" : brand.value} name={brand.label} />
                           {brand.label}
                         </button>
                       ))}

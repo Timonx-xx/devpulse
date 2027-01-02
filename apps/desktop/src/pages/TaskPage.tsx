@@ -560,7 +560,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
   return (
     <div ref={root} onKeyDown={(e) => { if (split && panel && e.key === "Escape" && !e.defaultPrevented) setPanel(null); }} className={"taskpage" + (panel === "info" || panel === "jobs" || panel === "highlights" ? " with-info" : panel ? " with-panel" : "")} style={{ ...paneVar("--info-w", infoW, INFO), ...(panel === "sidechat" ? { "--chg-w": `${sideW}px` } as CSSProperties : paneVar("--chg-w", chgW, CHANGES)) }}>
       <Toolbar>
-        <AgentMark engine={session.engine} />
+        <AgentMark engine={session.engine} name={agentDisplayName(session.engine, agents)} />
         <div className="ctool-title" onDoubleClick={rename} title={arenaLane ? `${task.title}（双击重命名）` : "双击重命名"}>
           {task.scratch && <span className="tag">临时</span>}
           {arenaLane ? `#${arenaLane.ordinal} ${agentDisplayName(session.engine, agents)}` : task.title}
@@ -2513,7 +2513,7 @@ function Composer({
       )}
       {folded && (
         <button type="button" className="cmp cmp-fold" onPointerDownCapture={() => { wake.current = true; }} onFocus={() => { wake.current = true; }}>
-          <span>点击展开追问 {agentDisplayName(sessionEngine, agents)}…</span><AgentMark engine={sessionEngine} />
+          <span>点击展开追问 {agentDisplayName(sessionEngine, agents)}…</span><AgentMark engine={sessionEngine} name={agentDisplayName(sessionEngine, agents)} />
         </button>
       )}
       <div className={"cmp glass" + (att.over ? " over" : "")} hidden={folded}>
@@ -2540,7 +2540,7 @@ function Composer({
             <button className="btn icon ghost attach" title="添加图片或文件" aria-label="添加图片或文件" onClick={att.choose}><Icon name="plus" size={18} /></button>
             {running && (
               <span className="as-text">
-                <AgentMark engine={sessionEngine} />
+                <AgentMark engine={sessionEngine} name={agentDisplayName(sessionEngine, agents)} />
                 {agentDisplayName(sessionEngine, agents)}
                 {(live.progress?.model || (agentId === sessionEngine && modelChoice.model)) && (
                   <small>

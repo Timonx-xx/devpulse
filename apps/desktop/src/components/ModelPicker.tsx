@@ -302,7 +302,7 @@ export function AgentPicker({
           setOpen(true);
         }}
       >
-        {value ? <AgentMark engine={value} /> : <Icon name="cpu" size={14} />}
+        {value ? <AgentMark engine={value} name={label} /> : <Icon name="cpu" size={14} />}
         <span className="select-v">{label}</span>
         <Icon name="chevronDown" size={12} className="select-c" />
       </button>
@@ -358,7 +358,7 @@ export function AgentPicker({
                 }}
               >
                 <Icon name="check" className={a.id === value ? "" : "invisible"} />
-                <AgentMark engine={a.id} />
+                <AgentMark engine={a.id} name={a.name} />
                 <span>
                   {a.name}
                   <small>
@@ -378,7 +378,7 @@ export function AgentPicker({
               onClick={() => setOpen(false)}
             >
               <Icon name="check" />
-              <AgentMark engine={value} />
+              <AgentMark engine={value} name={label} />
               <span>
                 {label}
                 <small>当前会话 Agent（已停用）</small>

@@ -84,4 +84,19 @@ describe("全站 SVG 图标资产与容器防裁切/尺寸/object-fit 门禁", (
     expect(stylesCss).toMatch(/\.cap-att-preview\s+img\s*\{[^}]*object-fit:\s*contain;/);
     expect(stylesCss).toMatch(/\.media-preview\s+:is\(img,\s*video,\s*audio\)\s*\{[^}]*object-fit:\s*contain;/);
   });
+
+  test("Windows 桌面图标（icon.ico / app-icon.svg）与 Mac 黑底圆角方形白猫新图标对齐", () => {
+    const appSvg = readFileSync(new URL("../app-icon.svg", import.meta.url), "utf8");
+    const pubSvg = readFileSync(new URL("../public/app-icon.svg", import.meta.url), "utf8");
+    expect(appSvg).toBe(pubSvg);
+    expect(appSvg).toContain("#09090B");
+    expect(appSvg).toContain("#FFFFFF");
+
+    const ico = readFileSync(new URL("../src-tauri/icons/icon.ico", import.meta.url));
+    const png256 = readFileSync(new URL("../src-tauri/icons/128x128@2x.png", import.meta.url));
+    // ICO 头部：00 00 01 00 + 至少 5 帧，且 256×256 帧与黑底圆角方形新图标 128x128@2x.png 一致
+    expect(ico.subarray(0, 4).equals(Buffer.from([0, 0, 1, 0]))).toBe(true);
+    expect(ico.readUInt16LE(4)).toBeGreaterThanOrEqual(5);
+    expect(ico.includes(png256)).toBe(true);
+  });
 });

@@ -125,7 +125,7 @@ export function TaskHoverCard({ task, el, project, now, onEnter, onLeave }: {
     <div ref={ref} id={HOVER_CARD_ID} role="tooltip" className="thc glass" style={pos ?? { left: 0, top: 0, visibility: "hidden" }}
       onPointerEnter={onEnter} onPointerLeave={onLeave} onMouseDown={(e) => e.preventDefault()}>
       <div className="thc-h">
-        <AgentMark engine={brief?.engine} />
+        <AgentMark engine={brief?.engine} name={agentOf(brief, agents)?.name} />
         <div className="thc-ht">
           {isFeishu && (
             <div className="thc-feishu">
