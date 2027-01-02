@@ -23,7 +23,11 @@ cd "$dir"
 exec 9>.install.lock
 flock -n 9 || die '另一个安装进程正在运行'
 if [[ ! -f compose.yaml ]]; then
-  [[ -z $(ls -A | grep -Fvx .install.lock || true) ]] || die "$dir 非空，拒绝覆盖"
+  shopt -s dotglob nullglob
+  for entry in *; do
+    [[ $entry == .install.lock ]] || die "$dir 非空，拒绝覆盖"
+  done
+  shopt -u dotglob nullglob
   [[ -z $(docker ps -aq --filter label=com.docker.compose.project=miaomo-hub) ]] || die '已有同名服务'
   [[ -z $(docker volume ls -q --filter label=com.docker.compose.project=miaomo-hub) ]] || die '检测到旧数据卷，请先恢复原配置'
   tmp=$(mktemp -d)
