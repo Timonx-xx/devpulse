@@ -73,7 +73,7 @@ impl Engine {
             let s = self.acceptance_db();
             (s.acceptance(task_id)?, s.acceptance_items(task_id)?)
         };
-        if let (Some(a), true) = (a, items.is_empty()) {
+        if let (Some(a), true) = (a, items.iter().all(|i| i.origin_item_id.is_some())) {
             for t in &a.sources {
                 let v = match checklist::plan(t, &[], true) {
                     Plan::Items(v) => v,
@@ -98,6 +98,42 @@ impl Engine {
             out.extend(carried);
         }
         Some(out)
+    }
+
+    // ------------------------------------------------------------ 项目的未闭环
+
+    /// 项目里还没闭环的条目。只在本机读取，不进同步、飞书、胶囊与 Bot。
+    pub fn acceptance_open(&self, project_id: &str) -> Result<Vec<OpenItem>> {
+        Ok(self.acceptance_db().open_acceptance_items(project_id)?)
+    }
+
+    /// 用户明确关闭一条挂账。
+    pub fn acceptance_close(&self, item_id: &str) -> Result<()> {
+        let mut s = self.acceptance_db();
+        let i = s.acceptance_item(item_id)?;
+        s.close_acceptance_item(item_id)?;
+        s.log_acceptance(&i.task_id, Some(item_id), None, None, "item_closed", &json!({"text": i.text}))?;
+        drop(s);
+        self.emit_acceptance(&i.task_id);
+        Ok(())
+    }
+
+    /// 把挂账带进新任务，作为新条目重新核验；通过时由结算关闭原条目。
+    pub(crate) fn acceptance_carry(&self, task_id: &str, ids: &[String]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut s = self.acceptance_db();
+        let project = s.get_task(task_id)?.project_id.unwrap_or_default();
+        let open = s.open_acceptance_items(&project)?;
+        let items: Vec<NewItem> = open
+            .into_iter()
+            .filter(|o| ids.contains(&o.item.id))
+            .map(|o| NewItem { quote: String::new(), text: o.item.text, kind: o.item.kind, platform: o.item.platform, required: true, origin_item_id: Some(o.item.id) })
+            .collect();
+        let added = s.add_acceptance_items(task_id, &items)?;
+        s.log_acceptance(task_id, None, None, None, "items_carried", &json!({"ids": added, "from": ids}))?;
+        Ok(())
     }
 
     // ------------------------------------------------------------ 用户的修改与决定

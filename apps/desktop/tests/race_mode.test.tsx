@@ -279,7 +279,7 @@ test("核验开关默认关；打开后随派活传入，赛马、接力与飞�
   await click(btn("取消接力", ".nt-bar"));
   await click($(".btn.send"));
   await flush(50);
-  expect(named("createTask")[0].at(-1)).toMatchObject({ acceptance: { criteria: [] } });
+  expect(named("createTask")[0].at(-1)).toMatchObject({ acceptance: { criteria: [], carry: [] } });
 });
 
 test("没开核验时不带任何核验参数；飞书提单没有开关", async () => {
@@ -290,4 +290,18 @@ test("没开核验时不带任何核验参数；飞书提单没有开关", async
   expect(named("createTask")[0].at(-1)).toMatchObject({ acceptance: null });
   await mount(<NewTaskPage key="2" initialPrompt="x" fromFeishu={{ itemId: "f1", title: "并发 401", sourceUrl: "", bindingTitle: "需求", itemType: "requirement" }} />);
   expect(btn("核验", ".nt-bar")).toBeUndefined();
+});
+
+test("项目有未闭环时出现一行提示，带入后自动打开核验并随派活传入", async () => {
+  known.createTask = () => ({ task: task("t1") });
+  known.acceptanceOpen = () => [{ id: "o1", text: "Windows 实测", task_title: "导出" }, { id: "o2", text: "补测试", task_title: "导出" }];
+  await mount(<NewTaskPage initialPrompt="修复并发" />);
+  expect($("[data-testid=open-items]")!.textContent).toContain("本项目有 2 件未闭环");
+  await click(btn("带入", "[data-testid=open-items]"));
+  await click(document.querySelectorAll<HTMLElement>(".acpt-open input")[1]);
+  await click(btn("带入 1 条"));
+  expect($("[data-testid=open-items]")!.textContent).toContain("已带入 1 件未闭环");
+  await click($(".btn.send"));
+  await flush(50);
+  expect(named("createTask")[0].at(-1)).toMatchObject({ acceptance: { criteria: [], carry: ["o1"] } });
 });

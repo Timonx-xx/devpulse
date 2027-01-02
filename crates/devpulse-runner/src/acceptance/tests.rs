@@ -634,3 +634,34 @@ async fn oversized_and_sensitive_files_cannot_be_judged() {
     assert!(v.acceptance.report.truncated.contains(&"src/export.rs".to_string()));
     assert!(!lock(&calls)[0].prompt.contains("abcdef"), "敏感文件正文不能发给模型");
 }
+
+/// 挂账 → 带入 → 通过后关闭原条目；全程只留在本机。
+#[tokio::test]
+async fn open_items_carry_over_close_with_evidence_and_stay_local() {
+    let rig = Rig::new(EDIT);
+    let id = rig.create("1. 设置页加一个导出入口\n2. 首页加一个导入入口").await;
+    rig.settle(&id).await;
+    assert!(rig.engine.acceptance_open(&rig.project).unwrap().is_empty(), "任务还开着，不算挂账");
+    rig.engine.acceptance_accept(&id).await.unwrap();
+    let open = rig.engine.acceptance_open(&rig.project).unwrap();
+    assert_eq!(open.len(), 2);
+    rig.engine.acceptance_close(&open.iter().find(|o| o.item.text.contains("导入")).unwrap().item.id).unwrap();
+    let left = rig.engine.acceptance_open(&rig.project).unwrap();
+    assert_eq!(left.len(), 1);
+
+    let input = NewTask { project_id: Some(rig.project.clone()), engine: Some("mock-worker".into()), ..Default::default() };
+    let opts = AcceptanceOptions { criteria: vec![], carry: vec![left[0].item.id.clone(), "别的编号".into()] };
+    let next = rig.engine.create_task(input, DispatchInput { text: "列表页加一个筛选按钮".into(), acceptance: Some(opts), ..Default::default() }).await.unwrap().task.id;
+    let n = rig.settle(&next).await;
+    assert_eq!(n.items.len(), 2, "带入的条目不挤掉这次的要求");
+    assert!(rig.received().contains("之前没闭环") && rig.received().contains("设置页加一个导出入口"));
+    assert!(rig.engine.acceptance_open(&rig.project).unwrap().is_empty(), "带入后不重复提醒");
+    rig.confirm(&next, &[&fake_tests(1, 0)]).await;
+    let n = rig.engine.acceptance_view(&next).await.unwrap().unwrap();
+    assert_eq!(rig.decide(&n, Decision::Tested).await.acceptance.state, AcceptanceState::Passed);
+    let origin = rig.db().acceptance_item(&left[0].item.id).unwrap();
+    assert_eq!(origin.closed_by.as_deref(), Some("evidence"));
+    // 同步给 Hub 的变更里没有任何核验数据
+    let sent: Vec<String> = rig.db().changes_since(0, 10_000).unwrap().into_iter().map(|c| c.entity).collect();
+    assert!(!sent.is_empty() && sent.iter().all(|e| !e.contains("acceptance")), "{sent:?}");
+}

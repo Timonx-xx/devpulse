@@ -2304,6 +2304,7 @@ impl Engine {
         let session = detail.sessions.last().cloned().ok_or_else(|| EngineError::Invalid("会话创建失败".into()))?;
         if let Some(opts) = &acceptance {
             self.acceptance_enable(&task_id, first.text.trim())?;
+            self.acceptance_carry(&task_id, &opts.carry)?;
             self.acceptance_draft(&task_id, first.text.trim(), opts.criteria.clone(), false);
         }
         self.emit_task(&task_id);

@@ -3154,3 +3154,8 @@ button.kbh-row:hover:not(:disabled), button.kbh-stale:hover:where(:not(:disabled
 .acpt-cmd pre { margin: 4px 0 0; padding: 8px; max-height: 200px; overflow: auto; border-radius: var(--r-md); background: var(--bg-code); font-size: var(--fs-caption); white-space: pre-wrap; overflow-wrap: anywhere; }
 .nt-verify { margin: 0 12px 4px; color: var(--text-secondary); font-size: var(--fs-caption); }
 .acpt-note { margin: 0; color: var(--text-secondary); font-size: var(--fs-caption); }
+.nt-verify .link { margin-left: 6px; }
+.acpt-open { list-style: none; margin: 0; padding: 0; max-height: 320px; overflow-y: auto; }
+.acpt-open li { display: flex; align-items: flex-start; gap: 8px; padding: 6px 0; }
+.acpt-open label { flex: 1; min-width: 0; display: flex; align-items: flex-start; gap: 8px; cursor: pointer; overflow-wrap: anywhere; }
+.acpt-open small { display: block; color: var(--text-tertiary); font-size: var(--fs-caption); }

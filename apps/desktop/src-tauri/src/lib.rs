@@ -4625,6 +4625,8 @@ pub fn run() {
             acceptance::acceptance_commands,
             acceptance::acceptance_set_commands,
             acceptance::acceptance_approve,
+            acceptance::acceptance_open,
+            acceptance::acceptance_close,
             acceptance::acceptance_stop,
             relay_create,
             relay_start,

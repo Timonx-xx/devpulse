@@ -25,6 +25,7 @@ import { AgentPicker, fetchModelsCached, ModelPicker, useAgentModel } from "../c
 import { useMention } from "../components/MentionInput";
 import { RelayPlanEditor } from "../components/RelayPlanEditor";
 import { draftOf, draftProblem, parseRelay, planOf, ROLE_LABEL, type RelayDraft } from "../relay";
+import { OpenItemsRow, useOpenItems } from "../components/OpenItems";
 import { RaceAddButton, RaceRosterStrip } from "../components/RaceRosterStrip";
 import { agentDisplayName } from "../agent";
 import { choiceKey, loadChoice } from "../modelChoice";
@@ -162,6 +163,7 @@ export function NewTaskPage({
   const [extraLanes, setExtraLanes] = useState<RaceLane[]>([]);
   const racing = extraLanes.length > 0;
   const [verify, setVerify] = useState(false);
+  const [carry, setCarry] = useState<string[]>([]);
   // 接力：多个 Agent 在同一工作区依次规划、执行、检查；与赛马互斥
   const [relay, setRelay] = useState<RelayDraft | null>(null);
   const [relayIgnored, setRelayIgnored] = useState(false);
@@ -258,6 +260,8 @@ export function NewTaskPage({
   // 赛马、接力各有自己的结算；飞书提单与胶囊暂不接入核验
   const canVerify = !racing && !relay && !externalBot && !scratch && hasLocalRepo && !fromFeishu && !fromCapsule;
   const verifying = verify && canVerify;
+  const [openItems, reloadOpenItems] = useOpenItems(projectId || null, canVerify);
+  const carried = openItems.filter((i) => carry.includes(i.id)).map((i) => i.id);
   const relayBlocked = !relay ? null : scratch || !hasLocalRepo ? "接力要在绑定了本机 Git 仓库的项目里进行" : draftProblem(relay);
   const relayFound = useMemo(() => (relay || relayIgnored || !prompt.includes("@") ? null : parseRelay(prompt, mention.targets)), [prompt, mention.targets, relay, relayIgnored]);
   const openRelay = () => {
@@ -769,7 +773,7 @@ export function NewTaskPage({
           task_profile: taskProfileOverride,
           slot_overrides: slotOverrides,
           security_policy: nextReadOnly ? "read_only" : securityPolicy,
-          acceptance: verifying && !nextScratch ? { criteria: reqDraft?.acceptance_criteria ?? [] } : null,
+          acceptance: verifying && !nextScratch ? { criteria: reqDraft?.acceptance_criteria ?? [], carry: carried } : null,
         },
       );
       const ids = race ? race.entries.map((x) => x.task_id) : [d!.task.id];
@@ -1421,6 +1425,7 @@ export function NewTaskPage({
               {noImage && <p className="att-warn"><Icon name="alert" size={13} />{chosen!.name} 不支持图片，请切换模型或移除图片</p>}
 
               {verifying && <p className="nt-verify">逐条核对需求，没有证据不算完成。</p>}
+              {canVerify && <OpenItemsRow items={openItems} carry={verifying ? carried : []} onCarry={(ids) => { setCarry(ids); if (ids.length) setVerify(true); }} onChanged={reloadOpenItems} />}
               <div className={"nt-bar" + (racing ? " racing" : "")}>
                 <div className="bar-start">
                   <button className="btn icon ghost attach" title="添加图片或文件" aria-label="添加图片或文件" onClick={att.choose}>

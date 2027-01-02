@@ -345,6 +345,8 @@ export interface AcceptanceItem {
   decision: AcceptanceDecision | "deferred" | null; origin_item_id: string | null;
   standing: "pending" | "gap" | "passed" | "tested" | "waived" | "deferred" | "dropped";
 }
+/** 项目里还没闭环的条目；只在本机显示。 */
+export type OpenAcceptanceItem = Omit<AcceptanceItem, "standing"> & { task_id: string; task_title: string };
 export interface NewAcceptanceItem { text: string; kind: AcceptanceItemKind; platform?: string | null; required: boolean }
 /** 一次核验的整体事实；`waiting` 说明命令为什么没有运行。 */
 export interface AcceptanceReport {
@@ -3439,6 +3441,8 @@ export const api = {
   acceptanceCommands: (taskId: string) => invoke<{ commands: string[]; confirmed: boolean }>("acceptance_commands", { taskId }),
   acceptanceSetCommands: (taskId: string, commands: string[]) => invoke<AcceptanceView>("acceptance_set_commands", { taskId, commands }),
   acceptanceApprove: (taskId: string) => invoke<AcceptanceView>("acceptance_approve", { taskId }),
+  acceptanceOpen: (projectId: string) => invoke<OpenAcceptanceItem[]>("acceptance_open", { projectId }),
+  acceptanceClose: (itemId: string) => invoke<void>("acceptance_close", { itemId }),
   acceptanceRerun: (taskId: string) => invoke<AcceptanceView>("acceptance_rerun", { taskId }),
   acceptanceStop: (taskId: string) => invoke<boolean>("acceptance_stop", { taskId }),
   relayView: (taskId: string) => invoke<RelayView | null>("relay_view", { taskId }),
