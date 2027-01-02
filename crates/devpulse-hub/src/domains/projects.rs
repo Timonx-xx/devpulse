@@ -534,10 +534,12 @@ pub async fn get_team_meta(State(hub): State<Hub>, headers: HeaderMap) -> ApiRes
     hub.auth_db(&db, &headers)?;
     let (team_id, name) = load_team_meta(&db)?;
     let require_commit_hook = load_team_require_commit_hook(&db).unwrap_or(false);
+    let personal = crate::pairing::personal(&db)?;
     Ok(Json(json!({
         "team_id": team_id,
         "name": name,
         "require_commit_hook": require_commit_hook,
+        "personal": personal,
     })))
 }
 

@@ -2840,8 +2840,13 @@ async fn pairing_personal_setup_recovery_expiry_and_cancel() {
     let h = hub();
     let req = serde_json::from_value(json!({"username":"owner","personal":true})).unwrap();
     let result = create_user(&h, &req, true).unwrap().0;
+    assert_eq!(result["personal"], json!(true));
     let auth = headers(result["token"].as_str().unwrap());
     assert!(pairing::personal(&h.db()).unwrap());
+    let health = health_payload(&h, None).unwrap();
+    assert_eq!(health["personal"], json!(true));
+    let team_meta = projects::get_team_meta(State(h.clone()), auth.clone()).await.unwrap().0;
+    assert_eq!(team_meta["personal"], json!(true));
     let invite = serde_json::from_value(json!({"role":"member","max_uses":1,"ttl_hours":24})).unwrap();
     assert!(create_invite(State(h.clone()), auth.clone(), Json(invite)).await.is_err());
     let old = pairing::from_cli(&h,"owner").unwrap();
@@ -2853,5 +2858,6 @@ async fn pairing_personal_setup_recovery_expiry_and_cancel() {
     let _ = pairing::cancel(State(h.clone()), auth).await.unwrap();
     assert!(claim(&h,&cancelled).await.is_err());
     let valid = pairing::from_cli(&h,"owner").unwrap();
-    assert!(claim(&h,&valid).await.is_ok());
+    let paired = claim(&h,&valid).await.unwrap().0;
+    assert_eq!(paired["personal"], json!(true));
 }

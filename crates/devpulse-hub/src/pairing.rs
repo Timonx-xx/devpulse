@@ -96,10 +96,11 @@ pub async fn redeem(State(hub): State<Hub>, Json(req): Json<Claim>) -> ApiResult
     tx.execute("DELETE FROM pairing_codes WHERE user_id=?1", [&user.id])?;
     let token = hub.issue_token(&tx, &user.id, Some(&req.device))?;
     let (team_id, team_name) = projects::load_team_meta(&tx)?;
+    let is_personal = personal(&tx)?;
     audit::log_user(&tx, &user, "device.paired", &user.id, json!({}))?;
     tx.commit()?;
     Ok(Json(
-        json!({"token":token,"user":user.json(),"team_id":team_id,"team_name":team_name}),
+        json!({"token":token,"user":user.json(),"team_id":team_id,"team_name":team_name,"personal":is_personal}),
     ))
 }
 

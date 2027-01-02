@@ -530,6 +530,7 @@ export interface HubSpaceState {
   connected: boolean;
   user: any;
   require_commit_hook?: boolean;
+  personal?: boolean;
 }
 export interface TeamActivityItem {
   id: string;
@@ -1465,6 +1466,7 @@ export interface HubProbeResult {
   protocol_error: string | null;
   initialized: boolean;
   closed: boolean;
+  personal?: boolean | null;
   team_id: string | null;
   team_name: string | null;
   migration_status: "active" | "frozen" | "migrated" | string;

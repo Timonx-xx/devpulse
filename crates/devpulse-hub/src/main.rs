@@ -607,9 +607,10 @@ fn create_user(hub: &Hub, req: &SetupReq, setup: bool) -> Result<Json<Value>, Ap
     }
     let token = hub.issue_token(&db, &id, req.device.as_deref())?;
     let (team_id, team_name) = projects::load_team_meta(&db)?;
+    let personal = pairing::personal(&db)?;
     db.commit()?;
     hub.stream.notify_team("contacts.updated", &id);
-    Ok(Json(json!({"token": token, "user": user.json(), "team_id": team_id, "team_name": team_name})))
+    Ok(Json(json!({"token": token, "user": user.json(), "team_id": team_id, "team_name": team_name, "personal": personal})))
 }
 
 /// 本程序具备的可选能力，桌面端据此判断功能是否可用；新增能力时追加。
@@ -652,6 +653,7 @@ fn health_payload(hub: &Hub, configured_token: Option<&str>) -> Result<Value, Ap
     let users: i64 = db.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?;
     let closed: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM team_closure)", [], |r| r.get(0))?;
     let (team_id, team_name) = projects::load_team_meta(&db)?;
+    let personal = pairing::personal(&db)?;
     let mig = migration::load_state(&db);
     Ok(json!({
         "ok": true,
@@ -667,6 +669,7 @@ fn health_payload(hub: &Hub, configured_token: Option<&str>) -> Result<Value, Ap
         "features": FEATURES,
         "initialized": users > 0,
         "closed": closed,
+        "personal": personal,
         "team_id": team_id,
         "team_name": team_name,
         "migration_status": mig.status,

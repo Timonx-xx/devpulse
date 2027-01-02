@@ -63,6 +63,7 @@ pub struct HubState {
     pub connected: bool,
     pub user: Option<Value>,
     pub require_commit_hook: bool,
+    pub personal: bool,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -74,6 +75,7 @@ pub struct HubSpaceState {
     pub connected: bool,
     pub user: Option<Value>,
     pub require_commit_hook: bool,
+    pub personal: bool,
 }
 
 pub struct HubAuthResult {
@@ -81,6 +83,7 @@ pub struct HubAuthResult {
     pub user: Value,
     pub team_id: Option<String>,
     pub team_name: Option<String>,
+    pub personal: Option<bool>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -96,6 +99,7 @@ pub struct HubProbeResult {
     pub protocol_error: Option<String>,
     pub initialized: bool,
     pub closed: bool,
+    pub personal: Option<bool>,
     pub team_id: Option<String>,
     pub team_name: Option<String>,
     pub migration_status: String,
@@ -114,6 +118,10 @@ fn user_meta_key(space_id: &str) -> String {
 
 fn require_hook_meta_key(space_id: &str) -> String {
     format!("hub_require_commit_hook:{space_id}")
+}
+
+fn personal_meta_key(space_id: &str) -> String {
+    format!("hub_personal:{space_id}")
 }
 
 pub fn kb_team_dir(data_dir: &Path, space_id: &str) -> PathBuf {
@@ -269,6 +277,7 @@ impl HubClient {
                     .flatten()
                     .and_then(|raw| serde_json::from_str(&raw).ok());
                 let require_commit_hook = self.is_commit_hook_enforced(s, &sp.id);
+                let personal = self.is_personal(s, &sp.id);
                 Some(HubSpaceState {
                     space_id: sp.id.clone(),
                     team_id: sp.team_id,
@@ -277,6 +286,7 @@ impl HubClient {
                     connected,
                     user,
                     require_commit_hook,
+                    personal,
                 })
             })
             .collect()
@@ -297,6 +307,23 @@ impl HubClient {
 
     pub fn set_commit_hook_enforced(&self, s: &mut Store, space_id: &str, enforced: bool) {
         let _ = s.meta_set(&require_hook_meta_key(space_id), Some(if enforced { "1" } else { "0" }));
+    }
+
+    pub fn is_personal(&self, s: &Store, space_id: &str) -> bool {
+        let Ok(sp) = s.get_space(space_id) else {
+            return false;
+        };
+        if sp.kind != SpaceKind::Team {
+            return false;
+        }
+        s.meta_get(&personal_meta_key(space_id))
+            .ok()
+            .flatten()
+            .is_some_and(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"))
+    }
+
+    pub fn set_personal(&self, s: &mut Store, space_id: &str, personal: bool) {
+        let _ = s.meta_set(&personal_meta_key(space_id), Some(if personal { "1" } else { "0" }));
     }
 
     pub fn resolve_space_id(&self, s: &Store, requested: Option<&str>) -> Option<String> {
@@ -325,6 +352,7 @@ impl HubClient {
                 connected: false,
                 user: None,
                 require_commit_hook: false,
+                personal: false,
             };
         };
         match self.list_spaces(s).into_iter().find(|x| x.space_id == sid) {
@@ -336,6 +364,7 @@ impl HubClient {
                 connected: sp.connected,
                 user: sp.user,
                 require_commit_hook: sp.require_commit_hook,
+                personal: sp.personal,
             },
             None => HubState {
                 space_id: None,
@@ -345,6 +374,7 @@ impl HubClient {
                 connected: false,
                 user: None,
                 require_commit_hook: false,
+                personal: false,
             },
         }
     }
@@ -383,6 +413,11 @@ fn is_valid_hub_service(service: Option<&str>) -> bool {
         }
         let base = normalize(url)?;
         self.handshake(&base).await?;
+        let req_personal = if kind == "setup" {
+            body.get("personal").and_then(Value::as_bool)
+        } else {
+            None
+        };
         body["device"] = json!(device);
         let resp = self.http.post(format!("{base}/api/{kind}")).header(protocol::HEADER_MIAOMO, protocol::CURRENT).header(protocol::HEADER, protocol::CURRENT).json(&body).send().await.map_err(net_err)?;
         let v = parse(resp).await?;
@@ -390,7 +425,8 @@ fn is_valid_hub_service(service: Option<&str>) -> bool {
         let user = v.get("user").cloned().unwrap_or(Value::Null);
         let team_id = v.get("team_id").and_then(Value::as_str).map(str::to_string);
         let team_name = v.get("team_name").and_then(Value::as_str).map(str::to_string);
-        Ok(HubAuthResult { token, user, team_id, team_name })
+        let personal = v.get("personal").and_then(Value::as_bool).or(req_personal);
+        Ok(HubAuthResult { token, user, team_id, team_name, personal })
     }
 
     /// 探测任意 Hub 地址的健康状态、能力列表、迁移状态与 `team_id` 一致性（绕过 60 秒握手缓存）。
@@ -426,6 +462,7 @@ fn is_valid_hub_service(service: Option<&str>) -> bool {
         let has_migration_feature = features.iter().any(|f| f == "hub_migration");
         let initialized = v["initialized"].as_bool().unwrap_or(false);
         let closed = v["closed"].as_bool().unwrap_or(false);
+        let personal = v.get("personal").and_then(Value::as_bool);
         let team_id = v["team_id"]
             .as_str()
             .map(str::trim)
@@ -479,6 +516,7 @@ fn is_valid_hub_service(service: Option<&str>) -> bool {
             protocol_error,
             initialized,
             closed,
+            personal,
             team_id,
             team_name,
             migration_status,
@@ -570,6 +608,9 @@ fn is_valid_hub_service(service: Option<&str>) -> bool {
         if let Some(meta) = team_meta {
             if let Some(req_hook) = meta.get("require_commit_hook").and_then(Value::as_bool) {
                 self.set_commit_hook_enforced(&mut s, space_id, req_hook);
+            }
+            if let Some(personal) = meta.get("personal").and_then(Value::as_bool) {
+                self.set_personal(&mut s, space_id, personal);
             }
             adopt_team_name(&mut s, space_id, &meta);
         }

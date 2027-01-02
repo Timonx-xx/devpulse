@@ -3667,6 +3667,9 @@ async fn hub_auth(st: State<'_, AppState>, url: String, kind: String, body: Valu
             .map_err(err)?;
         st.hub
             .set_session(&mut s, &sp.id, Some(&clean_url), Some(&res.token), Some(&res.user))?;
+        if let Some(personal) = res.personal {
+            st.hub.set_personal(&mut s, &sp.id, personal);
+        }
         let _ = s.hub_cursor_clear(&sp.id);
         let _ = s.meta_set("hub_active_space_id", Some(&sp.id));
         sp
