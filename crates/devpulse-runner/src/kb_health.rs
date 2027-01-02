@@ -51,6 +51,15 @@ pub struct LongDoc {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct IndexabilityIssue {
+    pub path: String,
+    pub title: String,
+    /// `generic_title`（标题过于笼统）| `duplicate_title`（标题重复）| `missing_headings`（超长无二级标题）
+    pub reason: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct KbHealth {
     /// 文档总数，不含 Apifox 接口条目
     pub total: usize,
@@ -66,6 +75,9 @@ pub struct KbHealth {
     pub refs: Vec<DocRef>,
     pub unreferenced: usize,
     pub long_docs: Vec<LongDoc>,
+    /// Skills 静态标题目录可索引性体检（标题笼统、重复标题、超长无二级标题）
+    #[serde(default)]
+    pub indexability_issues: Vec<IndexabilityIssue>,
 }
 
 static MD_LINK: LazyLock<Regex> =
@@ -252,6 +264,66 @@ pub fn compute_from_entries(
     }
     long_docs.sort_by(|a, b| (b.reason == "skipped").cmp(&(a.reason == "skipped")).then(b.bytes.cmp(&a.bytes)));
 
+    // 可索引性体检（仅检查活跃文档，不含变更流水与历史快照）：帮助 Agent 仅靠静态标题准确选读
+    let active_docs: Vec<&&Entry> = docs.iter().filter(|e| !archival(e)).collect();
+    let mut title_counts: HashMap<String, usize> = HashMap::new();
+    for e in &active_docs {
+        let key = e.title.trim().to_lowercase();
+        if !key.is_empty() {
+            *title_counts.entry(key).or_default() += 1;
+        }
+    }
+    let mut indexability_issues: Vec<IndexabilityIssue> = Vec::new();
+    for e in &active_docs {
+        let trimmed_title = e.title.trim();
+        let low = trimmed_title.to_lowercase();
+        let is_generic = matches!(
+            low.as_str(),
+            "readme"
+                | "index"
+                | "doc"
+                | "docs"
+                | "note"
+                | "notes"
+                | "draft"
+                | "todo"
+                | "untitled"
+                | "文档"
+                | "说明"
+                | "笔记"
+                | "草稿"
+                | "未命名"
+                | "目录"
+                | "记录"
+        ) || (trimmed_title.chars().count() <= 2 && e.description.trim().is_empty());
+        if is_generic {
+            indexability_issues.push(IndexabilityIssue {
+                path: e.path.clone(),
+                title: e.title.clone(),
+                reason: "generic_title".into(),
+                detail: "标题过于笼统，建议改为具体业务主题或在文件头补充 description".into(),
+            });
+        } else if title_counts.get(&low).copied().unwrap_or(0) > 1 {
+            indexability_issues.push(IndexabilityIssue {
+                path: e.path.clone(),
+                title: e.title.clone(),
+                reason: "duplicate_title".into(),
+                detail: "与仓库内其他文档标题重复，容易让 Agent 选读混淆".into(),
+            });
+        }
+        let tokens = knowledge::estimate_tokens(&e.body);
+        let has_h2 = e.body.lines().any(|l| l.trim_start().starts_with("## "));
+        if tokens > 1200 && !has_h2 {
+            indexability_issues.push(IndexabilityIssue {
+                path: e.path.clone(),
+                title: e.title.clone(),
+                reason: "missing_headings".into(),
+                detail: format!("篇幅约 {tokens} token 且缺少 ## 二级标题，不利于分段选读"),
+            });
+        }
+    }
+    indexability_issues.sort_by(|a, b| a.reason.cmp(&b.reason).then_with(|| a.path.cmp(&b.path)));
+
     KbHealth {
         total: docs.len(),
         api_entries: apis.len(),
@@ -264,6 +336,7 @@ pub fn compute_from_entries(
         unreferenced: docs.len() - refs.len(),
         refs,
         long_docs,
+        indexability_issues,
     }
 }
 
@@ -319,6 +392,16 @@ mod tests {
         let cached = knowledge::list_with_overlays(Some(&root), &[]);
         let h2 = compute_from_entries(Some(&root), &cached, None, Some(&ends), &uses, 2500);
         assert_eq!((h2.total, h2.stale, h2.fresh, h2.unreferenced, h2.long_docs.len()), (h.total, h.stale, h.fresh, h.unreferenced, h.long_docs.len()));
+
+        // 可索引性体检：检测笼统标题、重复标题、超长无二级标题
+        put("docs/notes.md", "# notes\n随便写点笔记\n");
+        put("docs/dup1.md", "# 重复的架构文档\n正文 1\n");
+        put("docs/dup2.md", "# 重复的架构文档\n正文 2\n");
+        let h3 = compute(Some(&root), &[], Some(&ends), &uses, 2500);
+        assert!(h3.indexability_issues.iter().any(|i| i.path == "docs/notes.md" && i.reason == "generic_title"));
+        assert!(h3.indexability_issues.iter().any(|i| i.path == "docs/dup1.md" && i.reason == "duplicate_title"));
+        assert!(h3.indexability_issues.iter().any(|i| i.path == "docs/dup2.md" && i.reason == "duplicate_title"));
+        assert!(h3.indexability_issues.iter().any(|i| i.path == "docs/guide/长.md" && i.reason == "missing_headings"));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

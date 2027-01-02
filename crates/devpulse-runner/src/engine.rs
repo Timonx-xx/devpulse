@@ -201,7 +201,7 @@ fn default_kb_l0_max_tokens() -> usize {
     knowledge::DEFAULT_L0_TARGET_TOKENS
 }
 
-pub const KB_BUDGET_VERSION: u32 = 2;
+pub const KB_BUDGET_VERSION: u32 = 3;
 
 fn default_kb_budget_version() -> u32 {
     0
@@ -1337,12 +1337,13 @@ impl Engine {
             Some(mut parsed) => {
                 let mut migrated = false;
                 if parsed.kb_budget_version < KB_BUDGET_VERSION {
-                    // INJ-02 老配置平滑迁移：未手动改过旧默认 (2500 / 1500) 自动切新分级默认 (800 / 400)；
-                    // 曾显式改过任一数值的保留用户设定。
-                    if !parsed.kb_budget_customized
-                        && parsed.kb_l0_max_tokens == knowledge::LEGACY_DEFAULT_L0_TARGET_TOKENS
-                        && parsed.kb_l1_max_tokens == knowledge::LEGACY_DEFAULT_L1_TARGET_TOKENS
-                    {
+                    // 平滑迁移至 v3（Skills 静态标题目录默认：L0 500 / 目录 1200）：
+                    // 未手动改过 v1 (2500/1500) 或 v2 (800/400) 默认值的自动升级；曾显式自定义过任一数值的保留用户设定。
+                    let is_legacy_v1 = parsed.kb_l0_max_tokens == knowledge::LEGACY_DEFAULT_L0_TARGET_TOKENS
+                        && parsed.kb_l1_max_tokens == knowledge::LEGACY_DEFAULT_L1_TARGET_TOKENS;
+                    let is_legacy_v2 = parsed.kb_l0_max_tokens == knowledge::LEGACY_V2_DEFAULT_L0_TARGET_TOKENS
+                        && parsed.kb_l1_max_tokens == knowledge::LEGACY_V2_DEFAULT_L1_TARGET_TOKENS;
+                    if !parsed.kb_budget_customized && (is_legacy_v1 || is_legacy_v2) {
                         parsed.kb_l0_max_tokens = knowledge::DEFAULT_L0_TARGET_TOKENS;
                         parsed.kb_l1_max_tokens = knowledge::DEFAULT_L1_TARGET_TOKENS;
                         parsed.kb_budget_customized = false;
@@ -5414,6 +5415,30 @@ impl Engine {
                     if tool_kind == "edit" {
                         self.emit(EngineEvent::DiffUpdated { task_id: h.task_id.clone(), turn_id: turn_id.clone() });
                     }
+                    // 追踪 ACP Agent 自主选读本地知识库文件（read_file / view_file / shell cat 等）
+                    let low_title = resolved_title.to_lowercase();
+                    if matches!(tool_kind, "read" | "execute" | "search")
+                        || low_title.contains("read")
+                        || low_title.contains("file")
+                        || low_title.contains("cat")
+                        || low_title.contains("docs/")
+                        || low_title.contains(".ai/")
+                    {
+                        let mut probe = resolved_title.clone();
+                        if let Some(raw_in) = upd.get("rawInput") {
+                            for key in ["path", "Path", "file_path", "filePath", "command", "CommandLine"] {
+                                if let Some(s) = raw_in.get(key).and_then(Value::as_str) {
+                                    probe.push(' ');
+                                    probe.push_str(s);
+                                }
+                            }
+                            if let Some(s) = raw_in.as_str() {
+                                probe.push(' ');
+                                probe.push_str(s);
+                            }
+                        }
+                        self.on_kb_local_read(&h.task_id, &turn_id, &probe);
+                    }
                     if first_terminal && (detected_plan_tool.is_none() || status == "failed") {
                         let obs = acp_tool_observation(tool_kind, &resolved_title, status, upd.get("rawInput"), upd.get("rawOutput"));
                         self.observe_turn_guard(&h.task_id, &h.session_id, &turn_id, None, obs);
@@ -6218,8 +6243,19 @@ impl Engine {
                     if let Ok(Some(it)) = lock(&engine.store).append_item(&turn_id, kind, eid, &payload) {
                         engine.emit(EngineEvent::ItemAppended { task_id: task_id.clone(), item: it });
                     }
-                    if kind == ItemKind::Command || name.eq_ignore_ascii_case("read") {
-                        engine.on_kb_local_read(&task_id, &turn_id, &target);
+                    let name_low = name.to_lowercase();
+                    if kind == ItemKind::Command
+                        || matches!(name_low.as_str(), "read" | "read_file" | "view_file" | "cat" | "grep" | "glob")
+                        || name_low.contains("read")
+                    {
+                        let mut probe = target.clone();
+                        for key in ["file_path", "path", "Path", "filePath"] {
+                            if let Some(s) = input.get(key).and_then(Value::as_str) {
+                                probe.push(' ');
+                                probe.push_str(s);
+                            }
+                        }
+                        engine.on_kb_local_read(&task_id, &turn_id, &probe);
                     }
                     engine.track_tool(&turn_id, &id, true);
                     if kind == ItemKind::FileChange {
@@ -7273,9 +7309,12 @@ impl Engine {
         Some(plan)
     }
 
-    /// 在步骤流里留痕：这一轮附带了哪些条目与完整全口径上下文账单（即便 0 篇注入也保留档位与指令/MCP 账单）。
+    /// 在步骤流里留痕：这一轮附带了哪些条目与完整全口径上下文账单（即便 0 篇平铺但含折叠目录或档位信息也保留账单）。
     fn record_knowledge_plan(&self, task_id: &str, tid: Option<&str>, turn_id: &str, plan: &knowledge::KnowledgePlan) {
-        if plan.manifest.items.is_empty() && plan.manifest.task_profile.is_empty() {
+        if plan.manifest.items.is_empty()
+            && plan.manifest.collapsed_buckets.is_empty()
+            && plan.manifest.task_profile.is_empty()
+        {
             return;
         }
         if let Some(tid) = tid
@@ -10125,18 +10164,42 @@ fn text_for_fail_turn(store: &Store, task_id: &str) -> String {
 }
 
 static LOCAL_KB_PATH_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-    regex::Regex::new(r#"(?:^|[\s"'`(=])((?:[A-Za-z0-9_.-]+/)*(?:docs|\.ai)/[A-Za-z0-9_./-]+\.md)\b"#).unwrap()
+    regex::Regex::new(r#"(?:^|[\s"'`(=])((?:[A-Za-z]:)?(?:[\\/][^"'`\s()]+)*?[\\/]?|(?:[A-Za-z0-9_.-]+/)*)((?:docs|\.ai)/[A-Za-z0-9_./-]+\.md)\b"#).unwrap()
 });
 
-/// 从 Shell 命令或本地文件读取目标中提取直读的知识库相对路径（INJ-03：衡量 L1 有效命中率）。
+/// 从 Shell 命令或 Claude/ACP `read_file` 工具参数中提取直读的知识库相对路径（兼容绝对路径与子项目路径）。
 pub fn extract_local_kb_paths(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for cap in LOCAL_KB_PATH_RE.captures_iter(text) {
-        if let Some(m) = cap.get(1) {
-            let norm = m.as_str().trim_start_matches("./").replace('\\', "/");
-            if !out.iter().any(|p| p == &norm) {
-                out.push(norm);
+        let Some(tail) = cap.get(2) else { continue };
+        let prefix_raw = cap.get(1).map(|m| m.as_str()).unwrap_or("").replace('\\', "/");
+        let tail_str = tail.as_str().replace('\\', "/");
+        let candidate = if prefix_raw.is_empty() || prefix_raw == "./" {
+            tail_str
+        } else if prefix_raw.starts_with('/') || prefix_raw.contains(':') {
+            // 绝对路径（如 /Users/.../repo/apps/web/.ai/AGENT_RULES.md 或 /Users/.../repo/docs/a.md）：
+            // 若紧邻 .ai/docs 的前两级像子项目目录（apps/xxx、packages/xxx、services/xxx 等）则保留子项目作用域，否则回退为 docs/... 或 .ai/...
+            let segs: Vec<&str> = prefix_raw.split('/').filter(|s| !s.is_empty()).collect();
+            let subproj = if segs.len() >= 2
+                && matches!(
+                    segs[segs.len() - 2],
+                    "apps" | "packages" | "services" | "crates" | "clients" | "frontend" | "backend" | "code"
+                )
+            {
+                Some(format!("{}/{}/", segs[segs.len() - 2], segs[segs.len() - 1]))
+            } else {
+                None
+            };
+            match subproj {
+                Some(sp) => format!("{sp}{tail_str}"),
+                None => tail_str,
             }
+        } else {
+            let p = prefix_raw.trim_start_matches("./");
+            format!("{p}{tail_str}")
+        };
+        if !out.iter().any(|p| p == &candidate) {
+            out.push(candidate);
         }
     }
     out
@@ -10258,6 +10321,7 @@ fn compact_item(item: &Value) -> Value {
         c.retain(|x| {
             !x.get("text").and_then(Value::as_str).is_some_and(|t| {
                 t.starts_with(knowledge::STATIC_PREFIX_TAG)
+                    || t.starts_with(knowledge::STATIC_INDEX_TAG)
                     || t.starts_with(knowledge::INJECT_TAG)
                     || t.starts_with(attach::FILES_TAG)
                     || t.starts_with(agents::dedup::RULE_ARBITRATION_TAG)
@@ -10780,6 +10844,12 @@ mod tests {
 
         let paths = extract_local_kb_paths("cat docs/pitfalls/pay-callback.md && sed -n '1,40p' apps/web/.ai/AGENT_RULES.md");
         assert_eq!(paths, vec!["docs/pitfalls/pay-callback.md", "apps/web/.ai/AGENT_RULES.md"]);
+
+        // 绝对路径（Claude / ACP read_file 工具参数）同样准确提取相对知识库路径
+        let abs_paths = extract_local_kb_paths(
+            "read_file /Users/dev/worktrees/demo/docs/overview.md /Users/dev/worktrees/demo/apps/web/.ai/AGENT_RULES.md",
+        );
+        assert_eq!(abs_paths, vec!["docs/overview.md", "apps/web/.ai/AGENT_RULES.md"]);
     }
 
     #[tokio::test]
@@ -11888,10 +11958,11 @@ for raw in sys.stdin:
         assert!(a0.windows(2).any(|w| w == ["--model", "claude-sonnet-4-6"]), "不换小模型");
         assert_eq!(calls[0]["mode"].as_str(), Some("plan"));
         assert!(prompt_of(0).contains("只读分析定位"));
-        assert!(!prompt_of(0).contains("必读总规范"), "INJ-02：Tier-A 只读定位首轮 L0 应为 0");
+        // Skills 范式：首轮注入一次项目静态前缀（未覆盖硬规范 + 静态标题目录）
+        assert!(prompt_of(0).contains("必读总规范"), "首轮应注入未被原生文件覆盖的 L0 硬规范");
 
         // 验证 P0 + TS-02 + TS-03：第 2 轮（重启后开始执行 StandardEdit）走 --resume、不带 --append-system-prompt、
-        // --disallowedTools 仍为空（跨阶段一致）、且同会话锁首轮 effort=low（重启后亦保持一致）
+        // --disallowedTools 仍为空（跨阶段一致）、同会话锁首轮 effort=low，且首轮已注入静态前缀不再重发
         let a1 = args_of(1);
         assert!(a1.windows(2).any(|w| w == ["--resume", "cl-ts-1"]));
         assert!(!a1.iter().any(|x| x == "--append-system-prompt"), "续接轮不得改写系统提示词");
@@ -11900,7 +11971,7 @@ for raw in sys.stdin:
         assert!(a1.windows(2).any(|w| w == ["--effort", "low"]), "P0：同会话锁首轮 effort=low 保护缓存");
         assert_eq!(calls[1]["mode"].as_str(), Some("acceptEdits"));
         assert!(prompt_of(1).contains("已解除只读限制"));
-        assert!(prompt_of(1).contains("必读总规范"), "进入执行阶段首次应注入 L0 规范");
+        assert!(!prompt_of(1).contains("必读总规范"), "TS-03：重启后追问已注入的 L0 不得重发");
 
         // 验证 P0 长驻复用 + set_permission_mode 热切：第 3 轮在同 Engine 实例内切回只读，复用同一子进程 PID！
         assert_eq!(calls[2]["pid"], calls[1]["pid"], "P0：第 3 轮必须复用第 2 轮的长驻 Claude 进程，不重新拉起");

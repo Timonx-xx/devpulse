@@ -1,6 +1,7 @@
-//! 按项目/会话隔离的只读知识库与增量 Diff 回环 MCP 服务（L2 按需检索与分页读取）。
+//! 按项目/会话隔离的只读知识库与增量 Diff 回环 MCP 服务（L2/L3 按需目录钻取、检索与分页读取）。
 //!
-//! 暴露三个严格只读工具：
+//! 暴露四个严格只读工具：
+//! - `list_project_docs(prefix?, category?, scope?, limit?)`：按目录前缀/分类/作用域钻取知识库标题目录（承接超大库折叠目录，≤ 2,000 tokens）；
 //! - `search_project_docs(query, category?, limit?)`：跨本机 `docs/`、`.ai/` 与共享叠加层词法检索，返回 Top-N 命中片段与行号（≤ 2,000 tokens）；
 //! - `read_project_doc(path, start_line?, max_lines?)`：安全只读分页读取文档，单次硬限 2,500 tokens，超限返回 `next_start_line`；
 //! - `read_incremental_diff(base_ref?, head_ref?, path?, stat_only?, start_line?, max_lines?, max_chars?)`：按需分页拉取增量 Git Diff（支持仅拉文件清单，自动跳过敏感文件并受行数/字符/Token 硬限）。
@@ -179,7 +180,12 @@ impl KbMcpService {
         let enabled_tools = if diff_only {
             vec!["read_incremental_diff"]
         } else {
-            vec!["read_incremental_diff", "read_project_doc", "search_project_docs"]
+            vec![
+                "list_project_docs",
+                "read_incremental_diff",
+                "read_project_doc",
+                "search_project_docs",
+            ]
         };
         json!({
             "enabled": true,
@@ -235,8 +241,35 @@ impl KbMcpService {
 }
 
 fn tool_definitions() -> Value {
-    // 严格按工具名 ASCII 字典序排列（read_incremental_diff < read_project_doc < search_project_docs）
+    // 严格按工具名 ASCII 字典序排列（list_project_docs < read_incremental_diff < read_project_doc < search_project_docs）
     json!([
+        {
+            "name": "list_project_docs",
+            "description": "只读列出项目知识库目录标题（承接折叠目录与远端/免仓库二级钻取，按路径字典序返回，单次 ≤ 2000 tokens）。支持按路径前缀、分类或子项目作用域过滤。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "prefix": {
+                        "type": "string",
+                        "description": "可选路径前缀，如 docs/guides、@apifox、@feishu、apps/web/.ai"
+                    },
+                    "category": {
+                        "type": "string",
+                        "description": "可选分类过滤：rule / sop / decision / architecture / pitfall / contract / guide"
+                    },
+                    "scope": {
+                        "type": "string",
+                        "description": "可选子项目作用域过滤，如 apps/web 或 backend"
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "返回条数上限（默认 40，最大 80）",
+                        "minimum": 1,
+                        "maximum": 80
+                    }
+                }
+            }
+        },
         {
             "name": "read_incremental_diff",
             "description": "只读按需分页拉取当前 Git 工作区或指定提交区间的增量 Diff（自动跳过敏感文件，单页受行数/字符/Token 硬限，超限返回 next_start_line）。推荐先传 stat_only=true 看文件清单，再按 path 逐文件拉取。",
@@ -420,6 +453,53 @@ async fn execute_tool(state: &KbEndpointState, task_id: &str, name: &str, args: 
     let local_root = state.local_root.clone();
     let overlays = state.overlays.clone();
     match name {
+        "list_project_docs" => {
+            let prefix = args
+                .get("prefix")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let category = args
+                .get("category")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let scope = args
+                .get("scope")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .unwrap_or(40)
+                .clamp(1, 80);
+            let desc_for_cb = prefix
+                .clone()
+                .or_else(|| category.clone())
+                .or_else(|| scope.clone())
+                .unwrap_or_else(|| "*".into());
+            let res = tokio::task::spawn_blocking(move || {
+                knowledge::list_docs_l2(
+                    local_root.as_deref(),
+                    &overlays,
+                    prefix.as_deref(),
+                    category.as_deref(),
+                    scope.as_deref(),
+                    limit,
+                )
+            })
+            .await
+            .map_err(|e| format!("列目录失败：{e}"))?;
+            if let Some(ref cb) = state.on_tool_call {
+                cb(task_id, "list_project_docs", &desc_for_cb, res.estimated_tokens);
+            }
+            Ok(res.rendered)
+        }
         "search_project_docs" => {
             let query = args.get("query").and_then(Value::as_str).unwrap_or("").trim().to_string();
             if query.is_empty() {
@@ -591,8 +671,26 @@ mod tests {
             .await
             .unwrap();
         let tools = list_resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 3);
+        assert_eq!(tools.len(), 4);
+        assert_eq!(tools[0]["name"], "list_project_docs");
         assert!(tools.iter().any(|t| t["name"] == "read_incremental_diff"));
+
+        // list_project_docs（折叠目录二级钻取）
+        let list_docs_resp: Value = http
+            .post(&url)
+            .json(&json!({
+                "jsonrpc":"2.0","id":10,"method":"tools/call",
+                "params":{"name":"list_project_docs","arguments":{"prefix":"docs/contracts"}}
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let list_txt = list_docs_resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(list_txt.contains("docs/contracts/pay.md"), "{list_txt}");
+        assert!(list_txt.contains("支付接口契约"), "{list_txt}");
 
         // search_project_docs
         let search_resp: Value = http
@@ -882,7 +980,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, vec!["read_incremental_diff", "read_project_doc", "search_project_docs"]);
+        assert_eq!(names, vec!["list_project_docs", "read_incremental_diff", "read_project_doc", "search_project_docs"]);
 
         // 通过 X-DevPulse-Task-Id Header 区分 task-a 与 task-b 的审计回调与按任务去重隔离
         let req_body = json!({

@@ -617,9 +617,10 @@ pub fn resolve_actual_native_rule_paths(
             return out;
         }
     }
-    if let Some(paths)=layout::Paths::new(&id,local_root,true) {
+    let canon_root = std::fs::canonicalize(local_root).unwrap_or_else(|_| local_root.to_path_buf());
+    if let Some(paths)=layout::Paths::new(&id,&canon_root,true) {
         for (p,active) in paths.rules() {
-            if active && let Ok(rel)=p.strip_prefix(local_root) {
+            if active && let Ok(rel)=p.strip_prefix(&canon_root) {
                 push_rel(&rel.to_string_lossy(),p.clone(),&mut out,&mut seen);
             }
         }

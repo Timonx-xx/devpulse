@@ -6,7 +6,7 @@
 
 ## 默认约定（仅当项目与用户规范未另行规定时适用）
 - 每完成一个功能点单独提交，写清功能（Conventional Commits），不攒大提交；末尾附 `Co-authored-by: <Agent/模型> <noreply 或 @devpulse.local>`。
-- 仅行为/接口/配置变化时同步 `docs/` 与 `CHANGELOG`；`<devpulse-knowledge>` 为参考（以代码为准），先读再最小改动并跑测试，核对标「需复核」项。
+- 仅行为/接口/配置变化时同步 `docs/` 与 `CHANGELOG`；`<devpulse-kb-index>` / `<devpulse-knowledge>` 按需选读（以代码为准），先读再最小改动并跑测试，核对标 `⚠` 项。
 
 ## 输出纪律
 - 结论先行，简述改动与验证。

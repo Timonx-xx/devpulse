@@ -1932,20 +1932,20 @@ mod tests {
         std::fs::write(dir.join("docs/alpha.md"), "---\ncategory: contract\n---\n# 登录认证\n\n登录接口返回 JWT。\n").unwrap();
         std::fs::write(dir.join("docs/middle.md"), "---\ncategory: decision\n---\n# 缓存设计\n\n缓存前缀必须稳定。\n").unwrap();
 
-        let ctx_q1 = knowledge::retrieve_for_qa(&dir, "支付回调签名怎么校验", None, 3);
-        let ctx_q2 = knowledge::retrieve_for_qa(&dir, "登录 JWT 怎么签发", None, 3);
+        let ctx_q1 = knowledge::retrieve_for_qa(&dir, "支付回调签名怎么校验", Some("docs/zeta.md"), 3);
+        let ctx_q2 = knowledge::retrieve_for_qa(&dir, "登录 JWT 怎么签发", Some("docs/zeta.md"), 3);
 
         let history = vec![QaHistoryTurn { question: "第一问".into(), answer: "第一答".into() }];
         let p1 = build_qa_prompt("DevPulse", "支付回调签名怎么校验", &ctx_q1, &history, true);
         let p2 = build_qa_prompt("DevPulse", "登录 JWT 怎么签发", &ctx_q2, &history, true);
 
-        // 1. 快照顺序：系统提示 → 当前项目 → 静态目录（按路径字典序） → 附带节选 → 历史记录 → 用户问题
+        // 1. 快照顺序：系统提示 → 当前项目 → 静态标题目录（按路径字典序） → 附带节选 → 历史记录 → 用户问题
         let pos_sys = p1.find("严格只读").unwrap();
         let pos_proj = p1.find("当前项目：DevPulse").unwrap();
-        let pos_cat = p1.find("## 项目知识库目录清单（按路径字典序）").unwrap();
-        let pos_alpha = p1.find("`docs/alpha.md`").unwrap();
-        let pos_mid = p1.find("`docs/middle.md`").unwrap();
-        let pos_zeta = p1.find("`docs/zeta.md`").unwrap();
+        let pos_cat = p1.find("<devpulse-kb-index").unwrap();
+        let pos_alpha = p1.find("docs/alpha.md | 登录认证").unwrap();
+        let pos_mid = p1.find("docs/middle.md | 缓存设计").unwrap();
+        let pos_zeta = p1.find("docs/zeta.md | 支付网关").unwrap();
         let pos_exc = p1.find("## 附带的知识库上下文").unwrap();
         let pos_hist = p1.find("## 最近问答记录").unwrap();
         let pos_q = p1.find("## 用户问题").unwrap();
