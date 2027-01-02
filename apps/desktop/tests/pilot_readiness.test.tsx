@@ -271,6 +271,44 @@ test("人话报错引擎覆盖首装与派活每步高频失败场景并给出�
   }
 });
 
+test("并发上限限流与鉴权失效文案清晰区分，不误报未授权或登录过期", () => {
+  const botLimitHint = humanizePilotError(
+    "该 Bot 并发任务已达上限（当前 3/3 个进行中或待处理任务），已触发限流，请等待现有任务完成、停止或归档后再试",
+    "dispatch",
+    { os: "macos", agentName: "Muse", loginHint: "codex login" },
+  );
+  expect(botLimitHint.category).toBe("quota_or_rate_limit");
+  expect(botLimitHint.title).toContain("并发任务已达上限");
+  expect(botLimitHint.title).toContain("限流");
+  expect(botLimitHint.command).toBeUndefined();
+
+  const totalLimitHint = humanizePilotError(
+    "本机 Bot 并发任务总数已达上限（当前 12/12 个进行中或待处理任务），已触发限流，请等待部分任务完成、停止或归档后再试",
+    "dispatch",
+    { os: "macos", agentName: "Muse" },
+  );
+  expect(totalLimitHint.category).toBe("quota_or_rate_limit");
+  expect(totalLimitHint.title).toContain("限流");
+
+  const rateWithAuthWord = humanizePilotError(
+    "HTTP 429 rate_limit_exceeded on oauth token",
+    "dispatch",
+    { os: "macos", agentName: "Codex", loginHint: "codex login" },
+  );
+  expect(rateWithAuthWord.category).toBe("quota_or_rate_limit");
+  expect(rateWithAuthWord.title).toContain("限流");
+
+  const botAuthHint = humanizePilotError(
+    "Bot 鉴权失效或授权已过期，请在「设置 → Bot」核对授权或重新配对",
+    "dispatch",
+    { os: "macos", agentName: "Muse", loginHint: "codex login" },
+  );
+  expect(botAuthHint.category).toBe("agent_not_logged_in");
+  expect(botAuthHint.title).toContain("鉴权已失效");
+  expect(botAuthHint.summary).toContain("并非并发限流");
+  expect(botAuthHint.command).toBeUndefined();
+});
+
 test("首装到首次成功派活 4 步漏斗能准确识别阻断、就绪与首次派活完成", () => {
   // 1) Git 缺失 + 无已安装 Agent
   const blocked = buildPilotFunnel({

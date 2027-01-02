@@ -741,38 +741,40 @@ impl Profile {
         };
         let f = key.seal(bot, peer, wire_op, &v)?;
         let http = http_client(35)?;
-        let mut response = http
-            .post(format!("{endpoint}/{wire_op}"))
-            .header("X-Miaomo-Protocol", "1")
-            .header("X-DevPulse-Protocol", "1")
-            .header("X-Bot-Token-Hash", hash(token))
-            .bearer_auth(&auth_token)
-            .json(&f)
-            .send()
-            .await?
-            .error_for_status()?;
-        while response.status().as_u16() == 202 {
-            tokio::time::sleep(Duration::from_millis(800)).await;
-            response = http
-                .post(format!("{endpoint}/result"))
+        let mut response = ensure_http_ok(
+            http.post(format!("{endpoint}/{wire_op}"))
                 .header("X-Miaomo-Protocol", "1")
                 .header("X-DevPulse-Protocol", "1")
-                .bearer_auth(token)
-                .json(&json!({"bot": bot, "request": f.id}))
+                .header("X-Bot-Token-Hash", hash(token))
+                .bearer_auth(&auth_token)
+                .json(&f)
                 .send()
-                .await?
-                .error_for_status()?;
+                .await?,
+        )
+        .await?;
+        while response.status().as_u16() == 202 {
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            response = ensure_http_ok(
+                http.post(format!("{endpoint}/result"))
+                    .header("X-Miaomo-Protocol", "1")
+                    .header("X-DevPulse-Protocol", "1")
+                    .bearer_auth(token)
+                    .json(&json!({"bot": bot, "request": f.id}))
+                    .send()
+                    .await?,
+            )
+            .await?;
         }
         let reply: Frame = response.json().await?;
         if reply.bot != bot || reply.op != "reply" {
             return Err("unexpected response".into());
         }
         let mut data = key.open(&reply, peer, 86_400_000)?;
-        if data["request"] != f.id || data["result"]["error"].is_string() {
-            return Err(data["result"]["error"]
-                .as_str()
-                .unwrap_or("请求未获授权或响应不匹配")
-                .into());
+        if let Some(err) = data["result"]["error"].as_str() {
+            return Err(err.into());
+        }
+        if data["request"] != f.id {
+            return Err("响应请求号不匹配，请重试".into());
         }
         if relay {
             let _ = http
@@ -804,15 +806,16 @@ impl Profile {
 
     async fn hub_v2_post(&self, action: &str, body: Value) -> Result<Value> {
         let http = http_client(35)?;
-        let resp = http
-            .post(format!("{}/{action}", self.endpoint))
-            .header("X-Miaomo-Protocol", "1")
-            .header("X-DevPulse-Protocol", "1")
-            .bearer_auth(&self.token)
-            .json(&body)
-            .send()
-            .await?
-            .error_for_status()?;
+        let resp = ensure_http_ok(
+            http.post(format!("{}/{action}", self.endpoint))
+                .header("X-Miaomo-Protocol", "1")
+                .header("X-DevPulse-Protocol", "1")
+                .bearer_auth(&self.token)
+                .json(&body)
+                .send()
+                .await?,
+        )
+        .await?;
         Ok(resp.json().await?)
     }
 
@@ -1588,16 +1591,17 @@ pub async fn run() -> Result<()> {
                 &claim_body,
             )?;
             let http = http_client(35)?;
-            let resp = http
-                .post(format!("{}/pair/claim", profile.endpoint))
-                .header("X-Miaomo-Protocol", "1")
-                .header("X-DevPulse-Protocol", "1")
-                .header("X-Bot-Token-Hash", hash(&profile.token))
-                .bearer_auth(&ticket)
-                .json(&frame)
-                .send()
-                .await?
-                .error_for_status()?;
+            let resp = ensure_http_ok(
+                http.post(format!("{}/pair/claim", profile.endpoint))
+                    .header("X-Miaomo-Protocol", "1")
+                    .header("X-DevPulse-Protocol", "1")
+                    .header("X-Bot-Token-Hash", hash(&profile.token))
+                    .bearer_auth(&ticket)
+                    .json(&frame)
+                    .send()
+                    .await?,
+            )
+            .await?;
             resp.json::<Value>().await?
         } else {
             let mut claim_body = json!({"token_hash": hash(&profile.token), "profile": profile_meta});
@@ -2033,6 +2037,30 @@ pub async fn run() -> Result<()> {
     Ok(())
 }
 
+fn format_http_error(status: reqwest::StatusCode, body: &str) -> String {
+    if let Ok(v) = serde_json::from_str::<Value>(body)
+        && let Some(msg) = v["error"].as_str().map(str::trim).filter(|s| !s.is_empty())
+    {
+        return msg.to_owned();
+    }
+    match status.as_u16() {
+        429 => "请求过于频繁，已触发限流（HTTP 429），请稍后再试".into(),
+        code @ (401 | 403) => {
+            format!("Bot 鉴权失效或未获授权（HTTP {code}），请核对授权状态或重新配对")
+        }
+        code => format!("请求失败（HTTP {code}）"),
+    }
+}
+
+async fn ensure_http_ok(resp: reqwest::Response) -> Result<reqwest::Response> {
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(resp);
+    }
+    let body = resp.text().await.unwrap_or_default();
+    Err(format_http_error(status, &body).into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2283,5 +2311,25 @@ mod tests {
         assert!(log.line("b").is_some());
         assert_eq!(backoff(0).as_secs(), 5);
         assert_eq!(backoff(99).as_secs(), 60);
+    }
+
+    #[test]
+    fn http_error_distinguishes_rate_limit_from_auth_failure() {
+        let limit_empty = format_http_error(reqwest::StatusCode::TOO_MANY_REQUESTS, "");
+        assert!(limit_empty.contains("限流") && limit_empty.contains("429"));
+        assert!(!limit_empty.contains("未授权") && !limit_empty.contains("鉴权失效"));
+
+        let auth_403 = format_http_error(reqwest::StatusCode::FORBIDDEN, "");
+        assert!(auth_403.contains("鉴权失效") && auth_403.contains("403"));
+        assert!(!auth_403.contains("限流"));
+
+        let auth_401 = format_http_error(reqwest::StatusCode::UNAUTHORIZED, "");
+        assert!(auth_401.contains("鉴权失效") && auth_401.contains("401"));
+
+        let server_msg = format_http_error(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            r#"{"error":"该 Bot 并发任务已达上限（当前 3/3），已触发限流"}"#,
+        );
+        assert_eq!(server_msg, "该 Bot 并发任务已达上限（当前 3/3），已触发限流");
     }
 }

@@ -2351,7 +2351,12 @@ impl Engine {
             if input.scratch || !first.attachments.is_empty() { return Err(EngineError::Invalid("Bot 仅接受项目文本任务".into())); }
             let (id, turn) = {
                 let mut db = lock(&self.store);
-                db.bot_grant(bot, input.project_id.as_deref().unwrap_or_default(), false)?;
+                let map_bot_err = |err: StoreError| match err {
+                    StoreError::Invalid(msg) => EngineError::Invalid(msg),
+                    other => other.into(),
+                };
+                db.bot_grant(bot, input.project_id.as_deref().unwrap_or_default(), false)
+                    .map_err(map_bot_err)?;
                 input.title.get_or_insert_with(|| auto_title(&first.text));
                 let id = db.create_task(&input)?.task.id;
                 let turn = match db.bot_dispatch(&id, bot, &first.text, first.model.as_deref(), false, first.read_only) {
@@ -2359,7 +2364,7 @@ impl Engine {
                         crate::bot_gateway::notify_inbox();
                         turn
                     }
-                    Err(err) => { let _ = db.delete_task(&id); return Err(err.into()); }
+                    Err(err) => { let _ = db.delete_task(&id); return Err(map_bot_err(err)); }
                 };
                 (id, turn)
             };
@@ -3627,7 +3632,12 @@ impl Engine {
 
         if let Some(bot) = target_agent.strip_prefix("bot:") {
             if !input.attachments.is_empty() { return Err(EngineError::Invalid("Bot 不支持本机附件".into())); }
-            let turn = lock(&self.store).bot_dispatch(task_id, bot, &text, input.model.as_deref(), input.intent.as_deref()==Some("fresh_context"), input.read_only)?;
+            let turn = lock(&self.store)
+                .bot_dispatch(task_id, bot, &text, input.model.as_deref(), input.intent.as_deref()==Some("fresh_context"), input.read_only)
+                .map_err(|err| match err {
+                    StoreError::Invalid(msg) => EngineError::Invalid(msg),
+                    other => other.into(),
+                })?;
             crate::bot_gateway::notify_inbox();
             self.emit_bot_turn(&turn.id);
             return Ok(turn);

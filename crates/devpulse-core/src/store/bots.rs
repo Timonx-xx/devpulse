@@ -107,6 +107,9 @@ pub struct BotStopTargets {
 fn denied() -> StoreError {
     StoreError::Invalid("Bot 未授权或请求已失效".into())
 }
+fn auth_failed() -> StoreError {
+    StoreError::Invalid("Bot 鉴权失效或授权已过期，请在「设置 → Bot」核对授权或重新配对".into())
+}
 fn rows(st: &mut rusqlite::Statement<'_>, p: impl rusqlite::Params) -> Result<Vec<Value>> {
     st.query_map(p, |r| r.get::<_, String>(0))?
         .map(|r| Ok(serde_json::from_str(&r?)?))
@@ -492,7 +495,7 @@ impl Store {
                 params![id, hash(token), now_ms()],
                 |r| r.get(0),
             )
-            .map_err(|_| denied())
+            .map_err(|_| auth_failed())
     }
     pub fn bot_receipt(&self, id: &str, expiry: i64) -> Result<Option<Value>> {
         self.conn
@@ -1803,6 +1806,23 @@ mod tests {
             .id;
         s.bot_dispatch(&extra, &bots[0], "work-extra", None, false, false)
             .unwrap();
+    }
+
+    #[test]
+    fn bot_auth_failure_reports_auth_not_rate_limit() {
+        let mut s = Store::open_in_memory().unwrap();
+        let pid = s.add_project("alpha", "/tmp/alpha", None).unwrap().project.id;
+        let bot = new_id();
+        s.bot_invite(&bot, "127.0.0.1", None, "owner-pub", "tkt-auth", std::slice::from_ref(&pid), true)
+            .unwrap();
+        let code = s
+            .bot_claim(&bot, "tkt-auth", "peer-auth", &hash("tok-auth"), &json!({"name": "Muse"}))
+            .unwrap();
+        s.bot_confirm(&bot, &code).unwrap();
+
+        let auth_err = s.bot_auth(&bot, "wrong-tok").unwrap_err().to_string();
+        assert!(auth_err.contains("鉴权失效"), "unexpected auth_err: {auth_err}");
+        assert!(!auth_err.contains("并发") && !auth_err.contains("限流"));
     }
 }
 

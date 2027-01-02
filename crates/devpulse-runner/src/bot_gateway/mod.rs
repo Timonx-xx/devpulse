@@ -398,13 +398,16 @@ fn serve(
         let _ = axum::serve(l, app.into_make_service_with_connect_info::<SocketAddr>()).await;
     }))
 }
+fn json_status_error(status: StatusCode, msg: &str) -> Response {
+    (status, Json(json!({"error": msg}))).into_response()
+}
 async fn handle(
     State(g): State<Gateway>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Path(op): Path<String>,
     h: HeaderMap,
     Json(frame): Json<Frame>,
-) -> std::result::Result<Response, StatusCode> {
+) -> Response {
     let ip = addr.ip();
     if g.fails
         .lock()
@@ -412,7 +415,10 @@ async fn handle(
         .get(&ip)
         .is_some_and(|(n, until)| *n >= 5 && *until > now_ms())
     {
-        return Err(StatusCode::TOO_MANY_REQUESTS);
+        return json_status_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "鉴权失败次数过多，已触发临时限流，请稍后再试",
+        );
     }
     let token = h
         .get("authorization")
@@ -424,7 +430,7 @@ async fn handle(
         h.get(devpulse_core::protocol::HEADER).and_then(|v| v.to_str().ok()),
     );
     if op != frame.op || !proto_ok {
-        return Err(StatusCode::BAD_REQUEST);
+        return json_status_error(StatusCode::BAD_REQUEST, "请求协议版本或操作名无效");
     }
     if !db(&g.engine)
         .bots()
@@ -432,7 +438,10 @@ async fn handle(
         .iter()
         .any(|b| b["id"] == frame.bot && b["endpoint"] == g.host && b["space"].is_null())
     {
-        return Err(StatusCode::FORBIDDEN);
+        return json_status_error(
+            StatusCode::FORBIDDEN,
+            "Bot 鉴权失效或未授权，请核对配对凭据与授权状态",
+        );
     }
     let r = process(&g.engine, &frame, Some(token)).await;
     let mut fails = g.fails.lock().unwrap();
@@ -441,17 +450,26 @@ async fn handle(
         Ok(v) => {
             fails.remove(&ip);
             if matches!(op.as_str(), "commands/stream" | "owner/events/stream") {
-                return stream(g.engine.clone(), frame, v).map_err(|_| StatusCode::FORBIDDEN);
+                return stream(g.engine.clone(), frame, v).unwrap_or_else(|_| {
+                    json_status_error(
+                        StatusCode::FORBIDDEN,
+                        "Bot 鉴权失效或未授权，请核对配对凭据与授权状态",
+                    )
+                });
             }
-            Ok(Json(v).into_response())
+            Json(v).into_response()
         }
-        Err(err) if err.to_string().starts_with("LoopDetected") => {
-            Err(StatusCode::TOO_MANY_REQUESTS)
-        }
+        Err(err) if err.to_string().starts_with("LoopDetected") => json_status_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "检测到循环派发或重复请求，已触发限流保护",
+        ),
         Err(_) => {
             let n = fails.entry(ip).or_insert((0, now_ms() + 60000));
             n.0 = n.0.saturating_add(1);
-            Err(StatusCode::FORBIDDEN)
+            json_status_error(
+                StatusCode::FORBIDDEN,
+                "Bot 鉴权失效或未授权，请核对配对凭据与授权状态",
+            )
         }
     }
 }

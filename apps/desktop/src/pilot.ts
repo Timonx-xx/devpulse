@@ -515,7 +515,74 @@ export function humanizePilotError(
     };
   }
 
-  // 8. Agent 未登录 / 鉴权失败
+  // 8. 并发上限 / 额度 / 限流（优先于鉴权判断，避免限流误报未授权或登录过期）
+  if (
+    low.includes("并发任务已达上限") ||
+    low.includes("并发任务总数已达上限") ||
+    low.includes("并发上限") ||
+    (low.includes("限流") && low.includes("bot"))
+  ) {
+    return {
+      category: "quota_or_rate_limit",
+      title: `${agentName} 并发任务已达上限（已触发限流）`,
+      summary: "当前 Bot 或本机同时进行中/待处理的任务数已达上限，并非未授权或鉴权失效。",
+      steps: [
+        "等待现有进行中或待处理的 Bot 任务完成、停止或归档后再派发新任务",
+        "也可在输入框左下角切换其他本机已就绪的 Agent 继续执行",
+      ],
+      raw: cleanRaw,
+    };
+  }
+
+  if (
+    low.includes("rate limit") ||
+    low.includes("rate_limit") ||
+    low.includes("429") ||
+    low.includes("quota") ||
+    low.includes("usage limit") ||
+    low.includes("usage_limit") ||
+    low.includes("too many requests") ||
+    low.includes("insufficient_quota") ||
+    low.includes("resource_exhausted") ||
+    low.includes("额度") ||
+    low.includes("限流")
+  ) {
+    return {
+      category: "quota_or_rate_limit",
+      title: `${agentName} 当前额度不足或触发了限流`,
+      summary: "上游模型服务暂时拒绝了本次请求，并非账号未授权或鉴权失效。",
+      steps: [
+        "稍等片刻后重试，或在输入框左下角切换其他模型 / 其他已登录的 Agent",
+        "可在「概览」页查看各 Agent 当前剩余额度与重置时间",
+      ],
+      action: "open_agents",
+      raw: cleanRaw,
+    };
+  }
+
+  // 9. Bot 未授权 / 鉴权失效（避免误导用户跑 CLI login）
+  if (
+    low.includes("bot") &&
+    (low.includes("未授权") ||
+      low.includes("鉴权失效") ||
+      low.includes("授权已到期") ||
+      low.includes("授权已失效") ||
+      low.includes("401") ||
+      low.includes("403") ||
+      low.includes("unauthorized"))
+  ) {
+    return {
+      category: "agent_not_logged_in",
+      title: `${agentName} 未授权或鉴权已失效`,
+      summary: "该 Bot 未获当前项目授权、已被停用或授权已到期，并非并发限流。",
+      steps: [
+        "前往「设置 → Bot」核对项目白名单、远程权限与授权有效期，必要时续期或重新配对",
+      ],
+      raw: cleanRaw,
+    };
+  }
+
+  // 10. Agent 未登录 / 鉴权失败
   if (
     low.includes("未登录") ||
     low.includes("not logged in") ||
@@ -525,7 +592,9 @@ export function humanizePilotError(
     low.includes("403") ||
     low.includes("authentication") ||
     low.includes("api key") ||
-    low.includes("auth")
+    low.includes("auth") ||
+    low.includes("鉴权失效") ||
+    low.includes("未授权")
   ) {
     return {
       category: "agent_not_logged_in",
@@ -538,29 +607,6 @@ export function humanizePilotError(
         "确认在终端里单独能跑通一次提问后，回到 Miaomo 点「重新检测」",
       ],
       command: loginHint,
-      action: "open_agents",
-      raw: cleanRaw,
-    };
-  }
-
-  // 9. 额度 / 限流
-  if (
-    low.includes("rate limit") ||
-    low.includes("429") ||
-    low.includes("quota") ||
-    low.includes("usage limit") ||
-    low.includes("too many requests") ||
-    low.includes("insufficient_quota") ||
-    low.includes("额度")
-  ) {
-    return {
-      category: "quota_or_rate_limit",
-      title: `${agentName} 当前额度不足或触发了限流`,
-      summary: "上游模型服务暂时拒绝了本次请求。",
-      steps: [
-        "稍等片刻后重试，或在输入框左下角切换其他模型 / 其他已登录的 Agent",
-        "可在「概览」页查看各 Agent 当前剩余额度与重置时间",
-      ],
       action: "open_agents",
       raw: cleanRaw,
     };

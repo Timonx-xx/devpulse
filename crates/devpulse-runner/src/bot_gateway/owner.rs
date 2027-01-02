@@ -1926,3 +1926,120 @@ for line in sys.stdin:
 
     e.shutdown().await;
 }
+
+#[tokio::test]
+async fn bot_gateway_http_errors_distinguish_rate_limit_from_auth_failure() {
+    use devpulse_core::bot::hash;
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let mut s = Store::open_in_memory().unwrap();
+    let pid = s
+        .add_project("myproj", &repo.to_string_lossy(), None)
+        .unwrap()
+        .project
+        .id;
+    let bot = new_id();
+    let owner = Identity::generate().unwrap();
+    let peer = Identity::generate().unwrap();
+    s.bot_invite(
+        &bot,
+        "127.0.0.1",
+        None,
+        &owner.public(),
+        "ticket",
+        std::slice::from_ref(&pid),
+        true,
+    )
+    .unwrap();
+    let code = s
+        .bot_claim(
+            &bot,
+            "ticket",
+            &peer.public(),
+            &hash("token"),
+            &json!({"name":"Muse"}),
+        )
+        .unwrap();
+    s.bot_confirm(&bot, &code).unwrap();
+
+    // 预置一条已存在 origin_trace_id，用于触发 LoopDetected 限流保护（HTTP 429）
+    let existing = s
+        .create_task(&serde_json::from_value(json!({"project_id": pid, "engine": "codex"})).unwrap())
+        .unwrap()
+        .task
+        .id;
+    s.bot_mark_remote(&existing, &bot, "dup-trace-1").unwrap();
+
+    let e = Engine::new(
+        Arc::new(Mutex::new(s)),
+        dir.path().to_path_buf(),
+        Arc::new(|_| {}),
+    );
+    let cfg: crate::agents::AgentConfig = serde_json::from_value(json!({
+        "id": "codex",
+        "name": "Codex",
+        "driver": "codex_app_server",
+        "command": "codex",
+        "enabled": true,
+        "builtin": true
+    }))
+    .unwrap();
+    e.agents_save(cfg).unwrap();
+    save(&bot, &owner).unwrap();
+
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let server = serve(e.clone(), l).unwrap();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let url = format!("http://127.0.0.1:{port}/api/bot/v1");
+
+    // 1. 触发循环/重复请求限流保护：返回 HTTP 429 且文案明确提示限流，绝不误报未授权或鉴权失效
+    let loop_frame = peer
+        .seal(
+            &bot,
+            &owner.public(),
+            "owner/start",
+            &json!({"token":"token","project":"myproj","text":"dup","origin_trace_id":"dup-trace-1"}),
+        )
+        .unwrap();
+    let loop_resp = http
+        .post(format!("{url}/owner/start"))
+        .bearer_auth("token")
+        .header(devpulse_core::protocol::HEADER_MIAOMO, "1")
+        .json(&loop_frame)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(loop_resp.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+    let loop_body: Value = loop_resp.json().await.unwrap();
+    let loop_err = loop_body["error"].as_str().unwrap_or("");
+    assert!(loop_err.contains("限流"), "expected rate-limit error, got: {loop_err}");
+    assert!(!loop_err.contains("未授权") && !loop_err.contains("鉴权失效"));
+
+    // 2. 真实错误令牌：前 5 次返回 HTTP 403 且明确提示鉴权失效，第 6 次触发临时限流返回 HTTP 429
+    for i in 0..6 {
+        let bad_resp = http
+            .post(format!("{url}/owner/start"))
+            .bearer_auth("wrong-token")
+            .header(devpulse_core::protocol::HEADER_MIAOMO, "1")
+            .json(&loop_frame)
+            .send()
+            .await
+            .unwrap();
+        let status = bad_resp.status();
+        let body: Value = bad_resp.json().await.unwrap();
+        let msg = body["error"].as_str().unwrap_or("");
+        if i < 5 {
+            assert_eq!(status, reqwest::StatusCode::FORBIDDEN);
+            assert!(msg.contains("鉴权失效") && !msg.contains("限流"), "unexpected 403 msg: {msg}");
+        } else {
+            assert_eq!(status, reqwest::StatusCode::TOO_MANY_REQUESTS);
+            assert!(msg.contains("限流"), "unexpected 429 msg: {msg}");
+        }
+    }
+
+    server.abort();
+    e.shutdown().await;
+}
