@@ -176,7 +176,6 @@ pub(super) async fn execute(
             };
             s.bot_grant(bot, &resolved_project, true)
                 .map_err(|_| "该项目未在 Bot 白名单中，或未开启「允许 Bot 在本机开任务」")?;
-            s.bot_limit(bot)?;
             if v["target_device_id"]
                 .as_str()
                 .is_some_and(|t| t != dev_id)

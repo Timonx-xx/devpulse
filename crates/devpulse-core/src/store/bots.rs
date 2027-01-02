@@ -771,13 +771,6 @@ impl Store {
         )?;
         Ok(())
     }
-    pub fn bot_limit(&self, bot: &str) -> Result<()> {
-        let (all,own):(i64,i64)=self.conn.query_row("SELECT count(*),count(*) FILTER(WHERE bot=?) FROM bot_tasks JOIN tasks ON task=id WHERE status IN ('active','attention') AND archived_at IS NULL AND deleted_at IS NULL AND (remote OR EXISTS(SELECT 1 FROM bot_turn_state b WHERE b.task=tasks.id AND NOT terminal))",[bot],|r|Ok((r.get(0)?,r.get(1)?)))?;
-        if own >= 3 || all >= 12 {
-            return Err(denied());
-        }
-        Ok(())
-    }
     pub fn bot_dispatch(
         &mut self,
         task: &str,
@@ -855,7 +848,6 @@ impl Store {
             self.append_item(&turn, ItemKind::UserMessage, None, &json!({"text":text}))?;
             return self.get_turn(&turn);
         }
-        self.bot_limit(bot)?;
         if s.engine != engine {
             s = self.add_session_for_agent(task, &engine)?;
         }
@@ -1738,6 +1730,79 @@ mod tests {
         s.bot_wake_ticket_clear(&bot).unwrap();
         assert!(s.bot_wake_ticket_lookup(raw_ticket2).unwrap().is_none());
         assert!(s.bot_wake_ticket_status(&bot).unwrap().is_none());
+    }
+
+    #[test]
+    fn bot_concurrent_tasks_not_limited_by_own_or_all_caps() {
+        let mut s = Store::open_in_memory().unwrap();
+        let pid = s.add_project("alpha", "/tmp/alpha", None).unwrap().project.id;
+
+        let mut bots = Vec::new();
+        for idx in 0..4 {
+            let bot = new_id();
+            let ticket = format!("tkt-{idx}");
+            let token = format!("tok-{idx}");
+            let peer = format!("peer-{idx}");
+            s.bot_invite(
+                &bot,
+                "127.0.0.1",
+                None,
+                "owner-pub",
+                &ticket,
+                std::slice::from_ref(&pid),
+                true,
+            )
+            .unwrap();
+            let code = s
+                .bot_claim(&bot, &ticket, &peer, &hash(&token), &json!({"name": format!("Bot{idx}")}))
+                .unwrap();
+            s.bot_confirm(&bot, &code).unwrap();
+            bots.push(bot);
+        }
+
+        // 单 Bot 并发超过 3 个且跨 Bot 总并发超过 12 个（共 16 个活跃任务）均应放行
+        for (b_idx, bot) in bots.iter().enumerate() {
+            for t_idx in 0..4 {
+                let task = s
+                    .create_task(
+                        &serde_json::from_value(json!({
+                            "project_id": pid,
+                            "engine": format!("bot:{bot}")
+                        }))
+                        .unwrap(),
+                    )
+                    .unwrap()
+                    .task
+                    .id;
+                let turn = s
+                    .bot_dispatch(&task, bot, &format!("work-{b_idx}-{t_idx}"), None, false, false)
+                    .unwrap();
+                assert_eq!(turn.status, TurnStatus::Queued);
+            }
+        }
+
+        // 再叠加反向派活活跃任务也应正常登记与继续派发
+        let rtask = s
+            .create_task(&serde_json::from_value(json!({"project_id": pid, "engine": "codex"})).unwrap())
+            .unwrap()
+            .task
+            .id;
+        s.set_task_status(&rtask, TaskStatus::Active).unwrap();
+        s.bot_mark_remote(&rtask, &bots[0], "trace-unbounded-1").unwrap();
+
+        let extra = s
+            .create_task(
+                &serde_json::from_value(json!({
+                    "project_id": pid,
+                    "engine": format!("bot:{}", bots[0])
+                }))
+                .unwrap(),
+            )
+            .unwrap()
+            .task
+            .id;
+        s.bot_dispatch(&extra, &bots[0], "work-extra", None, false, false)
+            .unwrap();
     }
 }
 

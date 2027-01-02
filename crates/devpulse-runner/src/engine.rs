@@ -2322,7 +2322,6 @@ impl Engine {
             let (id, turn) = {
                 let mut db = lock(&self.store);
                 db.bot_grant(bot, input.project_id.as_deref().unwrap_or_default(), false)?;
-                db.bot_limit(bot)?;
                 input.title.get_or_insert_with(|| auto_title(&first.text));
                 let id = db.create_task(&input)?.task.id;
                 let turn = match db.bot_dispatch(&id, bot, &first.text, first.model.as_deref(), false, first.read_only) {
