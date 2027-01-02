@@ -3182,3 +3182,29 @@ button.kbh-row:hover:not(:disabled), button.kbh-stale:hover:where(:not(:disabled
 .acpt-open li { display: flex; align-items: flex-start; gap: 8px; padding: 6px 0; }
 .acpt-open label { flex: 1; min-width: 0; display: flex; align-items: flex-start; gap: 8px; cursor: pointer; overflow-wrap: anywhere; }
 .acpt-open small { display: block; color: var(--text-tertiary); font-size: var(--fs-caption); }
+
+/* 设置 → Hub 配置入口 */
+.hub-lead { margin: 0 0 16px; line-height: 1.6; }
+.hub-list { display: flex; flex-direction: column; }
+.hub-item { padding: 12px 16px; }
+.hub-item + .hub-item { border-top: 1px solid var(--border-subtle); }
+.hub-item-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.hub-item-info { flex: 1 1 240px; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.hub-item-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.hub-item-head b { font-size: var(--fs-body); font-weight: var(--fw-strong); color: var(--text-primary); }
+.hub-item-meta { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; overflow-wrap: anywhere; }
+.hub-item-meta code { font-family: var(--mono); font-size: var(--fs-caption); }
+.hub-item-acts { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.hub-pill-personal { background: var(--accent-subtle); color: var(--accent-text); border-color: var(--accent-border); }
+.hub-pill-team { background: var(--fill-subtle); color: var(--text-secondary); }
+.hub-dev-inline { margin-top: 12px; padding: 12px 16px; border: 1px solid var(--border-subtle); border-radius: var(--r-md); background: var(--bg-canvas); }
+.hub-dev-row { margin-top: 8px; margin-bottom: 0; padding-top: 8px; border-top: 1px solid var(--border-subtle); }
+.hub-add-body { padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+.hub-kind-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.hub-mode-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.hub-reconnect-tag { display: inline-flex; align-items: center; gap: 6px; }
+.hub-probe-note { margin: 6px 0 0; }
+.hub-probe-acts { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+.hub-deploy-box { margin-top: 8px; display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
+.hub-deploy-panel { width: 100%; display: flex; flex-direction: column; gap: 8px; padding: 12px; border: 1px solid var(--border-subtle); border-radius: var(--r-md); background: var(--bg-canvas); }
+@media (max-width: 720px) { .hub-kind-grid { grid-template-columns: minmax(0, 1fr); } }

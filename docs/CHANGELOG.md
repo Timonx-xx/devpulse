@@ -1,5 +1,11 @@
 # 变更记录
 
+## devpulse：Hub 配置入口（Unreleased，Hub Schema 仍为 17，无需迁移）
+
+- **设置页新增「Hub」分类并隐藏旧多设备同步入口（`SettingsPage.tsx`、`HubSection.tsx`、`HubDevicesPanel.tsx`、`hubConfig.ts`、`multiDeviceSync.ts`）**：补齐个人 Hub 与团队 Hub 配置入口，打开「设置 → Hub」即可查看全部已配置 Hub 列表（区分「个人 Hub」与「团队 Hub」徽标）并直接填写 Hub 地址、检测连接与完成免密配对/邀请码加入/首次初始化；同步通过代码开关 `MULTI_DEVICE_SYNC_ENABLED = false` 隐藏设置导航、侧栏底部与任务信息里的 GitHub 私有仓「多设备同步」入口（底层存储、API 与 `SyncSection` 组件完整保留待后续重设计）。
+- **多 Hub 共存与原地设备授权**：新增 Hub 不覆盖已有空间与本机个人空间；已连接 Hub 可原地展开「设备配对」生成/作废 16 位配对码并逐台撤销授权设备（配对码不写 `localStorage`），支持修改地址、重连或单独断开/移除。
+- **个人/团队 Hub 标识透传（`devpulse-hub`、`apps/desktop/src-tauri/src/hub.rs`）**：Hub `/api/health`、`/api/team`、`/api/setup`、`/api/register`、`/api/pair` 补充 `personal` 布尔字段，桌面端通过现有 `meta` 键 `hub_personal:<space_id>` 持久化并透传至 `HubSpaceState` 与 `HubProbeResult`，零数据库迁移且兼容旧版 Hub。
+
 ## devpulse：攒版统一发版（v0.2.186，Hub 同步：无需升级，Schema 仍为 v17）
 
 - **Hub 同步说明（Schema 仍为 v17，零迁移）**：本版为桌面端与 Runner 增量更新，无需升级自托管 Hub，直接升级桌面端即可生效。

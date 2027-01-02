@@ -17,7 +17,7 @@ Miaomo在本机 Git 仓库中调用已安装的 Agent CLI。个人使用无需 H
 
 ## 主要能力
 
-- [个人与团队 Hub 免密配对](hub-deploy.md#pairing)支持多 Hub 共存，纯单机无需连接。
+- [个人与团队 Hub 免密配对](hub-deploy.md#pairing)支持多 Hub 共存，可在「设置 → Hub」直接填写地址配置个人 Hub 与团队 Hub、管理免密配对与设备授权；纯单机无需连接。
 - [一键部署自托管 Hub](hub-deploy.md#quick) 与 [多端 Bot 唤醒配置](private-bots.md#shared-wake)。Miaomo 不提供官方 Hub。
 
 - 多 Agent 派活有 [21 个内置定义](../crates/devpulse-runner/src/agents/mod.rs)。Codex、Claude Code、Grok 走原生驱动。WorkBuddy Code 对应 CodeBuddy，默认以 `codebuddy --acp` 启动。也可在设置添加自定义 ACP。各驱动的审批、续接与用量能力不同。
@@ -62,7 +62,7 @@ Miaomo在本机 Git 仓库中调用已安装的 Agent CLI。个人使用无需 H
 - 私人绑定 Bot（三步绑定、配对自动带通知、真实连通校验、默认 `0600` 文件凭据、权限隔离与分级代审批）：「设置 → Bot」通过「连接 Bot」三步向导完成接入（① 设项目白名单、本机开任务开关、允许调用的本机 Agent 白名单与审批策略 `auto`/`supervised` → ② 一键复制发给 Bot 的接入指令或终端命令，Bot 可通过 `--wake-url` 或 `MIAOMO_WAKE_URL` 随配对自动携带通知配置，实时等待握手并支持取消清理 → ③ 手动输入 Bot 端 6 位确认码完成原子确认，若附带通知配置则在核验通过后自动启用并同步至 Hub，随后执行真实连通校验）。待确认邀请与已绑定列表严格分离；已绑定状态真实区分「待首次连通 / 已连通 / 连接异常」并支持一键「验证连接」；卡片顶层提供极简 **「唤醒配置」** 入口，默认仅需填写 Webhook 地址（自动生成/沿用 48 位签名密钥、自动识别本机/内网/Tailscale 地址），签名密钥、Authorization 头、角色过滤、内网开关、30 分钟一次性网页配置链接（本机网关与 Hub HTTPS 均支持，CLI 亦支持 `miaomo-bot wake --link`）与唤醒历史全部折叠在高级区。已授权 Bot 可在白名单项目内调用 `remote start / answer / steer / approvals / approve` 发起、纠偏与代审批（已移除单 Bot / 全局并发任务上限；`remote start` 与远程 MCP `start_task` 支持独立 `title` / `--title` 字段，留空自动从正文提取标题并去除模型前缀）：默认常规工作区内操作经 `assess_approval` 判定安全后直接自动放行（不弹审批、不打扰），仅危险操作（递归删除、提权、远端推送/强推、越界写入、系统权限扩展、插件 `force_human` 等）强制 `desktop_only` 弹桌面确认并硬拒绝 Bot 代批准；严格模式下常规操作走 `desktop_or_bot` 由 Bot 代审，且「本会话允许」（`acceptForSession`）会粘住本会话后续常规操作（全链路严格区分 HTTP `429` 限流、`403` 鉴权失效、透传业务错误与 CLI 未登录提示；任务待审批时严禁静默走 `turn/steer` 返回假 ok，须由 `remote approve` 或 `remote answer` 明确审批决策真实解锁并回传最新 `pending_approval` 状态）。凭据全面默认采用 `0600` 文件存储（`~/.miaomo-bot/profiles/` 与 `<data_dir>/bot-device-identity.key`、`bot-secrets/`），SSH/无头/后台常驻直读不卡系统钥匙串，已有钥匙串凭据自动透明迁移且支持 `miaomo-bot auth migrate`；支持零 Hub 直连、`--join` 聚合与 Hub v2 双向加密邮局（Schema v13，第 2..N 台电脑按本机白名单独立授权）、离线目录/排队 `outbox`、6 态幂等 `ack/nack` 与 Wake 2.0，详见 [private-bots.md](private-bots.md)。
 - 内置提示词：git 规范 + 文档规范 + 工作方式，派活时注入（可在设置追加团队规范）。
 
-- [个人多设备同步](github-sync.md)和团队备份分别配置。任务继续在原执行设备运行。
+- [个人多设备同步](github-sync.md)（GitHub 私有仓同步，当前版本暂隐藏 UI 入口、保留底层功能待后续重设计）与自托管 Hub / 团队备份各自独立。任务继续在原执行设备运行。
 - 「团队 → 备份与存储」合并展示多端加密备份快照（时间、大小、健康、口令状态和成员回执）与管理员胶囊附件存储治理（总用量、水位告警、一键清理与默认折叠的配额参数）。管理员首次保存加密恢复文件并初始化，之后 Hub 每天自动生成（内容有变化时），也可手动生成。服务器丢失时，可在空白 Hub 上用备份和恢复文件重建。在线桌面每 15 分钟检查，下载后落盘回读验签。回执统计窗口为 24 小时。管理员可在本机只读演练，整卷冷备由运维另行维护。
 - 团队更换 Hub 地址与换服务器完整迁移：客户端团队设置（「团队中心地址」卡片、右上角菜单及离线重连页）支持连接测试、强制 `team_id` 一致性校验防连错团队，并原地切换地址后重新登录与同步（保留本机目录绑定与历史任务）；超级管理员可通过 4 步「换服务器完整迁移向导」冻结旧中心（只读防双写并断开旧中心飞书长连接）、一键生成含完整性哈希与条目计数的加密迁移包（完整覆盖团队、成员含密码、项目、知识库、胶囊与全部加密附件对象、共享中心、飞书配置密文与多端备份密钥材料）、导入空白新 Hub（自动复用第 1 步已验证地址与口令，详细计数表与哈希默认折叠）逐项校验并自动重连飞书长连接，支持失败一键回滚解冻旧中心并导出 Markdown 迁移报告与成员切换通知。详见 [hub-deploy.md](hub-deploy.md#8-换服务器完整迁移ghcr-镜像部署与迁移向导)。
 

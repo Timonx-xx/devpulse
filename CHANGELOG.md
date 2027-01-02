@@ -4,6 +4,12 @@
 
 ## 近期重点版本速览
 
+### [Unreleased] devpulse：Hub 配置入口
+
+- **「设置 → Hub」统一入口**：设置页新增「Hub」分类，直接区分「个人 Hub」与「团队 Hub」配置入口并可直接填写服务器地址与检测连接；暂隐藏「多设备同步（GitHub 私有仓）」入口（底层同步功能与代码完整保留，后续重新设计）。
+- **多 Hub 共存与免密配对**：同一页面列出全部已连接的个人 Hub 与团队 Hub（区分类型、在线状态与账号），支持原地展开「设备配对」生成/复制/作废 16 位配对码与逐台撤销设备、更换地址或单独断开；新增 Hub 采用免密配对、邀请码免密加入或首次免密初始化，不覆盖已有空间。
+- Hub `/api/health`、`/api/team`、`/api/setup`、`/api/register`、`/api/pair` 补充返回 `personal` 标识（Schema 仍为 17，无需迁移，兼容旧版 Hub）。
+
 ### [v0.2.186](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.186) devpulse：攒版统一发版（ACP 接入 `update_steps` 进度清单与实时快照回填、重构 Windows 黑底白猫标准多尺寸 `icon.ico` 与 NSIS 图标缓存刷新 · **无需升级 Hub，Schema 仍为 v17**）
 
 - **ACP 进度清单与实时快照回填**：ACP Agent（含支持 `update_steps` 等进度工具调用或原生 `plan` 事件的驱动）运行中自动同步任务进度清单，支持 `TaskDetail` 内存态 `live_plan` 实时回填（切页/刷新立即还原当前进度）与回合末 `planSnapshot` 落库，进度环、步骤计数与流动进度条全引擎统一。

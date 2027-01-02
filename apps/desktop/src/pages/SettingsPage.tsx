@@ -43,9 +43,11 @@ import { scanReposFlow } from "../components/RepoScanDialog";
 import { addProjectFlow } from "./NewTaskPage";
 import { notifyProjectBindResult } from "../workspaceMode";
 import { FeishuSection } from "./FeishuSection";
+import { HubSection } from "./HubSection";
 import { SyncSection } from "./SyncSection";
+import { MULTI_DEVICE_SYNC_ENABLED } from "../multiDeviceSync";
 
-type Pane = "general" | "env_check" | "engine" | "bot" | "prompt" | "projects" | "storage" | "feishu" | "connectors" | "plugins" | "sync" | "about";
+type Pane = "general" | "env_check" | "engine" | "bot" | "prompt" | "projects" | "storage" | "feishu" | "connectors" | "plugins" | "hub" | "sync" | "about";
 const PANES: [Pane, string, IconName][] = [
   ["general", "外观与常规", "sliders"],
   ["env_check", "环境自检", "shield"],
@@ -57,19 +59,22 @@ const PANES: [Pane, string, IconName][] = [
   ["feishu", "飞书", "link"],
   ["connectors", "连接器", "tool"],
   ["plugins", "插件", "cpu"],
-  ["sync", "多设备同步", "device"],
+  ["hub", "Hub", "cloud"],
+  ...(MULTI_DEVICE_SYNC_ENABLED ? ([["sync", "多设备同步", "device"]] as [Pane, string, IconName][]) : []),
   ["about", "关于", "info"],
 ];
 /** 导航分组：这些项前留出间隔。 */
-const GAP_BEFORE = new Set<Pane>(["prompt", "feishu", "sync", "about"]);
+const GAP_BEFORE = new Set<Pane>(["prompt", "feishu", "hub", "about"]);
 const DEFAULT_PANE: Pane = PANES[0][0];
-/** 旧版独立的「飞书文档」已并入「飞书」；兼容 bots / private_bots 跳转别名。 */
+/** 旧版独立的「飞书文档」已并入「飞书」；兼容 bots / private_bots / hubs 跳转别名。 */
 const resolvePane = (initial?: string): Pane =>
   initial === "feishu_docs"
     ? "feishu"
     : initial === "bots" || initial === "private_bots"
       ? "bot"
-      : (PANES.some((p) => p[0] === initial) ? (initial as Pane) : DEFAULT_PANE);
+      : initial === "hubs"
+        ? "hub"
+        : (PANES.some((p) => p[0] === initial) ? (initial as Pane) : DEFAULT_PANE);
 
 const NAV = { min: 170, max: 360, def: 210 };
 /** 与 styles.css 中 --set-nav 的百分比上限一致。 */
@@ -100,6 +105,7 @@ export function SettingsPage({
   }, [initial]);
   useEffect(() => {
     api.getSettings().then((v) => { saved.current = JSON.stringify(v); setS(v); }).catch(toastError);
+    if (!MULTI_DEVICE_SYNC_ENABLED) return;
     const checkSync = () => api.syncStatus().then((st) => setSyncConflicts(st.conflicts?.length ?? 0)).catch(() => {});
     checkSync();
     const un = listen("dp-sync", checkSync);
@@ -132,7 +138,8 @@ export function SettingsPage({
     feishu: <FeishuSection initialSpaceId={spaceId} />,
     connectors: <ConnectorsSection />,
     plugins: <PluginsSection />,
-    sync: <SyncSection />,
+    hub: <HubSection />,
+    sync: <SyncSection onOpenHub={() => setPane("hub")} />,
     about: <About onOpenStorage={() => setPane("storage")} />,
   };
   const slot = useSideSlot();

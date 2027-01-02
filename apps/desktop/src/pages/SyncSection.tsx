@@ -30,8 +30,8 @@ function formatFieldValue(field: string, value: unknown): string {
   return String(value);
 }
 
-/** 设置页：GitHub 私有仓多设备同步。 */
-export function SyncSection() {
+/** 设置页：GitHub 私有仓多设备同步（与自托管 Hub 独立）。 */
+export function SyncSection({ onOpenHub }: { onOpenHub?: () => void } = {}) {
   const [st, setSt] = useState<SyncStatus | null>(null);
   const [url, setUrl] = useState("");
   const [name, setName] = useState("");
@@ -90,8 +90,19 @@ export function SyncSection() {
     }));
   };
 
-  const note = "实验性功能。通过你自己的 GitHub 私有仓同步项目名称、设备名称和任务进度，任务标题可选；代码、对话和本机路径留在本机。";
+  const note = "实验性功能。此页仅通过你自己的 GitHub 私有仓同步项目名称、设备名称和任务进度（不是自托管 Hub）；任务标题可选，代码、对话和本机路径留在本机。";
   if (!st) return null;
+
+  const hubHintRow = onOpenHub && (
+    <Row
+      label="想连接个人或团队 Hub？"
+      desc="自托管个人 Hub、团队 Hub 与多 Hub 免密配对请在「Hub」设置页配置"
+    >
+      <button type="button" className="btn small" onClick={onOpenHub}>
+        前往 Hub 设置
+      </button>
+    </Row>
+  );
 
   const shareRow = (
     <Row
@@ -111,6 +122,7 @@ export function SyncSection() {
 
   if (!st.enabled) return (
     <Group title="GitHub 私有仓" note={note}>
+      {hubHintRow}
       <Row stack label="私有仓库地址"><input className="input" aria-label="私有仓库地址" value={url} onChange={(e) => setUrl(e.target.value)} placeholder="git@github.com:<owner>/miaomo-sync.git" /></Row>
       <Row stack label="本机名称" desc="会显示在其他设备上"><input className="input" aria-label="本机名称" value={name} onChange={(e) => setName(e.target.value)} placeholder="例如：书房主机" /></Row>
       {shareRow}
@@ -123,6 +135,7 @@ export function SyncSection() {
   return (
     <>
       <Group title="GitHub 私有仓" note={note}>
+        {hubHintRow}
         <Row label="上次同步" desc={st.last_error && <span className="bad">最近一次失败：{st.last_error}</span>}>{st.last_ok_at ? timeAgo(st.last_ok_at) : "尚未同步"}<button className="btn small" disabled={busy} onClick={() => run(syncNow)}>{busy ? "同步中…" : "立即同步"}</button></Row>
         <Row label="仓库"><code className="clip" title={st.target ?? ""}>{st.target}</code></Row>
         <Row label="本机名称">{st.device_name}</Row>

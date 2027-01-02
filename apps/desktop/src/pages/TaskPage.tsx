@@ -32,6 +32,7 @@ import { CommitDialog, PushConfirmDialog } from "../components/CommitDialog";
 import { confirmDialog, promptDialog } from "../components/Modals";
 import { useMergeGate } from "../components/MergeGate";
 import { resolveDisplayMergeTarget } from "../mergeTarget";
+import { MULTI_DEVICE_SYNC_ENABLED } from "../multiDeviceSync";
 import { startCapsuleFromTask } from "./CapsulesPage";
 import { LOCAL_SNAPSHOTS_ENABLED } from "../localSnapshots";
 import { layout } from "../layout";
@@ -949,7 +950,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
         act={{
           changes: foreign ? undefined : () => setPanel("changes"),
           git: foreign || !task.project_id ? undefined : () => actions.go({ kind: "git", projectId: task.project_id! }),
-          sync: () => actions.go({ kind: "settings", pane: "sync" }),
+          sync: MULTI_DEVICE_SYNC_ENABLED ? () => actions.go({ kind: "settings", pane: "sync" }) : undefined,
           openProject: places.project ? () => { api.taskOpenFolder(task.id, "project").catch((e) => toastError(e, "打开目录失败")); } : undefined,
           bill: foreign ? undefined : () => threadRef.current?.querySelector(".turn:last-of-type .turn-kb-wrap")?.scrollIntoView({ block: "center", behavior: "smooth" }),
           focusApproval: foreign ? undefined : () => {

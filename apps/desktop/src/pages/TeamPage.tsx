@@ -26,6 +26,19 @@ import {
 } from "../api";
 import { actions, activeTeamOf, localSpaceOf, scopedProjectsOf, toast, toastError, useStore } from "../store";
 import { ChangeHubUrlDialog } from "../components/ChangeHubUrlDialog";
+import { HubDevicesPanel } from "../components/HubDevicesPanel";
+import {
+  CMD_BINARY,
+  CMD_CARGO,
+  CMD_DOCKER,
+  formatHubDateTime as formatDateTime,
+  hubInstallCommand,
+  isInsecureHubHttp,
+  isProbableHubUrl,
+  resolveSetupTokenMode,
+  type SetupTokenFieldMode,
+} from "../hubConfig";
+export { hubInstallCommand, isProbableHubUrl, resolveSetupTokenMode, type SetupTokenFieldMode };
 import { Dialog } from "../components/Dialog";
 import { TeamRestore } from "./TeamRestore";
 import { HubMigrationWizard } from "../components/HubMigrationWizard";
@@ -107,27 +120,11 @@ const TTL_PRESETS: { hours: number; label: string }[] = [
   { hours: 720, label: "30 天" },
 ];
 
-export function hubInstallCommand(raw: string) {
-  const domain = raw.trim().toLowerCase();
-  if (domain.length > 253 || !/^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(domain)) return "";
-  return `curl -fsSL https://raw.githubusercontent.com/Timonx-xx/miaomo/main/scripts/install-hub.sh -o install-hub.sh && bash install-hub.sh ${domain}`;
-}
-
-const CMD_DOCKER = "docker compose up -d --build";
-const CMD_BINARY = "miaomo-hub --listen 0.0.0.0:7878 --data ./hub-data";
-const CMD_CARGO = "cargo miaomo-hub --listen 0.0.0.0:7878 --data ./hub-data";
-
 function resolveInviteStatus(inv: HubInvite, now: number): InviteStatus {
   if (inv.status === "revoked" || inv.revoked_at) return "revoked";
   if (inv.status === "used_up" || inv.used >= inv.max_uses) return "used_up";
   if (inv.status === "expired" || inv.expires_at <= now) return "expired";
   return "active";
-}
-
-function formatDateTime(ms: number): string {
-  const d = new Date(ms);
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}/${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
 function formatRemaining(expiresAt: number, now: number): string {
@@ -165,12 +162,9 @@ async function copyText(text: string, okTitle: string, okBody?: string): Promise
 }
 
 function HttpWarning({ url }: { url: string }) {
-  try {
-    const { protocol, hostname } = new URL(url);
-    if (protocol === "http:" && !["localhost", "[::1]"].includes(hostname) && !/^127[.]\d+[.]\d+[.]\d+$/.test(hostname)) {
-      return <div className="banner warn">HTTP 会明文传输配对码和令牌，建议使用 HTTPS。</div>;
-    }
-  } catch { /* 地址尚未填完 */ }
+  if (isInsecureHubHttp(url)) {
+    return <div className="banner warn">HTTP 会明文传输配对码和令牌，建议使用 HTTPS。</div>;
+  }
   return null;
 }
 
@@ -223,34 +217,6 @@ export function TeamPage({ connectMode = false, storeItem, initialTab }: { conne
 }
 
 type GuideMode = "solo" | "join" | "deploy";
-
-export type SetupTokenFieldMode = "hidden" | "required" | "legacy_optional";
-
-/** 判断输入是否为结构完整、可用于探测的 http(s) Hub 地址。 */
-export function isProbableHubUrl(raw: string): boolean {
-  const clean = raw.trim().replace(/\/+$/, "");
-  if (!(clean.startsWith("http://") || clean.startsWith("https://"))) return false;
-  try {
-    const parsed = new URL(clean);
-    return parsed.hostname.length > 0;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * 决定创建团队表单中「初始化口令」字段的展示与校验模式：
- * - 新版 Hub 明确返回 `setup_token_required === true` → 展示必填字段；
- * - 新版 Hub 明确返回 `setup_token_required === false` / 尚未探测 / 已初始化或已关闭 → 完全隐藏不占位；
- * - 旧版 Hub 未返回该标记（`null`/`undefined`）→ 兼容旧行为，展示选填字段并注明。
- */
-export function resolveSetupTokenMode(probe: HubProbeResult | null | undefined): SetupTokenFieldMode {
-  if (!probe) return "hidden";
-  if (probe.initialized || probe.closed) return "hidden";
-  if (probe.setup_token_required === true) return "required";
-  if (probe.setup_token_required === false) return "hidden";
-  return "legacy_optional";
-}
 
 function Connect({
   initialUrl,
@@ -1548,7 +1514,7 @@ function TeamHome({
               <button key={k} className={tab === k ? "on" : ""} aria-pressed={tab === k} onClick={() => setTab(k)}>{label}{!!count && <span>{count}</span>}</button>
             ))}
           </div>
-          {tab === "devices" && <HubDevices team={team} />}
+          {tab === "devices" && <HubDevicesPanel team={team} />}
           {tab === "projects" && (
             <>
               <div className="team-bar">
@@ -3631,80 +3597,4 @@ function ProjectEnvsDialog({
       )}
     </Dialog>
   );
-}
-
-interface DeviceSession {
-  id: string;
-  device: string | null;
-  current: boolean;
-  created_at: number;
-  last_seen: number;
-}
-
-function HubDevices({ team }: { team: HubSpaceState }) {
-  const [devices, setDevices] = useState<DeviceSession[]>([]);
-  const [issued, setIssued] = useState<{ code: string; expires_at: number } | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const [personal, setPersonal] = useState(false);
-  const sid = team.space_id;
-  const refresh = async () => {
-    const data = await api.hub("GET", "/api/auth/sessions", undefined, sid);
-    setDevices(data.devices ?? []);
-    setPersonal(data.personal === true);
-  };
-  const run = async (action: () => Promise<void>) => {
-    setBusy(true);
-    setError("");
-    try { await action(); }
-    catch (e) { setError(errText(e)); }
-    finally { setBusy(false); }
-  };
-  useEffect(() => { void run(refresh); }, [sid]);
-  useEffect(() => {
-    if (!issued) return;
-    const timer = setTimeout(() => setIssued(null), Math.max(0, issued.expires_at - Date.now()));
-    return () => clearTimeout(timer);
-  }, [issued]);
-
-  return <section className="card team-panel">
-    <div className="team-panel-h">
-      <div>
-        <h3>{personal ? "个人 Hub" : team.name} · @{team.user?.username}</h3>
-        <p className="muted small">{team.url}</p>
-      </div>
-      <button className="btn small" disabled={busy} onClick={() => run(refresh)}>刷新设备</button>
-    </div>
-    <p>在自己的另一台电脑选择「设备配对」，输入上方地址和配对码。配对后可使用你的全部账号权限，请勿发给他人。</p>
-    <div className="team-panel-acts">
-      <button className="btn primary" disabled={busy} onClick={() => run(async () => {
-        setIssued(await api.hub("POST", "/api/pairing", undefined, sid));
-      })}>{issued ? "重新生成" : "生成配对码"}</button>
-      {issued && <>
-        <strong><code>{issued.code}</code></strong>
-        <button className="btn small" onClick={() => copyText(issued.code, "已复制配对码")}>复制</button>
-        <span className="muted small">仅限一次 · {new Date(issued.expires_at).toLocaleTimeString()} 到期</span>
-      </>}
-      <button className="btn small" disabled={busy} onClick={() => run(async () => {
-        await api.hub("DELETE", "/api/pairing", undefined, sid);
-        setIssued(null);
-        toast("已作废未用配对码", team.name, "success");
-      })}>作废未用配对码</button>
-    </div>
-    {error && <div className="banner warn" role="alert">{error} · 请确认 Hub 支持设备配对。</div>}
-    <p className="muted small">配对码 5 分钟内有效，生成新码会作废旧码。授权会话自连接起有效 30 天。</p>
-    {devices.map(d => <div key={d.id} className="team-panel-h">
-      <div>
-        <b>{d.current && "本机 · "}{d.device || "未命名设备"}</b>
-        <p className="muted small">授权于 {formatDateTime(d.created_at)} · 最近使用 {timeAgo(d.last_seen)}</p>
-      </div>
-      {!d.current && <button className="btn small danger" disabled={busy} onClick={async () => {
-        if (!await confirmDialog("撤销设备授权", <p>断开 {d.device || "此设备"} 与当前 Hub 的会话？</p>, { danger: true, okText: "撤销" })) return;
-        await run(async () => {
-          await api.hub("DELETE", "/api/auth/sessions/" + d.id, undefined, sid);
-          await refresh();
-        });
-      }}>撤销</button>}
-    </div>)}
-  </section>;
 }

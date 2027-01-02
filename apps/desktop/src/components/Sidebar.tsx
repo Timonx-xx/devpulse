@@ -8,6 +8,7 @@ import { agentOf } from "../agent";
 import { api, timeAgo, type Task } from "../api";
 import { actions, activeSpaceOf, activeTeamOf, feishuEntryVisible, getState, localSpaceOf, onPulse, scopedProjectsOf, scopedTasksOf, toast, toastError, useStore, type View } from "../store";
 import { LOCAL_SNAPSHOTS_ENABLED } from "../localSnapshots";
+import { MULTI_DEVICE_SYNC_ENABLED } from "../multiDeviceSync";
 import { layout, sideHidden, SIDE, useLayout } from "../layout";
 import { groupTasksByProject, groupByActivity, recency, needsConfirmation, taskSignal, sidebarGitMark, collapsedGroupMark, NO_PROJECT, taskGroupPrefs, useTaskGroupPrefs } from "../taskGroups";
 import { clock, useNow } from "../time";
@@ -123,9 +124,10 @@ export function Sidebar() {
   useEffect(() => {
     if (freshIds) void actions.fetchDiffTotals(freshIds.split(",").map((x) => x.slice(0, x.lastIndexOf("@"))));
   }, [freshIds]);
-  // 多设备同步平时不占位，出错或有冲突时才在底部提示
+  // 多设备同步入口暂隐藏；重新启用后仅在出错或有冲突时于底部提示
   const [syncIssue, setSyncIssue] = useState<string | null>(null);
   useEffect(() => {
+    if (!MULTI_DEVICE_SYNC_ENABLED) return;
     let on = true;
     const check = () => api.syncStatus().then((st) => {
       if (on) setSyncIssue(!st?.enabled ? null : st.conflicts?.length ? `${st.conflicts.length} 项同步冲突` : st.last_error ? "多设备同步失败" : null);
@@ -502,7 +504,7 @@ export function Sidebar() {
         </button>}
       </div>
       <div className="side-foot" inert={inSettings}>
-        {syncIssue && <button type="button" className="nav side-sync" onClick={() => actions.go({ kind: "settings", pane: "sync" })}>
+        {MULTI_DEVICE_SYNC_ENABLED && syncIssue && <button type="button" className="nav side-sync" onClick={() => actions.go({ kind: "settings", pane: "sync" })}>
           <Icon name="alert" /><span className="nav-l">{syncIssue}</span><span className="nav-k">查看</span>
         </button>}
         <button

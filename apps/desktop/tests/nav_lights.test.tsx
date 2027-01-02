@@ -78,24 +78,18 @@ test("飞书灯表示待处理的 @我 / 指派，概览灯按 需注意 > 运�
   expect(light("概览")).toEqual(["nl-attention", "1 个任务等待你确认"]);
 });
 
-test("设置导航常驻多设备同步，仅为同步冲突亮灯，Agent 与关于的更新不亮灯", async () => {
+test("多设备同步入口隐藏后，设置导航不展示多设备同步且 Agent 与关于不亮灯", async () => {
   data.conflicts = [{}, {}];
   await mount(<SettingsPage />);
-  expect(light("多设备同步")).toEqual(["nl-attention", "2 项同步冲突需要你选择保留哪一份"]);
-  expect(el.querySelectorAll(".set-nav .dot")).toHaveLength(1);
+  expect([...el.querySelectorAll(".set-nav .nav-l")].map((n) => n.textContent)).not.toContain("多设备同步");
+  expect(el.querySelectorAll(".set-nav .dot")).toHaveLength(0);
 });
 
-test("侧栏底部只在多设备同步出错或有冲突时提示，点开直达设置", async () => {
+test("多设备同步入口隐藏后，侧栏底部不展示同步异常入口", async () => {
   data.syncOn = true;
-  await mount(<Sidebar />);
-  expect(el.querySelector(".side-sync")).toBeNull();
-  await act(async () => root?.unmount());
   data.syncError = "网络不通";
   await mount(<Sidebar />);
-  const row = el.querySelector<HTMLElement>(".side-sync")!;
-  expect(row.textContent).toContain("多设备同步失败");
-  await act(async () => row.click());
-  expect(getState().view).toMatchObject({ kind: "settings", pane: "sync" });
+  expect(el.querySelector(".side-sync")).toBeNull();
 });
 
 test("空间菜单只有当前空间带选中态，且与对勾一致", async () => {
