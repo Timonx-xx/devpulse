@@ -333,6 +333,67 @@ pub fn check_git(root: &Path, base: &str, ask: &GitAsk, main: Option<&str>) -> (
     (None, note)
 }
 
+/// 范围/否定约束条目基于 Diff 文件清单的核对结果。
+#[derive(Debug, PartialEq, Eq)]
+pub enum ScopeCheck {
+    /// 可由 Diff 文件清单直接确定结果（`None` 为通过，`Some(reason)` 为超出范围）
+    Decided(Option<String>, String),
+    /// 依赖上下文语义（如「不要修改其他文件」），交给独立审查按改动文件清单核对
+    NeedsReview,
+}
+
+fn path_matches(changed: &str, spec: &str) -> bool {
+    let f = changed.trim().trim_start_matches("./").trim_start_matches('/');
+    let p = spec.trim().trim_start_matches("./").trim_start_matches('/');
+    if p.is_empty() {
+        return false;
+    }
+    if let Some(dir) = p.strip_suffix("/*").or_else(|| p.strip_suffix('/')) {
+        f == dir || f.starts_with(&format!("{dir}/")) || f.contains(&format!("/{dir}/"))
+    } else {
+        f == p || f.ends_with(&format!("/{p}")) || f.starts_with(&format!("{p}/"))
+    }
+}
+
+/// 按 Diff 文件清单核对带明确路径的范围约束；纯上下文型约束（如「不要修改其他文件」）交给独立审查。
+pub fn check_scope(text: &str, changed: &[String]) -> ScopeCheck {
+    static PATH_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+        re(r"[`「“\x22']?([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.*-]+)+/?|[A-Za-z0-9_-]+\.(?:rs|ts|tsx|js|jsx|mjs|cjs|json|toml|md|css|html|yml|yaml|sql|py|go|sh|lock|txt))[`」”\x22']?")
+    });
+    static ALLOW_ONLY: LazyLock<Regex> = LazyLock::new(|| re(r"(?:^|[，,；;。、\s])(?:只|仅)(?:修改|改动|更改|改|限|限于)"));
+    static FORBID: LazyLock<Regex> = LazyLock::new(|| re(r"(?:不要|别|不能|不可|不得|禁止|切勿|严禁|勿|不)(?:修改|改动|更改|改|动|碰|编辑|删除|删|涉及)"));
+    static VAGUE_OTHER: LazyLock<Regex> = LazyLock::new(|| re(r"其他|其余|无关|别的|额外|功能逻辑|现有逻辑|原有逻辑"));
+
+    let paths: Vec<String> = PATH_TOKEN
+        .captures_iter(text)
+        .filter_map(|c| c.get(1).map(|m| m.as_str().to_string()))
+        .collect();
+    if paths.is_empty() {
+        return ScopeCheck::NeedsReview;
+    }
+    let note = format!("已核对改动文件清单（{} 个文件）", changed.len());
+    if ALLOW_ONLY.is_match(text) {
+        let extra: Vec<&str> = changed.iter().filter(|f| !paths.iter().any(|p| path_matches(f, p))).map(String::as_str).collect();
+        return if extra.is_empty() {
+            ScopeCheck::Decided(None, format!("{note}，均在限定范围内"))
+        } else {
+            ScopeCheck::Decided(Some(format!("改动超出限定范围：{}", extra.join("、"))), note)
+        };
+    }
+    if FORBID.is_match(text) {
+        let bad: Vec<&str> = changed.iter().filter(|f| paths.iter().any(|p| path_matches(f, p))).map(String::as_str).collect();
+        if !bad.is_empty() {
+            return ScopeCheck::Decided(Some(format!("改动了禁止修改的文件：{}", bad.join("、"))), note);
+        }
+        return if VAGUE_OTHER.is_match(text) {
+            ScopeCheck::NeedsReview
+        } else {
+            ScopeCheck::Decided(None, format!("{note}，未触碰限制路径"))
+        };
+    }
+    ScopeCheck::NeedsReview
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -477,5 +538,24 @@ mod tests {
         git::run(p, &["remote", "add", "origin", &remote.path().to_string_lossy()]).unwrap();
         git::run(p, &["push", "-q", "origin", "task"]).unwrap();
         assert!(why("推送").is_none());
+    }
+
+    #[test]
+    fn scope_constraints_check_explicit_paths_and_delegate_contextual_ones() {
+        let changed = vec!["src/export.rs".to_string(), "tests/export_test.rs".to_string()];
+        assert_eq!(check_scope("不要修改其他文件", &changed), ScopeCheck::NeedsReview);
+        assert!(matches!(check_scope("不要修改 Cargo.toml", &changed), ScopeCheck::Decided(None, _)));
+        assert!(matches!(
+            check_scope("不要修改 Cargo.toml", &["src/export.rs".into(), "Cargo.toml".into()]),
+            ScopeCheck::Decided(Some(msg), _) if msg.contains("Cargo.toml")
+        ));
+        assert!(matches!(
+            check_scope("只改 src/export.rs，不要修改其他文件", &["src/export.rs".into()]),
+            ScopeCheck::Decided(None, _)
+        ));
+        assert!(matches!(
+            check_scope("只改 src/export.rs，不要修改其他文件", &changed),
+            ScopeCheck::Decided(Some(msg), _) if msg.contains("tests/export_test.rs")
+        ));
     }
 }

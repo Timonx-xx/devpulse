@@ -418,4 +418,6 @@ ALTER TABLE project_checkouts ADD COLUMN worktree_preflight_json TEXT;
     super::rooms::SCHEMA,
     // 0029 —— 核验交付：验收清单、核验状态与只追加的历史，仅本机使用（不写 change_log）
     super::acceptance::SCHEMA,
+    // 0030 —— 核验清单支持范围与否定约束类型（scope），仅本机使用
+    super::acceptance::SCHEMA_V2,
 ];

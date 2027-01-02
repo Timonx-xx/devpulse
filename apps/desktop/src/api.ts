@@ -337,7 +337,7 @@ export interface TaskBrief {
 export type AcceptanceState = "running" | "verifying" | "gap" | "passed" | "accepted";
 /** `headline` 是各处共用的结论文案；`stale` 为通过之后内容又变过。 */
 export interface AcceptanceBrief { state: AcceptanceState; stale: boolean; headline: string; total: number; ok: number; gaps: number }
-export type AcceptanceItemKind = "feature" | "ui" | "platform" | "git" | "release";
+export type AcceptanceItemKind = "feature" | "ui" | "platform" | "git" | "release" | "scope";
 export type AcceptanceDecision = "tested" | "waived" | "dropped";
 export interface AcceptanceItem {
   id: string; ordinal: number; quote: string; text: string; kind: AcceptanceItemKind; platform: string | null; required: boolean;

@@ -60,6 +60,8 @@ pub enum ItemKind {
     Git,
     /// 安装包、发布：由用户确认
     Release,
+    /// 改动范围与否定约束（如不要修改其他文件、只改指定文件）：按 Diff 文件清单核对
+    Scope,
 }
 
 impl ItemKind {
@@ -70,6 +72,7 @@ impl ItemKind {
             Self::Platform => "platform",
             Self::Git => "git",
             Self::Release => "release",
+            Self::Scope => "scope",
         }
     }
 
@@ -80,6 +83,7 @@ impl ItemKind {
             "platform" => Self::Platform,
             "git" => Self::Git,
             "release" => Self::Release,
+            "scope" => Self::Scope,
             _ => return None,
         })
     }

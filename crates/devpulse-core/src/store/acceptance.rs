@@ -75,6 +75,38 @@ CREATE TRIGGER IF NOT EXISTS acceptance_events_append_only BEFORE UPDATE ON acce
 BEGIN SELECT RAISE(ABORT, 'acceptance_events 只允许追加'); END;
 "#;
 
+/// 0030：扩展 `acceptance_items.kind` 支持范围约束（`scope`），保留全部存量条目。
+pub const SCHEMA_V2: &str = r#"
+CREATE TABLE acceptance_items_v2 (
+  id             TEXT PRIMARY KEY,
+  task_id        TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  project_id     TEXT,
+  ordinal        INTEGER NOT NULL,
+  quote          TEXT NOT NULL DEFAULT '',
+  text           TEXT NOT NULL,
+  kind           TEXT NOT NULL CHECK (kind IN ('feature','ui','platform','git','release','scope')),
+  platform       TEXT,
+  required       INTEGER NOT NULL DEFAULT 1,
+  passed         INTEGER,
+  source         TEXT,
+  reason         TEXT NOT NULL DEFAULT '',
+  evidence_json  TEXT NOT NULL DEFAULT '{}',
+  tree           TEXT,
+  decision       TEXT CHECK (decision IS NULL OR decision IN ('tested','waived','dropped','deferred')),
+  decision_tree  TEXT,
+  origin_item_id TEXT,
+  closed_by      TEXT CHECK (closed_by IS NULL OR closed_by IN ('evidence','user')),
+  created_at     INTEGER NOT NULL,
+  updated_at     INTEGER NOT NULL
+);
+INSERT INTO acceptance_items_v2 SELECT * FROM acceptance_items;
+DROP TABLE acceptance_items;
+ALTER TABLE acceptance_items_v2 RENAME TO acceptance_items;
+CREATE INDEX IF NOT EXISTS idx_acceptance_items_task ON acceptance_items(task_id, ordinal);
+CREATE INDEX IF NOT EXISTS idx_acceptance_items_project ON acceptance_items(project_id);
+CREATE INDEX IF NOT EXISTS idx_acceptance_items_origin ON acceptance_items(origin_item_id);
+"#;
+
 /// 一次核验怎样收尾。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Verdict {
@@ -665,5 +697,18 @@ mod tests {
         assert_eq!(open(&s).len(), 1, "归档后仍在");
         s.close_acceptance_item(&ids[0]).unwrap();
         assert!(open(&s).is_empty());
+    }
+
+    #[test]
+    fn scope_kind_round_trips_through_sqlite() {
+        let mut s = Store::open_in_memory().unwrap();
+        let p = s.add_project("demo", "/tmp/acc-scope", None).unwrap().project.id;
+        let id = task(&mut s, &p);
+        s.create_acceptance(&id).unwrap();
+        let item = NewItem { text: "不要修改其他文件".into(), quote: "不要修改其他文件".into(), kind: ItemKind::Scope, platform: None, required: true, origin_item_id: None };
+        s.add_acceptance_items(&id, &[item]).unwrap();
+        let got = s.acceptance_items(&id).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].kind, ItemKind::Scope);
     }
 }

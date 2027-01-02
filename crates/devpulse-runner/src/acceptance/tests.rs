@@ -780,3 +780,30 @@ async fn bot_start_fails_instead_of_silently_dropping_verification() {
     assert!(bot.call(&rig, "owner/start", json!({"project_id": rig.project, "agent": "mock-worker", "text": "做一件事", "verify": true})).await.is_err());
     assert_eq!(rig.db().list_tasks().unwrap().len(), n, "不该留下任务");
 }
+
+#[tokio::test]
+async fn phasing_clauses_do_not_pollute_items_and_scope_constraints_pass_via_diff_files() {
+    let rig = Rig::new(FEATURE);
+    let calls = rig.model(&["codex"], |_| {
+        Ok(r#"{"items":[
+            {"n":1,"verdict":"done","code":[{"path":"src/export.rs","snippet":"pub fn to_csv() -> u8 { 1 }"}],"tests":[{"path":"src/export.rs","name":"csv_has_header"}]},
+            {"n":2,"verdict":"done","reason":"仅改动了 src/export.rs，未修改其他文件","code":[],"tests":[]}
+        ],"omitted":["本轮只完成第 1 项、其余留待下一轮"]}"#
+            .into())
+    });
+    let id = rig.create("1. 导出支持 CSV，本轮只完成第 1 项、其余留待下一轮\n2. 不要修改其他文件\n3. 不要修改 Cargo.toml").await;
+    let v = rig.settle(&id).await;
+    assert_eq!(v.items.len(), 3);
+    assert_eq!(v.items[0].item.text, "导出支持 CSV");
+    assert_eq!(v.items[1].item.kind, ItemKind::Scope);
+    assert_eq!(v.items[2].item.kind, ItemKind::Scope);
+    assert!(v.missing.is_empty(), "分期限定语不能触发可能遗漏：{:?}", v.missing);
+
+    let v = rig.confirm(&id, &[RAN]).await;
+    assert_eq!(v.acceptance.state, AcceptanceState::Passed, "{:?}", v.items);
+    assert_eq!(v.items.len(), 3, "审查把分期限定语放进 omitted 也不得补回为新条目");
+    assert_eq!(v.items[1].item.evidence.code, ["src/export.rs"]);
+    assert_eq!(v.items[2].item.source.as_deref(), Some("scope"));
+    let prompt = &lock(&calls)[0].prompt;
+    assert!(prompt.contains("## 改动文件清单") && prompt.contains("- src/export.rs") && prompt.contains("[范围约束] 不要修改其他文件"));
+}

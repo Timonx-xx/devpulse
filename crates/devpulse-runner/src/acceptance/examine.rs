@@ -189,11 +189,12 @@ impl Engine {
     async fn acceptance_gather(self: &Arc<Self>, run: &Run, a: &Acceptance, sc: &Scene, commands: Option<Vec<String>>, out: &mut Outcome, mut cancel: watch::Receiver<bool>) -> Result<()> {
         let mut rep = AcceptanceReport { at: now_ms(), ..Default::default() };
         let (s, cmds) = (sc.clone(), commands.clone().unwrap_or_default());
-        let (touched, skips, scripts) = blocking(move || {
+        let (changed, skips, scripts) = blocking(move || {
             let d = facts::diff(&s.root, &s.base, &s.tree, 0).map_err(invalid)?;
-            Ok((!facts::changed_files(&s.root, &s.base, &s.tree).is_empty(), facts::new_skips(&d), facts::changed_scripts(&s.root, &s.base, &s.tree, &cmds)))
+            Ok((facts::changed_files(&s.root, &s.base, &s.tree), facts::new_skips(&d), facts::changed_scripts(&s.root, &s.base, &s.tree, &cmds)))
         })
         .await?;
+        let touched = !changed.is_empty();
         rep.skips = skips;
         let mut full: Vec<String> = vec![];
         let ok_key = self.acceptance_gate_key(&run.task_id, sc, commands.as_deref().unwrap_or_default(), &scripts);
@@ -256,11 +257,27 @@ impl Engine {
         }
         for i in out.items.iter_mut() {
             (i.passed, i.source, i.tree, i.evidence) = (Some(false), Some("machine".into()), Some(sc.tree.clone()), Evidence::default());
+            if i.kind == ItemKind::Scope && touched {
+                match facts::check_scope(&i.text, &changed) {
+                    facts::ScopeCheck::Decided(None, note) => {
+                        (i.passed, i.source, i.reason) = (Some(true), Some("scope".into()), String::new());
+                        i.evidence = Evidence { code: changed.clone(), tests: vec![], note };
+                        continue;
+                    }
+                    facts::ScopeCheck::Decided(Some(bad), note) => {
+                        (i.passed, i.source, i.reason) = (Some(false), Some("scope".into()), bad);
+                        i.evidence = Evidence { code: changed.clone(), tests: vec![], note };
+                        continue;
+                    }
+                    facts::ScopeCheck::NeedsReview => {}
+                }
+            }
             i.reason = match (i.kind, &i.platform) {
                 (ItemKind::Ui, _) => "需要你在界面上实测".into(),
                 (ItemKind::Platform, Some(p)) => format!("需要你在 {p} 上实测"),
                 (ItemKind::Platform, None) => "需要你在真机上实测".into(),
                 (ItemKind::Release, _) => "需要你确认安装包或发布结果".into(),
+                (ItemKind::Scope, _) if why.is_empty() => "待按改动文件清单核对范围约束".into(),
                 _ if why.is_empty() => "测试已运行，还没有确认覆盖了这一条".into(),
                 _ => why.into(),
             };
@@ -280,8 +297,9 @@ impl Engine {
     /// 测试通过后做一次独立审查；每次核验最多一次，不自动重试。
     async fn acceptance_review(self: &Arc<Self>, run: &Run, a: &Acceptance, sc: &Scene, runs: Vec<(String, String)>, out: &mut Outcome) -> Result<()> {
         let id = run.task_id.as_str();
-        // 功能条目都由用户处理过了，就不花这次调用
-        if !out.items.iter().any(|i| i.kind == ItemKind::Feature && matches!(i.standing(Some(&sc.tree)), Standing::Gap | Standing::Pending)) {
+        // 功能与待审范围约束条目都已处理过，就不花这次调用
+        let needs_review = |i: &AcceptanceItem| matches!(i.kind, ItemKind::Feature | ItemKind::Scope) && i.source.as_deref() != Some("scope");
+        if !out.items.iter().any(|i| needs_review(i) && matches!(i.standing(Some(&sc.tree)), Standing::Gap | Standing::Pending)) {
             out.report.review = Some("skipped".into());
             return Ok(());
         }
@@ -297,7 +315,7 @@ impl Engine {
         let pick = agents.iter().min_by_key(|x| (failed.as_ref() == Some(*x), used.contains(x))).cloned();
         let stop = |kind: &str, reason: &str, note: String, out: &mut Outcome| {
             (out.report.review, out.report.review_note) = (Some(kind.into()), note);
-            for i in out.items.iter_mut().filter(|i| i.kind == ItemKind::Feature) {
+            for i in out.items.iter_mut().filter(|i| needs_review(i)) {
                 i.reason = reason.into();
             }
             out.note = if kind == "failed" { "独立审查没有完成".into() } else { "还没有独立审查".into() };

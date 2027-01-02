@@ -8,7 +8,7 @@ import { Menu, MenuItem } from "./Menu";
 import { confirmDialog, promptDialog } from "./Modals";
 import { Select } from "./Select";
 
-const KIND: Record<AcceptanceItemKind, string> = { feature: "功能与修复", ui: "界面与体验", platform: "指定平台", git: "提交与合并", release: "安装包与发布" };
+const KIND: Record<AcceptanceItemKind, string> = { feature: "功能与修复", ui: "界面与体验", platform: "指定平台", git: "提交与合并", release: "安装包与发布", scope: "范围与约束" };
 const MARK: Record<AcceptanceItem["standing"], [IconName, string, string]> = {
   pending: ["circle", "mute", "未核验"], gap: ["alert", "warn", "未通过核验"], passed: ["checkCircle", "ok", "已核验"], tested: ["checkCircle", "ok", "你已实测"],
   waived: ["minusCircle", "mute", "免验"], deferred: ["flag", "mute", "已保留为未完成项"], dropped: ["minusCircle", "mute", "不做了"],

@@ -56,6 +56,76 @@ fn platforms(text: &str) -> Vec<&'static str> {
     out
 }
 
+/// 分期、排期或暂缓说明（如「本轮只完成第 1 项」「其余留待下一轮」），不作为功能验收条目，也不当作遗漏需求。
+static PHASING: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"^(?:(?:并且|而且|另外|另|且|并|注意|说明|备注|注)[：:，,\s]*)?(?:(?:本轮|本次|这一轮|这一批|当前轮|此轮|第[一1]轮|本阶段)\s*(?:只|仅|先)(?:完成|做|实现|处理|改|修|交付|推进)|(?:其余|其他|剩下|剩余|余下|后面|后续|第\s*\d+\s*[项条步个])(?:的)?(?:内容|条目|项|功能|需求|部分|任务)?\s*(?:留待|留到|放到|推迟|延后|下(?:一)?[轮批期次个]|后续(?:再|处理|完成|做|补)|暂不(?:做|完成|处理|实现|改|修|纳入)|先不做|不在本(?:轮|次)|本(?:轮|次)不做)|(?:留待|留到|放到|推迟到?|延后到?)\s*下(?:一)?[轮批期次个]|下(?:一)?[轮批期次个]再(?:做|完成|处理|实现|补)|(?:暂不|先不)(?:做|完成|处理|实现|纳入))")
+});
+/// 改动范围与否定约束（如「不要修改其他文件」「只改 src/a.rs」「不改功能逻辑」），按 Diff 文件清单核对，不要求正向代码行号。
+static SCOPE: LazyLock<Regex> = LazyLock::new(|| {
+    re(r#"(?i)(?:不要|别|不能|不可|不得|禁止|切勿|严禁|勿|不)(?:修改|改动|更改|改|动|碰|编辑|涉及)(?:任何)?(?:其他|其余|无关|别的|额外|已有|现有|外部)?(?:文件|代码|目录|模块|逻辑|功能|接口|测试|配置|依赖|迁移|文档|仓库)|(?:不要|别|不能|不可|不得|禁止|切勿|严禁|勿)(?:修改|改动|更改|改|动|碰|编辑|删除|删)\s*[`「“"']?[A-Za-z0-9_.*-]+(?:/[A-Za-z0-9_.*-]+|\.[A-Za-z0-9]{1,8})[`」”"']?|(?:^|[，,；;。、\s])(?:只|仅)(?:修改|改动|更改|改|限|限于)\s*(?:[`「“"']?[A-Za-z0-9_.*-]+(?:/[A-Za-z0-9_.*-]+|\.[A-Za-z0-9]{1,8})[`」”"']?|指定(?:文件|目录|模块)|文案)"#)
+});
+static POSITIVE_WORK: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"新增|增加|补齐|补充|补上|修复|支持|实现|优化|重构|接入|替换|迁移|加一个|加上|改成|改为")
+});
+static PAREN_SEG: LazyLock<Regex> = LazyLock::new(|| re(r"[（(]([^()（）]+)[)）]"));
+
+fn trim_clause(s: &str) -> &str {
+    s.trim().trim_matches(|c: char| "（）()，,。；;、!！?？：:\"'`「」“” ".contains(c))
+}
+
+/// 整段话是否只包含分期、排期或暂缓限定语（不包含本轮要做的具体需求）。
+pub fn is_phasing_text(text: &str) -> bool {
+    let pieces: Vec<&str> = text
+        .split(['。', '！', '？', '!', '?', '；', ';', '，', ',', '、', '\n'])
+        .map(trim_clause)
+        .filter(|s| !s.is_empty())
+        .collect();
+    !pieces.is_empty() && pieces.iter().all(|p| PHASING.is_match(p))
+}
+
+/// 从条目文本中剥离附带的分期/暂缓限定语；若整条都是限定语则返回空串。
+pub fn strip_phasing(text: &str) -> String {
+    let no_paren = PAREN_SEG.replace_all(text, |c: &regex::Captures| {
+        if is_phasing_text(&c[1]) { String::new() } else { c[0].to_string() }
+    });
+    if is_phasing_text(&no_paren) {
+        return String::new();
+    }
+    let mut kept: Vec<String> = vec![];
+    let mut changed = no_paren.as_ref() != text;
+    for raw in no_paren.split(['。', '！', '？', '!', '?', '；', ';', '，', ',', '\n']) {
+        let s = raw.trim();
+        if s.is_empty() {
+            continue;
+        }
+        if is_phasing_text(s) {
+            changed = true;
+            continue;
+        }
+        if s.contains('、') {
+            let sub: Vec<&str> = s.split('、').map(str::trim).filter(|p| !p.is_empty()).collect();
+            let rest: Vec<&str> = sub.iter().copied().filter(|p| !is_phasing_text(p)).collect();
+            if rest.len() < sub.len() {
+                changed = true;
+                if !rest.is_empty() {
+                    kept.push(rest.join("、"));
+                }
+                continue;
+            }
+        }
+        kept.push(s.to_string());
+    }
+    if !changed {
+        return text.trim().to_string();
+    }
+    kept.join("，").trim().trim_end_matches(['，', ',', '；', ';', '、', '。']).trim().to_string()
+}
+
+/// 是否为纯改动范围/否定约束条目（不含新增/修复等正向实现要求）。
+pub fn is_scope_constraint(text: &str) -> bool {
+    SCOPE.is_match(text) && !POSITIVE_WORK.is_match(text)
+}
+
 /// 按原话定类。拿不准时宁可交给用户实测，也不让机器替界面与体验放行。
 pub fn classify(text: &str) -> ItemKind {
     if !platforms(text).is_empty() || DEVICE.is_match(text) {
@@ -65,6 +135,8 @@ pub fn classify(text: &str) -> ItemKind {
         ItemKind::Release
     } else if GIT.is_match(text) {
         ItemKind::Git
+    } else if is_scope_constraint(text) {
+        ItemKind::Scope
     } else if UI.is_match(text) {
         ItemKind::Ui
     } else {
@@ -74,14 +146,16 @@ pub fn classify(text: &str) -> ItemKind {
 
 /// 一条原话变成条目；同时点名多个平台的按平台拆开，只测一端不能算两端都过。
 pub fn expand(text: &str, quote: &str, hint: Option<ItemKind>, required: bool) -> Vec<NewItem> {
-    let text: String = text.trim().chars().take(MAX_TEXT).collect();
+    let cleaned = strip_phasing(text);
+    let text: String = cleaned.trim().chars().take(MAX_TEXT).collect();
     if text.is_empty() {
         return vec![];
     }
     let own = classify(&text);
-    // 模型只能把条目收紧为由用户确认，不能放松
+    // 模型只能把条目收紧为由用户确认，或在文本本身确属范围约束时标为 scope，不能把功能条放松掉
     let kind = match hint {
         Some(h) if own == ItemKind::Feature && h.user_only() => h,
+        Some(ItemKind::Scope) if own == ItemKind::Feature && is_scope_constraint(&text) => ItemKind::Scope,
         _ => own,
     };
     let item = |text: String, platform: Option<String>| NewItem { quote: quote.trim().to_string(), text, kind, platform, required, origin_item_id: None };
@@ -182,7 +256,7 @@ pub fn plan(text: &str, criteria: &[AcceptanceCriterion], followup: bool) -> Pla
         return Plan::Items(list.iter().flat_map(|t| expand(t, t, None, true)).collect());
     }
     let t = text.trim();
-    if t.is_empty() || (followup && (FILLER.is_match(t) || (QUESTION.is_match(t) && clauses(t).len() <= 2))) {
+    if t.is_empty() || is_phasing_text(t) || (followup && (FILLER.is_match(t) || (QUESTION.is_match(t) && clauses(t).len() <= 2))) {
         return Plan::Items(vec![]);
     }
     // 只有一个短句，没有可拆的余地
@@ -228,6 +302,9 @@ pub fn missing(sources: &[String], items: &[AcceptanceItem]) -> Vec<String> {
             continue;
         }
         for c in clauses(s) {
+            if is_phasing_text(c) {
+                continue;
+            }
             let k = squash(c);
             let covered = quotes.iter().any(|q| q.contains(&k) || (k.contains(q.as_str()) && q.chars().count() * 2 >= k.chars().count()));
             // 「甲、乙及丙」拆成多条时没有哪条含整句，改看各段是否都有着落
@@ -250,8 +327,10 @@ pub const SYSTEM: &str = "你只负责把用户的需求原话拆成可逐条核
 - 每条只写一件可以独立核对的事，用用户的说法，不补充用户没提的要求；\n\
 - quote 必须逐字摘自原话，是这条要求所在的最短完整片段；\n\
 - 同一件事的限制条件并入该条，不单独成条；背景、原因、寒暄不成条；\n\
+- 分期、排期或暂缓说明（如「本轮只完成第 1 项」「其余留待下一轮」「第 2 项先不做」）不要并入功能条目文本，也不单独作为验收条目；\n\
+- 「不要修改其他文件」「只改某文件」「不改功能逻辑」这类改动范围/否定约束单独列为一条，kind 标为 scope，不要混入要求新增代码的功能条；\n\
 - 点名多个平台时按平台拆开；\n\
-- kind 取值：feature 功能或修复；ui 界面、入口、体验；platform 指定平台或真机；git 提交、推送、合并；release 安装包或发布；\n\
+- kind 取值：feature 功能或修复；ui 界面、入口、体验；platform 指定平台或真机；git 提交、推送、合并；release 安装包或发布；scope 改动范围与否定约束；\n\
 - 只输出 JSON：{\"items\":[{\"text\":\"…\",\"quote\":\"…\",\"kind\":\"feature\"}]}，没有新要求时 items 为空数组。";
 
 pub fn prompt(text: &str, existing: &[AcceptanceItem]) -> String {
@@ -289,10 +368,12 @@ pub fn parse(source: &str, reply: &str) -> Result<Vec<NewItem>, String> {
     let raw = crate::drift::extract_json_object(reply).ok_or("没有返回清单")?;
     let r: Reply = serde_json::from_str(raw).map_err(|e| format!("清单格式不对：{e}"))?;
     let had = !r.items.is_empty();
+    let mut matched = false;
     let out: Vec<NewItem> = r
         .items
         .into_iter()
         .filter(|i| quoted(source, &i.quote))
+        .inspect(|_| matched = true)
         .flat_map(|i| {
             let text = if i.text.trim().is_empty() { i.quote.clone() } else { i.text.clone() };
             let mut v = expand(&text, &i.quote, ItemKind::parse(&i.kind), true);
@@ -307,7 +388,7 @@ pub fn parse(source: &str, reply: &str) -> Result<Vec<NewItem>, String> {
         })
         .take(MAX_ITEMS)
         .collect();
-    if had && out.is_empty() { Err("清单引用与原话对不上".into()) } else { Ok(out) }
+    if had && !matched { Err("清单引用与原话对不上".into()) } else { Ok(out) }
 }
 
 #[cfg(test)]
@@ -422,5 +503,38 @@ mod tests {
         let src = "请完成以下修改：\n1. 导出支持 CSV，文件名带日期\n2. 修复空列表崩溃\n\n另外要补一个回归测试。";
         let v: Vec<NewItem> = listed(src).iter().flat_map(|t| expand(t, t, None, true)).collect();
         assert_eq!(missing(&[src.into()], &stored(&v)), ["另外要补一个回归测试"]);
+    }
+
+    #[test]
+    fn phasing_clauses_are_stripped_from_items_and_ignored_by_missing() {
+        let src = "1. 导出支持 CSV\n2. 导入支持 JSON，本轮只完成第 1 项、其余留待下一轮。";
+        let v: Vec<NewItem> = listed(src).iter().flat_map(|t| expand(t, t, None, true)).collect();
+        assert_eq!(texts(&v), ["导出支持 CSV", "导入支持 JSON"]);
+        assert!(missing(&[src.into()], &stored(&v)).is_empty(), "分期限定语不当作遗漏需求");
+
+        // 括号里的暂缓说明与独立分期行同样剥离
+        assert_eq!(strip_phasing("导入支持 JSON（其余留待下一轮）"), "导入支持 JSON");
+        assert!(expand("本轮只完成第 1 项、其余留待下一轮", "本轮只完成第 1 项、其余留待下一轮", None, true).is_empty());
+        assert!(matches!(plan("本轮只完成第 1 项，其余留待下一轮", &[], true), Plan::Items(v) if v.is_empty()));
+
+        // 模型拆分若仍误带分期语，解析时也自动剥离且不判解析失败
+        let parsed = parse(
+            src,
+            r#"{"items":[{"text":"导出支持 CSV","quote":"导出支持 CSV","kind":"feature"},{"text":"导入支持 JSON（其余留待下一轮）","quote":"导入支持 JSON","kind":"feature"},{"text":"本轮只完成第 1 项、其余留待下一轮","quote":"本轮只完成第 1 项、其余留待下一轮","kind":"feature"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(texts(&parsed), ["导出支持 CSV", "导入支持 JSON"]);
+    }
+
+    #[test]
+    fn negative_and_scope_constraints_classify_as_scope_without_weakening_features() {
+        for t in ["不要修改其他文件", "不改其他文件", "不要改动无关代码", "不要修改 Cargo.toml", "只改 src/export.rs", "只改文案，不改功能逻辑"] {
+            assert_eq!(classify(t), ItemKind::Scope, "{t}");
+        }
+        // 带正向实现要求的条目不能被误归为 scope 而跳过代码与测试核验
+        assert_eq!(classify("修复空指针，不要修改其他文件"), ItemKind::Feature);
+        assert_eq!(classify("设置页加一个入口，不要修改其他文件"), ItemKind::Ui);
+        assert_eq!(classify("其余字段保持原样"), ItemKind::Feature);
+        assert!(!is_phasing_text("不要修改其他文件"));
     }
 }
