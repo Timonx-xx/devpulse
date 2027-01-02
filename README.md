@@ -227,7 +227,7 @@ Miaomo调用你电脑上已安装并登录的编码 Agent 命令行工具（Code
 
 - **Rust 核心：** 领域模型、派活引擎、团队中心和桌面壳均用 Rust 编写，界面为 Tauri 2 上的 React + TypeScript。
 - **本地优先：** Agent 在仓库所在的电脑上运行，任务和对话存入本机 SQLite。
-- **按设备追加日志：** 可选的个人多设备同步使用 GitHub 私有仓库，冲突保留双方版本由你选择。
+- **按设备追加日志：** 底层保留 GitHub 私有仓多设备同步能力（当前版本暂隐藏设置入口，待后续重新设计）。
 - **只读分析先行：** 分析和执行是两个独立阶段，只读限制通过各 Agent 权限控制实现。
 - **知识分级注入：** 必读规范在预算内附正文，其他相关文档给索引按需读取。
 - **签名更新与脱敏诊断：** 发现新版时弹窗展示更新内容，可安装或稍后再说；更新包校验 Ed25519 签名。支持一键复制或导出自动脱敏的环境诊断信息。
@@ -336,7 +336,7 @@ Miaomo 不提供官方 Hub。单机使用无需部署。跨设备使用时，在
 curl -fsSL https://raw.githubusercontent.com/Timonx-xx/miaomo/main/scripts/install-hub.sh -o install-hub.sh && bash install-hub.sh hub.example.com
 ```
 
-脚本自动配置 HTTPS，终端显示地址和初始化口令。首台电脑点「检查状态」并创建管理员（支持个人与团队 Hub 免密初始化，Hub Schema 17）。其他电脑在已连接电脑的「设备授权」生成 5 分钟一次性配对码即可免密接入并支持逐台撤销，个人 Hub 与多个团队空间隔离共存。在「设置 → Bot」逐台授权同一 Hub v2 Bot，保存一次唤醒 Webhook 即可共用。详见[部署与配对指南](docs/hub-deploy.md#pairing)和[多端唤醒](docs/private-bots.md#shared-wake)。
+脚本自动配置 HTTPS，终端显示地址和初始化口令。首台电脑可在「设置 → Hub」或空间切换器点「检查状态」并创建管理员（支持个人与团队 Hub 免密初始化，Hub Schema 17）。其他电脑在已连接电脑的「设置 → Hub → 设备配对」（或空间「设备授权」）生成 5 分钟一次性配对码即可免密接入并支持逐台撤销，个人 Hub 与多个团队 Hub 隔离共存。在「设置 → Bot」逐台授权同一 Hub v2 Bot，保存一次唤醒 Webhook 即可共用。详见[部署与配对指南](docs/hub-deploy.md#pairing)和[多端唤醒](docs/private-bots.md#shared-wake)。
 
 也支持直接从 [Releases](https://github.com/Timonx-xx/miaomo/releases/latest) 下载免 Docker 的 Linux 静态二进制运行。`MIAOMO_HUB_SETUP_TOKEN`（兼容旧 `DEVPULSE_HUB_SETUP_TOKEN`，初始化口令）为可选项：**团队内网部署可不设**，**公网部署或换机迁移前建议设置**；在可信内网之外使用时请配置 HTTPS，详见 [团队中心部署](docs/hub-deploy.md)。
 
