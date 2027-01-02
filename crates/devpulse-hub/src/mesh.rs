@@ -58,7 +58,7 @@ pub async fn route(State(h): State<Hub>, headers: HeaderMap, Json(v): Json<Value
     } else {
         check(matches!(
             op,
-            "list" | "create" | "send" | "configure" | "stop" | "conclude"
+            "list" | "create" | "send" | "configure" | "stop" | "conclude" | "archive" | "unarchive" | "delete"
         ))?;
         tx.execute(
             "INSERT OR IGNORE INTO hub_room_actors VALUES(?,?,?,?,?,NULL)",
@@ -133,8 +133,20 @@ pub async fn route(State(h): State<Hub>, headers: HeaderMap, Json(v): Json<Value
             .ok_or_else(hidden)?;
         let recipients = keys(&tx, id, &uid)?;
         check(recipients.contains_key(&actor))?;
+        if !bot && op == "delete" {
+            tx.execute("DELETE FROM hub_room_tickets WHERE room=?", [id])?;
+            tx.execute("DELETE FROM hub_room_envelopes WHERE room=?", [id])?;
+            tx.execute("DELETE FROM hub_room_key_envelopes WHERE room=?", [id])?;
+            tx.execute("DELETE FROM hub_room_members WHERE room=?", [id])?;
+            tx.execute(
+                "DELETE FROM hub_rooms WHERE id=? AND project=?",
+                params![id, project],
+            )?;
+            tx.commit()?;
+            return Ok(Json(json!(true)));
+        }
         let mut room: Room = serde_json::from_str(&state).map_err(|_| hidden())?;
-        if op != "stop" {
+        if !matches!(op, "stop" | "archive" | "unarchive") {
             check(room.members.iter().all(|id| recipients.contains_key(id)))?;
         }
         let mut input = json!({"target":v["target"],"roundtable":v["roundtable"],"mention":v["mention"],"ticket":v["ticket"],"pass":v["pass"],"lead":v["lead"],"rounds":v["rounds"]});
@@ -163,7 +175,10 @@ pub async fn route(State(h): State<Hub>, headers: HeaderMap, Json(v): Json<Value
         if bot {
             room.reply(&actor, &input).map_err(|_| hidden())?;
         } else {
-            check(matches!(op, "send" | "stop" | "conclude" | "configure"))?;
+            check(matches!(
+                op,
+                "send" | "stop" | "conclude" | "configure" | "archive" | "unarchive"
+            ))?;
             room.owner(op, &input).map_err(|_| hidden())?;
             if matches!(op, "send" | "conclude")
                 && let Some(last) = room.history.last_mut()
@@ -313,10 +328,57 @@ async fn personal_mail_is_owner_scoped_and_does_not_need_online_desktop() {
     let pass = json!({"op":"reply","key":bot.public(),"bot":true,"binding":"b","ticket":ticket,"id":id,"pass":true});
     assert!(call("bot", pass.clone()).await.is_ok());
     assert!(call("bot", pass).await.is_err());
+    // 非本人不可归档或删除；本人可归档、取消归档、删除（即便 Bot 授权已撤销）
+    assert!(
+        call(&other, json!({"op":"archive","id":id,"key":key.public()}))
+            .await
+            .is_err()
+    );
+    assert!(
+        call(&other, json!({"op":"delete","id":id,"key":key.public()}))
+            .await
+            .is_err()
+    );
+    assert!(
+        call(&user, json!({"op":"archive","id":id,"key":key.public()}))
+            .await
+            .is_ok()
+    );
+    assert_eq!(
+        call(&user, json!({"key":key.public(),"op":"list"}))
+            .await
+            .unwrap()
+            .0["rooms"][0]["room"]["archived"],
+        json!(true)
+    );
+    assert!(
+        call(&user, json!({"op":"unarchive","id":id,"key":key.public()}))
+            .await
+            .is_ok()
+    );
+    assert_eq!(
+        call(&user, json!({"key":key.public(),"op":"list"}))
+            .await
+            .unwrap()
+            .0["rooms"][0]["room"]["archived"],
+        json!(false)
+    );
     h.db()
         .execute("DELETE FROM hub_bot_device_grants", [])
         .unwrap();
     assert!(call("bot", bot_list).await.is_err());
+    assert!(
+        call(&user, json!({"op":"delete","id":id,"key":key.public()}))
+            .await
+            .is_ok()
+    );
+    assert_eq!(
+        call(&user, json!({"key":key.public(),"op":"list"}))
+            .await
+            .unwrap()
+            .0["rooms"],
+        json!([])
+    );
 }
 
 // Restore-only L2 stream. No project participant receives another user's device directory.

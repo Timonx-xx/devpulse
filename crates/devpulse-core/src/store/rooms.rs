@@ -36,6 +36,17 @@ impl Store {
                 |row| row.get::<_, String>(0),
             )?)?
         };
+        if bot.is_none() && action == "delete" {
+            for t in &r.pending {
+                tx.execute(
+                    "DELETE FROM bot_inbox WHERE kind='room.speak' AND turn=?",
+                    [&t.id],
+                )?;
+            }
+            tx.execute("DELETE FROM local_rooms WHERE id=?", [&r.id])?;
+            tx.commit()?;
+            return Ok(json!(true));
+        }
         let before = r.pending.clone();
         let result = if let Some(b) = bot {
             r.reply(b, v).map_err(invalid)?;
@@ -53,7 +64,7 @@ impl Store {
                 )?;
             }
         }
-        if action != "stop" {
+        if !matches!(action, "stop" | "archive" | "unarchive") {
             for b in &r.members {
                 if !tx.query_row("SELECT EXISTS(SELECT 1 FROM external_bots WHERE id=? AND NOT EXISTS(SELECT 1 FROM meta WHERE key='bot_hosted:'||external_bots.id AND value='1') AND enabled=1 AND peer IS NOT NULL AND (grant_expires IS NULL OR grant_expires>?))",params![b,now_ms()],|row|row.get::<_,bool>(0))?{return Err(invalid("Bot 未绑定或授权已过期".into()))}
             }
@@ -104,5 +115,23 @@ fn only_bound_bot_can_spend_ticket_and_stop_clears_inbox() {
     assert!(s.change_room(Some(&bot), "reply", &reply).is_err());
     s.change_room(None, "send", &msg).unwrap();
     s.change_room(None, "stop", &msg).unwrap();
+    assert!(s.bot_pull(&bot, None, 0).unwrap().is_empty());
+    // 归档清票 + 取消归档 + 删除（即便 Bot 已停用仍允许删除）
+    s.change_room(None, "send", &msg).unwrap();
+    assert_eq!(s.bot_pull(&bot, None, 0).unwrap().len(), 1);
+    s.change_room(None, "archive", &json!({"id": room}))
+        .unwrap();
+    assert!(s.bot_pull(&bot, None, 0).unwrap().is_empty());
+    assert_eq!(s.rooms(None).unwrap()[0]["archived"], true);
+    s.change_room(None, "unarchive", &json!({"id": room}))
+        .unwrap();
+    assert_eq!(s.rooms(None).unwrap()[0]["archived"], false);
+    s.change_room(None, "send", &msg).unwrap();
+    s.conn
+        .execute("UPDATE external_bots SET enabled=0 WHERE id=?", [&bot])
+        .unwrap();
+    s.change_room(None, "delete", &json!({"id": room}))
+        .unwrap();
+    assert!(s.rooms(None).unwrap().as_array().unwrap().is_empty());
     assert!(s.bot_pull(&bot, None, 0).unwrap().is_empty());
 }

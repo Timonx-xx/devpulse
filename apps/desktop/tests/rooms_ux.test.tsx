@@ -237,3 +237,102 @@ test("群聊页：名称右侧叠放参与 Bot logo、输入 @ 弹菜单快速�
   await vi.waitFor(() => expect(sendCalls).toHaveLength(3));
   expect(sendCalls[2]).toMatchObject({ id: "room-1", text: "继续讨论", target: MUSE_ID });
 });
+
+test("群聊页：支持归档、取消归档与带二次确认的删除入口", async () => {
+  const ops: string[] = [];
+  let rooms = [
+    {
+      id: "room-1",
+      name: "研发讨论",
+      members: [MUSE_ID, CLAUDE_ID],
+      lead: MUSE_ID,
+      rounds: 2,
+      topic: "t1",
+      pending: [],
+      history: [{ text: "大家好", author: "", conclusion: false, at: Date.now() }],
+      conclusion: "",
+      archived: false,
+    },
+    {
+      id: "room-2",
+      name: "产品脑暴",
+      members: [MUSE_ID],
+      lead: MUSE_ID,
+      rounds: 2,
+      topic: "t2",
+      pending: [],
+      history: [],
+      conclusion: "",
+      archived: false,
+    },
+  ];
+
+  mocks.invoke.mockImplementation(async (_cmd: string, args: any) => {
+    if (args?.action === "list") {
+      return [
+        { id: MUSE_ID, enabled: 1, peer: "pk-m", grant_expired: false, profile: { name: "Muse" } },
+        { id: CLAUDE_ID, enabled: 1, peer: "pk-c", grant_expired: false, profile: { name: "Claude Code" } },
+      ];
+    }
+    if (args?.action === "rooms") return rooms.map((x) => ({ ...x }));
+    if (args?.action === "room/archive") {
+      ops.push(`archive:${args.data.id}`);
+      rooms = rooms.map((x) => (x.id === args.data.id ? { ...x, archived: true, pending: [] } : x));
+      return true;
+    }
+    if (args?.action === "room/unarchive") {
+      ops.push(`unarchive:${args.data.id}`);
+      rooms = rooms.map((x) => (x.id === args.data.id ? { ...x, archived: false } : x));
+      return true;
+    }
+    if (args?.action === "room/delete") {
+      ops.push(`delete:${args.data.id}`);
+      rooms = rooms.filter((x) => x.id !== args.data.id);
+      return true;
+    }
+    return true;
+  });
+
+  await act(async () => {
+    root.render(<RoomsPage />);
+  });
+  await vi.waitFor(() => expect(host.querySelector("header strong")?.textContent).toBe("研发讨论"));
+
+  // 1) 点击顶栏「归档」 -> 归档当前群聊、自动切到下一个活跃群聊，并在侧栏出现「已归档（1）」分组
+  const archiveBtn = [...host.querySelectorAll<HTMLButtonElement>("header button")].find(
+    (b) => b.textContent?.trim() === "归档",
+  )!;
+  await act(async () => archiveBtn.click());
+  await vi.waitFor(() => expect(ops).toContain("archive:room-1"));
+  await vi.waitFor(() => expect(host.querySelector("header strong")?.textContent).toBe("产品脑暴"));
+  expect(host.textContent).toContain("已归档（1）");
+
+  // 2) 点击已归档群聊「研发讨论」 -> 进入只读归档态，展示取消归档提示，再点「取消归档」恢复
+  const archivedRow = [...host.querySelectorAll<HTMLButtonElement>(".room-row.archived")].find((b) =>
+    b.textContent?.includes("研发讨论"),
+  )!;
+  await act(async () => archivedRow.click());
+  await vi.waitFor(() => expect(host.textContent).toContain("该群聊已归档，取消归档后可继续发言。"));
+  expect(host.querySelector(".room-input textarea")).toBeNull();
+
+  const unarchiveBtn = [...host.querySelectorAll<HTMLButtonElement>(".room-archived-bar button")].find(
+    (b) => b.textContent?.trim() === "取消归档",
+  )!;
+  await act(async () => unarchiveBtn.click());
+  await vi.waitFor(() => expect(ops).toContain("unarchive:room-1"));
+  await vi.waitFor(() => expect(host.querySelector(".room-input textarea")).toBeTruthy());
+
+  // 3) 点击顶栏「删除」 -> 弹出确认弹窗，点「确认删除」移除群聊
+  const deleteBtn = [...host.querySelectorAll<HTMLButtonElement>("header button")].find(
+    (b) => b.textContent?.trim() === "删除",
+  )!;
+  await act(async () => deleteBtn.click());
+  await vi.waitFor(() => expect(document.body.textContent).toContain("确定删除群聊「研发讨论」吗？"));
+
+  const confirmDeleteBtn = [...document.body.querySelectorAll<HTMLButtonElement>(".dialog button")].find(
+    (b) => b.textContent?.trim() === "确认删除",
+  )!;
+  await act(async () => confirmDeleteBtn.click());
+  await vi.waitFor(() => expect(ops).toContain("delete:room-1"));
+  await vi.waitFor(() => expect(host.querySelector("header strong")?.textContent).toBe("产品脑暴"));
+});

@@ -36,6 +36,8 @@ pub struct Room {
     pub conclusion: String,
     pub proposal: Option<String>,
     pub remaining: u8,
+    #[serde(default)]
+    pub archived: bool,
 }
 fn clip(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
@@ -73,6 +75,7 @@ impl Room {
             conclusion: String::new(),
             proposal: None,
             remaining: 0,
+            archived: false,
         };
         r.configure(v)?;
         Ok(r)
@@ -155,6 +158,15 @@ impl Room {
                 self.next.clear();
                 self.proposal = None;
             }
+            "archive" => {
+                self.pending.clear();
+                self.next.clear();
+                self.proposal = None;
+                self.archived = true;
+            }
+            "unarchive" => {
+                self.archived = false;
+            }
             "approve" => {
                 if field(v, "topic")? != self.topic {
                     return Err("提案已失效".into());
@@ -164,10 +176,16 @@ impl Room {
                 );
             }
             "conclude" => {
+                if self.archived {
+                    return Err("群聊已归档，请先取消归档".into());
+                }
                 let text = field(v, "text")?;
                 self.append("", text, true);
             }
             "send" => {
+                if self.archived {
+                    return Err("群聊已归档，请先取消归档后再发言".into());
+                }
                 let text = field(v, "text")?;
                 let default_target = if self.members.contains(&self.lead) {
                     self.lead.as_str()
@@ -289,6 +307,21 @@ mod tests {
             .unwrap();
         assert_eq!(r.pending[0].bot, "b");
         assert_eq!(r.context(&r.pending[0])["is_lead"], false);
+    }
+
+    #[test]
+    fn archive_and_unarchive_room_lifecycle() {
+        let mut r = room();
+        r.owner("send", &json!({"text": "哈喽"})).unwrap();
+        assert_eq!(r.pending.len(), 1);
+        r.owner("archive", &json!({})).unwrap();
+        assert!(r.archived);
+        assert!(r.pending.is_empty());
+        assert!(r.owner("send", &json!({"text": "再发一条"})).is_err());
+        r.owner("unarchive", &json!({})).unwrap();
+        assert!(!r.archived);
+        r.owner("send", &json!({"text": "恢复讨论"})).unwrap();
+        assert_eq!(r.pending.len(), 1);
     }
 
     #[test]

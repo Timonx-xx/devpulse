@@ -188,6 +188,62 @@
 .room-wake-warn {
   color: var(--warning-text);
 }
+.room-archived-group {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+}
+.room-archived-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: var(--text-tertiary);
+  font-size: var(--fs-caption);
+  cursor: pointer;
+}
+.room-archived-toggle:hover {
+  background: var(--bg-control);
+  color: var(--text-secondary);
+}
+.room-row.archived {
+  opacity: 0.72;
+}
+.room-row.archived[aria-pressed="true"] {
+  opacity: 1;
+}
+.room-delete-btn {
+  color: var(--danger-text);
+}
+.room-archived-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 14px;
+  border: 1px solid var(--border-default);
+  border-radius: 14px;
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: var(--fs-body);
+}
+.room-manage-zone {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+}
+.room-delete-copy {
+  margin: 0;
+  line-height: 1.65;
+  color: var(--text-secondary);
+}
 .room-layout > section {
   display: flex;
   flex-direction: column;

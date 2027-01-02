@@ -43,6 +43,7 @@ type Room = {
   history: Message[];
   proposal?: string;
   conclusion: string;
+  archived?: boolean;
 };
 type Entry = { room: Room; keys?: Record<string, string> };
 type PersonalList = { rooms: Entry[]; bots: Bot[] };
@@ -272,6 +273,7 @@ function Chat({
   const [target, setTarget] = useState("");
   const [round, setRound] = useState(false);
   const [modal, show] = useState("");
+  const [showArchived, setShowArchived] = useState(false);
   const [name, setName] = useState("");
   const [members, setMembers] = useState<string[]>([]);
   const [lead, setLead] = useState("");
@@ -287,7 +289,9 @@ function Chat({
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const seq = useRef(0);
   const pausePoll = useRef(false);
-  const current = entries.find((x) => x.room.id === selected) ?? entries[0];
+  const activeEntries = entries.filter((x) => !x.room.archived);
+  const archivedEntries = entries.filter((x) => Boolean(x.room.archived));
+  const current = entries.find((x) => x.room.id === selected) ?? activeEntries[0] ?? entries[0];
   const r = current?.room;
   const label = (id: string) => bots.find((b) => b.id === id)?.name ?? "已解绑的 Bot";
   const proposal = cloud ? cloudDraft : r?.proposal;
@@ -348,13 +352,21 @@ function Chat({
         const v = await request<PersonalList>("personal-room", { ...routing, op: "list" });
         if (n !== seq.current) return;
         setEntries(v.rooms);
-        select((old) => old || v.rooms[0]?.room.id || "");
+        select((old) =>
+          old && v.rooms.some((x) => x.room.id === old)
+            ? old
+            : (v.rooms.find((x) => !x.room.archived) ?? v.rooms[0])?.room.id || "",
+        );
         setBots(v.bots);
       } else {
         const rooms = await request<Room[]>("rooms");
         if (n !== seq.current) return;
         setEntries(rooms.map((room) => ({ room })));
-        select((old) => old || rooms[0]?.id || "");
+        select((old) =>
+          old && rooms.some((x) => x.id === old)
+            ? old
+            : (rooms.find((x) => !x.archived) ?? rooms[0])?.id || "",
+        );
       }
       pausePoll.current = false;
       setErrorInfo(null);
@@ -428,6 +440,12 @@ function Chat({
         ? await request<string>("personal-room", { ...data, ...routing, op, keys: current?.keys })
         : await request<string | { prompt: string; project?: string }>("room/" + op, data);
       if (op === "create" && typeof result === "string") select(result);
+      if (op === "delete") select("");
+      if (op === "archive") {
+        const nextActive = entries.find((x) => x.room.id !== r?.id && !x.room.archived);
+        select(nextActive ? nextActive.room.id : "");
+        setShowArchived(true);
+      }
       if (op === "approve" && typeof result === "object")
         actions.go({ kind: "new", prompt: result.prompt, projectId: result.project ?? undefined });
       if (op === "send") {
@@ -518,7 +536,7 @@ function Chat({
             ]}
           />
         )}
-        {entries.map(({ room }) => (
+        {activeEntries.map(({ room }) => (
           <button className="room-row" key={room.id} aria-pressed={room.id === r?.id} onClick={() => select(room.id)}>
             <span className="room-row-head">
               <strong>{room.name}</strong>
@@ -527,6 +545,34 @@ function Chat({
             <small>{room.history.at(-1)?.text || "暂无消息"}</small>
           </button>
         ))}
+        {archivedEntries.length > 0 && (
+          <div className="room-archived-group">
+            <button
+              type="button"
+              className="room-archived-toggle"
+              aria-expanded={showArchived}
+              onClick={() => setShowArchived((v) => !v)}
+            >
+              <span>已归档（{archivedEntries.length}）</span>
+              <Icon name={showArchived ? "chevronDown" : "chevron"} size={13} />
+            </button>
+            {showArchived &&
+              archivedEntries.map(({ room }) => (
+                <button
+                  className="room-row archived"
+                  key={room.id}
+                  aria-pressed={room.id === r?.id}
+                  onClick={() => select(room.id)}
+                >
+                  <span className="room-row-head">
+                    <strong>{room.name}</strong>
+                    <BotLogoStack members={room.members} lead={room.lead} label={label} size="xs" />
+                  </span>
+                  <small>{room.history.at(-1)?.text || "已归档"}</small>
+                </button>
+              ))}
+          </div>
+        )}
       </aside>
       <section>
         {errorInfo && (
@@ -558,15 +604,32 @@ function Chat({
                 <strong>{r.name}</strong>
                 <BotLogoStack members={r.members} lead={r.lead} label={label} size="sm" />
                 <small>
-                  {r.members.length} 个 Bot{pending.length ? " · 正在讨论" : ""}
+                  {r.members.length} 个 Bot
+                  {r.archived ? " · 已归档" : pending.length ? " · 正在讨论" : ""}
                 </small>
               </div>
               <div className="room-actions">
-                {pending.length > 0 && (
+                {pending.length > 0 && !r.archived && (
                   <button className="btn small" onClick={() => act("stop")}>
                     停止讨论
                   </button>
                 )}
+                <button
+                  type="button"
+                  className="btn ghost small"
+                  disabled={busy}
+                  onClick={() => act(r.archived ? "unarchive" : "archive")}
+                >
+                  {r.archived ? "取消归档" : "归档"}
+                </button>
+                <button
+                  type="button"
+                  className="btn ghost small room-delete-btn"
+                  disabled={busy}
+                  onClick={() => show("delete")}
+                >
+                  删除
+                </button>
                 <button className="btn ghost" onClick={() => settings(false)}>
                   群设置
                 </button>
@@ -627,69 +690,90 @@ function Chat({
               </div>
             )}
             <footer>
-              <div className="room-line">
-                <small title="最近 12 条消息，每条最多 450 个字符，另附历史摘要与结论">
-                  上下文用量 · 近期消息 {usage.toLocaleString()} / 5,400 字
-                </small>
-                <button
-                  className="btn small ghost"
-                  onClick={() => {
-                    setCard(r.conclusion || r.history.at(-1)?.text || "");
-                    show("card");
-                  }}
-                >
-                  整理结论
-                </button>
-              </div>
-              <div className="room-input">
-                <textarea
-                  ref={inputRef}
-                  value={draft}
-                  disabled={busy}
-                  onChange={(e) => {
-                    setDraft(e.target.value);
-                    setCaret(e.target.selectionStart);
-                  }}
-                  onSelect={syncCaret}
-                  onKeyUp={syncCaret}
-                  onClick={syncCaret}
-                  onBlur={() => setCaret(-1)}
-                  onKeyDown={onInputKeyDown}
-                  placeholder="发送消息（默认主 Bot 回复），输入 @ 快速选 Bot，输入 /派活 申请任务"
-                />
-                {mentionOpen && (
-                  <RoomMentionList
-                    input={inputRef}
-                    from={mentionHit!.from}
-                    items={mentionItems}
-                    index={mentionIdx}
-                    onPick={pickMention}
-                    onHover={setMentionIdx}
-                  />
-                )}
-                <div className="room-line">
-                  <Select
-                    label="指定回复成员"
-                    disabled={round}
-                    value={mentionedBotId ?? target}
-                    onChange={setTarget}
-                    options={[
-                      { value: "", label: "主 Bot · " + label(r.lead) },
-                      ...orderRoomMembers(r.members, r.lead).map((id) => ({ value: id, label: "@" + label(id) })),
-                    ]}
-                  />
-                  <button
-                    className={"btn small " + (round ? "primary" : "ghost")}
-                    aria-pressed={round}
-                    onClick={() => setRound(!round)}
-                  >
-                    圆桌讨论
-                  </button>
-                  <button className="btn primary small" disabled={!draft.trim() || busy} onClick={send}>
-                    发送
-                  </button>
+              {r.archived ? (
+                <div className="room-archived-bar">
+                  <span>该群聊已归档，取消归档后可继续发言。</span>
+                  <div className="room-actions">
+                    <button type="button" className="btn small primary" disabled={busy} onClick={() => act("unarchive")}>
+                      取消归档
+                    </button>
+                    <button
+                      type="button"
+                      className="btn small ghost room-delete-btn"
+                      disabled={busy}
+                      onClick={() => show("delete")}
+                    >
+                      删除群聊
+                    </button>
+                  </div>
                 </div>
-              </div>
+              ) : (
+                <>
+                  <div className="room-line">
+                    <small title="最近 12 条消息，每条最多 450 个字符，另附历史摘要与结论">
+                      上下文用量 · 近期消息 {usage.toLocaleString()} / 5,400 字
+                    </small>
+                    <button
+                      className="btn small ghost"
+                      onClick={() => {
+                        setCard(r.conclusion || r.history.at(-1)?.text || "");
+                        show("card");
+                      }}
+                    >
+                      整理结论
+                    </button>
+                  </div>
+                  <div className="room-input">
+                    <textarea
+                      ref={inputRef}
+                      value={draft}
+                      disabled={busy}
+                      onChange={(e) => {
+                        setDraft(e.target.value);
+                        setCaret(e.target.selectionStart);
+                      }}
+                      onSelect={syncCaret}
+                      onKeyUp={syncCaret}
+                      onClick={syncCaret}
+                      onBlur={() => setCaret(-1)}
+                      onKeyDown={onInputKeyDown}
+                      placeholder="发送消息（默认主 Bot 回复），输入 @ 快速选 Bot，输入 /派活 申请任务"
+                    />
+                    {mentionOpen && (
+                      <RoomMentionList
+                        input={inputRef}
+                        from={mentionHit!.from}
+                        items={mentionItems}
+                        index={mentionIdx}
+                        onPick={pickMention}
+                        onHover={setMentionIdx}
+                      />
+                    )}
+                    <div className="room-line">
+                      <Select
+                        label="指定回复成员"
+                        disabled={round}
+                        value={mentionedBotId ?? target}
+                        onChange={setTarget}
+                        options={[
+                          { value: "", label: "主 Bot · " + label(r.lead) },
+                          ...orderRoomMembers(r.members, r.lead).map((id) => ({ value: id, label: "@" + label(id) })),
+                        ]}
+                      />
+                      <button
+                        className={"btn small " + (round ? "primary" : "ghost")}
+                        aria-pressed={round}
+                        onClick={() => setRound(!round)}
+                      >
+                        圆桌讨论
+                      </button>
+                      <button className="btn primary small" disabled={!draft.trim() || busy} onClick={send}>
+                        发送
+                      </button>
+                    </div>
+                  </div>
+                </>
+              )}
             </footer>
           </>
         )}
@@ -775,7 +859,54 @@ function Chat({
               />
             </label>
             <small>每次讨论最多发言 6 次，含圆桌总结。修改设置前请先停止讨论。</small>
+            {modal === "configure" && r && (
+              <div className="room-manage-zone">
+                <button
+                  type="button"
+                  className="btn small ghost"
+                  disabled={busy}
+                  onClick={() => act(r.archived ? "unarchive" : "archive")}
+                >
+                  {r.archived ? "取消归档" : "归档群聊"}
+                </button>
+                <button
+                  type="button"
+                  className="btn small ghost room-delete-btn"
+                  disabled={busy}
+                  onClick={() => show("delete")}
+                >
+                  删除群聊
+                </button>
+              </div>
+            )}
           </div>
+        </Dialog>
+      )}
+      {modal === "delete" && r && (
+        <Dialog
+          title="删除群聊"
+          onClose={() => show("")}
+          actions={
+            <>
+              <button type="button" className="btn ghost" disabled={busy} onClick={() => show("")}>
+                取消
+              </button>
+              <button
+                type="button"
+                className="btn danger"
+                disabled={busy}
+                onClick={() => act("delete")}
+              >
+                确认删除
+              </button>
+            </>
+          }
+        >
+          <p className="room-delete-copy">
+            {remote
+              ? `确定删除跨设备群聊「${r.name}」吗？团队中心上的群聊记录与加密消息将被永久清除，无法恢复；已绑定的 Bot 不受影响。`
+              : `确定删除群聊「${r.name}」吗？本机保存的群聊记录与待处理讨论将被永久清除，无法恢复；已绑定的 Bot 不受影响。`}
+          </p>
         </Dialog>
       )}
       {modal === "card" && (
