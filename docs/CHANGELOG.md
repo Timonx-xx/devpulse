@@ -1,5 +1,10 @@
 # 变更记录
 
+## devpulse：新手入门手册图片全量重拍与全章核对重写（Unreleased，Hub 同步：无需升级，Schema 仍为 v17）
+
+- **全量截图场景升级（`apps/desktop/tests/visual/manual.mjs`、`run.mjs`）**：清理模拟数据中的旧版 `DevPulse` / `v0.2.135` 残留，修复默认 `relay_view` 串入任务详图的干扰，补齐 `03b`（Agent 默认模型与思考强度）、`04-home`（新任务小猫玩毛线球主视觉）、`05b`（审批吸底卡与单对话安全策略）、`05c`（核验交付卡片）、`50`/`50b`（备份与存储 / 设备授权）、`58`（设置 → Hub）、`65`/`65b`/`65c`（独立 Bot 设置 / 唤醒配置 / 远程使用）、`66`（插件）、`67`（群聊）与 `69`（小组件配置）场景，并在 `run.mjs` 支持 `--theme` 参数；同步更新 `docs/assets/` 下 19 张 README 与手册配图。
+- **在线图文入门手册（`gh-pages:index.html`）与 `docs/getting-started.md` 全量核对重写**：83 张内嵌截图全部切换为 `v0.2.187` 实机重拍（含 2 张新版 Miaomo 飞书交互卡片 × 多维表示意图）；全量修正旧章节交叉引用、Claude Code 审批支持、私人 Bot 默认 `0600` 文件凭据、侧栏「群聊」与「工作区」分组、团队管理 7 页签（新增设备授权、合并备份与存储）及设置页 12 子页与专家模式 4 项开关说明。
+
 ## devpulse：设置页补齐个人与团队 Hub 配置入口并隐藏旧多设备同步入口（v0.2.187，Hub 同步：可选升级，Schema 仍为 v17）
 
 - **设置页新增「Hub」分类并隐藏旧多设备同步入口（`SettingsPage.tsx`、`HubSection.tsx`、`HubDevicesPanel.tsx`、`hubConfig.ts`、`multiDeviceSync.ts`）**：补齐个人 Hub 与团队 Hub 配置入口，打开「设置 → Hub」即可查看全部已配置 Hub 列表（区分「个人 Hub」与「团队 Hub」徽标）并直接填写 Hub 地址、检测连接与完成免密配对/邀请码加入/首次初始化；同步通过代码开关 `MULTI_DEVICE_SYNC_ENABLED = false` 隐藏设置导航、侧栏底部与任务信息里的 GitHub 私有仓「多设备同步」入口（底层存储、API 与 `SyncSection` 组件完整保留待后续重设计）。
