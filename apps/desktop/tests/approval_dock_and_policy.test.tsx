@@ -371,14 +371,28 @@ describe("审批卡置底吸底与单对话安全策略", () => {
     expect(resolveEffectiveTaskPolicy({ security_policy: null }, true, "auto")).toBe("read_only");
     expect(resolveEffectiveTaskPolicy({ security_policy: null }, false, "supervised")).toBe("supervised");
     expect(resolveEffectiveTaskPolicy(undefined, false, undefined)).toBe("auto");
-    // 私人 Bot 发起的任务未显式覆盖时不继承全局 full_access，显式设为 full_access 后生效
+    // 私人 Bot 发起的任务未显式覆盖时默认「全部允许」（危险操作仍由后端拦截），显式设置则以显式为准
+    expect(
+      resolveEffectiveTaskPolicy(
+        { security_policy: null, source: { kind: "private_bot", name: "Muse" } },
+        false,
+        "auto",
+      ),
+    ).toBe("full_access");
     expect(
       resolveEffectiveTaskPolicy(
         { security_policy: null, source: { kind: "private_bot", name: "Muse" } },
         false,
         "full_access",
       ),
-    ).toBe("auto");
+    ).toBe("full_access");
+    expect(
+      resolveEffectiveTaskPolicy(
+        { security_policy: "supervised", source: { kind: "private_bot", name: "Muse" } },
+        false,
+        "full_access",
+      ),
+    ).toBe("supervised");
     expect(
       resolveEffectiveTaskPolicy(
         { security_policy: "full_access", source: { kind: "private_bot", name: "Muse" } },
@@ -391,11 +405,11 @@ describe("审批卡置底吸底与单对话安全策略", () => {
   test("私人 Bot 任务存在多条并发待审批时，点击「本会话全部允许」切换 full_access 并一次性放行全部待审批", async () => {
     const base = makeDetail({
       source: { kind: "private_bot", name: "Muse" },
-      security_policy: null,
+      security_policy: "supervised",
     });
     const detail = makeDetail({
       source: { kind: "private_bot", name: "Muse" },
-      security_policy: null,
+      security_policy: "supervised",
       items: [
         ...base.items,
         {
@@ -419,9 +433,9 @@ describe("审批卡置底吸底与单对话安全策略", () => {
       root.render(<TaskPage taskId="task-ap-1" />);
     });
 
-    // 私人 Bot 任务未手动授权前，底部策略显示 auto 而非继承全局 full_access
+    // 显式设为 supervised 时，底部策略显示 supervised
     const trigger = container.querySelector<HTMLButtonElement>(".cmp-dock .policy-select")!;
-    expect(trigger.getAttribute("data-value")).toBe("auto");
+    expect(trigger.getAttribute("data-value")).toBe("supervised");
 
     const dock = container.querySelector("[data-testid='approval-dock']")!;
     const allowAllBtn = Array.from(dock.querySelectorAll("button")).find((b) => b.textContent === "本会话全部允许")!;
@@ -434,6 +448,42 @@ describe("审批卡置底吸底与单对话安全策略", () => {
     expect(api.respondApproval).toHaveBeenCalledWith("ap-mid", "acceptForSession");
     expect(mockState.details["task-ap-1"].security_policy).toBe("full_access");
     expect(trigger.getAttribute("data-value")).toBe("full_access");
+  });
+
+  test("私人 Bot 任务未手动修改安全策略时追问不静默写入 full_access，保留后端默认危险拦截", async () => {
+    const base = makeDetail({
+      source: { kind: "private_bot", name: "Muse" },
+      security_policy: null,
+    });
+    const detail = makeDetail({
+      source: { kind: "private_bot", name: "Muse" },
+      security_policy: null,
+      task: { ...base.task, status: "done" },
+      sessions: [{ ...base.sessions[0], status: "idle" }],
+      turns: [{ ...base.turns[0], status: "completed", ended_at: Date.now() }],
+    });
+    seedState(detail, [], "auto");
+
+    await act(async () => {
+      root.render(<TaskPage taskId="task-ap-1" />);
+    });
+
+    const trigger = container.querySelector<HTMLButtonElement>(".cmp-dock .policy-select")!;
+    expect(trigger.getAttribute("data-value")).toBe("full_access");
+
+    const ta = container.querySelector<HTMLTextAreaElement>(".cmp textarea")!;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value")!.set!;
+      setter.call(ta, "继续执行下一步");
+      ta.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const sendBtn = container.querySelector<HTMLButtonElement>(".cmp button.send")!;
+    await act(async () => {
+      sendBtn.click();
+    });
+    expect(api.dispatch).toHaveBeenCalled();
+    const lastCall = (api.dispatch as any).mock.calls.at(-1)!;
+    expect(lastCall[4]?.security_policy).toBeNull();
   });
 
   test("切换安全策略失败时在审批卡内联展示错误提示而非静默无反应", async () => {

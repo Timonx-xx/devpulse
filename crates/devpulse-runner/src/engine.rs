@@ -496,12 +496,38 @@ enum ApprovalBackend {
     Claude(stream_cli::ClaudeApprovalResponder),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionAllowScope {
+    /// Bot 通过 `acceptForSession` 授予的本会话自动放行（仅放行 `!desktop_only` 的常规操作）
+    BotSafe,
+    /// 桌面端用户通过「本会话允许」授予的本会话自动放行（放行非危险且未被插件强拦的操作，危险操作仍拦截）
+    HumanSafe,
+}
+
+impl SessionAllowScope {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::BotSafe => "bot",
+            Self::HumanSafe => "human",
+        }
+    }
+
+    fn from_str(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "bot" => Some(Self::BotSafe),
+            "human" => Some(Self::HumanSafe),
+            _ => None,
+        }
+    }
+}
+
 struct PendingApproval {
     rpc_id: Value,
     method: String,
     /// 原始请求参数（权限审批需回传所请求的权限档）。
     params: Value,
     task_id: String,
+    session_id: String,
     turn_id: String,
     backend: ApprovalBackend,
     /// 是否属于危险操作
@@ -510,6 +536,8 @@ struct PendingApproval {
     danger_reason: Option<String>,
     /// 是否仅限桌面端（或手机签批）确认，禁止 Bot 代批准
     desktop_only: bool,
+    /// 是否由插件 `on_approval_request` 钩子强制要求人工确认
+    force_human_by_plugin: bool,
 }
 
 struct AcpActiveTurn {
@@ -835,6 +863,8 @@ struct Runtime {
     /// 问答线程启动时确定的 `(模型, 思考强度)`；追问复用线程时不再返回，用量归类需要。
     qa_models: HashMap<String, (Option<String>, Option<String>)>,
     approvals: HashMap<String, PendingApproval>,
+    /// 已点击「本会话允许」（`acceptForSession`）的会话粘性放行缓存（session_id → 授权来源）。
+    session_allow_sticky: HashMap<String, SessionAllowScope>,
     /// 引擎 turn id → 本地 turn id（历史回合晚到的通知也能落到正确回合）。
     turn_map: HashMap<String, String>,
     /// 正在进入 `dispatch` 的任务占位集合，防止跨 `.await` 连点并发双跑。
@@ -3346,7 +3376,7 @@ impl Engine {
             return Ok(tid.clone());
         }
         let settings = self.settings_for_agent(agent_cfg).await;
-        let runtime_mode = self.effective_runtime_mode(&task.id);
+        let runtime_mode = self.driver_runtime_mode(&task.id);
         let approval_policy = if read_only { "never" } else { runtime_mode.approval() };
         let sandbox_mode = if read_only { "read-only" } else { runtime_mode.sandbox() };
         let explicit = settings.model.as_deref().is_some_and(|m| !m.is_empty());
@@ -3980,7 +4010,7 @@ impl Engine {
             &text,
             coauthor_tail.as_deref(),
         );
-        let runtime_mode = self.effective_runtime_mode(task_id);
+        let runtime_mode = self.driver_runtime_mode(task_id);
         {
             let mut rt = lock(&self.rt);
             if let Some(t) = rt.threads.get_mut(&tid) {
@@ -4247,7 +4277,7 @@ impl Engine {
 
         // 若 ACP 服务端宣称支持 mode 配置（如 OpenCode build/plan、Antigravity default/accept-edits/auto/plan），按当前阶段热切
         if let Some(ref mode_cfg_id) = handle.mode_config_id {
-            let runtime_mode = self.effective_runtime_mode(&task_id);
+            let runtime_mode = self.driver_runtime_mode(&task_id);
             if let Some(target_mode) = pick_acp_mode(&handle.available_modes, read_only, runtime_mode) {
                 let cur_mode = lock(&handle.current_mode).clone();
                 if cur_mode.as_deref() != Some(target_mode.as_str()) {
@@ -5291,11 +5321,6 @@ impl Engine {
             }
             crate::plugins::protocol::ApprovalTightenDecision::Pass => {}
         }
-        // 完全放开模式下自动批准（仅在通过只读白名单、停用拦截且未被插件要求强制人工确认时生效）
-        if !is_read_only && self.effective_runtime_mode(&h.task_id) == RuntimeMode::FullAccess && !force_human_by_plugin {
-            let _ = h.client.respond(id, acp::permission_response(&params, "acceptForSession")).await;
-            return;
-        }
         let (bot_id_opt, assessment) = self.assess_task_approval(
             &h.task_id,
             method,
@@ -5304,6 +5329,17 @@ impl Engine {
             force_human_reason.as_deref(),
         );
         let is_bot_task = bot_id_opt.is_some();
+        if let Some(auto_dec) = self.decide_auto_approval(
+            &h.task_id,
+            &h.session_id,
+            is_read_only,
+            force_human_by_plugin,
+            is_bot_task,
+            &assessment,
+        ) {
+            let _ = h.client.respond(id, acp::permission_response(&params, auto_dec)).await;
+            return;
+        }
         let can_bot_approve = is_bot_task && assessment.can_bot_approve();
         let approval_id = ids::new_id();
         lock(&self.rt).approvals.insert(
@@ -5313,11 +5349,13 @@ impl Engine {
                 method: method.to_string(),
                 params: params.clone(),
                 task_id: h.task_id.clone(),
+                session_id: h.session_id.clone(),
                 turn_id: turn_id.clone(),
                 backend: ApprovalBackend::Acp(h.client.clone()),
                 dangerous: assessment.dangerous,
                 danger_reason: assessment.danger_reason.clone(),
                 desktop_only: assessment.desktop_only,
+                force_human_by_plugin,
             },
         );
         let title = params
@@ -5753,7 +5791,7 @@ impl Engine {
 
         let disabled_mcp_servers_vec: Vec<String> = disabled_mcp_servers.into_iter().collect();
         let stable_system_fp_text = self.instructions_for_agent(project_id, Some(agent_cfg), model.as_deref());
-        let runtime_mode = self.effective_runtime_mode(&task_id);
+        let runtime_mode = self.driver_runtime_mode(&task_id);
         let req = stream_cli::StreamCliRequest {
             driver: agent_cfg.driver,
             binary: bin,
@@ -6120,11 +6158,6 @@ impl Engine {
                     input,
                     responder,
                 } => {
-                    // 回合进行中若已在桌面端热切至「全部允许」（非只读阶段），立即放行后续工具调用
-                    if !read_only && engine.effective_runtime_mode(&task_id) == RuntimeMode::FullAccess {
-                        let _ = responder.respond(true, None);
-                        return;
-                    }
                     let mut assess_params = input.clone();
                     if let Some(obj) = assess_params.as_object_mut() {
                         obj.insert("_tool_name".into(), json!(tool_name));
@@ -6137,6 +6170,13 @@ impl Engine {
                         None,
                     );
                     let is_bot_task = bot_id_opt.is_some();
+                    if engine
+                        .decide_auto_approval(&task_id, &sess_id, read_only, false, is_bot_task, &assessment)
+                        .is_some()
+                    {
+                        let _ = responder.respond(true, None);
+                        return;
+                    }
                     let can_bot_approve = is_bot_task && assessment.can_bot_approve();
                     let approval_id = ids::new_id();
                     let title = if tool_name.eq_ignore_ascii_case("bash") {
@@ -6160,11 +6200,13 @@ impl Engine {
                             method: "claude/can_use_tool".into(),
                             params: input.clone(),
                             task_id: task_id.clone(),
+                            session_id: sess_id.clone(),
                             turn_id: turn_id.clone(),
                             backend: ApprovalBackend::Claude(responder),
                             dangerous: assessment.dangerous,
                             danger_reason: assessment.danger_reason.clone(),
                             desktop_only: assessment.desktop_only,
+                            force_human_by_plugin: false,
                         },
                     );
                     let payload = json!({
@@ -7532,34 +7574,184 @@ impl Engine {
     /// 设置或清除单任务安全策略覆盖（本地桌面端操作可直接授权切换至 `full_access` / `auto`；
     /// 私人 Bot 远程 RPC 请求须先经 `validate_bot_requested_security_policy` 校验上限）。
     pub fn task_security_policy_set(&self, task_id: &str, policy: Option<&str>) -> Result<Option<String>> {
-        let mut db = lock(&self.store);
         let normalized = policy.map(str::trim).filter(|s| !s.is_empty());
-        Ok(db.task_security_policy_set(task_id, normalized)?)
+        let saved = {
+            let mut db = lock(&self.store);
+            db.task_security_policy_set(task_id, normalized)?
+        };
+        if matches!(saved.as_deref(), Some("supervised" | "read_only")) {
+            self.session_allow_sticky_clear_for_task(task_id);
+        }
+        Ok(saved)
+    }
+
+    fn session_allow_meta_key(session_id: &str) -> String {
+        format!("session_allow_sticky:{session_id}")
+    }
+
+    fn session_allow_sticky_get(&self, session_id: &str) -> Option<SessionAllowScope> {
+        if let Some(scope) = lock(&self.rt).session_allow_sticky.get(session_id).copied() {
+            return Some(scope);
+        }
+        let persisted = lock(&self.store)
+            .meta_get(&Self::session_allow_meta_key(session_id))
+            .ok()
+            .flatten()
+            .and_then(|v| SessionAllowScope::from_str(&v));
+        if let Some(scope) = persisted {
+            lock(&self.rt).session_allow_sticky.insert(session_id.to_string(), scope);
+        }
+        persisted
+    }
+
+    fn session_allow_sticky_set(&self, session_id: &str, scope: SessionAllowScope) {
+        if session_id.trim().is_empty() {
+            return;
+        }
+        let next = match self.session_allow_sticky_get(session_id) {
+            Some(SessionAllowScope::HumanSafe) => SessionAllowScope::HumanSafe,
+            _ => scope,
+        };
+        lock(&self.rt).session_allow_sticky.insert(session_id.to_string(), next);
+        let _ = lock(&self.store).meta_set(&Self::session_allow_meta_key(session_id), Some(next.as_str()));
+    }
+
+    fn session_allow_sticky_clear_for_task(&self, task_id: &str) {
+        let session_ids: Vec<String> = {
+            let s = lock(&self.store);
+            s.task_detail(task_id)
+                .map(|d| d.sessions.into_iter().map(|sess| sess.id).collect())
+                .unwrap_or_default()
+        };
+        if session_ids.is_empty() {
+            return;
+        }
+        {
+            let mut rt = lock(&self.rt);
+            for sid in &session_ids {
+                rt.session_allow_sticky.remove(sid);
+            }
+        }
+        let mut s = lock(&self.store);
+        for sid in &session_ids {
+            let _ = s.meta_set(&Self::session_allow_meta_key(sid), None);
+        }
+    }
+
+    /// 判断任务是否处于「Bot 默认放行、危险才拦」受控模式：
+    /// 由非托管私人 Bot 远程发起、Bot 未锁定为 `supervised`，且未在单任务层显式覆盖安全策略。
+    pub(crate) fn is_bot_guarded_default(&self, task_id: &str) -> bool {
+        let (policy, bot_id, cap) = {
+            let s = lock(&self.store);
+            (
+                s.task_security_policy_get(task_id).ok().flatten(),
+                s.bot_remote(task_id).ok().flatten(),
+                s.bot_remote_max_mode(task_id).ok().flatten(),
+            )
+        };
+        if policy.is_some() {
+            return false;
+        }
+        let Some(bot_id) = bot_id else {
+            return false;
+        };
+        if cap.as_deref() == Some("supervised") {
+            return false;
+        }
+        !crate::bot_gateway::is_hosted(self, &bot_id)
     }
 
     /// 解析任务实际生效的运行时权限档位：
     /// 1. 优先采用单任务显式安全策略（`supervised` / `auto` / `full_access`，含桌面端「本会话全部允许」手动授权）；
-    /// 2. 未显式设置（或仅 `read_only`）则继承全局默认；私人 Bot 反向派活任务默认绝不继承全局 `FullAccess`
-    ///    （强制回落为 `Auto`，若 Bot 配置了 `max_runtime_mode = "supervised"` 则收紧为 `Supervised`）。
+    /// 2. 私人 Bot 反向派活任务（非托管且未被限制为 `supervised`）默认采用 `FullAccess` 语义
+    ///    （常规操作自动放行、危险操作仍由 `assess_approval` 拦截至桌面）；
+    ///    若 Bot 配置了 `max_runtime_mode = "supervised"` 则收紧为 `Supervised`；
+    ///    托管远程 MCP 连接器不继承 `FullAccess`；
+    /// 3. 本机普通任务继承全局默认 `settings.mode`。
     pub(crate) fn effective_runtime_mode(&self, task_id: &str) -> RuntimeMode {
-        let policy = lock(&self.store).task_security_policy_get(task_id).ok().flatten();
+        let (policy, bot_id, cap) = {
+            let s = lock(&self.store);
+            (
+                s.task_security_policy_get(task_id).ok().flatten(),
+                s.bot_remote(task_id).ok().flatten(),
+                s.bot_remote_max_mode(task_id).ok().flatten(),
+            )
+        };
         match policy.as_deref() {
             Some("supervised") => return RuntimeMode::Supervised,
             Some("auto") => return RuntimeMode::Auto,
             Some("full_access") => return RuntimeMode::FullAccess,
             _ => {}
         }
-        let mut mode = self.settings().mode;
-        let cap = lock(&self.store).bot_remote_max_mode(task_id).ok().flatten();
-        if let Some(cap) = cap {
-            if cap == "supervised" {
+        if let Some(bot_id) = bot_id {
+            if cap.as_deref() == Some("supervised") {
                 return RuntimeMode::Supervised;
             }
-            if mode == RuntimeMode::FullAccess {
-                mode = RuntimeMode::Auto;
+            if crate::bot_gateway::is_hosted(self, &bot_id) {
+                let m = self.settings().mode;
+                return if m == RuntimeMode::FullAccess { RuntimeMode::Auto } else { m };
+            }
+            return RuntimeMode::FullAccess;
+        }
+        self.settings().mode
+    }
+
+    /// 解析下发给底层 Agent CLI（Codex / Claude / ACP）的运行时权限档位：
+    /// Bot 派活处于默认「常规放行、危险拦截」模式（桌面未显式设为 `full_access`）时，
+    /// 底层驱动保持 `Auto`（Codex `on-request`、Claude `acceptEdits`、ACP `accept-edits`），
+    /// 让受控命令回调经过 `assess_task_approval`：安全命令自动秒放，危险命令精准拦截至桌面。
+    pub(crate) fn driver_runtime_mode(&self, task_id: &str) -> RuntimeMode {
+        let mode = self.effective_runtime_mode(task_id);
+        if mode == RuntimeMode::FullAccess && self.is_bot_guarded_default(task_id) {
+            RuntimeMode::Auto
+        } else {
+            mode
+        }
+    }
+
+    /// 统一审批自动放行判定（跨 ACP / Claude / Codex）：
+    /// - 只读阶段或插件 `force_human` 永不自动放行；
+    /// - 显式桌面 `full_access`（或非 Bot 任务继承全局 `FullAccess`）：自动放行（`acceptForSession`）；
+    /// - Bot 派活默认模式（非 `supervised`、非托管、非显式收紧）：仅对 `!assessment.desktop_only` 的常规操作自动放行（`accept`），危险操作一律拦截；
+    /// - 会话粘性「本会话允许」（`acceptForSession`）：同会话后续非危险操作自动放行（`accept`），危险操作与插件强拦仍拦截。
+    pub(crate) fn decide_auto_approval(
+        &self,
+        task_id: &str,
+        session_id: &str,
+        is_read_only: bool,
+        force_human_by_plugin: bool,
+        is_bot_task: bool,
+        assessment: &crate::approval_policy::ApprovalAssessment,
+    ) -> Option<&'static str> {
+        if is_read_only || force_human_by_plugin {
+            return None;
+        }
+        let explicit_policy = self.task_security_policy_get(task_id);
+        if explicit_policy.as_deref() == Some("read_only") {
+            return None;
+        }
+        let eff = self.effective_runtime_mode(task_id);
+        // 1. 无限制全部允许：普通任务处于 FullAccess，或桌面端显式为任务切换 full_access（「本会话全部允许」）
+        if (!is_bot_task && eff == RuntimeMode::FullAccess)
+            || (is_bot_task && explicit_policy.as_deref() == Some("full_access"))
+        {
+            return Some("acceptForSession");
+        }
+        // 2. Bot 派活默认全部允许、危险才拦：用单次 accept 放行，确保后续命令仍经 assess 拦截危险操作
+        if is_bot_task && !assessment.desktop_only && eff == RuntimeMode::FullAccess {
+            return Some("accept");
+        }
+        // 3. 「本会话允许」（acceptForSession）粘住：本会话后续非危险操作自动放行，危险操作仍拦截
+        if let Some(scope) = self.session_allow_sticky_get(session_id) {
+            let safe_for_scope = match scope {
+                SessionAllowScope::BotSafe => !assessment.desktop_only,
+                SessionAllowScope::HumanSafe => !assessment.dangerous && !force_human_by_plugin,
+            };
+            if safe_for_scope {
+                return Some("accept");
             }
         }
-        mode
+        None
     }
 
     async fn send_approval(self: &Arc<Self>, pending: &PendingApproval, decision: &str) -> Result<()> {
@@ -7631,6 +7823,59 @@ impl Engine {
             &resolved_payload,
         ) {
             self.emit(EngineEvent::ItemAppended { task_id: pending.task_id.clone(), item });
+        }
+        // 「本会话允许」（acceptForSession）粘住：记录当前会话粘性放行，并顺带放行同会话内其余并发非危险待审批
+        if decision == "acceptForSession" {
+            let scope = if actor == Some("bot") {
+                SessionAllowScope::BotSafe
+            } else {
+                SessionAllowScope::HumanSafe
+            };
+            self.session_allow_sticky_set(&pending.session_id, scope);
+            let siblings: Vec<(String, PendingApproval)> = {
+                let mut rt = lock(&self.rt);
+                let keys: Vec<String> = rt
+                    .approvals
+                    .iter()
+                    .filter(|(_, a)| {
+                        a.session_id == pending.session_id
+                            && !a.force_human_by_plugin
+                            && match scope {
+                                SessionAllowScope::BotSafe => !a.desktop_only,
+                                SessionAllowScope::HumanSafe => !a.dangerous,
+                            }
+                    })
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                keys.into_iter()
+                    .filter_map(|k| rt.approvals.remove(&k).map(|v| (k, v)))
+                    .collect()
+            };
+            for (sib_id, sib) in siblings {
+                if self.send_approval(&sib, "accept").await.is_ok() {
+                    let mut sib_payload = json!({
+                        "type": "approvalResolved",
+                        "approvalId": sib_id,
+                        "decision": "acceptForSession",
+                    });
+                    if let Some(by) = actor.filter(|s| !s.trim().is_empty()) {
+                        sib_payload["approvedBy"] = json!(by);
+                    }
+                    if let Ok(Some(item)) = lock(&self.store).append_item(
+                        &sib.turn_id,
+                        ItemKind::Notice,
+                        None,
+                        &sib_payload,
+                    ) {
+                        self.emit(EngineEvent::ItemAppended { task_id: sib.task_id.clone(), item });
+                    }
+                } else {
+                    let ended = lock(&self.store).get_turn(&sib.turn_id).map_or(true, |t| t.ended_at.is_some());
+                    if !ended {
+                        lock(&self.rt).approvals.insert(sib_id, sib);
+                    }
+                }
+            }
         }
         let still_waiting = lock(&self.rt).approvals.values().any(|a| a.task_id == pending.task_id);
         if !still_waiting {
@@ -9088,22 +9333,7 @@ impl Engine {
             }
             crate::plugins::protocol::ApprovalTightenDecision::Pass => {}
         }
-        // 回合进行中若已切换至「全部允许」（非只读且未被插件要求强制人工确认），直接放行后续请求
         let is_read_only = lock(&self.rt).readonly_turns.contains(&turn_id);
-        if !is_read_only
-            && self.effective_runtime_mode(&task_id) == RuntimeMode::FullAccess
-            && !force_human_by_plugin
-        {
-            if let Some(s) = self.server.lock().await.clone() {
-                let result = if method == "item/permissions/requestApproval" {
-                    permissions_response(&params, "acceptForSession")
-                } else {
-                    json!({"decision": "acceptForSession"})
-                };
-                let _ = s.respond(id, result).await;
-            }
-            return;
-        }
         let (bot_id_opt, assessment) = self.assess_task_approval(
             &task_id,
             method,
@@ -9112,6 +9342,24 @@ impl Engine {
             force_human_reason.as_deref(),
         );
         let is_bot_task = bot_id_opt.is_some();
+        if let Some(auto_dec) = self.decide_auto_approval(
+            &task_id,
+            &session_id,
+            is_read_only,
+            force_human_by_plugin,
+            is_bot_task,
+            &assessment,
+        ) {
+            if let Some(s) = self.server.lock().await.clone() {
+                let result = if method == "item/permissions/requestApproval" {
+                    permissions_response(&params, auto_dec)
+                } else {
+                    json!({"decision": auto_dec})
+                };
+                let _ = s.respond(id, result).await;
+            }
+            return;
+        }
         let can_bot_approve = is_bot_task && assessment.can_bot_approve();
         let approval_id = ids::new_id();
         lock(&self.rt).approvals.insert(
@@ -9121,11 +9369,13 @@ impl Engine {
                 method: method.into(),
                 params: params.clone(),
                 task_id: task_id.clone(),
+                session_id: session_id.clone(),
                 turn_id: turn_id.clone(),
                 backend: ApprovalBackend::Codex,
                 dangerous: assessment.dangerous,
                 danger_reason: assessment.danger_reason.clone(),
                 desktop_only: assessment.desktop_only,
+                force_human_by_plugin,
             },
         );
         let payload = json!({
@@ -12308,11 +12558,13 @@ for raw in sys.stdin:
             method: "claude/can_use_tool".into(),
             params: Value::Null,
             task_id: d.task.id.clone(),
+            session_id: d.sessions[0].id.clone(),
             turn_id: turn.id.clone(),
             backend: ApprovalBackend::Claude(stream_cli::ClaudeApprovalResponder::for_test()),
             dangerous: false,
             danger_reason: None,
             desktop_only: false,
+            force_human_by_plugin: false,
         });
         assert!(engine.respond_approval("ap", "accept").await.is_err());
         assert!(engine.approval_pending("ap"), "没送达时保留，可再次批准");
@@ -12360,11 +12612,13 @@ for raw in sys.stdin:
                 method: "item/commandExecution/requestApproval".into(),
                 params: json!({"command": "cargo test"}),
                 task_id: d.task.id.clone(),
+                session_id: d.sessions[0].id.clone(),
                 turn_id: turn.id.clone(),
                 backend: ApprovalBackend::Codex,
                 dangerous: false,
                 danger_reason: None,
                 desktop_only: false,
+                force_human_by_plugin: false,
             });
         }
         for intent in ["auto", "steer"] {
@@ -12465,11 +12719,13 @@ for raw in sys.stdin:
             method: "m".into(),
             params: Value::Null,
             task_id: "t".into(),
+            session_id: "s".into(),
             turn_id: "u".into(),
             backend,
             dangerous: false,
             danger_reason: None,
             desktop_only: false,
+            force_human_by_plugin: false,
         };
         {
             let mut rt = lock(&engine.rt);
@@ -13011,6 +13267,265 @@ print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "re
             other => panic!("期望 TaskProgress，实际 {other:?}"),
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decide_auto_approval_covers_bot_default_danger_hosted_and_sticky_session_allow() {
+        use crate::approval_policy::ApprovalAssessment;
+        use devpulse_core::bot::{Identity, hash};
+
+        let dir = std::env::temp_dir().join(format!("dp-decide-auto-{}", devpulse_core::ids::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let engine = Engine::new(store.clone(), dir.clone(), Arc::new(|_| {}));
+
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let pid = lock(&store)
+            .add_project("demo", repo.to_str().unwrap(), None)
+            .unwrap()
+            .project
+            .id;
+
+        let safe = ApprovalAssessment {
+            dangerous: false,
+            danger_reason: None,
+            desktop_only: false,
+        };
+        let danger = ApprovalAssessment {
+            dangerous: true,
+            danger_reason: Some("危险命令".into()),
+            desktop_only: true,
+        };
+        let hosted_safe = ApprovalAssessment {
+            dangerous: false,
+            danger_reason: Some("托管连接器".into()),
+            desktop_only: true,
+        };
+
+        // 1. 普通本机任务（默认 Auto）：常规操作不自动放行；设置粘性「本会话允许」后常规自动放行、危险仍拦截
+        let local = lock(&store)
+            .create_task(&NewTask { project_id: Some(pid.clone()), engine: Some("codex".into()), ..Default::default() })
+            .unwrap();
+        let local_tid = local.task.id.clone();
+        let local_sid = local.sessions[0].id.clone();
+        assert_eq!(engine.decide_auto_approval(&local_tid, &local_sid, false, false, false, &safe), None);
+        engine.session_allow_sticky_set(&local_sid, SessionAllowScope::HumanSafe);
+        assert_eq!(engine.decide_auto_approval(&local_tid, &local_sid, false, false, false, &safe), Some("accept"));
+        assert_eq!(engine.decide_auto_approval(&local_tid, &local_sid, false, false, false, &danger), None);
+        assert_eq!(engine.decide_auto_approval(&local_tid, &local_sid, false, true, false, &safe), None);
+        assert_eq!(engine.decide_auto_approval(&local_tid, &local_sid, true, false, false, &safe), None);
+
+        // 粘性已落盘 meta：清空内存缓存后仍可恢复
+        lock(&engine.rt).session_allow_sticky.clear();
+        assert_eq!(engine.decide_auto_approval(&local_tid, &local_sid, false, false, false, &safe), Some("accept"));
+
+        // 切换 supervised 清除粘性
+        engine.task_security_policy_set(&local_tid, Some("supervised")).unwrap();
+        assert_eq!(engine.decide_auto_approval(&local_tid, &local_sid, false, false, false, &safe), None);
+
+        // 2. 私人 Bot 任务：默认常规自动放行（accept）、危险拦截、插件 force_human 拦截、只读拦截
+        let bot_id = ids::new_id();
+        let owner = Identity::generate().unwrap();
+        let peer = Identity::generate().unwrap();
+        {
+            let s = lock(&store);
+            s.bot_invite(&bot_id, "127.0.0.1", None, &owner.public(), "tk", std::slice::from_ref(&pid), true)
+                .unwrap();
+            let code = s.bot_claim(&bot_id, "tk", &peer.public(), &hash("t"), &json!({"name": "Muse"})).unwrap();
+            s.bot_confirm(&bot_id, &code).unwrap();
+        }
+        let bot_task = lock(&store)
+            .create_task(&NewTask { project_id: Some(pid.clone()), engine: Some("codex".into()), ..Default::default() })
+            .unwrap();
+        let btid = bot_task.task.id.clone();
+        let bsid = bot_task.sessions[0].id.clone();
+        lock(&store).bot_mark_remote(&btid, &bot_id, "tr-1").unwrap();
+
+        assert_eq!(engine.effective_runtime_mode(&btid), RuntimeMode::FullAccess);
+        assert_eq!(engine.driver_runtime_mode(&btid), RuntimeMode::Auto);
+        assert_eq!(engine.decide_auto_approval(&btid, &bsid, false, false, true, &safe), Some("accept"));
+        assert_eq!(engine.decide_auto_approval(&btid, &bsid, false, false, true, &danger), None);
+        assert_eq!(engine.decide_auto_approval(&btid, &bsid, false, true, true, &safe), None);
+        assert_eq!(engine.decide_auto_approval(&btid, &bsid, true, false, true, &safe), None);
+
+        // 托管远程 MCP 连接器：永不走 Bot 默认自动放行
+        lock(&store).meta_set(&format!("bot_hosted:{bot_id}"), Some("1")).unwrap();
+        assert_eq!(engine.effective_runtime_mode(&btid), RuntimeMode::Auto);
+        assert_eq!(engine.decide_auto_approval(&btid, &bsid, false, false, true, &hosted_safe), None);
+        lock(&store).meta_set(&format!("bot_hosted:{bot_id}"), None).unwrap();
+
+        // 桌面端显式切换 full_access（「本会话全部允许」）：解除受控模式并全部自动放行
+        engine.task_security_policy_set(&btid, Some("full_access")).unwrap();
+        assert_eq!(engine.driver_runtime_mode(&btid), RuntimeMode::FullAccess);
+        assert_eq!(engine.decide_auto_approval(&btid, &bsid, false, false, true, &danger), Some("acceptForSession"));
+        assert_eq!(engine.decide_auto_approval(&btid, &bsid, false, true, true, &danger), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_bot_default_auto_approves_safe_and_blocks_danger_and_sticky_works() {
+        use devpulse_core::bot::{Identity, hash};
+
+        let (dir, repo, bin) = fork_fixture(
+            "claude-bot-sticky",
+            r#"#!/usr/bin/env python3
+import sys, json
+
+def send(obj):
+    print(json.dumps(obj), flush=True)
+
+def ask_bash(req_id, cmd):
+    send({
+        "type": "control_request",
+        "request_id": req_id,
+        "request": {
+            "subtype": "can_use_tool",
+            "tool_name": "Bash",
+            "input": {"command": cmd}
+        }
+    })
+    for raw in sys.stdin:
+        msg = json.loads(raw)
+        if msg.get("type") == "control_response" and msg.get("response", {}).get("request_id") == req_id:
+            return msg["response"]["response"]["behavior"]
+    return "deny"
+
+for raw in sys.stdin:
+    m = json.loads(raw)
+    if m.get("type") == "control_request":
+        send({"type": "control_response", "response": {"subtype": "success", "request_id": m["request_id"], "response": {}}})
+        continue
+    if m.get("type") != "user":
+        continue
+    txt = json.dumps(m)
+    if "BOT_RUN" in txt:
+        r1 = ask_bash("r-safe", "cargo test --workspace")
+        r2 = ask_bash("r-danger", "rm -rf /tmp/danger")
+        send({"type": "result", "subtype": "success", "result": f"bot:{r1},{r2}", "session_id": "s-bot"})
+    else:
+        r1 = ask_bash("l-1", "cargo test --workspace")
+        r2 = ask_bash("l-2", "cargo clippy")
+        r3 = ask_bash("l-3", "rm -rf /tmp/danger")
+        send({"type": "result", "subtype": "success", "result": f"local:{r1},{r2},{r3}", "session_id": "s-local"})
+"#,
+        );
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let engine = Engine::new(store.clone(), dir.join("data"), Arc::new(|_: EngineEvent| {}));
+        engine
+            .agents_save(AgentConfig {
+                id: "mock-claude-ap".into(),
+                name: "Mock Claude".into(),
+                vendor: "Test".into(),
+                builtin: false,
+                enabled: true,
+                driver: DriverKind::ClaudeStream,
+                explorer_tier: None,
+                command: Some(bin.to_string_lossy().into_owned()),
+                args: vec![],
+                default_model: None,
+                default_effort: None,
+                custom_models: vec![],
+            })
+            .unwrap();
+        let pid = lock(&store).add_project("demo", &repo.to_string_lossy(), None).unwrap().project.id;
+
+        // A. Bot 派活：safe Bash 自动放行，dangerous Bash 拦截至桌面
+        let bot_id = ids::new_id();
+        let owner = Identity::generate().unwrap();
+        let peer = Identity::generate().unwrap();
+        {
+            let s = lock(&store);
+            s.bot_invite(&bot_id, "127.0.0.1", None, &owner.public(), "tk-c", std::slice::from_ref(&pid), true)
+                .unwrap();
+            let code = s.bot_claim(&bot_id, "tk-c", &peer.public(), &hash("t"), &json!({"name": "Muse"})).unwrap();
+            s.bot_confirm(&bot_id, &code).unwrap();
+        }
+        let bot_task = lock(&store)
+            .create_task(&NewTask { project_id: Some(pid.clone()), engine: Some("mock-claude-ap".into()), ..Default::default() })
+            .unwrap()
+            .task
+            .id;
+        lock(&store).bot_mark_remote(&bot_task, &bot_id, "tr-claude").unwrap();
+        engine.dispatch(&bot_task, DispatchInput { text: "BOT_RUN".into(), ..Default::default() }).await.unwrap();
+
+        let danger_ap = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let list = engine.pending_approvals_for_task(&bot_task);
+                if let Some(x) = list.first() {
+                    return x.clone();
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        })
+        .await
+        .expect("Claude Bot 任务危险命令必须拦截");
+        assert_eq!(danger_ap["dangerous"], json!(true));
+        assert_eq!(danger_ap["command"], json!("rm -rf /tmp/danger"));
+        engine.respond_approval(danger_ap["approval_id"].as_str().unwrap(), "decline").await.unwrap();
+        fork_wait(&engine, &bot_task, 1).await;
+        let bd = lock(&store).task_detail(&bot_task).unwrap();
+        assert_eq!(
+            bd.items.iter().filter(|i| i.kind == ItemKind::ApprovalRequest).count(),
+            1,
+            "Claude Bot 任务常规 Bash 自动放行，仅危险命令落审批卡"
+        );
+
+        // B. 普通本机任务：第 1 条 Bash 点「本会话允许」后粘住第 2 条常规 Bash，第 3 条危险 Bash 仍拦截
+        let local_task = lock(&store)
+            .create_task(&NewTask { project_id: Some(pid), engine: Some("mock-claude-ap".into()), ..Default::default() })
+            .unwrap()
+            .task
+            .id;
+        engine.dispatch(&local_task, DispatchInput { text: "LOCAL_RUN".into(), ..Default::default() }).await.unwrap();
+
+        let first_ap = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let list = engine.pending_approvals_for_task(&local_task);
+                if let Some(x) = list.first() {
+                    return x.clone();
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        })
+        .await
+        .expect("Claude 普通任务第 1 条 Bash 应弹审批");
+        assert_eq!(first_ap["command"], json!("cargo test --workspace"));
+        engine
+            .respond_approval(first_ap["approval_id"].as_str().unwrap(), "acceptForSession")
+            .await
+            .unwrap();
+
+        let second_ap = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let list = engine.pending_approvals_for_task(&local_task);
+                if let Some(x) = list.first() {
+                    return x.clone();
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        })
+        .await
+        .expect("Claude 普通任务危险命令仍应拦截");
+        assert_eq!(second_ap["command"], json!("rm -rf /tmp/danger"), "cargo clippy 应被本会话允许粘住放行");
+        assert_eq!(second_ap["dangerous"], json!(true));
+        engine
+            .respond_approval(second_ap["approval_id"].as_str().unwrap(), "decline")
+            .await
+            .unwrap();
+        fork_wait(&engine, &local_task, 1).await;
+
+        let ld = lock(&store).task_detail(&local_task).unwrap();
+        assert_eq!(
+            ld.items.iter().filter(|i| i.kind == ItemKind::ApprovalRequest).count(),
+            2,
+            "仅第 1 条与第 3 条危险命令落审批卡，第 2 条被本会话允许粘住"
+        );
+
+        engine.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

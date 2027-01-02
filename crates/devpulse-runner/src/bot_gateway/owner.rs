@@ -629,7 +629,7 @@ async fn bot_isolation_enforces_whitelist_remote_switch_and_desktop_approval_inn
     assert_eq!(proj_ids, vec![allowed.as_str()]);
     assert!(!proj_ids.contains(&blocked.as_str()));
 
-    // 3. 反向派活任务收紧全局 FullAccess → Auto（审批留桌面），且禁止远程审批 RPC
+    // 3. 反向派活任务默认「全部允许但危险拦截」：语义为 FullAccess，但底层驱动保持 Auto 以经 assess 拦截危险操作
     let local_task = db(&e)
         .create_task(&serde_json::from_value(json!({"project_id":allowed,"engine":"codex"})).unwrap())
         .unwrap()
@@ -642,10 +642,13 @@ async fn bot_isolation_enforces_whitelist_remote_switch_and_desktop_approval_inn
         .id;
     db(&e).bot_mark_remote(&remote_task, &bot, "trace-approve-guard").unwrap();
     assert_eq!(e.effective_runtime_mode(&local_task), RuntimeMode::FullAccess);
-    assert_eq!(e.effective_runtime_mode(&remote_task), RuntimeMode::Auto);
+    assert_eq!(e.driver_runtime_mode(&local_task), RuntimeMode::FullAccess);
+    assert_eq!(e.effective_runtime_mode(&remote_task), RuntimeMode::FullAccess);
+    assert_eq!(e.driver_runtime_mode(&remote_task), RuntimeMode::Auto);
+    assert!(e.is_bot_guarded_default(&remote_task));
 
     // 3a. 单对话安全策略覆盖：本地桌面端对普通任务及 Bot 反向任务均可手动切换 full_access，
-    //     但远程 Bot 自身 RPC 仍受权限上限约束，且未显式覆盖时 Bot 反向任务不继承全局 FullAccess
+    //     远程 Bot 自身 RPC 仍不可直接提权为无限制 full_access（绕过危险拦截）
     assert_eq!(e.task_security_policy_set(&local_task, Some("supervised")).unwrap().as_deref(), Some("supervised"));
     assert_eq!(e.effective_runtime_mode(&local_task), RuntimeMode::Supervised);
     assert_eq!(e.task_security_policy_set(&local_task, Some("auto")).unwrap().as_deref(), Some("auto"));
@@ -666,11 +669,15 @@ async fn bot_isolation_enforces_whitelist_remote_switch_and_desktop_approval_inn
         .await
         .is_err()
     );
-    // 桌面端手动为 Bot 反向任务切换 full_access（「本会话全部允许」）应生效；清空后恢复 Bot 权限上限
+    // 桌面端手动为 Bot 反向任务切换 full_access（「本会话全部允许」）解除受控模式；清空后恢复 Bot 默认受控模式
     assert_eq!(e.task_security_policy_set(&remote_task, Some("full_access")).unwrap().as_deref(), Some("full_access"));
     assert_eq!(e.effective_runtime_mode(&remote_task), RuntimeMode::FullAccess);
+    assert_eq!(e.driver_runtime_mode(&remote_task), RuntimeMode::FullAccess);
+    assert!(!e.is_bot_guarded_default(&remote_task));
     assert_eq!(e.task_security_policy_set(&remote_task, None).unwrap(), None);
-    assert_eq!(e.effective_runtime_mode(&remote_task), RuntimeMode::Auto);
+    assert_eq!(e.effective_runtime_mode(&remote_task), RuntimeMode::FullAccess);
+    assert_eq!(e.driver_runtime_mode(&remote_task), RuntimeMode::Auto);
+    assert!(e.is_bot_guarded_default(&remote_task));
 
     // 3b. 配置 max_runtime_mode = "supervised" 与 allowed_agents 白名单时严格收紧到 Supervised 且过滤 Agent
     db(&e)
@@ -1069,10 +1076,10 @@ for line in sys.stdin:
     assert_eq!(st_bad, reqwest::StatusCode::OK);
     assert!(res_bad["error"].as_str().unwrap().contains("未找到对应项目"));
 
-    // 2. owner/start 支持自定义已启用 ACP Agent 与审批流
+    // 2. owner/start 支持自定义已启用 ACP Agent 与严格模式（supervised）交互审批流
     let (st_start, res_start) = post_op(
         "owner/start",
-        json!({"project":"myproj","agent":"custom-acp","text":"NEED_APPROVAL run tests"}),
+        json!({"project":"myproj","agent":"custom-acp","text":"NEED_APPROVAL run tests","security_policy":"supervised"}),
     )
     .await;
     assert_eq!(st_start, reqwest::StatusCode::OK);
@@ -1225,6 +1232,22 @@ for line in sys.stdin:
     })
     .await
     .expect("third turn did not finish after owner/answer decision+text approval");
+
+    // 4.3 验证 acceptForSession 已在本会话粘住：第 4 轮再次触发常规审批时应自动放行，不再暂停等待审批
+    let (st_re3, _) = post_op(
+        "owner/answer",
+        json!({"task_id": task_id, "text": "NEED_APPROVAL fourth check sticky"}),
+    )
+    .await;
+    assert_eq!(st_re3, reqwest::StatusCode::OK);
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while db(&e).is_task_busy(&task_id).unwrap() {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .expect("fourth turn should auto-approve via sticky acceptForSession and finish");
+    assert!(!e.has_pending_approval_for_task(&task_id));
 
     // 5. 回合结束后通过 owner/answer 继续追问，HTTP 200 成功
     let (st_ans, ans_res) = post_op(
@@ -1408,18 +1431,18 @@ for line in sys.stdin:
     }
     let binding = db(&e).bots().unwrap().remove(0);
 
-    // 1. 私人 Bot 反向发起任务：默认不继承全局 FullAccess，必须走 Auto 并在第 1 条命令停下等待审批
+    // 1. 私人 Bot 在严格模式（supervised）下发起任务：第 1 条命令停下等待审批
     let f_start = peer.seal(&bot, &owner.public(), "owner/start", &json!({})).unwrap();
     let started = execute(
         &e,
         &binding,
         &f_start,
-        &json!({"project_id": project, "agent": "custom-acp", "text": "执行两条命令"}),
+        &json!({"project_id": project, "agent": "custom-acp", "text": "执行两条命令", "security_policy": "supervised"}),
     )
     .await
     .unwrap();
     let task_id = started["task_id"].as_str().unwrap().to_string();
-    assert_eq!(e.effective_runtime_mode(&task_id), RuntimeMode::Auto);
+    assert_eq!(e.effective_runtime_mode(&task_id), RuntimeMode::Supervised);
 
     let first_approval_id = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
@@ -1600,8 +1623,9 @@ for line in sys.stdin:
     .unwrap();
     let task_id = started["task_id"].as_str().unwrap().to_string();
 
-    // 1. 等待第 1 条常规命令审批：不弹桌面通知、任务保持 Active、can_bot_approve=true、approval_location=desktop_or_bot
-    let safe_ap = tokio::time::timeout(Duration::from_secs(15), async {
+    // 1. Bot 默认派活：第 1 条常规命令（cargo test --workspace）应经 assess 判定安全后直接自动放行，
+    //    不生成审批卡、不发 news.approval_needed、不切 Attention；第 2 条危险命令（rm -rf /tmp/danger）强制拦截至桌面确认
+    let danger_ap = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             let list = e.pending_approvals_for_task(&task_id);
             if let Some(first) = list.first() {
@@ -1611,50 +1635,12 @@ for line in sys.stdin:
         }
     })
     .await
-    .expect("safe approval did not appear");
-    assert_eq!(safe_ap["can_bot_approve"], json!(true));
-    assert_eq!(safe_ap["approval_location"], json!("desktop_or_bot"));
-    assert_eq!(safe_ap["dangerous"], json!(false));
-    assert_eq!(db(&e).get_task(&task_id).unwrap().status, TaskStatus::Active, "Bot 可代审常规操作不应切 Attention 打扰用户");
-    assert!(notifications.lock().unwrap().is_empty(), "Bot 可代审常规操作不应弹桌面通知");
-    let news1: Vec<Value> = db(&e)
-        .bot_inbox_unpushed(&bot, 20)
-        .unwrap()
-        .into_iter()
-        .filter(|n| n["kind"] == "news.approval_needed")
-        .collect();
-    assert_eq!(news1.len(), 1);
-    assert_eq!(news1[0]["body"]["can_bot_approve"], json!(true));
-    assert_eq!(news1[0]["body"]["approval_location"], json!("desktop_or_bot"));
-
-    // Bot 代审批常规命令成功并记录 approvedBy=bot
-    let f_ap = peer.seal(&bot, &owner.public(), "owner/approve", &json!({})).unwrap();
-    let ap_ok = execute(&e, &binding, &f_ap, &json!({"task_id": task_id, "decision": "accept"}))
-        .await
-        .unwrap();
-    assert_eq!(ap_ok["ok"], json!(true));
-    let detail_mid = db(&e).task_detail(&task_id).unwrap();
-    assert!(
-        detail_mid.items.iter().any(|i| i.kind == devpulse_core::model::ItemKind::Notice
-            && i.payload["type"] == "approvalResolved"
-            && i.payload["approvedBy"] == "bot"),
-        "应记录 Bot 代审批标记"
-    );
-
-    // 2. 等待第 2 条危险命令审批：强制 desktop_only、置 Attention、弹桌面危险通知、拒绝 Bot 代批准
-    let danger_ap = tokio::time::timeout(Duration::from_secs(15), async {
-        loop {
-            let list = e.pending_approvals_for_task(&task_id);
-            if let Some(first) = list.first()
-                && first["command"].as_str() == Some("rm -rf /tmp/danger")
-            {
-                return first.clone();
-            }
-            tokio::time::sleep(Duration::from_millis(40)).await;
-        }
-    })
-    .await
     .expect("danger approval did not appear");
+    assert_eq!(
+        danger_ap["command"],
+        json!("rm -rf /tmp/danger"),
+        "常规命令 cargo test 应已自动放行，首个暂停的审批必须是危险命令"
+    );
     assert_eq!(danger_ap["can_bot_approve"], json!(false));
     assert_eq!(danger_ap["approval_location"], json!("desktop_only"));
     assert_eq!(danger_ap["dangerous"], json!(true));
@@ -1664,8 +1650,25 @@ for line in sys.stdin:
         "危险操作必须发出桌面通知: {:?}",
         notifications.lock().unwrap()
     );
+    let detail_mid = db(&e).task_detail(&task_id).unwrap();
+    let approval_items: Vec<_> = detail_mid
+        .items
+        .iter()
+        .filter(|i| i.kind == devpulse_core::model::ItemKind::ApprovalRequest)
+        .collect();
+    assert_eq!(approval_items.len(), 1, "仅危险命令应生成审批卡，常规命令自动放行不落卡");
+    let news_approvals: Vec<Value> = db(&e)
+        .bot_inbox_unpushed(&bot, 20)
+        .unwrap()
+        .into_iter()
+        .filter(|n| n["kind"] == "news.approval_needed")
+        .collect();
+    assert_eq!(news_approvals.len(), 1, "仅危险命令应发 approval_needed，常规命令已自动放行");
+    assert_eq!(news_approvals[0]["body"]["can_bot_approve"], json!(false));
+    assert_eq!(news_approvals[0]["body"]["approval_location"], json!("desktop_only"));
 
-    // Bot 尝试代批准（approve / answer「同意」）均必须被拒绝
+    // 2. Bot 尝试代批准危险操作（approve / answer「同意」）均必须被拒绝
+    let f_ap = peer.seal(&bot, &owner.public(), "owner/approve", &json!({})).unwrap();
     let err_ap = execute(&e, &binding, &f_ap, &json!({"task_id": task_id, "decision": "accept"}))
         .await
         .unwrap_err()
@@ -1678,7 +1681,7 @@ for line in sys.stdin:
         .to_string();
     assert!(err_ans.contains("不能由 Bot 代审批"), "unexpected err: {err_ans}");
 
-    // Bot 拒绝危险操作允许放行（安全方向），或由桌面端处理
+    // 3. Bot 拒绝危险操作允许放行（安全方向），回合正常收敛
     let dec_ok = execute(&e, &binding, &f_ap, &json!({"task_id": task_id, "decision": "decline"}))
         .await
         .unwrap();
@@ -1691,6 +1694,235 @@ for line in sys.stdin:
     })
     .await
     .expect("turn did not finish after declining danger approval");
+
+    e.shutdown().await;
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn accept_for_session_sticks_across_commands_and_turns_while_blocking_danger() {
+    tokio::time::timeout(Duration::from_secs(45), async {
+        accept_for_session_sticks_inner().await;
+    })
+    .await
+    .expect("accept_for_session_sticks timed out");
+}
+
+#[cfg(all(test, unix))]
+async fn accept_for_session_sticks_inner() {
+    use crate::{agents::AgentConfig, git};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let repo = root.join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    for args in [
+        vec!["init", "-q", "-b", "main"],
+        vec![
+            "-c",
+            "user.name=Bot",
+            "-c",
+            "user.email=b@example.org",
+            "commit",
+            "-qm",
+            "init",
+            "--allow-empty",
+        ],
+    ] {
+        git::run(&repo, &args).unwrap();
+    }
+    // 模拟每次命令都发起 session/request_permission 的 ACP Agent：
+    // - Turn 1 ("TURN1"): cargo test -> cargo clippy -> rm -rf /tmp/danger
+    // - Turn 2 ("TURN2"): git status
+    // - Turn 3 ("TURN3"): cargo check
+    let script = root.join("mock_sticky.py");
+    std::fs::write(
+        &script,
+        r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    m = json.loads(line)
+    if "id" not in m:
+        continue
+    method = m.get("method", "")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":m["id"],"result":{"protocolVersion":1,"agentCapabilities":{}}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":m["id"],"result":{"sessionId":"s-sticky"}}), flush=True)
+    elif method == "session/prompt":
+        txt = json.dumps(m.get("params", {}), ensure_ascii=False)
+        if "TURN1" in txt:
+            cmds = [("p1", "cargo test --workspace"), ("p2", "cargo clippy"), ("p3", "rm -rf /tmp/danger")]
+        elif "TURN2" in txt:
+            cmds = [("p4", "git status")]
+        else:
+            cmds = [("p5", "cargo check")]
+        outcomes = []
+        for perm_id, cmd in cmds:
+            print(json.dumps({
+                "jsonrpc":"2.0",
+                "id":perm_id,
+                "method":"session/request_permission",
+                "params":{
+                    "sessionId":"s-sticky",
+                    "toolCall":{"toolCallId":perm_id,"title":cmd,"kind":"execute"},
+                    "options":[
+                        {"optionId":"allow_always","name":"Allow always","kind":"allow_always"},
+                        {"optionId":"allow_once","name":"Allow once","kind":"allow_once"},
+                        {"optionId":"reject_once","name":"Reject once","kind":"reject_once"}
+                    ]
+                }
+            }), flush=True)
+            for resp_line in sys.stdin:
+                rm = json.loads(resp_line)
+                if rm.get("id") == perm_id:
+                    outcomes.append(f"{perm_id}:{rm.get('result', {}).get('outcome', {}).get('optionId')}")
+                    break
+        print(json.dumps({
+            "jsonrpc":"2.0",
+            "method":"session/update",
+            "params":{
+                "sessionId":"s-sticky",
+                "update":{
+                    "sessionUpdate":"agent_message_chunk",
+                    "content":{"type":"text","text":"sticky=" + ",".join(outcomes)}
+                }
+            }
+        }), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":m["id"],"result":{"stopReason":"end_turn"}}), flush=True)
+    else:
+        print(json.dumps({"jsonrpc":"2.0","id":m["id"],"result":{}}), flush=True)
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let e = Engine::new(
+        Arc::new(Mutex::new(Store::open_in_memory().unwrap())),
+        root.join("data"),
+        Arc::new(|_| {}),
+    );
+    let cfg: AgentConfig = serde_json::from_value(json!({
+        "id": "custom-acp-sticky",
+        "name": "Custom ACP Sticky",
+        "driver": "acp",
+        "command": script,
+        "enabled": true,
+        "builtin": false
+    }))
+    .unwrap();
+    e.agents_save(cfg).unwrap();
+    let project = db(&e)
+        .add_project("myproj", repo.to_str().unwrap(), None)
+        .unwrap()
+        .project
+        .id;
+    let task_id = db(&e)
+        .create_task(&serde_json::from_value(json!({"project_id": project, "engine": "custom-acp-sticky"})).unwrap())
+        .unwrap()
+        .task
+        .id;
+
+    // Turn 1：普通本机 Auto 任务，第 1 条 cargo test 弹审批 -> 点击「本会话允许」（acceptForSession，未切 full_access）
+    e.dispatch(&task_id, DispatchInput { text: "TURN1".into(), ..Default::default() })
+        .await
+        .unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let list = e.pending_approvals_for_task(&task_id);
+            if let Some(x) = list.first() {
+                return x.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .expect("first approval did not appear");
+    assert_eq!(first["command"], json!("cargo test --workspace"));
+    e.respond_approval(first["approval_id"].as_str().unwrap(), "acceptForSession")
+        .await
+        .unwrap();
+
+    // 第 2 条 cargo clippy 应被粘性「本会话允许」自动放行，直接停在第 3 条危险命令 rm -rf /tmp/danger
+    let danger = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let list = e.pending_approvals_for_task(&task_id);
+            if let Some(x) = list.first() {
+                return x.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .expect("danger approval did not appear");
+    assert_eq!(danger["command"], json!("rm -rf /tmp/danger"), "cargo clippy 应已粘性自动放行");
+    assert_eq!(danger["dangerous"], json!(true));
+    e.respond_approval(danger["approval_id"].as_str().unwrap(), "decline")
+        .await
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while db(&e).is_task_busy(&task_id).unwrap() {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .expect("turn 1 did not finish");
+
+    // Turn 2：同会话追问，git status 应继续被「本会话允许」粘住自动放行，无需再审批
+    e.dispatch(&task_id, DispatchInput { text: "TURN2".into(), ..Default::default() })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while db(&e).is_task_busy(&task_id).unwrap() {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .expect("turn 2 should auto-approve via sticky session allow");
+    assert!(e.pending_approvals_for_task(&task_id).is_empty());
+
+    // 显式切回「每次询问」（supervised）后应清除粘性放行，Turn 3 的 cargo check 须再次弹出审批
+    e.task_security_policy_set(&task_id, Some("supervised")).unwrap();
+    e.dispatch(&task_id, DispatchInput { text: "TURN3".into(), ..Default::default() })
+        .await
+        .unwrap();
+    let third = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let list = e.pending_approvals_for_task(&task_id);
+            if let Some(x) = list.first() {
+                return x.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .expect("turn 3 should prompt again after switching to supervised");
+    assert_eq!(third["command"], json!("cargo check"));
+    e.respond_approval(third["approval_id"].as_str().unwrap(), "accept")
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while db(&e).is_task_busy(&task_id).unwrap() {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .expect("turn 3 did not finish");
+
+    let detail = db(&e).task_detail(&task_id).unwrap();
+    let approval_cmds: Vec<&str> = detail
+        .items
+        .iter()
+        .filter(|i| i.kind == devpulse_core::model::ItemKind::ApprovalRequest)
+        .filter_map(|i| i.payload.pointer("/params/command").and_then(Value::as_str))
+        .collect();
+    assert_eq!(
+        approval_cmds,
+        vec!["cargo test --workspace", "rm -rf /tmp/danger", "cargo check"],
+        "cargo clippy 与 git status 必须被本会话允许粘住自动放行，不落审批卡"
+    );
 
     e.shutdown().await;
 }

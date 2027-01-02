@@ -422,14 +422,14 @@ function PermissionScopeEditor({
         <div className="bot-iso-panel" data-testid="bot-iso-panel">
           <Row
             label="审批策略"
-            desc="Bot 发起的本机任务绝不继承全局「全部允许」模式；常规操作可由 Bot 自动代审，危险操作始终锁定在桌面人工确认。"
+            desc="Bot 发起的本机任务默认自动放行常规操作，危险操作始终锁定在桌面人工确认；如需每步审批可切换为严格模式。"
           >
             <Select
               label="审批策略"
               value={maxRuntimeMode}
               onChange={(v) => onMaxRuntimeModeChange(v === "supervised" ? "supervised" : "auto")}
               options={[
-                { value: "auto", label: "常规可代审，危险操作桌面确认（推荐）" },
+                { value: "auto", label: "常规自动放行，危险操作桌面确认（推荐）" },
                 { value: "supervised", label: "每步触发审批，危险操作仅桌面确认（严格）" },
               ]}
             />
@@ -1600,7 +1600,7 @@ export function PrivateBots() {
                 ? `仅限 ${b.allowed_agents.join("、")}`
                 : "全部已启用内置 Agent";
             const approvalText =
-              b.max_runtime_mode === "supervised" ? "每步审批 · 危险仅桌面确认" : "常规可代审 · 危险桌面确认";
+              b.max_runtime_mode === "supervised" ? "每步审批 · 危险仅桌面确认" : "常规自动放行 · 危险桌面确认";
 
             return (
               <div key={b.id} className="bot-card" data-testid={`bot-card-${b.id}`}>
@@ -2143,7 +2143,7 @@ export function PrivateBots() {
                     <span className="bot-perm-dot">·</span>
                     <span>
                       {wizRemote
-                        ? `允许本机开任务（${wizMaxMode === "supervised" ? "每步审批 · 危险仅桌面" : "常规可代审 · 危险桌面确认"}）`
+                        ? `允许本机开任务（${wizMaxMode === "supervised" ? "每步审批 · 危险仅桌面" : "常规自动放行 · 危险桌面确认"}）`
                         : "仅单向接收派活"}
                     </span>
                   </div>

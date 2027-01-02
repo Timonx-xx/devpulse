@@ -2568,7 +2568,7 @@ function Composer({
           model: mc.model,
           effort: mc.effort,
           read_only: willReadOnly,
-          security_policy: !running && !sessionEngine.startsWith("bot:") ? effectivePolicy : null,
+          security_policy: !running && !sessionEngine.startsWith("bot:") ? (willReadOnly ? "read_only" : localPolicy) : null,
         },
       );
       setText("");

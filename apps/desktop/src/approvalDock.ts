@@ -123,7 +123,8 @@ export function securityPolicyLabel(policy: TaskSecurityPolicy): string {
  * 解析当前对话生效的安全策略：
  * 1. 优先取本对话显式保存的 `detail.security_policy`；
  * 2. 若未显式设置且当前处于只读分析阶段（如飞书只读分析或「先看方案」），显示「只读」；
- * 3. 否则继承全局默认权限 `settings.mode`（默认 `auto`；私人 Bot 发起且未在桌面手动覆盖时，不继承全局 `full_access`，回落 `auto`）。
+ * 3. 若为私人 Bot 发起且未在桌面显式覆盖，默认「全部允许」（常规操作自动放行，危险操作仍拦截至桌面）；
+ * 4. 否则继承全局默认权限 `settings.mode`（默认 `auto`）。
  */
 export function resolveEffectiveTaskPolicy(
   detail: (Pick<TaskDetail, "security_policy"> & Partial<Pick<TaskDetail, "source">>) | undefined,
@@ -135,10 +136,10 @@ export function resolveEffectiveTaskPolicy(
     return explicit;
   }
   if (inAnalysisPhase) return "read_only";
+  if (detail?.source?.kind === "private_bot") {
+    return "full_access";
+  }
   if (globalMode === "supervised" || globalMode === "auto" || globalMode === "full_access") {
-    if (globalMode === "full_access" && detail?.source?.kind === "private_bot") {
-      return "auto";
-    }
     return globalMode;
   }
   return "auto";
