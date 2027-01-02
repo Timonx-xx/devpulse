@@ -1,5 +1,13 @@
 # 变更记录
 
+## devpulse：修复唤醒配置忽略 authorization 字段，保存成功后仍报 401（v0.2.178）（Hub 同步：需升级，Schema 仍为 v15）
+
+- **Hub 同步说明（Schema 仍为 v15）**：跨设备一次性链接 `/wake/{ticket}` 由 Hub 处理，升级 Hub 后生效；本机一次性链接随桌面端升级生效。无数据库迁移。
+- **1. 原因**：保存接口只读取 `auth_header`。直接 POST `{"url", "authorization"}` 时，`authorization` 被忽略，接口仍返回 `ok`，之后的唤醒请求不带鉴权，对方返回 401。网页表单提交的是 `auth_header`，不受影响。
+- **2. 字段兼容（`wake_page.rs`、`mesh/private_bots.rs`、`bot_gateway/wake.rs`）**：一次性链接、Bot 侧 `wake/configure` 与配对携带的通知配置同时接受 `auth_header`、`authorization`、`Authorization`，都填时以 `auth_header` 为准。值不是字符串时返回 400，一次性链接不会因此失效。
+- **3. 返回值**：保存成功后增加 `has_auth_header`，可直接确认鉴权是否已保存。
+- **4. 已有配置**：之前被忽略的 Authorization 没有保存，升级后需重新填写一次。
+
 ## devpulse：修复群聊文案与旧 Hub 404 提示、失败卡去重与名称一致、悬浮按钮遮挡及 Windows miaomo-bot 安装（v0.2.177）（Hub 同步：无需升级，跨设备群聊仍需 Schema 15）
 
 - **Hub 同步说明（Schema 仍为 v15）**：本次改动全部位于桌面端、`miaomo-bot` CLI 与安装脚本，不涉及 Hub 数据库迁移或协议变更；跨设备群聊仍需 Hub 升级至 Schema 15。

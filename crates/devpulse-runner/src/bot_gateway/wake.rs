@@ -2,7 +2,7 @@ use super::*;
 use axum::http::header;
 use devpulse_core::bot::{hmac_sha256_hex, random};
 use devpulse_core::ids::new_id;
-use devpulse_core::wake_page::{http_error, normalize_auth};
+use devpulse_core::wake_page::{auth_from_json, http_error};
 use std::collections::HashSet;
 
 static PENDING_HUB_SYNC: std::sync::LazyLock<Mutex<HashSet<String>>> =
@@ -59,7 +59,7 @@ pub fn stage_pending(bot_id: &str, wake: &Value) -> std::result::Result<Option<V
         None => generate_secret()?,
     };
     let url = validate_direct_input(url_raw, &secret, allow_private)?;
-    let auth_header = normalize_auth(obj.get("auth_header").and_then(Value::as_str).unwrap_or(""))?;
+    let auth_header = auth_from_json(wake)?;
     let as_role: String = obj
         .get("as_role")
         .and_then(Value::as_str)
@@ -346,7 +346,7 @@ pub fn submit_via_ticket(
     let allow_private = payload["allow_private"]
         .as_bool()
         .unwrap_or_else(|| is_likely_private_url(url_raw));
-    let auth_header = normalize_auth(payload["auth_header"].as_str().unwrap_or(""))
+    let auth_header = auth_from_json(payload)
         .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
     let as_role = payload["as_role"]
         .as_str()
@@ -376,6 +376,7 @@ pub fn submit_via_ticket(
         "url": url.as_str(),
         "allow_private": allow_private,
         "as_role": as_role,
+        "has_auth_header": auth_header.is_some(),
         "secret": secret,
         "secret_generated": secret_generated,
     }))
@@ -475,7 +476,7 @@ pub(super) fn configure(e: &Engine, bot: &str, v: &Value) -> Result<Value> {
     if secret.len() < 16 {
         return Err("secret".into());
     }
-    let auth = normalize_auth(v["auth_header"].as_str().unwrap_or(""))?;
+    let auth = auth_from_json(v)?;
     db(e).bot_use_ticket(bot, field(v, "ticket")?)?;
     save_secret_0600(
         &format!("wake-{bot}"),
@@ -490,7 +491,7 @@ pub(super) fn configure(e: &Engine, bot: &str, v: &Value) -> Result<Value> {
             .to_string(),
         ),
     )?;
-    Ok(json!({"ok":true}))
+    Ok(json!({"ok": true, "has_auth_header": auth.is_some()}))
 }
 
 pub async fn send_with_record(e: Option<&Engine>, v: &Value) -> Result<u128> {
@@ -803,7 +804,7 @@ mod tests {
             .json(&json!({
                 "url": "http://127.0.0.1:8787/hook",
                 "secret": "0123456789abcdef0123456789abcdef",
-                "auth_header": "Bearer one-time-demo",
+                "authorization": "Bearer one-time-demo",
                 "as_role": "ops",
                 "allow_private": true
             }))
@@ -811,6 +812,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r_ok.status(), StatusCode::OK);
+        assert_eq!(r_ok.json::<Value>().await.unwrap()["has_auth_header"], true);
         assert!(is_configured(&bot_id));
         let sum = summary(&bot_id).unwrap();
         assert_eq!(sum["url"], "http://127.0.0.1:8787/hook");

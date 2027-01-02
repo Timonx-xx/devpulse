@@ -4,6 +4,12 @@
 
 ## 近期重点版本速览
 
+### [v0.2.178](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.178)（修复 Bot 唤醒配置保存后仍报 401 · **使用团队 Hub 一次性链接需升级 Hub，Schema 仍为 v15**）
+
+- **唤醒鉴权不再丢失**：直接向一次性链接提交 `authorization` 时会正确保存，此前会被忽略却仍显示成功，测试唤醒报「未配置 Authorization」。
+- **保存结果可确认**：返回内容增加 `has_auth_header`，格式不对时直接报错，链接仍可继续使用。
+- **需要重新填写一次**：之前被忽略的 Authorization 没有保存，升级后请重新提交。
+
 ### [v0.2.177](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.177)（群聊文案与旧 Hub 升级提示、失败卡去重与名称统一、返回分屏防遮挡及 Windows miaomo-bot 自动安装 · **无需升级 Hub，跨设备群聊仍需 Schema 15**）
 
 - **群聊页文案与旧 Hub 404 升级提示**：清理群聊空态与新建弹窗 2 处「私人 Bot」残留文案；切到跨设备新建时标题与说明与跨设备语义对齐（不再出现「关联项目」提示）；连接旧版 Hub 返回 404/405 时改为可读中文升级提示并支持一键切回本机群聊。

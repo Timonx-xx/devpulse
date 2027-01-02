@@ -756,7 +756,7 @@ pub async fn wake_submit(
         .chars()
         .take(80)
         .collect();
-    let auth_header = match devpulse_core::wake_page::normalize_auth(v["auth_header"].as_str().unwrap_or("")) {
+    let auth_header = match devpulse_core::wake_page::auth_from_json(&v) {
         Ok(a) => a,
         Err(msg) => return (StatusCode::BAD_REQUEST, Json(json!({"error": msg}))).into_response(),
     };
@@ -854,6 +854,7 @@ pub async fn wake_submit(
             "url": url.as_str(),
             "allow_private": allow_private,
             "as_role": as_role,
+            "has_auth_header": auth_enc.is_some(),
             "secret": secret,
             "secret_generated": secret_generated,
         })),
@@ -2225,7 +2226,7 @@ pub async fn route_v2(
                     check(secret.len() >= 16 && secret.len() <= 256)?;
                     let url_enc = h.cipher.encrypt("bot_wake_url", url.as_str()).map_err(|_| hidden())?;
                     let sec_enc = h.cipher.encrypt("bot_wake_secret", &secret).map_err(|_| hidden())?;
-                    let auth_enc = devpulse_core::wake_page::normalize_auth(v["auth_header"].as_str().unwrap_or(""))
+                    let auth_enc = devpulse_core::wake_page::auth_from_json(&v)
                         .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e))?
                         .map(|s| h.cipher.encrypt("bot_wake_auth", &s))
                         .transpose()
@@ -2244,6 +2245,7 @@ pub async fn route_v2(
                         "ok": true,
                         "url": url.as_str(),
                         "allow_private": allow_private,
+                        "has_auth_header": auth_enc.is_some(),
                         "secret_generated": secret_generated,
                         "secret": if secret_generated { json!(secret) } else { Value::Null }
                     })

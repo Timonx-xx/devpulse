@@ -247,6 +247,15 @@ async fn wake_update_keeps_hub_authorization_and_actually_sends_it() {
     assert_eq!(code, 200);
     assert_eq!(test("").await["status_code"], 202);
 
+    // 直接 POST 一次性链接时用 authorization 字段名，同样保存并随唤醒发出
+    let (_, k) = t.bridge("wake/ticket", json!({"bot": bot})).await;
+    let link = format!("/wake/{}", k["ticket"].as_str().unwrap());
+    // 类型不对返回 400，且不消耗链接
+    assert_eq!(t.post(&link, json!({"url": url, "authorization": {"token": "x"}, "allow_private": true})).await.0, 400);
+    let (code, r) = t.post(&link, json!({"url": url, "authorization": "Bearer good-token"})).await;
+    assert_eq!((code, &r["has_auth_header"]), (200, &json!(true)));
+    assert_eq!(test("").await["status_code"], 202);
+
     // 桌面端改角色并沿用鉴权与密钥
     let (code, r) = t.bridge("wake/update", json!({"bot": bot, "prev_role": "", "as_role": "ops", "url": url, "keep_auth": true, "allow_private": true})).await;
     assert_eq!((code, &r["has_auth_header"]), (200, &json!(true)));

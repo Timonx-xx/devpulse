@@ -578,6 +578,23 @@ pub fn normalize_auth(raw: &str) -> Result<Option<String>, String> {
     Ok(Some(if v.contains(' ') { v.to_owned() } else { format!("Bearer {v}") }))
 }
 
+/// 从提交的 JSON 读取 Authorization。正式字段是 `auth_header`，同时接受 `authorization` / `Authorization`；
+/// 类型不对时报错，避免丢掉鉴权却仍返回成功。只用于用户或 Bot 输入入口。
+pub fn auth_from_json(v: &serde_json::Value) -> Result<Option<String>, String> {
+    for key in ["auth_header", "authorization", "Authorization"] {
+        match v.get(key) {
+            None | Some(serde_json::Value::Null) => {}
+            Some(serde_json::Value::String(s)) => {
+                if let Some(auth) = normalize_auth(s)? {
+                    return Ok(Some(auth));
+                }
+            }
+            Some(_) => return Err(format!("{key} 需为字符串，例如 \"Bearer <token>\"")),
+        }
+    }
+    Ok(None)
+}
+
 /// 唤醒被拒时说明是否带了鉴权，便于区分「没配」与「对方不认」。
 pub fn http_error(code: i64, auth_sent: bool) -> String {
     match (code, auth_sent) {
@@ -600,6 +617,19 @@ mod tests {
         assert_eq!(n("Authorization: raw-key").as_deref(), Some("raw-key"));
         assert_eq!(n("  "), None);
         assert!(normalize_auth("Bearer a\nb").is_err());
+    }
+
+    #[test]
+    fn auth_field_aliases_are_accepted() {
+        use serde_json::json;
+        let f = |v| auth_from_json(&v);
+        for key in ["auth_header", "authorization", "Authorization"] {
+            assert_eq!(f(json!({ key: "tok" })).unwrap().as_deref(), Some("Bearer tok"), "{key}");
+        }
+        assert_eq!(f(json!({"auth_header": null, "authorization": "Bearer a"})).unwrap().as_deref(), Some("Bearer a"));
+        assert_eq!(f(json!({"auth_header": "Bearer a", "authorization": "Bearer b"})).unwrap().as_deref(), Some("Bearer a"));
+        assert_eq!(f(json!({"url": "https://example.com"})).unwrap(), None);
+        assert!(f(json!({"authorization": {"token": "x"}})).is_err());
     }
 
     #[test]
