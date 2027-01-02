@@ -1,3 +1,4 @@
+import { acceptanceFindings } from "../acceptance";
 import { useState, type ReactNode } from "react";
 import { api, type HookFinding, type TaskDetail } from "../api";
 import { raceOpen, settleRace } from "../race";
@@ -29,7 +30,7 @@ export function useMergeGate(detail: TaskDetail, onMerged?: (target: string) => 
     try {
       const ov = await api.gitOverview(project, null, 1);
       target = ov.status.branch ?? "当前分支";
-      findings = await api.gitPreMergeCheck(project, branch);
+      findings = [...await api.gitPreMergeCheck(project, branch), ...acceptanceFindings(task.id)];
       if (await needsDriftGate(task.id, task.space_id)) {
         setGate({ target, findings });
         return;

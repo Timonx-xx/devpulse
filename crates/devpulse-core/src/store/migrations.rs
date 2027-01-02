@@ -416,4 +416,6 @@ ALTER TABLE project_checkouts ADD COLUMN worktree_preflight_json TEXT;
     super::imports::SCHEMA,
     // 0028 群聊仅驻留本机
     super::rooms::SCHEMA,
+    // 0029 —— 核验交付：验收清单、核验状态与只追加的历史，仅本机使用（不写 change_log）
+    super::acceptance::SCHEMA,
 ];

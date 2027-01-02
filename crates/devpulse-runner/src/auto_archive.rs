@@ -164,6 +164,7 @@ pub struct ArchiveTaskResult {
 
 const OPEN_RACE_REASON: &str = "所在赛马尚未选出胜者，暂不自动清理";
 const OPEN_RELAY_REASON: &str = "接力还没有结束，暂不自动清理";
+const OPEN_ACCEPTANCE_REASON: &str = "核验还没有闭环，暂不自动清理";
 
 struct TaskSnapshot {
     task: Task,
@@ -176,6 +177,7 @@ struct TaskSnapshot {
     in_open_race: bool,
     /// 接力还没有结束
     in_open_relay: bool,
+    in_open_acceptance: bool,
 }
 
 enum WorkspaceCheck {
@@ -373,8 +375,14 @@ fn evaluate_snapshot(snap: TaskSnapshot, threshold_ms: i64, now: i64) -> AutoArc
         };
     }
 
-    if snap.in_open_race || snap.in_open_relay {
-        let (code, reason) = if snap.in_open_race { ("active_race", OPEN_RACE_REASON) } else { ("active_relay", OPEN_RELAY_REASON) };
+    if snap.in_open_race || snap.in_open_relay || snap.in_open_acceptance {
+        let (code, reason) = if snap.in_open_race {
+            ("active_race", OPEN_RACE_REASON)
+        } else if snap.in_open_relay {
+            ("active_relay", OPEN_RELAY_REASON)
+        } else {
+            ("open_acceptance", OPEN_ACCEPTANCE_REASON)
+        };
         return AutoArchiveCandidate {
             task_id: snap.task.id,
             space_id: snap.task.space_id,
@@ -521,6 +529,7 @@ impl Engine {
                 let db_busy = store.is_task_busy(&task.id).unwrap_or(true);
                 let in_open_race = store.is_open_race_task(&task.id).unwrap_or(true);
                 let in_open_relay = store.has_open_relay(&task.id).unwrap_or(true);
+                let in_open_acceptance = store.has_open_acceptance(&task.id).unwrap_or(true);
                 let rt_busy = self.is_task_runtime_busy(&task.id) || self.side_runs.has_task(&task.id);
                 list.push(TaskSnapshot {
                     task,
@@ -531,6 +540,7 @@ impl Engine {
                     rt_busy,
                     in_open_race,
                     in_open_relay,
+                    in_open_acceptance,
                 });
             }
             list
@@ -631,6 +641,7 @@ impl Engine {
                 || self.side_runs.has_task(task_id)
                 || store.is_open_race_task(task_id)?
                 || store.has_open_relay(task_id)?
+                || store.has_open_acceptance(task_id)?
             {
                 return Ok(None);
             }
@@ -718,6 +729,7 @@ impl Engine {
     pub async fn archive_task(self: &std::sync::Arc<Self>, task_id: &str) -> Result<ArchiveTaskResult> {
         let _gate = self.lock_workspace_exclusive().await;
         self.stop_side_chats_of_task(task_id).await;
+        self.acceptance_stop(task_id);
         let (task, sessions, is_foreign, is_busy, project_root) = {
             let store = self.store().lock().unwrap_or_else(|e| e.into_inner());
             let task = store.get_task(task_id)?;
@@ -958,6 +970,7 @@ impl Engine {
                 let db_busy = store.is_task_busy(&task.id).unwrap_or(true);
                 let in_open_race = store.is_open_race_task(&task.id).unwrap_or(true);
                 let in_open_relay = store.has_open_relay(&task.id).unwrap_or(true);
+                let in_open_acceptance = store.has_open_acceptance(&task.id).unwrap_or(true);
                 let rt_busy = self.is_task_runtime_busy(&task.id) || self.side_runs.has_task(&task.id);
                 list.push(TaskSnapshot {
                     task,
@@ -968,6 +981,7 @@ impl Engine {
                     rt_busy,
                     in_open_race,
                     in_open_relay,
+                    in_open_acceptance,
                 });
             }
             list
@@ -998,6 +1012,8 @@ impl Engine {
                     (false, Some(OPEN_RACE_REASON.into()), snap.session.branch.clone())
                 } else if snap.in_open_relay {
                     (false, Some(OPEN_RELAY_REASON.into()), snap.session.branch.clone())
+                } else if snap.in_open_acceptance {
+                    (false, Some(OPEN_ACCEPTANCE_REASON.into()), snap.session.branch.clone())
                 } else {
                     match check_workspace_safety(&snap.session, snap.project_root.as_deref()) {
                         WorkspaceCheck::Clean { actual_branch, .. } => {
@@ -1240,6 +1256,7 @@ impl Engine {
                 || self.side_runs.has_task(task_id)
                 || store.is_open_race_task(task_id)?
                 || store.has_open_relay(task_id)?
+                || store.has_open_acceptance(task_id)?
             {
                 return Ok(false);
             }

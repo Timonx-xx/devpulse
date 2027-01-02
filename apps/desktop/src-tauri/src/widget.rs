@@ -9,6 +9,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use devpulse_core::ids::now_ms;
+use devpulse_core::acceptance::AcceptanceState;
 use devpulse_core::model::{ItemKind, RelayBrief, TaskStatus};
 use devpulse_core::store::Store;
 use devpulse_runner::engine::EngineEvent;
@@ -127,6 +128,9 @@ pub struct WidgetTaskItem {
     pub updated_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay: Option<RelayBrief>,
+    /// 核验结论；普通任务为空
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acceptance: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -334,6 +338,7 @@ pub fn build_fallback_snapshot(store: &Store, prev_theme: Option<&str>) -> Widge
             .unwrap_or_else(|| "codex".to_string());
         let is_bot = engine.starts_with("bot:");
         let relay = brief.and_then(|b| b.relay.clone());
+        let checked = brief.and_then(|b| b.acceptance.clone()).filter(|a| a.state != AcceptanceState::Running);
         let relay_is = |status: &str| relay.as_ref().is_some_and(|r| r.status == status);
         let status = if relay.as_ref().is_some_and(|r| {
             r.status == "awaiting" && r.legs.get(r.current as usize - 1).is_some_and(|l| l.status == "interrupted")
@@ -344,7 +349,7 @@ pub fn build_fallback_snapshot(store: &Store, prev_theme: Option<&str>) -> Widge
             || t.status == TaskStatus::Attention
         {
             Some(WidgetTaskStatus::Attention)
-        } else if relay_is("running") {
+        } else if relay_is("running") || checked.as_ref().is_some_and(|a| a.state == AcceptanceState::Verifying) {
             // 两棒交接的间隙里上一回合已结束，但接力仍在跑
             Some(WidgetTaskStatus::Running)
         } else if matches!(turn_status, Some("failed")) {
@@ -362,7 +367,7 @@ pub fn build_fallback_snapshot(store: &Store, prev_theme: Option<&str>) -> Widge
         let step = if status == WidgetTaskStatus::Failed {
             brief.and_then(|b| b.failure_message.clone())
         } else {
-            None
+            checked.as_ref().map(|a| a.headline.clone())
         };
         items.push(WidgetTaskItem {
             id: t.id,
@@ -382,6 +387,7 @@ pub fn build_fallback_snapshot(store: &Store, prev_theme: Option<&str>) -> Widge
             is_bot,
             updated_at: t.last_activity_at.max(t.updated_at),
             relay,
+            acceptance: checked.map(|a| a.headline),
         });
     }
     items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));

@@ -87,6 +87,7 @@ export interface State {
   raceTick: Record<string, number>;
   /** 接力有变化时递增，接力卡片据此刷新 */
   relayTick: Record<string, number>;
+  acceptanceTick: Record<string, number>;
   diffTotals: Record<string, DiffLineTotals>;
   settings: EngineSettings | null;
   agents: AgentConfig[];
@@ -171,6 +172,7 @@ let state: State = {
   races: {},
   raceTick: {},
   relayTick: {},
+  acceptanceTick: {},
   diffTotals: {},
   settings: null,
   agents: [],
@@ -994,7 +996,7 @@ export const actions = {
     flushPendingDeltas();   // 其余事件可能清空或替换实时输出，先落下已收到的增量以保持顺序
     if (e.type === "quota_changed") return quotaSubs.forEach((f) => f());
     if (e.type === "item_appended" && e.item.kind === "approval_request") pulse({ kind: "ask" });
-    else if (e.type === "turn_updated" && e.turn.ended_at) pulse({ kind: "done" });
+    else if (e.type === "turn_updated" && e.turn.ended_at && !state.briefs[e.task_id]?.acceptance) pulse({ kind: "done" });
     switch (e.type) {
       case "task_updated":
         refreshBriefs();
@@ -1128,6 +1130,10 @@ export const actions = {
         set((s) => ({ relayTick: { ...s.relayTick, [e.task_id]: (s.relayTick[e.task_id] ?? 0) + 1 } }));
         refreshBriefs();
         if (e.done) void syncRelayResultToCapsule(e.task_id, (title, body, level) => toast(title, body, level, e.task_id));
+        break;
+      case "acceptance_updated":
+        set((s) => ({ acceptanceTick: { ...s.acceptanceTick, [e.task_id]: (s.acceptanceTick[e.task_id] ?? 0) + 1 } }));
+        refreshBriefs();
         break;
       case "race_updated":
         set((s) => ({ raceTick: { ...s.raceTick, [e.race_id]: (s.raceTick[e.race_id] ?? 0) + 1 } }));

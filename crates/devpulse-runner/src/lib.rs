@@ -1,5 +1,6 @@
 //! DevPulse v2 执行侧：多 Agent 发现与驱动（原生 Codex/Claude/Grok + 统一 ACP）、派活引擎、git 操作与项目规范。
 
+pub mod acceptance;
 pub mod agents;
 pub mod apifox;
 pub mod appserver;

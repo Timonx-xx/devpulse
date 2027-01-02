@@ -56,6 +56,8 @@ pub enum EngineEvent {
     /// 接力状态有变化；详情按需查询。
     /// `done` 表示整条接力刚刚完成，界面据此回写关联胶囊。
     RelayUpdated { task_id: String, done: bool },
+    /// 核验状态或清单有变化；详情按需查询。
+    AcceptanceUpdated { task_id: String },
     /// 额度有变化；不带内容，界面需要时再查询。
     QuotaChanged,
     ItemAppended { task_id: String, item: TurnItem },
@@ -428,6 +430,12 @@ pub struct DispatchInput {
     /// 可选：对话下方显式选择的安全策略（`read_only` / `supervised` / `auto` / `full_access`）。
     #[serde(default)]
     pub security_policy: Option<String>,
+    /// 新任务开启核验；只在创建任务时生效。
+    #[serde(default)]
+    pub acceptance: Option<crate::acceptance::AcceptanceOptions>,
+    /// 这条消息不含新要求（退回修改、确认执行），不追加核验条目。
+    #[serde(default)]
+    pub no_new_items: bool,
 }
 
 impl From<String> for DispatchInput {
@@ -886,6 +894,7 @@ pub struct Engine {
     /// 同一时刻只准备一场赛马，避免多场同时改动同一仓库的工作区登记。
     pub(crate) race_gate: tokio::sync::Mutex<()>,
     pub(crate) relay_runs: crate::relay::RelayRuns,
+    pub(crate) acceptance_runs: crate::acceptance::AcceptanceRuns,
 }
 
 /// 回合因 ACP 故障结束后，把 Agent 错误输出的最后一段记入本机日志。
@@ -925,6 +934,7 @@ impl Engine {
             side_runs: Default::default(),
             race_gate: Default::default(),
             relay_runs: Default::default(),
+            acceptance_runs: Default::default(),
             workspace_gate: Default::default(),
             store,
             data_dir: RwLock::new(data_dir),
@@ -951,6 +961,7 @@ impl Engine {
         });
         agents::proxy::load(&lock(&engine.store));
         let weak = Arc::downgrade(&engine);
+        *lock(&engine.acceptance_runs.engine) = weak.clone();
         kb_mcp.set_expand_callback(Arc::new(move |task_id, path, title, tokens| {
             if let Some(eng) = weak.upgrade() {
                 eng.on_kb_l2_expanded(task_id, path, title, tokens);
@@ -2259,6 +2270,10 @@ impl Engine {
                 EngineError::Invalid("尚未选择执行 Agent，请先在「设置 → Agent」启用并登录至少一个已就绪的 Agent 后再派活".into())
             })?;
         input.engine = Some(chosen_agent.clone());
+        let acceptance = first.acceptance.take();
+        if acceptance.is_some() {
+            self.acceptance_check_new(&input)?;
+        }
         if let Some(bot) = chosen_agent.strip_prefix("bot:") {
             if input.scratch || !first.attachments.is_empty() { return Err(EngineError::Invalid("Bot 仅接受项目文本任务".into())); }
             let (id, turn) = {
@@ -2287,6 +2302,9 @@ impl Engine {
             let _ = lock(&self.store).rename_task(&task_id, &auto_title(&first.text), TitleSource::Auto);
         }
         let session = detail.sessions.last().cloned().ok_or_else(|| EngineError::Invalid("会话创建失败".into()))?;
+        if acceptance.is_some() {
+            self.acceptance_enable(&task_id, first.text.trim())?;
+        }
         self.emit_task(&task_id);
         self.emit_progress(&task_id, "workspace", "正在准备工作区与分支…", first.model.as_deref(), first.effort.as_deref());
         self.arm_prep_watchdog(&task_id, &session.id);
@@ -2316,6 +2334,9 @@ impl Engine {
             return Err(e);
         }
         self.emit_task(&task_id);
+        if acceptance.is_some() {
+            self.acceptance_mark_base(&task_id).await;
+        }
         self.dispatch_first(&task_id, &session.id, first).await?;
         Ok(lock(&self.store).task_detail(&task_id)?)
     }
@@ -3467,7 +3488,13 @@ impl Engine {
     pub async fn dispatch(self: &Arc<Self>, task_id: &str, mut input: DispatchInput) -> Result<Turn> {
         let relay = self.relay_admit(task_id, &mut input).await?;
         let relay_active = relay.is_some();
+        let acceptance = self.acceptance_admit(task_id, &input)?;
         let res = self.dispatch_turn_inner(task_id, input, relay_active).await;
+        match (&acceptance, &res) {
+            (Some(a), Ok(_)) => self.acceptance_admitted(task_id, a),
+            (Some(a), Err(_)) => self.acceptance_admit_failed(task_id, a),
+            _ => {}
+        }
         if let (Some(prev), Err(_)) = (&relay, &res) {
             self.relay_admit_failed(prev);
         }
@@ -6867,6 +6894,10 @@ impl Engine {
     }
 
     pub async fn interrupt(self: &Arc<Self>, task_id: &str) -> Result<()> {
+        // 执行已经结束、正在核验时，停止的是核验
+        if self.acceptance_stop(task_id) {
+            return Ok(());
+        }
         self.interrupt_with_grace(task_id, Duration::from_secs(2)).await
     }
 
@@ -7385,6 +7416,7 @@ impl Engine {
 
     /// 关闭 / 删除任务：临时会话彻底净场（删目录），普通任务写墓碑；隔离 worktree 无未提交改动时释放。
     pub async fn delete_task(self: &Arc<Self>, task_id: &str) -> Result<Option<String>> {
+        self.acceptance_stop(task_id);
         let _guard = self.workspace_gate.write().await;
         lock(&self.store).ensure_local_exec(task_id)?;
         self.stop_side_chats_of_task(task_id).await;
@@ -7535,6 +7567,7 @@ impl Engine {
 
     /// 批量计算本机任务的侧栏 Git 交付状态（仅本机只读 Git 查询，不上传任何仓库数据）。
     pub fn task_git_marks(&self) -> Result<std::collections::BTreeMap<String, git::TaskGitMark>> {
+        self.acceptance_refresh_stale();
         let targets = lock(&self.store).local_task_git_targets()?;
         Ok(git::batch_task_git_marks(&targets))
     }
@@ -8538,6 +8571,13 @@ impl Engine {
             TurnStatus::Completed if awaiting_exec || self.relay_open(task_id) => TaskStatus::Attention,
             _ => TaskStatus::Done,
         };
+        // 开了核验的任务：执行结束不等于完成，由核验给出结论
+        let acceptance = self.acceptance_turn_settled(task_id, effective_status, was_readonly);
+        let task_status = match &acceptance {
+            Some(a) if effective_status == TurnStatus::Completed => a.status,
+            _ => task_status,
+        };
+        let verifying = acceptance.as_ref().is_some_and(|a| a.verifying);
         if matches!(effective_status, TurnStatus::Completed | TurnStatus::Interrupted) {
             self.fork_context_delivered(task_id);
         }
@@ -8596,14 +8636,17 @@ impl Engine {
         }
         let session_engine = session.engine.clone();
         // 反向派活回合结束自动投递富上下文 SessionNews（免轮询，带摘要/分支/Diff/改动文件）
-        self.enqueue_bot_turn_news(
-            task_id,
-            turn_id,
-            &session,
-            &task,
-            effective_status,
-            effective_failure,
-        );
+        // 核验中的任务等结论出来再发
+        if !verifying {
+            self.enqueue_bot_turn_news(
+                task_id,
+                turn_id,
+                &session,
+                &task,
+                effective_status,
+                effective_failure,
+            );
+        }
         // 先拍棒后快照再放行后续操作，快照里不会混进别的改动
         let relay = self.relay_turn_settled(task_id, Some(turn_id), effective_status, effective_failure);
         // 接力会自己往下走：任务仍算进行中，不逐棒打扰
@@ -8625,7 +8668,17 @@ impl Engine {
             None => task.title.clone(),
         };
         self.emit(EngineEvent::TaskUpdated { task });
-        let (title, level) = relay.unwrap_or_else(|| (title.into(), level));
+        let (title, level) = match &acceptance {
+            Some(a) if effective_status == TurnStatus::Completed => (a.title.clone(), "info"),
+            _ => relay.unwrap_or_else(|| (title.into(), level)),
+        };
+        if verifying {
+            if let Err(e) = self.acceptance_begin(task_id, Some(turn_id), false) {
+                self.acceptance_stop(task_id);
+                eprintln!("核验未能启动：{e}");
+            }
+            return Ok(());
+        }
         if !self.race_lane_settled(task_id) && guardrail_pause.is_none() && !moving {
             self.emit(EngineEvent::Notify {
                 task_id: task_id.into(),
@@ -8792,7 +8845,7 @@ impl Engine {
     }
 
     /// 反向派活回合收敛后自动投递富上下文 `SessionNews`（`news.turn_done` / `news.turn_failed` / `news.turn_interrupted`）。
-    fn enqueue_bot_turn_news(
+    pub(crate) fn enqueue_bot_turn_news(
         &self,
         task_id: &str,
         turn_id: &str,

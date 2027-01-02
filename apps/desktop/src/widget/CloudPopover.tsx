@@ -182,7 +182,7 @@ export function CloudPopover({
       row1Right = (
         <span className="txt-warn">
           <i className="dot dot-att" />
-          {t.is_bot ? "待回答" : "待审批"}
+          {t.acceptance && t.step === t.acceptance ? "待处理" : t.is_bot ? "待回答" : "待审批"}
         </span>
       );
       row2Left = t.step || "等待你确认后继续";
@@ -214,7 +214,7 @@ export function CloudPopover({
       ) : (
         <span className="txt-run">
           <i className="dot dot-unread" />
-          已完成
+          {t.acceptance ?? "已完成"}
         </span>
       );
       row2Left = formatCompletedMeta(t, nowMs);

@@ -230,6 +230,21 @@ pub struct TaskBrief {
     /// 进行中或刚跑完的接力，只供本机界面画进度；接力数据不同步，其他设备上的任务始终为空。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay: Option<RelayBrief>,
+    /// 核验状态，只供本机界面统一文案；普通任务与其他设备上的任务始终为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acceptance: Option<AcceptanceBrief>,
+}
+
+/// 核验摘要：不含条目内容。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcceptanceBrief {
+    pub state: crate::acceptance::AcceptanceState,
+    /// 通过之后内容又变过
+    pub stale: bool,
+    pub headline: String,
+    pub total: i64,
+    pub ok: i64,
+    pub gaps: i64,
 }
 
 /// 接力进度摘要：不含交接内容、路径与命令输出。

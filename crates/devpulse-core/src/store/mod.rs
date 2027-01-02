@@ -3,6 +3,7 @@
 //! 单连接 + 外部互斥（调用方以 `Mutex<Store>` 持有）；所有写操作在事务内同时写业务行与
 //! `change_log`（临时会话除外），保证“状态 + 增量游标”原子一致。
 
+pub mod acceptance;
 pub mod bitable;
 pub mod bots;
 mod drift;
@@ -151,12 +152,13 @@ impl Store {
                 id
             }
         };
+        let acceptances = acceptance::converge_running(&conn)?;
         converge_after_restart(&mut conn, &device_id)?;
         sidechat::converge_streaming(&conn)?;
         let relays = relay::converge_running(&conn)?;
         backfill_legacy_feishu_task_titles(&mut conn, &device_id)?;
         let mut store = Self { conn, device_id, local_space_id };
-        for id in relays {
+        for id in relays.into_iter().chain(acceptances) {
             // 停在两棒之间时没有回合可收敛，任务也要回到待处理
             let _ = store.set_task_status(&id, TaskStatus::Attention);
         }
@@ -876,6 +878,7 @@ impl Store {
     /// 每个任务的最新会话 + 最新回合摘要。
     pub fn task_briefs(&self) -> Result<Vec<TaskBrief>> {
         let mut relays = self.relay_briefs()?;
+        let mut acceptances = self.acceptance_briefs()?;
         let mut st = self.conn.prepare(
             "SELECT s.task_id, s.engine, s.exec_device, s.branch,
                     (SELECT COUNT(*) FROM turns c JOIN sessions cs ON cs.id=c.session_id WHERE cs.task_id=s.task_id),
@@ -905,6 +908,7 @@ impl Store {
             let task_id: String = r.get(0)?;
             Ok(TaskBrief {
                 relay: relays.remove(&task_id),
+                acceptance: acceptances.remove(&task_id),
                 awaiting_confirmation: r.get::<_, Option<bool>>(11)?.unwrap_or(false),
                 source: r.get::<_, Option<String>>(10)?.and_then(|v| serde_json::from_str(&v).ok()),
                 task_id,
@@ -1208,7 +1212,9 @@ impl Store {
         self.update_task(id, &format!("title=?2, title_source='{}'", source.as_str()), guard, title)
     }
 
+    /// 开了核验的任务在得出结论之前不能标为完成，任何路径都会改为待处理。
     pub fn set_task_status(&mut self, id: &str, status: TaskStatus) -> Result<Task> {
+        let status = if status == TaskStatus::Done && self.acceptance_blocks_done(id)? { TaskStatus::Attention } else { status };
         self.update_task(id, "status=?2", "", status.as_str())
     }
 
@@ -1264,6 +1270,9 @@ impl Store {
         tx.execute("DELETE FROM race_entries WHERE task_id=?1", [id])?;
         tx.execute("DELETE FROM task_side_chats WHERE task_id=?1", [id])?;
         tx.execute("DELETE FROM relay_chains WHERE task_id=?1", [id])?;
+        for t in ["acceptance_events", "acceptance_items", "task_acceptance"] {
+            tx.execute(&format!("DELETE FROM {t} WHERE task_id=?1"), [id])?;
+        }
         if task.scratch {
             tx.execute("DELETE FROM usage_runs WHERE task_id=?1", [id])?;
             tx.execute(

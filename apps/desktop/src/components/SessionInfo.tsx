@@ -1,3 +1,4 @@
+import { acceptanceStatus } from "../acceptance";
 import { useState, type ReactNode } from "react";
 import { AgentMark } from "./AgentMark";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -117,7 +118,8 @@ function DeliverySection({ detail, glance, remoteUrl, local, machine, act }: {
   const merge = useMergeGate(detail, act.refreshed);
   const s = detail.sessions.at(-1)!;
   const branch = (local && glance?.branch) || s.branch;
-  const d = local && glance ? deliveryOf(glance) : null;
+  const acceptance = useStore((x) => x.briefs?.[detail.task.id]?.acceptance);
+  const d = local && glance ? deliveryOf(glance, acceptance) : null;
   if (!d && !branch) return null;
   const target = glance?.target_ref && glance.target_ref !== branch ? glance.target_ref : null;
   const changed = !!glance && (glance.files > 0 || glance.additions + glance.deletions > 0);
@@ -182,7 +184,9 @@ export function SessionInfo({ detail, project, glance, remoteUrl, close, act = {
     forkMatch?.effort ||
     agentCfg?.default_effort ||
     null;
-  const execView = resolveTaskExecutionView(task, s, last, live);
+  const acceptance = useStore((x) => x.briefs?.[task.id]?.acceptance);
+  const checked = acceptanceStatus(acceptance, task.status);
+  const execView = resolveTaskExecutionView(task, s, last, live, null, acceptance);
   const now = useNow(execView.shouldTick);
   const clockNow = execView.isStopping ? (execView.frozenAt ?? now) : now;
   const active = execView.isActiveOrStopping && (last?.status === "running" || last?.status === "waiting_input");
@@ -222,7 +226,7 @@ export function SessionInfo({ detail, project, glance, remoteUrl, close, act = {
         <Row icon="cpu" title="模型">{displayModel ? <code>{displayModel}</code> : <><span className="ic-suf">模型</span><b>未上报</b></>}</Row>
         <Row icon="gauge"><span className="ic-suf">推理强度</span><b className="strong">{effortLabel(displayEffort) || "未上报"}</b></Row>
         <hr />
-        <Row icon="clock" title={flags.tokenBill ? "状态 · 累计用时 · Token 用量" : "状态 · 累计用时"}><b className={"strong " + (STATE_TONE[status] ?? (active ? "run" : ""))} data-state={status}>{status}</b>
+        <Row icon="clock" title={flags.tokenBill ? "状态 · 累计用时 · Token 用量" : "状态 · 累计用时"}><b className={"strong " + ((status === checked?.label ? { ok: "ok", warn: "warn", run: "run", mute: "" }[checked.tone] : STATE_TONE[status]) ?? (active ? "run" : ""))} data-state={status}>{status}</b>
           <span className="ic-suf" data-testid="info-elapsed">{turns.some(t => t.started_at != null) ? ` · ${clock(elapsed)}` : ""}{flags.tokenBill && tokens > 0 ? ` · ${fmtTok(tokens)} Token` : ""}</span></Row>
         {docs > 0 && <button type="button" className="ic-row ic-link" onClick={act.bill} disabled={!act.bill} title="查看本回合的上下文账单"><span className="ic-lead"><Icon name="file" size={14} /></span>
           <span className="ic-main"><b>已注入 {docs} 篇资料</b><span className="ic-suf">· 账单</span></span><Icon name="chevron" size={12} /></button>}

@@ -1,3 +1,5 @@
+import { acceptanceStatus } from "./acceptance";
+import { getState } from "./store";
 import { stripHandoff } from "./relay";
 import type { TaskDetail, TaskReport, TurnItem } from "./api";
 import { testRuns } from "./components/SessionSummary";
@@ -28,7 +30,7 @@ const MISSING = "_当前工作区不可用，没有改动明细。_";
 export function buildMarkdown(d: TaskDetail, report: TaskReport | null, project: string, parts: ExportParts): string {
   const s = d.sessions.at(-1);
   const out: string[] = [`# ${d.task.title}`,
-    [`项目：${project}`, s?.branch && `分支：${s.branch}`, `状态：${STATUS_TEXT[d.task.status]}`, `创建：${day(d.task.created_at)}`, `回合：${d.turns.length}`].filter(Boolean).map((x) => "- " + x).join("\n")];
+    [`项目：${project}`, s?.branch && `分支：${s.branch}`, `状态：${acceptanceStatus(getState().briefs?.[d.task.id]?.acceptance, d.task.status)?.label ?? STATUS_TEXT[d.task.status]}`, `创建：${day(d.task.created_at)}`, `回合：${d.turns.length}`].filter(Boolean).map((x) => "- " + x).join("\n")];
 
   if (parts.conclusion) {
     out.push("## 需求与结论");

@@ -14,6 +14,7 @@ import { resolveEffectiveTaskPolicy, resolvePendingApprovals, securityPolicyLabe
 import { SecurityPolicyPicker } from "../components/SecurityPolicyPicker";
 import { actions, activeTeamOf, getState, liveOf, toast, toastError, useStore } from "../store";
 import { getCapsuleAutoSync, subscribeCapsuleAutoSync, syncCompletedTurnToCapsule } from "../capsuleAutoSync";
+import { turnDoneText } from "../acceptance";
 import { resolveTaskExecutionView } from "../taskState";
 import { Markdown } from "../components/Markdown";
 import { TaskChecklist } from "../components/TaskChecklist";
@@ -185,8 +186,9 @@ export function TaskPage({ taskId }: { taskId: string }) {
 
   const session = detail?.sessions[detail.sessions.length - 1];
   const lastTurnForState = detail?.turns[detail.turns.length - 1];
+  const acceptance = useStore((s) => s.briefs?.[taskId]?.acceptance);
   const execView = detail
-    ? resolveTaskExecutionView(detail.task, session, lastTurnForState, live)
+    ? resolveTaskExecutionView(detail.task, session, lastTurnForState, live, null, acceptance)
     : { isStopping: false, frozenAt: null, isRunning: false, isPreparing: false, isActiveOrStopping: false, shouldTick: false, statusLabel: "进行中" };
   const running = execView.isRunning;
   const preparing = execView.isPreparing;
@@ -1485,6 +1487,7 @@ function TurnView({
   onSwitchAgent?: (agentId: string, retryPrompt?: string) => void;
   live: ReturnType<typeof liveOf>;
 }) {
+  const acceptance = useStore((x) => x.briefs?.[taskId]?.acceptance);
   const hasUser = items.some((i) => i.kind === "user_message");
   const showFailureCard = turn.status === "failed" && Boolean(turn.failure_message || canRetry);
   const visibleItems = useMemo(
@@ -1668,7 +1671,7 @@ function TurnView({
         </div>
       )}
       <div className={"turn-foot " + turn.status}>
-        {turn.status === "completed" && <><Icon name="check" size={13} />已完成{dur !== null && ` · ${clock(dur * 1000)}`}</>}
+        {turn.status === "completed" && <><Icon name="check" size={13} />{turnDoneText(acceptance)}{dur !== null && ` · ${clock(dur * 1000)}`}</>}
         {turn.status === "failed" && <><Icon name="x" size={12} />本回合失败</>}
         {turn.status === "interrupted" && <><Icon name="stop" size={12} />已停止{turn.failure_message ? `：${turn.failure_message}` : ""}</>}
         {usage && turn.ended_at && (

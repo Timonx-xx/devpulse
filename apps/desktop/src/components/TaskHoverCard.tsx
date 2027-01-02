@@ -9,6 +9,7 @@ import { liveOf, useStore, type Live } from "../store";
 import { plainText, useGlance, useProgress } from "../progress";
 import { indexProjects } from "../overview/linkModel";
 import { clock } from "../time";
+import { acceptanceStatus } from "../acceptance";
 import { taskSignal } from "../taskGroups";
 import { BranchLine, DeliveryCard, deliveryOf, DiffCount } from "./DeliveryCard";
 import { Icon } from "./Icon";
@@ -61,11 +62,13 @@ type Tone = "run" | "warn" | "bad" | "ok" | "mute";
 function statusOf(t: Task, b: TaskBrief | undefined, live?: Live | null): [string, Tone] {
   if (t.archived_at) return ["已归档", "mute"];
   if (t.status === "stopped") return [STATUS_TEXT.stopped, "mute"];
-  if (t.status === "done") return [STATUS_TEXT.done, "mute"];
+  const checked = acceptanceStatus(b?.acceptance, t.status);
+  if (t.status === "done") return checked ? [checked.label, checked.tone] : [STATUS_TEXT.done, "mute"];
   const signal = taskSignal(t, b, live);
   if (signal === "终止中") return ["终止中", "warn"];
-  if (signal === "运行中") return ["当前进展", "run"];
+  if (signal === "运行中") return [checked?.label ?? "当前进展", "run"];
   if (signal === "执行失败") return ["最近错误", "bad"];
+  if (checked && signal === "待处理") return [checked.label, checked.tone];
   return [signal === "等待审批" ? "等待确认" : signal ?? STATUS_TEXT[t.status], "warn"];
 }
 
@@ -108,7 +111,7 @@ export function TaskHoverCard({ task, el, project, now, onEnter, onLeave }: {
   const pending = local && glance === undefined && !failed;
   const absent = !brief ? "暂无会话" : !local ? "仅在执行设备上可见" : pending ? "读取中…" : null;
 
-  const delivery = local && glance ? deliveryOf(glance) : null;
+  const delivery = local && glance ? deliveryOf(glance, brief?.acceptance) : null;
   const changed = local && !!glance && (glance.files > 0 || glance.additions + glance.deletions > 0);
   const stat = changed && <DiffCount add={glance.additions} del={glance.deletions} />;
   const remote = task.project_id ? indexProjects(projects).get(task.project_id)?.remote_url : null;

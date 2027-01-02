@@ -11,6 +11,7 @@ import {
 import { detectIsMac } from "../shortcuts";
 import { actions, activeTeamOf, scopedProjectsOf, scopedTasksOf, toast, toastError, useStore } from "../store";
 import { mentionSourcesOf } from "../mentions";
+import { acceptanceStatus } from "../acceptance";
 import { sidebarGitMark, taskSignal } from "../taskGroups";
 import { STATUS_LABEL as CAPSULE_LABEL, loadLocalCapsules } from "../pages/CapsulesPage";
 import { LOCAL_SNAPSHOTS_ENABLED } from "../localSnapshots";
@@ -377,7 +378,7 @@ function Preview({ hit, merged, deviceName, busy, onOpen, onFork }: {
   let status = "", tone = "", body: string | null = null, label = "打开";
   let facts: [string, ReactNode][] = [["项目", hit.project]];
   if (r.source === "task") {
-    status = r.task.archived_at ? "已归档" : taskSignal(r.task, brief) ?? STATUS_TEXT[r.task.status];
+    status = r.task.archived_at ? "已归档" : acceptanceStatus(brief?.acceptance, r.task.status)?.label ?? taskSignal(r.task, brief) ?? STATUS_TEXT[r.task.status];
     tone = hit.archived ? "" : hit.status ?? "";
     body = brief?.turn_status === "failed" ? brief.failure_message : null;
     facts.push(["环境", deviceName(hit.device)], ["活跃", `${timeAgo(r.task.last_activity_at)}${brief ? ` · ${brief.turns} 轮` : ""}`]);

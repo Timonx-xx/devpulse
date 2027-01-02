@@ -10,6 +10,7 @@ import { runningStep } from "../liveStep";
 import { phaseLabel, relayPhase, stoppedHint } from "../relayTrack";
 import { getState, type Live } from "../store";
 import { checklistHeadline, normalizePlanPayload, summarizeChecklist } from "../taskChecklist";
+import { acceptanceStatus } from "../acceptance";
 import { resolveTaskExecutionView } from "../taskState";
 import {
   parseExitCode,
@@ -44,7 +45,9 @@ export function buildWidgetSnapshotFromStore(
     const live = slice.live[task.id];
     const session = detail?.sessions[detail.sessions.length - 1] ?? null;
     const lastTurn = detail?.turns[detail.turns.length - 1] ?? null;
-    const exec = resolveTaskExecutionView(task, session, lastTurn, live, brief);
+    const exec = resolveTaskExecutionView(task, session, lastTurn, live, brief, brief?.acceptance);
+    const checked = acceptanceStatus(brief?.acceptance, task.status);
+    const verifying = brief?.acceptance?.state === "verifying";
 
     const engine = brief?.engine || session?.engine || "codex";
     const isBot = engine.startsWith("bot:");
@@ -64,7 +67,7 @@ export function buildWidgetSnapshotFromStore(
       !hasPendingApproval &&
       relay?.status !== "running" &&
       (relayBroken || lastTurn?.status === "failed" || brief?.turn_status === "failed");
-    const isRunning = !hasPendingApproval && !isFailed && (exec.isActiveOrStopping || relay?.status === "running");
+    const isRunning = !hasPendingApproval && !isFailed && (exec.isActiveOrStopping || verifying || relay?.status === "running");
     const isUnreadDone =
       !hasPendingApproval &&
       !isFailed &&
@@ -98,6 +101,8 @@ export function buildWidgetSnapshotFromStore(
       step = stoppedHint(relay);
     } else if (relayBroken && status === "failed") {
       step = `${phaseLabel(relay!)}，${stoppedHint(relay!)}`;
+    } else if (status === "attention" && checked && brief?.turn_status !== "waiting_input") {
+      step = checked.label;
     } else if (status === "attention") {
       const pendingItem = detail?.items
         ?.slice()
@@ -109,7 +114,7 @@ export function buildWidgetSnapshotFromStore(
       const msg = lastTurn?.failure_message || brief?.failure_message || "执行异常中断";
       step = msg.split(/\r?\n/)[0].trim().slice(0, 72) || "执行异常中断";
     } else if (status === "running") {
-      step = runningStep(live) || planHeadline || live?.progress?.label || "正在思考处理…";
+      step = (verifying && checked?.label) || runningStep(live) || planHeadline || live?.progress?.label || "正在思考处理…";
     }
 
     const diff = slice.diffTotals[task.id];
@@ -137,6 +142,7 @@ export function buildWidgetSnapshotFromStore(
       is_bot: isBot,
       updated_at: Math.max(task.last_activity_at || 0, task.updated_at || 0),
       relay,
+      acceptance: task.status === "stopped" ? null : brief?.acceptance?.headline ?? null,
     });
   }
 

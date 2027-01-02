@@ -1,4 +1,5 @@
 import type { Session, Task, TaskBrief, Turn } from "./api";
+import { acceptanceStatus } from "./acceptance";
 import type { Live } from "./store";
 
 export interface TaskExecutionView {
@@ -28,6 +29,7 @@ export function resolveTaskExecutionView(
   lastTurn?: Pick<Turn, "status"> | null,
   live?: Live | null,
   brief?: Pick<TaskBrief, "turn_status"> | null,
+  acceptance?: TaskBrief["acceptance"],
 ): TaskExecutionView {
   const terminal = isTerminalTask(task);
   const isStopping = !terminal && live?.progress?.stage === "stopping";
@@ -48,13 +50,14 @@ export function resolveTaskExecutionView(
   const queued = bot && lastTurn?.status === "queued";
   const shouldTick = isActiveOrStopping && !isStopping && !queued;
 
+  const checked = acceptanceStatus(acceptance, task.status);
   let statusLabel: string;
   if (task.archived_at) {
     statusLabel = "已归档";
   } else if (task.status === "stopped") {
     statusLabel = "已停止";
   } else if (task.status === "done") {
-    statusLabel = "已完成";
+    statusLabel = checked?.label ?? "已完成";
   } else if (isStopping) {
     statusLabel = "终止中";
   } else if (lastTurn?.status === "failed" || brief?.turn_status === "failed") {
@@ -66,9 +69,9 @@ export function resolveTaskExecutionView(
   ) {
     statusLabel = bot ? "等待回答" : "等待审批";
   } else if (task.status === "attention") {
-    statusLabel = "待处理";
+    statusLabel = checked?.label ?? "待处理";
   } else {
-    statusLabel = queued ? "待唤醒" : "进行中";
+    statusLabel = queued ? "待唤醒" : checked?.label ?? "进行中";
   }
 
   return {

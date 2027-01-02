@@ -62,6 +62,8 @@ export interface WidgetTaskItem {
   updated_at: number;
   /** 接力进度；不是接力时为空 */
   relay?: RelayBrief | null;
+  /** 核验结论；普通任务为空 */
+  acceptance?: string | null;
 }
 
 export interface WidgetSnapshot {
@@ -297,7 +299,9 @@ export function computePawPips(
 /** 格式化刚完成未读任务的第二行简述（如 `3 个文件改动 · 刚刚`）。 */
 export function formatCompletedMeta(task: WidgetTaskItem, nowMs: number): string {
   const parts: string[] = [];
-  if (task.files_changed != null && task.files_changed > 0) {
+  if (task.acceptance) {
+    parts.push(task.acceptance);
+  } else if (task.files_changed != null && task.files_changed > 0) {
     parts.push(`${task.files_changed} 个文件改动`);
   } else if ((task.additions ?? 0) > 0 || (task.deletions ?? 0) > 0) {
     parts.push("已有代码改动");

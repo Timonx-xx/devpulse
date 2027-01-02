@@ -331,7 +331,12 @@ export interface TaskBrief {
   deletions?: number | null;
   /** 进行中或刚跑完的接力，仅本机任务有。 */
   relay?: RelayBrief | null;
+  /** 核验状态，仅本机开了核验的任务有。 */
+  acceptance?: AcceptanceBrief | null;
 }
+export type AcceptanceState = "running" | "verifying" | "gap" | "passed" | "accepted";
+/** `headline` 是各处共用的结论文案；`stale` 为通过之后内容又变过。 */
+export interface AcceptanceBrief { state: AcceptanceState; stale: boolean; headline: string; total: number; ok: number; gaps: number }
 export interface RelayBriefLeg { role: RelayRole; engine: string; status: RelayLeg["status"] }
 /** 接力进度摘要，概览与小组件用；`held` 为全自动在当前棒停下。 */
 export interface RelayBrief { status: "running" | "awaiting" | "done"; current: number; held: boolean; failure: string | null; legs: RelayBriefLeg[] }
@@ -2975,6 +2980,7 @@ export type EngineEvent =
   | { type: "quota_changed" }
   | { type: "race_updated"; race_id: string; status: RaceGroup["status"] }
   | { type: "relay_updated"; task_id: string; done?: boolean }
+  | { type: "acceptance_updated"; task_id: string }
   | { type: "usage_updated"; task_id: string; usage: TurnUsage }
   | { type: "item_appended"; task_id: string; item: TurnItem }
   | { type: "job_updated"; task_id: string; job: TaskJob }

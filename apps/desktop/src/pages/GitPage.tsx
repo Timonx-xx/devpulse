@@ -1,3 +1,4 @@
+import { acceptanceFindings, acceptanceTaskForBranch } from "../acceptance";
 import { useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { api, timeAgo, type BranchInfo, type CommitInfo, type GitOverview, type HookFinding, errText } from "../api";
 import { actions, activeTeamOf, scopedProjectsOf, toast, toastError, useStore } from "../store";
@@ -215,7 +216,7 @@ export function GitPage({ initialProject }: { initialProject?: string }) {
     let findings: HookFinding[] = [];
     let linkedTaskId: string | null = null;
     try {
-      findings = await api.gitPreMergeCheck(target, b.name);
+      findings = [...await api.gitPreMergeCheck(target, b.name), ...acceptanceFindings(acceptanceTaskForBranch(pid, b.name))];
       linkedTaskId = pid ? await api.driftFindTaskForBranch(pid, b.name).catch(() => null) : null;
       if (linkedTaskId && !(await needsDriftGate(linkedTaskId))) linkedTaskId = null;
     } catch (e) {

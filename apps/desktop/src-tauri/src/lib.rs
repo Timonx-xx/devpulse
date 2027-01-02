@@ -2458,6 +2458,7 @@ async fn create_task(
                 task_profile: parsed_profile,
                 slot_overrides,
                 security_policy: normalized_policy,
+                ..Default::default()
             },
         )
         .await

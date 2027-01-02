@@ -1,3 +1,4 @@
+import { acceptanceStatus } from "./acceptance";
 import type { DiffLineTotals, ProjectView, Task, TaskBrief } from "./api";
 import type { View } from "./store";
 
@@ -60,8 +61,9 @@ export function resolveTaskNotificationStatus(
   task: Task,
   brief?: TaskBrief,
 ): { label: string; tone: NotificationTone; detail?: string } {
+  const checked = acceptanceStatus(brief?.acceptance, task.status);
   if (task.status === "done") {
-    return { label: "已完成", tone: "done" };
+    return { label: checked?.label ?? "已完成", tone: checked?.tone === "warn" ? "attention" : "done" };
   }
   if (task.status === "stopped") {
     return { label: "已停止", tone: "stopped" };
@@ -82,7 +84,7 @@ export function resolveTaskNotificationStatus(
   if (brief?.turn_status === "interrupted" && brief?.awaiting_confirmation) {
     return { label: "已暂停", tone: "attention" };
   }
-  return { label: "待处理", tone: "attention" };
+  return { label: checked?.label ?? "待处理", tone: "attention" };
 }
 
 export function buildNotificationItems(input: {
