@@ -260,8 +260,8 @@ fn register_windows_aumid(identifier: &str, display_name: &str, config_dir: &Pat
 
     let _ = std::fs::create_dir_all(config_dir);
     let icon_path = config_dir.join("miaomo-notify-icon.png");
-    let need_write = std::fs::metadata(&icon_path)
-        .map(|m| m.len() != APP_ICON_PNG.len() as u64)
+    let need_write = std::fs::read(&icon_path)
+        .map(|existing| existing.as_slice() != APP_ICON_PNG)
         .unwrap_or(true);
     if need_write {
         let _ = std::fs::write(&icon_path, APP_ICON_PNG);

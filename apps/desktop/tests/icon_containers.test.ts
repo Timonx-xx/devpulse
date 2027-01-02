@@ -94,9 +94,60 @@ describe("全站 SVG 图标资产与容器防裁切/尺寸/object-fit 门禁", (
 
     const ico = readFileSync(new URL("../src-tauri/icons/icon.ico", import.meta.url));
     const png256 = readFileSync(new URL("../src-tauri/icons/128x128@2x.png", import.meta.url));
-    // ICO 头部：00 00 01 00 + 至少 5 帧，且 256×256 帧与黑底圆角方形新图标 128x128@2x.png 一致
+    // ICO 头部：00 00 01 00 + 完整 7 档 DPI 尺寸帧（16/24/32/48/64/128 为标准 32-bit BGRA DIB，256 为 PNG）
     expect(ico.subarray(0, 4).equals(Buffer.from([0, 0, 1, 0]))).toBe(true);
-    expect(ico.readUInt16LE(4)).toBeGreaterThanOrEqual(5);
-    expect(ico.includes(png256)).toBe(true);
+    const count = ico.readUInt16LE(4);
+    expect(count).toBe(7);
+
+    const sizes: number[] = [];
+    for (let i = 0; i < count; i++) {
+      const entry = 6 + i * 16;
+      const w = ico[entry] === 0 ? 256 : ico[entry];
+      const h = ico[entry + 1] === 0 ? 256 : ico[entry + 1];
+      const planes = ico.readUInt16LE(entry + 4);
+      const bpp = ico.readUInt16LE(entry + 6);
+      const size = ico.readUInt32LE(entry + 8);
+      const offset = ico.readUInt32LE(entry + 12);
+      expect(w).toBe(h);
+      expect(planes).toBe(1);
+      expect(bpp).toBe(32);
+      sizes.push(w);
+
+      const frame = ico.subarray(offset, offset + size);
+      if (w === 256) {
+        expect(frame.equals(png256)).toBe(true);
+      } else {
+        // 标准未压缩 32-bit BITMAPINFOHEADER（biSize=40, biHeight=2*h, biPlanes=1, biBitCount=32）
+        expect(frame.readUInt32LE(0)).toBe(40);
+        expect(frame.readInt32LE(4)).toBe(w);
+        expect(frame.readInt32LE(8)).toBe(h * 2);
+        expect(frame.readUInt16LE(12)).toBe(1);
+        expect(frame.readUInt16LE(14)).toBe(32);
+
+        if (w === 64) {
+          // 校验像素：外角透明、圆角黑底（#09090B）且中心猫身为纯白（#FFFFFF）
+          const px = (x: number, y: number) => {
+            const dibRow = h - 1 - y;
+            const p = 40 + (dibRow * w + x) * 4;
+            return { b: frame[p], g: frame[p + 1], r: frame[p + 2], a: frame[p + 3] };
+          };
+          expect(px(0, 0).a).toBe(0);
+          const bg = px(10, 10);
+          expect(bg.a).toBeGreaterThanOrEqual(240);
+          expect(Math.max(bg.r, bg.g, bg.b)).toBeLessThanOrEqual(24);
+          const cat = px(32, 22);
+          expect(cat.a).toBeGreaterThanOrEqual(240);
+          expect(Math.min(cat.r, cat.g, cat.b)).toBeGreaterThanOrEqual(240);
+        }
+      }
+    }
+    expect(sizes).toEqual([16, 24, 32, 48, 64, 128, 256]);
+
+    // NSIS 安装后调用 SHChangeNotify 刷新 Windows Shell 图标缓存，避免升级残留旧图标
+    const tauriConf = JSON.parse(readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8"));
+    expect(tauriConf.bundle?.windows?.nsis?.installerHooks).toBe("./windows/hooks.nsh");
+    const hooksNsh = readFileSync(new URL("../src-tauri/windows/hooks.nsh", import.meta.url), "utf8");
+    expect(hooksNsh).toContain("NSIS_HOOK_POSTINSTALL");
+    expect(hooksNsh).toContain("SHChangeNotify");
   });
 });

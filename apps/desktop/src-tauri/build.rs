@@ -17,6 +17,16 @@ fn git_stdout(args: &[&str]) -> Option<String> {
 fn main() {
     println!("cargo:rerun-if-env-changed=MIAOMO_RELEASE_TAG");
     println!("cargo:rerun-if-env-changed=DEVPULSE_RELEASE_TAG");
+    for asset in [
+        "icons/icon.ico",
+        "icons/32x32.png",
+        "icons/64x64.png",
+        "icons/128x128.png",
+        "icons/128x128@2x.png",
+        "windows/hooks.nsh",
+    ] {
+        println!("cargo:rerun-if-changed={asset}");
+    }
     if let Some(head_path) = git_stdout(&["rev-parse", "--git-path", "HEAD"]) {
         println!("cargo:rerun-if-changed={head_path}");
     }

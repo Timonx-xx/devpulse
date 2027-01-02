@@ -1241,6 +1241,35 @@ mod tests {
         let win_ico = include_bytes!("../icons/icon.ico");
         assert_eq!(&win_ico[0..4], &[0, 0, 1, 0], "icon.ico 必须是合法多尺寸 Windows ICO");
         let frame_count = u16::from_le_bytes([win_ico[4], win_ico[5]]);
-        assert!(frame_count >= 5, "icon.ico 应包含多档 DPI 尺寸帧，实际 {frame_count}");
+        assert_eq!(frame_count, 7, "icon.ico 应包含 16/24/32/48/64/128/256 七档 DPI 尺寸帧，实际 {frame_count}");
+        for i in 0..usize::from(frame_count) {
+            let entry = 6 + i * 16;
+            let w = if win_ico[entry] == 0 { 256 } else { usize::from(win_ico[entry]) };
+            let planes = u16::from_le_bytes([win_ico[entry + 4], win_ico[entry + 5]]);
+            let bpp = u16::from_le_bytes([win_ico[entry + 6], win_ico[entry + 7]]);
+            let size = u32::from_le_bytes([
+                win_ico[entry + 8],
+                win_ico[entry + 9],
+                win_ico[entry + 10],
+                win_ico[entry + 11],
+            ]) as usize;
+            let offset = u32::from_le_bytes([
+                win_ico[entry + 12],
+                win_ico[entry + 13],
+                win_ico[entry + 14],
+                win_ico[entry + 15],
+            ]) as usize;
+            assert_eq!(planes, 1, "{w}px 帧 planes 必须为 1");
+            assert_eq!(bpp, 32, "{w}px 帧必须为 32bpp");
+            let frame = &win_ico[offset..offset + size];
+            if w == 256 {
+                assert!(frame.starts_with(b"\x89PNG\r\n\x1a\n"), "256px 帧应为 PNG");
+            } else {
+                let bih = u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
+                assert_eq!(bih, 40, "{w}px 帧应为标准 32-bit DIB（BITMAPINFOHEADER）");
+            }
+        }
+        let hooks = include_str!("../windows/hooks.nsh");
+        assert!(hooks.contains("NSIS_HOOK_POSTINSTALL") && hooks.contains("SHChangeNotify"));
     }
 }
