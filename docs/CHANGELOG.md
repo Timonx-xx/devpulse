@@ -1,8 +1,8 @@
 # 变更记录
 
-## devpulse：群聊参与 Bot 叠放 logo、输入 @ 快捷选 Bot 与默认主 Bot 回复修复（v0.2.179）（Hub 同步：建议升级，Schema 仍为 v15）
+## devpulse：群聊参与 Bot 叠放 logo、输入 @ 快捷选 Bot、默认主 Bot 回复修复及归档/删除入口（v0.2.179）（Hub 同步：需升级，Schema 仍为 v15）
 
-- **Hub 同步说明（Schema 仍为 v15）**：无数据库迁移。本机群聊与桌面交互随桌面端升级生效；跨设备群聊需升级 Hub 以获取 `room.speak` 的空 `target` 兜底与主 Bot 语境字段（不升级仍保持协议兼容）。
+- **Hub 同步说明（Schema 仍为 v15）**：无数据库迁移。本机群聊与桌面交互随桌面端升级生效；跨设备群聊需升级 Hub 后支持 `archive` / `unarchive` / `delete` 操作及 `room.speak` 的空 `target` 兜底与主 Bot 语境字段。
 - **1. 群名右侧叠放参与 Bot logo（`RoomsPage.tsx`、`rooms.css`、`roomMentions.ts`）**：顶栏群名称右侧与左侧群聊列表项名称右侧均新增叠放 Bot logo 栏（主 Bot 排最前并带外环标识）；支持自动识别已知品牌引擎 SVG，自定义 Bot（如 Muse）渲染稳定色相首字母徽章，并同步用于消息头像。
 - **2. 输入 `@` 出现菜单快速选 Bot（`RoomsPage.tsx`、`roomMentions.ts`、`rooms.css`）**：在输入框键入 `@` 即在光标附近弹出群内 Bot 快捷菜单，主 Bot 排在首位并标注「主 Bot」，支持模糊筛选、`↑/↓`、`Enter`/`Tab` 确认与 `Esc` 关闭（兼容中文输入法组合态），选中后插入 `@Bot名 ` 并自动同步本条消息的目标回复成员。
 - **3. 未 `@` 默认主 Bot 回复与 `room.speak` 投递唤醒加固（`RoomsPage.tsx`、`devpulse-core/src/mesh.rs`、`store/bots.rs`、`devpulse-runner/src/bot_gateway/wake.rs`）**：
@@ -10,6 +10,9 @@
   - `Room::owner("send")` 将空字符串/空白 `target` 兜底回落至主 Bot；`Room::context` 补充 `room_name`、`lead`、`bot`、`is_lead` 及更明确的默认主 Bot 发言指引。
   - `Store::bot_pull_ex` 为 `room.speak` 放行 `--as <role>` 过滤，避免按角色拉取的 Bot 漏收群发言票。
   - 本机 `WakeRetryTracker` 按 `(bot_id, intent)` 隔离退避并在新 `latest_seq` 到达时立即触发，防止旧事件失败退避阻塞新的 `room.speak` 唤醒。
+- **4. 群聊归档与删除入口（`RoomsPage.tsx`、`rooms.css`、`devpulse-core/src/mesh.rs`、`store/rooms.rs`、`devpulse-hub/src/mesh.rs`）**：
+  - 本机与跨设备群聊均新增 `archive` / `unarchive` / `delete` 本人专属操作（基于 `Room.archived` 零迁移字段，归档/删除自动清理未消费 `room.speak` 发言票与 Hub 加密信封，且群内 Bot 后续解绑或停用时仍可归档与删除）。
+  - 群聊顶栏与「群设置」均提供「归档 / 取消归档」与「删除」入口；删除强制二次确认，已归档群聊归入左侧「已归档（N）」折叠分组并展示只读提示与一键取消归档。
 
 ## devpulse：修复唤醒配置忽略 authorization 字段，保存成功后仍报 401（v0.2.178）（Hub 同步：需升级，Schema 仍为 v15）
 
