@@ -1114,7 +1114,7 @@ struct RawCriterionVerdict {
     suggestion: Option<String>,
 }
 
-fn extract_json_object(raw: &str) -> Option<&str> {
+pub(crate) fn extract_json_object(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
     if trimmed.starts_with('{') && trimmed.ends_with('}') {
         return Some(trimmed);

@@ -75,6 +75,18 @@ CREATE TRIGGER IF NOT EXISTS acceptance_events_append_only BEFORE UPDATE ON acce
 BEGIN SELECT RAISE(ABORT, 'acceptance_events 只允许追加'); END;
 "#;
 
+/// 一次核验怎样收尾。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Verdict {
+    /// 核验没能完成
+    #[default]
+    Gap,
+    /// 按条目得出结论
+    ByItems,
+    /// 内容没变，维持用户之前的收下
+    Keep,
+}
+
 /// 一次核验留下的整体事实。条目结论在各条目上。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -304,31 +316,40 @@ impl Store {
         &mut self,
         task_id: &str,
         run_id: &str,
-        state: AcceptanceState,
+        verdict: Verdict,
         note: &str,
         tree: Option<&str>,
         checked_key: Option<&str>,
         report: &AcceptanceReport,
         items: &[AcceptanceItem],
-    ) -> Result<bool> {
+    ) -> Result<Option<AcceptanceState>> {
         let now = now_ms();
         let tx = self.conn.transaction()?;
         let n = tx.execute(
-            "UPDATE task_acceptance SET state=?3,note=?4,tree=?5,checked_key=?6,report_json=?7,stale=0,run_id=NULL,resume_state=NULL,updated_at=?8
+            "UPDATE task_acceptance SET state='gap',note=?3,tree=?4,checked_key=?5,report_json=?6,stale=0,run_id=NULL,resume_state=NULL,updated_at=?7
              WHERE task_id=?1 AND run_id=?2 AND state='verifying'",
-            params![task_id, run_id, state.as_str(), note, tree, checked_key, json(report)?, now],
+            params![task_id, run_id, note, tree, checked_key, json(report)?, now],
         )?;
         if n == 0 {
-            return Ok(false);
+            return Ok(None);
         }
         for i in items {
             save_verdict(&tx, i, now)?;
         }
+        // 用户可能在核验期间改过清单，以落库时的条目为准，不用开始时的那份
+        let current = items_of(&tx, task_id)?;
+        let state = match verdict {
+            Verdict::Gap => AcceptanceState::Gap,
+            Verdict::Keep if tally(&current, tree).gaps == 0 => AcceptanceState::Accepted,
+            _ => conclude(&current, tree, report.blocked),
+        };
+        let note = if state.closed() && verdict != Verdict::Keep { "" } else { note };
+        tx.execute("UPDATE task_acceptance SET state=?2,note=?3 WHERE task_id=?1", params![task_id, state.as_str(), note])?;
         if state.closed() {
             close_origins(&tx, task_id, now)?;
         }
         tx.commit()?;
-        Ok(true)
+        Ok(Some(state))
     }
 
     /// 用户操作之后重新给出结论。
@@ -349,9 +370,7 @@ impl Store {
     // ------------------------------------------------------------ 条目
 
     pub fn acceptance_items(&self, task_id: &str) -> Result<Vec<AcceptanceItem>> {
-        let mut st = self.conn.prepare(&format!("SELECT {ITEM_COLS} FROM acceptance_items i WHERE i.task_id=?1 ORDER BY i.ordinal"))?;
-        let rows = st.query_map([task_id], row_item)?.collect::<rusqlite::Result<_>>()?;
-        Ok(rows)
+        items_of(&self.conn, task_id)
     }
 
     pub fn acceptance_item(&self, id: &str) -> Result<AcceptanceItem> {
@@ -489,6 +508,12 @@ pub fn brief_headline(state: AcceptanceState, t: &Tally, note: &str, stale: bool
     if stale && state == AcceptanceState::Passed { "需重新核验".into() } else { headline(state, t, note) }
 }
 
+fn items_of(conn: &Connection, task_id: &str) -> Result<Vec<AcceptanceItem>> {
+    let mut st = conn.prepare(&format!("SELECT {ITEM_COLS} FROM acceptance_items i WHERE i.task_id=?1 ORDER BY i.ordinal"))?;
+    let rows = st.query_map([task_id], row_item)?.collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
+}
+
 fn save_verdict(conn: &Connection, i: &AcceptanceItem, now: i64) -> Result<()> {
     // 只写机器结论；用户在核验期间改过的条目（内容、决定）不被覆盖
     conn.execute(
@@ -561,11 +586,11 @@ mod tests {
         (item.passed, item.tree) = (Some(true), Some("t".into()));
         let rep = AcceptanceReport::default();
         let items = [item];
-        assert!(!s.finish_acceptance_run(&id, "r1", AcceptanceState::Passed, "", Some("t"), None, &rep, &items).unwrap(), "迟到结果不生效");
+        assert!(s.finish_acceptance_run(&id, "r1", Verdict::ByItems, "", Some("t"), None, &rep, &items).unwrap().is_none(), "迟到结果不生效");
         assert_eq!(s.acceptance_item(&iid).unwrap().passed, None);
 
         s.move_acceptance(&id, AcceptanceState::Verifying, "", None, Some("r2")).unwrap();
-        assert!(s.finish_acceptance_run(&id, "r2", AcceptanceState::Passed, "", Some("t"), None, &rep, &items).unwrap());
+        assert_eq!(s.finish_acceptance_run(&id, "r2", Verdict::ByItems, "", Some("t"), None, &rep, &items).unwrap(), Some(AcceptanceState::Passed));
         assert_eq!(s.set_task_status(&id, TaskStatus::Done).unwrap().status, TaskStatus::Done);
         let b = s.task_briefs().unwrap().remove(0).acceptance.unwrap();
         assert_eq!((b.headline.as_str(), b.stale), ("核验通过 1/1", false));
@@ -632,7 +657,7 @@ mod tests {
         let mut c = s.acceptance_item(&carried).unwrap();
         (c.passed, c.tree) = (Some(true), Some("t".into()));
         s.move_acceptance(&new, AcceptanceState::Verifying, "", None, Some("r")).unwrap();
-        s.finish_acceptance_run(&new, "r", AcceptanceState::Passed, "", Some("t"), None, &AcceptanceReport::default(), &[c]).unwrap();
+        s.finish_acceptance_run(&new, "r", Verdict::ByItems, "", Some("t"), None, &AcceptanceReport::default(), &[c]).unwrap();
         assert_eq!(s.acceptance_item(&ids[1]).unwrap().closed_by.as_deref(), Some("evidence"));
         s.delete_task(&new).unwrap();
         assert_eq!(open(&s), ["甲".to_string()].into(), "已凭证据关闭的不会再回来");

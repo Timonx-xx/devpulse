@@ -27,7 +27,7 @@ export const SHARE_INITIAL_STATE: UsageShareState = {
   showNames: false,
 };
 
-const PURPOSES: Record<string, string> = { turn: "任务", kb_qa: "知识库问答", side_chat: "任务边聊", drift_audit: "需求偏离检测", other: "其他辅助调用" };
+const PURPOSES: Record<string, string> = { turn: "任务", kb_qa: "知识库问答", side_chat: "任务边聊", drift_audit: "需求偏离检测", acceptance: "核验", other: "其他辅助调用" };
 
 /** 跨过零点后让「今天」自动前进。 */
 function useToday(): string {

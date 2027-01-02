@@ -75,6 +75,24 @@ impl Rig {
         rig
     }
 
+    /// 换上假模型；返回收到的调用。
+    fn model(&self, agents: &[&str], reply: impl Fn(&model::Ask) -> std::result::Result<String, String> + Send + Sync + 'static) -> Arc<Mutex<Vec<model::Ask>>> {
+        let calls = Arc::new(Mutex::new(vec![]));
+        let (log, runs) = (calls.clone(), &self.engine.acceptance_runs);
+        *lock(&runs.agents) = agents.iter().map(|a| a.to_string()).collect();
+        *lock(&runs.ask) = Some(Arc::new(move |a| {
+            let r = reply(&a);
+            lock(&log).push(a);
+            Box::pin(async move { r })
+        }));
+        calls
+    }
+
+    /// 执行者收到的全部消息。
+    fn received(&self) -> String {
+        std::fs::read_to_string(self.dir.path().join("log.jsonl")).unwrap_or_default().lines().map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["text"].as_str().unwrap().to_string()).collect::<Vec<_>>().join("\n====\n")
+    }
+
     fn act(&self, body: &str) {
         std::fs::write(self.dir.path().join("act.py"), body).unwrap();
     }
@@ -201,4 +219,111 @@ async fn failed_and_stopped_turns_stay_open() {
     let v = rig.settle(&id).await;
     assert_eq!((v.acceptance.state, v.acceptance.note.as_str()), (AcceptanceState::Gap, "执行已停止"));
     assert_eq!(rig.status(&id), TaskStatus::Stopped);
+}
+
+fn gaps(v: &AcceptanceView) -> Vec<&str> {
+    v.items.iter().filter(|i| matches!(i.standing, Standing::Gap | Standing::Pending)).map(|i| i.item.text.as_str()).collect()
+}
+
+fn ids(v: &AcceptanceView, pick: impl Fn(&AcceptanceItem) -> bool) -> Vec<String> {
+    v.items.iter().filter(|i| pick(&i.item)).map(|i| i.item.id.clone()).collect()
+}
+
+#[tokio::test]
+async fn checklist_is_drafted_in_background_and_grows_with_new_requests() {
+    let rig = Rig::new(EDIT);
+    let calls = rig.model(&["claude"], |a| {
+        Ok(if a.prompt.contains("再加一个") {
+            r#"{"items":[{"text":"导出加日期","quote":"再加一个导出日期","kind":"feature"}]}"#.into()
+        } else {
+            r#"{"items":[{"text":"one 改成 ONE","quote":"把 one 改成 ONE","kind":"feature"},{"text":"删掉 two","quote":"并且删掉 two","kind":"feature"}]}"#.into()
+        })
+    });
+    let id = rig.create("把 one 改成 ONE，并且删掉 two，顺便修复空指针").await;
+    let v = rig.settle(&id).await;
+    assert_eq!(gaps(&v), ["one 改成 ONE", "删掉 two"]);
+    assert_eq!(v.missing, ["顺便修复空指针"], "模型漏掉的句子要提示出来");
+    assert!(rig.received().contains("本任务开启了核验"));
+
+    rig.engine.dispatch(&id, "再加一个导出日期，格式用 ISO".to_string().into()).await.unwrap();
+    let v = rig.settle(&id).await;
+    assert_eq!(gaps(&v), ["one 改成 ONE", "删掉 two", "导出加日期"], "追问追加，原条目保留");
+    rig.engine.dispatch(&id, "为什么这么改？".to_string().into()).await.unwrap();
+    assert_eq!(rig.settle(&id).await.items.len(), 3);
+    assert_eq!(lock(&calls).len(), 2, "提问不花模型调用");
+}
+
+#[tokio::test]
+async fn failed_split_falls_back_to_the_whole_request() {
+    let rig = Rig::new(EDIT);
+    rig.model(&["claude"], |_| Err("额度用完".into()));
+    let text = "把 one 改成 ONE，并且删掉 two";
+    let id = rig.create(text).await;
+    assert_eq!(gaps(&rig.settle(&id).await), [text]);
+    // 需求自带验收标准时不调用模型
+    let calls = rig.model(&["claude"], |_| Err("不该调用".into()));
+    let input = NewTask { project_id: Some(rig.project.clone()), engine: Some("mock-worker".into()), ..Default::default() };
+    let c = AcceptanceCriterion { id: "1".into(), text: "one 变成 ONE".into(), required: true };
+    let first = DispatchInput { text: text.into(), acceptance: Some(AcceptanceOptions { criteria: vec![c], carry: vec![] }), ..Default::default() };
+    let id = rig.engine.create_task(input, first).await.unwrap().task.id;
+    assert_eq!(gaps(&rig.settle(&id).await), ["one 变成 ONE"]);
+    assert!(lock(&calls).is_empty());
+}
+
+#[tokio::test]
+async fn user_decisions_drive_the_verdict_and_never_look_like_a_pass() {
+    let rig = Rig::new(EDIT);
+    let id = rig.create("1. 修复空指针\n2. 设置页加一个入口\n3. 补单元测试").await;
+    let v = rig.settle(&id).await;
+    assert_eq!(v.headline, "有缺口 3 项");
+    let e = &rig.engine;
+    let v = e.acceptance_decide(&id, &ids(&v, |i| i.kind == ItemKind::Ui), Some(Decision::Tested)).await.unwrap();
+    assert_eq!((v.tally.ok, v.tally.gaps), (1, 2));
+    let v = e.acceptance_decide(&id, &ids(&v, |i| i.text.contains("空指针")), Some(Decision::Waived)).await.unwrap();
+    assert_eq!(rig.status(&id), TaskStatus::Attention);
+    let v = e.acceptance_decide(&id, &ids(&v, |i| i.text.contains("单元测试")), Some(Decision::Dropped)).await.unwrap();
+    assert_eq!((v.acceptance.state, v.headline.as_str()), (AcceptanceState::Accepted, "已收下 · 免验 1 项"));
+    assert_eq!(rig.status(&id), TaskStatus::Done);
+    // 撤销「不做了」，缺口回来
+    let v = e.acceptance_decide(&id, &ids(&v, |i| i.decision == Some(Decision::Dropped)), None).await.unwrap();
+    assert_eq!((v.acceptance.state, rig.status(&id)), (AcceptanceState::Gap, TaskStatus::Attention));
+    // 收下并挂账
+    let v = e.acceptance_accept(&id).await.unwrap();
+    assert_eq!(v.headline, "已收下 · 免验 1 项 · 挂账 1 项");
+    assert_eq!(rig.status(&id), TaskStatus::Done);
+    let open = rig.db().open_acceptance_items(&rig.project).unwrap();
+    assert_eq!(open.len(), 2, "免验与挂账都留在账上");
+    // 收下之后又加一条：不再算完成
+    let v = e.acceptance_add(&id, NewItem { text: "再核对一次".into(), required: true, ..Default::default() }).await.unwrap();
+    assert_eq!(v.acceptance.state, AcceptanceState::Gap);
+    // 别的任务的条目不能混进来
+    assert!(e.acceptance_decide(&id, &["nope".into()], Some(Decision::Waived)).await.is_err());
+    assert!(e.acceptance_decide(&id, &ids(&v, |_| true), Some(Decision::Deferred)).await.is_err());
+}
+
+#[tokio::test]
+async fn user_test_only_counts_for_the_content_they_saw() {
+    let rig = Rig::new(EDIT);
+    let id = rig.create("设置页加一个入口").await;
+    let v = rig.settle(&id).await;
+    let v = rig.engine.acceptance_decide(&id, &ids(&v, |_| true), Some(Decision::Tested)).await.unwrap();
+    assert_eq!((v.acceptance.state, v.headline.as_str()), (AcceptanceState::Passed, "核验通过 1/1"));
+    rig.act("open('src/a.txt','w').write('two\\n')");
+    rig.engine.dispatch(&id, DispatchInput { text: "再改一下".into(), no_new_items: true, ..Default::default() }).await.unwrap();
+    let v = rig.settle(&id).await;
+    assert_eq!(v.acceptance.state, AcceptanceState::Gap);
+    assert!(v.items[0].item.reason.contains("又变了"), "{:?}", v.items[0]);
+}
+
+#[tokio::test]
+async fn return_sends_gaps_back_without_growing_the_list() {
+    let rig = Rig::new(EDIT);
+    let id = rig.create("1. 修复空指针\n2. 设置页加一个入口").await;
+    rig.settle(&id).await;
+    rig.engine.acceptance_return(&id, "入口要放在最上面").await.unwrap();
+    let v = rig.settle(&id).await;
+    assert_eq!(v.items.len(), 2);
+    let sent = rig.received();
+    let last = sent.split("====").last().unwrap();
+    assert!(last.contains("1. 修复空指针") && last.contains("补充：入口要放在最上面") && !last.contains("2. "), "{last}");
 }

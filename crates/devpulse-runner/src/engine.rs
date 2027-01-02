@@ -2302,8 +2302,9 @@ impl Engine {
             let _ = lock(&self.store).rename_task(&task_id, &auto_title(&first.text), TitleSource::Auto);
         }
         let session = detail.sessions.last().cloned().ok_or_else(|| EngineError::Invalid("会话创建失败".into()))?;
-        if acceptance.is_some() {
+        if let Some(opts) = &acceptance {
             self.acceptance_enable(&task_id, first.text.trim())?;
+            self.acceptance_draft(&task_id, first.text.trim(), opts.criteria.clone(), false);
         }
         self.emit_task(&task_id);
         self.emit_progress(&task_id, "workspace", "正在准备工作区与分支…", first.model.as_deref(), first.effort.as_deref());

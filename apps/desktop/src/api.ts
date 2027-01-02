@@ -337,6 +337,27 @@ export interface TaskBrief {
 export type AcceptanceState = "running" | "verifying" | "gap" | "passed" | "accepted";
 /** `headline` 是各处共用的结论文案；`stale` 为通过之后内容又变过。 */
 export interface AcceptanceBrief { state: AcceptanceState; stale: boolean; headline: string; total: number; ok: number; gaps: number }
+export type AcceptanceItemKind = "feature" | "ui" | "platform" | "git" | "release";
+export type AcceptanceDecision = "tested" | "waived" | "dropped";
+export interface AcceptanceItem {
+  id: string; ordinal: number; quote: string; text: string; kind: AcceptanceItemKind; platform: string | null; required: boolean;
+  passed: boolean | null; reason: string; evidence: { code: string[]; tests: string[]; note: string };
+  decision: AcceptanceDecision | "deferred" | null; origin_item_id: string | null;
+  standing: "pending" | "gap" | "passed" | "tested" | "waived" | "deferred" | "dropped";
+}
+export interface NewAcceptanceItem { text: string; kind: AcceptanceItemKind; platform?: string | null; required: boolean }
+/** 一次核验的整体事实；`waiting` 说明命令为什么没有运行。 */
+export interface AcceptanceReport {
+  tree: string; commands: RelayVerifyRun["results"]; cases: number | null; mutated: string[]; skips: string[];
+  waiting: "commands" | "scripts" | "approval" | "disk" | "unsupported" | null; scripts: string[]; truncated: string[];
+  review: "done" | "failed" | "unavailable" | "skipped" | null; reviewer: string | null; review_note: string; blocked: boolean; at: number;
+}
+export interface AcceptanceView {
+  task_id: string; state: AcceptanceState; note: string; drafting: boolean; stale: boolean; report: AcceptanceReport;
+  headline: string; tally: { total: number; ok: number; waived: number; deferred: number; gaps: number }; items: AcceptanceItem[]; missing: string[];
+}
+/** 派活时打开核验：`criteria` 为关联需求的验收标准，`carry` 为带入的挂账条目。 */
+export interface AcceptanceOptions { criteria?: AcceptanceCriterion[]; carry?: string[] }
 export interface RelayBriefLeg { role: RelayRole; engine: string; status: RelayLeg["status"] }
 /** 接力进度摘要，概览与小组件用；`held` 为全自动在当前棒停下。 */
 export interface RelayBrief { status: "running" | "awaiting" | "done"; current: number; held: boolean; failure: string | null; legs: RelayBriefLeg[] }
@@ -3409,6 +3430,14 @@ export const api = {
   taskOpenTerminal: (taskId: string) => invoke<void>("task_open_terminal", { taskId }),
   relayCreate: (input: CreateRaceRequest["input"] & { in_place?: boolean }, first: CreateRaceRequest["first"], plan: RelayPlan) => invoke<TaskDetail>("relay_create", { input, first, plan }),
   relayStart: (taskId: string, first: { text: string; attachments: string[] }, plan: RelayPlan) => invoke<RelayView>("relay_start", { taskId, first, plan }),
+  acceptanceView: (taskId: string) => invoke<AcceptanceView | null>("acceptance_view", { taskId }),
+  acceptanceAdd: (taskId: string, item: NewAcceptanceItem) => invoke<AcceptanceView>("acceptance_add", { taskId, item }),
+  acceptanceEdit: (taskId: string, itemId: string, item: NewAcceptanceItem) => invoke<AcceptanceView>("acceptance_edit", { taskId, itemId, item }),
+  acceptanceDecide: (taskId: string, itemIds: string[], decision: AcceptanceDecision | null) => invoke<AcceptanceView>("acceptance_decide", { taskId, itemIds, decision }),
+  acceptanceAccept: (taskId: string) => invoke<AcceptanceView>("acceptance_accept", { taskId }),
+  acceptanceReturn: (taskId: string, note: string) => invoke<Turn>("acceptance_return", { taskId, note }),
+  acceptanceRerun: (taskId: string) => invoke<AcceptanceView>("acceptance_rerun", { taskId }),
+  acceptanceStop: (taskId: string) => invoke<boolean>("acceptance_stop", { taskId }),
   relayView: (taskId: string) => invoke<RelayView | null>("relay_view", { taskId }),
   relayConfirm: (taskId: string, decision: RelayDecision) => invoke<RelayView>("relay_confirm", { taskId, decision }),
   relayRun: (taskId: string, mode: "start" | "continue" | "redo", agent: { engine: string; model: string | null; effort: string | null } | null) => invoke<RelayView>("relay_run", { taskId, mode, agent }),
@@ -3501,6 +3530,7 @@ export const api = {
       task_profile?: TaskProfile | null;
       slot_overrides?: Record<string, string>;
       security_policy?: TaskSecurityPolicy | null;
+      acceptance?: AcceptanceOptions | null;
     },
   ) =>
     invoke<TaskDetail>("create_task", {
@@ -3515,6 +3545,7 @@ export const api = {
       taskProfile: opts?.task_profile ?? null,
       slotOverrides: opts?.slot_overrides && Object.keys(opts.slot_overrides).length > 0 ? opts.slot_overrides : null,
       securityPolicy: opts?.security_policy ?? null,
+      acceptance: opts?.acceptance ?? null,
     }),
   dispatch: (
     taskId: string,

@@ -17,6 +17,7 @@ import { getCapsuleAutoSync, subscribeCapsuleAutoSync, syncCompletedTurnToCapsul
 import { turnDoneText } from "../acceptance";
 import { resolveTaskExecutionView } from "../taskState";
 import { Markdown } from "../components/Markdown";
+import { AcceptanceCard, useAcceptance } from "../components/AcceptanceCard";
 import { TaskChecklist } from "../components/TaskChecklist";
 import { normalizePlanPayload, resolveDockedChecklist, summarizeChecklist, type DockedChecklistState } from "../taskChecklist";
 import { ComposerQuoteStrip, HighlightsPanel, SelectionToolbar } from "../components/ThreadAnnotations";
@@ -187,6 +188,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
   const session = detail?.sessions[detail.sessions.length - 1];
   const lastTurnForState = detail?.turns[detail.turns.length - 1];
   const acceptance = useStore((s) => s.briefs?.[taskId]?.acceptance);
+  const [checked, setChecked] = useAcceptance(taskId, !!acceptance);
   const execView = detail
     ? resolveTaskExecutionView(detail.task, session, lastTurnForState, live, null, acceptance)
     : { isStopping: false, frozenAt: null, isRunning: false, isPreparing: false, isActiveOrStopping: false, shouldTick: false, statusLabel: "进行中" };
@@ -829,6 +831,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
           </div>
         </div>
         {!foreign && session.engine.startsWith("bot:") && <BotFeedback key={lastTurn?.id} detail={detail} handoff={activeTeam?.connected || LOCAL_SNAPSHOTS_ENABLED ? () => startCapsuleFromTask(detail, projects.find(p => p.id === task.project_id)?.remote_url ?? null) : undefined} />}
+        {!foreign && checked && <AcceptanceCard taskId={task.id} view={checked} busy={running || preparing} onView={setChecked} />}
         {!foreign && (
           <Composer
             taskId={task.id}

@@ -1,6 +1,7 @@
 //! Miaomo 桌面壳：Tauri 命令层，把 UI 请求转发给 core（本地 SQLite）与 runner（派活引擎 / git）。
 
 #[cfg(target_os = "macos")]
+mod acceptance;
 mod app_menu;
 mod archive;
 mod backup;
@@ -2430,6 +2431,7 @@ async fn create_task(
     task_profile: Option<String>,
     slot_overrides: Option<std::collections::BTreeMap<String, String>>,
     security_policy: Option<String>,
+    acceptance: Option<devpulse_runner::acceptance::AcceptanceOptions>,
 ) -> CmdResult<TaskDetail> {
     let agent = input.engine.clone();
     let parsed_profile = task_profile
@@ -2458,6 +2460,7 @@ async fn create_task(
                 task_profile: parsed_profile,
                 slot_overrides,
                 security_policy: normalized_policy,
+                acceptance,
                 ..Default::default()
             },
         )
@@ -2507,6 +2510,7 @@ async fn task_confirm_execute(
                 text,
                 intent: Some("auto".into()),
                 read_only: false,
+                no_new_items: true,
                 ..Default::default()
             },
         )
@@ -4611,6 +4615,14 @@ pub fn run() {
             open_location::task_places,
             open_location::task_open_folder,
             open_location::task_open_terminal,
+            acceptance::acceptance_view,
+            acceptance::acceptance_add,
+            acceptance::acceptance_edit,
+            acceptance::acceptance_decide,
+            acceptance::acceptance_accept,
+            acceptance::acceptance_return,
+            acceptance::acceptance_rerun,
+            acceptance::acceptance_stop,
             relay_create,
             relay_start,
             relay_view,

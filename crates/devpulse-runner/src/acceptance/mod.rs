@@ -5,6 +5,9 @@
 //! - 核验期间用户追问会先取消核验；迟到结果凭运行编号识别，只进历史；
 //! - 普通任务没有核验记录，以下各入口对它们只做一次存在性查询，不写库、不调用模型。
 
+mod actions;
+mod checklist;
+pub(crate) mod model;
 #[cfg(test)]
 mod tests;
 
@@ -29,6 +32,7 @@ use crate::{git, snapshot};
 
 /// 清单生成最多等这么久，超时后用整段原话核验。
 const DRAFT_WAIT: Duration = Duration::from_secs(150);
+const NO_ITEMS: &str = "还没有验收清单";
 
 /// 新任务页打开「核验」时随派活传入。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -45,6 +49,12 @@ pub(crate) struct AcceptanceRuns {
     /// 回合收尾处只有 `&self`，后台核验需要持有引擎
     pub(crate) engine: Mutex<Weak<Engine>>,
     active: Mutex<HashMap<String, Active>>,
+    /// 正在生成的清单份数
+    drafts: Mutex<HashMap<String, usize>>,
+    #[cfg(test)]
+    pub(crate) ask: Mutex<Option<model::AskFn>>,
+    #[cfg(test)]
+    pub(crate) agents: Mutex<Vec<String>>,
 }
 
 struct Active {
@@ -81,6 +91,8 @@ pub struct AcceptanceView {
     pub headline: String,
     pub tally: Tally,
     pub items: Vec<AcceptanceItemView>,
+    /// 原话里没有被任何条目引用、又像是要求的句子
+    pub missing: Vec<String>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -202,7 +214,6 @@ impl Engine {
             s.move_acceptance(task_id, AcceptanceState::Running, &note, resume, None)?;
             if let Some(t) = &source {
                 s.push_acceptance_source(task_id, t)?;
-                s.set_acceptance_drafting(task_id, true)?;
             }
         }
         self.emit_acceptance(task_id);
@@ -219,16 +230,13 @@ impl Engine {
             };
             let _ = self.acceptance_db().move_acceptance(task_id, state, note, a.prev.resume_state, None);
         }
-        if a.source.is_some() {
-            let _ = self.acceptance_db().set_acceptance_drafting(task_id, false);
-        }
         self.emit_acceptance(task_id);
     }
 
     /// 消息已送达：新要求追加为新条目，原条目保留。
     pub(crate) fn acceptance_admitted(self: &Arc<Self>, task_id: &str, a: &Admitted) {
-        if a.source.is_some() {
-            let _ = self.acceptance_db().set_acceptance_drafting(task_id, false);
+        if let Some(text) = &a.source {
+            self.acceptance_draft(task_id, text, vec![], true);
         }
     }
 
@@ -339,24 +347,22 @@ impl Engine {
     /// 结论落库、对齐任务状态，再统一发通知与 Bot 结果。
     async fn acceptance_land(self: &Arc<Self>, run: &Run, out: Outcome) {
         let id = &run.task_id;
-        let state = out.state.unwrap_or(AcceptanceState::Gap);
-        {
+        let state = {
             let mut s = self.acceptance_db();
-            let saved = s.finish_acceptance_run(id, &run.run_id, state, &out.note, out.tree.as_deref(), out.key.as_deref(), &out.report, &out.items);
+            let saved = s.finish_acceptance_run(id, &run.run_id, out.verdict, &out.note, out.tree.as_deref(), out.key.as_deref(), &out.report, &out.items);
             let _ = s.log_acceptance(
                 id,
                 None,
                 Some(&run.run_id),
                 out.tree.as_deref(),
-                if matches!(saved, Ok(true)) { "run_finished" } else { "run_discarded" },
-                &json!({"state": state, "note": out.note, "report": out.report,
+                if matches!(saved, Ok(Some(_))) { "run_finished" } else { "run_discarded" },
+                &json!({"state": saved.as_ref().ok().copied().flatten(), "note": out.note, "report": out.report,
                     "items": out.items.iter().map(|i| json!({"id": i.id, "passed": i.passed, "reason": i.reason, "evidence": i.evidence})).collect::<Vec<_>>()}),
             );
-            if !matches!(saved, Ok(true)) {
-                return;
-            }
+            let Ok(Some(state)) = saved else { return };
             let _ = s.set_task_status(id, status_of(state));
-        }
+            state
+        };
         let headline = self.acceptance_headline(id).unwrap_or_default();
         let suffix = if state == AcceptanceState::Passed { self.acceptance_git_suffix(id).await } else { None };
         self.emit_acceptance(id);
@@ -394,6 +400,7 @@ impl Engine {
                 _ = cancel.changed() => return Ok(Outcome::default()),
             }
         }
+        self.acceptance_ensure_items(id)?;
         let (me, tid) = (self.clone(), id.to_string());
         let tree = blocking(move || me.acceptance_tree(&tid).ok_or_else(|| invalid("任务的工作区不在本机或已释放"))).await?;
         let (a, items) = {
@@ -402,20 +409,18 @@ impl Engine {
         };
         let key = checked_key(&tree, &[], &items);
         let unchanged = !run.force && a.checked_key.as_deref() == Some(key.as_str());
-        let mut out = Outcome { tree: Some(tree.clone()), key: Some(key), report: a.report.clone(), items, note: a.note.clone(), unchanged, state: None };
+        let mut out = Outcome { tree: Some(tree.clone()), key: Some(key), report: a.report.clone(), items, note: a.note.clone(), unchanged, verdict: Verdict::ByItems };
         if !unchanged {
             out.report = AcceptanceReport { at: now_ms(), ..Default::default() };
             for i in out.items.iter_mut() {
                 (i.passed, i.source, i.tree) = (Some(false), Some("machine".into()), Some(tree.clone()));
                 (i.reason, i.evidence) = ("还没有可用的证据".into(), Evidence::default());
             }
-            out.note = if out.items.is_empty() { "还没有验收清单".into() } else { String::new() };
+            out.note = if out.items.is_empty() { NO_ITEMS.into() } else { String::new() };
         }
         // 追问没有改动内容时，用户之前收下的结论继续有效
-        let kept = unchanged && a.resume_state == Some(AcceptanceState::Accepted) && tally(&out.items, Some(&tree)).gaps == 0;
-        out.state = Some(if kept { AcceptanceState::Accepted } else { conclude(&out.items, Some(&tree), out.report.blocked) });
-        if out.state.is_some_and(AcceptanceState::closed) && !kept {
-            out.note.clear();
+        if unchanged && a.resume_state == Some(AcceptanceState::Accepted) && tally(&out.items, Some(&tree)).gaps == 0 {
+            out.verdict = Verdict::Keep;
         }
         Ok(out)
     }
@@ -443,8 +448,18 @@ impl Engine {
         let t = tally(&items, tree.as_deref());
         Ok(Some(AcceptanceView {
             headline: brief_headline(a.state, &t, &a.note, a.stale),
+            missing: if a.drafting { vec![] } else { checklist::missing(&a.sources, &items) },
             tally: t,
-            items: items.into_iter().map(|item| AcceptanceItemView { standing: item.standing(tree.as_deref()), item }).collect(),
+            items: items
+                .into_iter()
+                .map(|mut item| {
+                    let standing = item.standing(tree.as_deref());
+                    if standing == Standing::Gap && (item.passed == Some(true) || item.decision == Some(Decision::Tested)) {
+                        item.reason = if item.decision.is_some() { "实测之后内容又变了，请再确认" } else { "内容已变，需要重新核验" }.into();
+                    }
+                    AcceptanceItemView { standing, item }
+                })
+                .collect(),
             acceptance: a,
         }))
     }
@@ -501,8 +516,8 @@ struct Run {
 
 #[derive(Default)]
 struct Outcome {
-    /// 为空表示核验没能完成，按缺口处理
-    state: Option<AcceptanceState>,
+    /// 默认按缺口处理：核验没能完成时不会误报通过
+    verdict: Verdict,
     note: String,
     tree: Option<String>,
     key: Option<String>,

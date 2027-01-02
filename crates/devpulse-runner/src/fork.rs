@@ -170,6 +170,10 @@ impl Engine {
         let fork = if fresh { None } else { self.fork_context(task_id, switched_agent) };
         // 接力棒的上下文已含任务背景，不再叠加分叉历史
         let ctx = self.relay_context(task_id).or(fork);
+        let ctx = match (self.acceptance_context(task_id), ctx) {
+            (Some(a), Some(c)) => Some(format!("{a}\n\n{c}")),
+            (a, c) => a.or(c),
+        };
         match (ctx, dynamic) {
             (Some(c), Some(d)) => Some(format!("{c}\n\n{d}")),
             (c, d) => c.or_else(|| d.map(str::to_string)),

@@ -1,3 +1,4 @@
+import { acceptanceOpen } from "../acceptance";
 import { useBotTimes } from "./PrivateBots";
 import { liveRace, openRace, raceOpen } from "../race";
 import { sourceOf } from "../taskSource";
@@ -5,7 +6,7 @@ import { SourceMark } from "./SessionInfo";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { agentOf } from "../agent";
 import { api, timeAgo, type Task } from "../api";
-import { actions, activeSpaceOf, activeTeamOf, feishuEntryVisible, localSpaceOf, onPulse, scopedProjectsOf, scopedTasksOf, toast, toastError, useStore, type View } from "../store";
+import { actions, activeSpaceOf, activeTeamOf, feishuEntryVisible, getState, localSpaceOf, onPulse, scopedProjectsOf, scopedTasksOf, toast, toastError, useStore, type View } from "../store";
 import { LOCAL_SNAPSHOTS_ENABLED } from "../localSnapshots";
 import { layout, sideHidden, SIDE, useLayout } from "../layout";
 import { groupTasksByProject, groupByActivity, recency, needsConfirmation, taskSignal, sidebarGitMark, collapsedGroupMark, NO_PROJECT, taskGroupPrefs, useTaskGroupPrefs } from "../taskGroups";
@@ -636,7 +637,10 @@ function TaskMenu({ task, x, y, onClose }: { task: Task; x: number; y: number; o
         >
           重命名…
         </MenuItem>
-        {task.status !== "done" && <MenuItem icon="checkCircle" onClick={run(() => api.updateTask(task.id, { op: "status", status: "done" }))}>标记完成</MenuItem>}
+        {task.status !== "done" && <MenuItem icon="checkCircle" onClick={run(async () => {
+          if (acceptanceOpen(getState().briefs?.[task.id]?.acceptance)) { toast("还有核验缺口", "请在任务页处理缺口，或选择「收下并挂账」", "warn"); return; }
+          await api.updateTask(task.id, { op: "status", status: "done" });
+        })}>标记完成</MenuItem>}
         <MenuItem
           icon="archive"
           onClick={run(async () => {

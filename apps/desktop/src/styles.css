@@ -3100,3 +3100,39 @@ button.kbh-row:hover:not(:disabled), button.kbh-stale:hover:where(:not(:disabled
 .ra-copy code { flex: 1; min-width: 0; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
 
 .race-failed { color: var(--danger-text); }
+
+/* 核验清单 */
+.acpt { width: 100%; box-sizing: border-box; }
+.acpt-i { flex: none; display: inline-flex; align-items: center; color: var(--text-tertiary); }
+.acpt-i.ok { color: var(--success-text); }
+.acpt-i.warn { color: var(--warning-text); }
+.acpt-i.run { color: var(--accent-text); }
+.acpt-b { max-height: min(46vh, 420px); overflow-y: auto; padding: 4px 12px 12px; }
+.acpt-list { list-style: none; margin: 0; padding: 0; }
+.acpt-row { display: flex; align-items: flex-start; gap: 8px; padding: 4px 0; line-height: 18px; }
+.acpt-row > .acpt-i { height: 18px; }
+.acpt-row > input { margin: 2px 0 0; }
+.acpt-row > .icon-btn { margin: -2px 0; }
+.acpt-t { flex: 1; min-width: 0; }
+.acpt-t p { margin: 1px 0 0; font-size: var(--fs-caption); color: var(--text-secondary); overflow-wrap: anywhere; }
+.acpt-text { padding: 0; border: 0; background: none; color: var(--text-primary); font: inherit; line-height: inherit; text-align: left; overflow-wrap: anywhere; cursor: pointer; }
+.acpt-text small { margin-left: 6px; color: var(--text-tertiary); font-size: var(--fs-caption); }
+.acpt-text:focus-visible { outline: 2px solid var(--focus-ring-color); outline-offset: 2px; border-radius: var(--r-sm); }
+.acpt-row.dropped .acpt-text { color: var(--text-tertiary); text-decoration: line-through; }
+.acpt-none { padding: 4px 0; color: var(--text-tertiary); }
+.acpt-proof { margin: 6px 0 2px; display: grid; gap: 4px; font-size: var(--fs-caption); color: var(--text-secondary); }
+.acpt-proof > div, .acpt-proof { grid-template-columns: 40px minmax(0, 1fr); }
+.acpt-proof > div { display: grid; grid-column: 1 / -1; }
+.acpt-proof dt { color: var(--text-tertiary); }
+.acpt-proof dd { margin: 0; overflow-wrap: anywhere; user-select: text; }
+.acpt-miss { margin: 8px 0 0; padding-top: 8px; border-top: 1px solid var(--border-subtle); }
+.acpt-miss b { font-weight: var(--fw-medium); color: var(--text-secondary); font-size: var(--fs-caption); }
+.acpt-miss > div { display: flex; align-items: center; gap: 8px; }
+.acpt-miss > div > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.acpt-add { margin: 4px 0 0 -6px; }
+.acpt-form { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 4px 0; }
+.acpt-form > .input:first-child { flex: 1 1 220px; min-width: 0; }
+.acpt-form > .input:not(:first-child) { width: 120px; }
+.acpt-acts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
+.acpt-acts > span { flex: 1; }
+.acpt-confirm { margin: 8px 0 0; padding-left: 20px; max-height: 200px; overflow-y: auto; }
