@@ -315,4 +315,73 @@ describe("TaskChecklist 复刻 Hermesh 任务进度清单 UI", () => {
     expect(fillWait.className).not.toContain("is-indeterminate");
     expect(container.querySelector(".tcheck-bar")?.className).toContain("is-waiting");
   });
+
+  test("resolveDockedChecklist 支持 detail.live_plan 回填与历史 ACP Run update_steps 工具调用兜底", () => {
+    const emptyLive: Live = { deltas: {}, running: {}, plan: null, progress: null, diffTick: 0 };
+
+    // 1. 实时态：live.plan 为空时回填后端 TaskDetail.live_plan 快照
+    const liveDetail = {
+      task: { id: "task-acp-1", status: "running" },
+      live_plan: {
+        plan: [
+          { step: "排查 ACP 载荷", status: "completed" },
+          { step: "接通进度清单", status: "inProgress" },
+        ],
+      },
+      sessions: [],
+      turns: [{ id: "turn-1", status: "running" }],
+      items: [],
+      usage: [],
+    } as unknown as TaskDetail;
+
+    const fromLiveSnap = resolveDockedChecklist(liveDetail, emptyLive, true);
+    expect(fromLiveSnap?.isLive).toBe(true);
+    expect(fromLiveSnap?.data.steps.map((s) => `${s.title}:${s.status}`)).toEqual([
+      "排查 ACP 载荷:completed",
+      "接通进度清单:in_progress",
+    ]);
+
+    // 2. 历史兼容：旧回合未落盘 planSnapshot 时，从最新 Run update_steps tool_call 兜底提取（且忽略 execute 命令）
+    const legacyDetail = {
+      task: { id: "task-acp-old", status: "active" },
+      sessions: [],
+      turns: [{ id: "turn-old", status: "completed" }],
+      items: [
+        {
+          id: "tc-1",
+          turn_id: "turn-old",
+          kind: "tool_call",
+          payload: {
+            type: "Run update_steps",
+            kind: "other",
+            rawInput: {
+              steps: [
+                { title: "分析需求", status: "done" },
+                { title: "提交验证", status: "done" },
+              ],
+            },
+          },
+        },
+        {
+          id: "tc-cmd",
+          turn_id: "turn-old",
+          kind: "tool_call",
+          payload: {
+            type: "rg update_steps",
+            kind: "execute",
+            rawInput: { steps: [{ title: "不应误判", status: "pending" }] },
+          },
+        },
+      ],
+      usage: [],
+    } as unknown as TaskDetail;
+
+    const fromToolCall = resolveDockedChecklist(legacyDetail, emptyLive, false);
+    expect(fromToolCall?.isLive).toBe(false);
+    expect(fromToolCall?.persistedItemId).toBeNull();
+    expect(fromToolCall?.data.steps.map((s) => `${s.title}:${s.status}`)).toEqual([
+      "分析需求:completed",
+      "提交验证:completed",
+    ]);
+  });
 });

@@ -2421,6 +2421,7 @@ async fn local_git_commits(
 fn task_detail(st: State<'_, AppState>, id: String) -> CmdResult<TaskDetail> {
     let mut detail = store(&st).task_detail(&id).map_err(err)?;
     detail.live_progress = st.engine.live_progress_of(&id);
+    detail.live_plan = st.engine.live_plan_of(&id);
     detail.pending_approvals = st.engine.pending_approval_snapshots_for_task(&id);
     Ok(detail)
 }

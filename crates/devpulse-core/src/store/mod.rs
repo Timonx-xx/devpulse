@@ -1197,6 +1197,7 @@ impl Store {
             workspace_fallback,
             security_policy,
             live_progress: None,
+            live_plan: None,
             pending_approvals: Vec::new(),
             task,
             sessions,

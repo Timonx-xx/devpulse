@@ -215,10 +215,79 @@ export function stepStatusLabel(status: ChecklistStepStatus): string | null {
   }
 }
 
+const NON_PLAN_TOOL_KINDS = new Set([
+  "execute",
+  "read",
+  "edit",
+  "delete",
+  "search",
+  "fetch",
+  "move",
+  "write",
+  "shell",
+  "command",
+  "bash",
+]);
+
+function isFullPlanToolCallType(raw: unknown): boolean {
+  if (typeof raw !== "string") return false;
+  let s = raw.trim();
+  if (!s) return false;
+  const low = s.toLowerCase();
+  for (const prefix of ["run ", "call ", "invoke ", "tool "]) {
+    if (low.startsWith(prefix)) {
+      s = s.slice(prefix.length).trim();
+      break;
+    }
+  }
+  if (!/\s/.test(s)) {
+    const doubleIdx = s.lastIndexOf("__");
+    if (doubleIdx >= 0) s = s.slice(doubleIdx + 2);
+    const sepIdx = Math.max(s.lastIndexOf(":"), s.lastIndexOf("/"), s.lastIndexOf("."));
+    if (sepIdx >= 0) s = s.slice(sepIdx + 1);
+  }
+  const norm = s.trim().toLowerCase().replace(/[-\s]+/g, "_");
+  return (
+    norm === "update_steps" ||
+    norm === "updatesteps" ||
+    norm === "update_plan" ||
+    norm === "updateplan" ||
+    norm === "todowrite" ||
+    norm === "todo_write"
+  );
+}
+
+function extractPlanFromToolCallPayload(payload: Record<string, unknown> | null | undefined): TaskChecklistData | null {
+  if (!payload || typeof payload !== "object") return null;
+  const kind = typeof payload.kind === "string" ? payload.kind.trim().toLowerCase() : "";
+  if (kind && NON_PLAN_TOOL_KINDS.has(kind)) return null;
+  const nameCandidates = [payload.name, payload.toolName, payload.type];
+  if (!nameCandidates.some(isFullPlanToolCallType)) return null;
+  for (const raw of [payload.rawInput, payload.input, payload.arguments]) {
+    if (raw && typeof raw === "object") {
+      const normalized = normalizePlanPayload(raw);
+      if (normalized) return normalized;
+    } else if (typeof raw === "string") {
+      const trimmed = raw.trim();
+      if (trimmed.startsWith("{")) {
+        try {
+          const parsed = JSON.parse(trimmed);
+          const normalized = normalizePlanPayload(parsed);
+          if (normalized) return normalized;
+        } catch {
+          // 忽略非 JSON 字符串
+        }
+      }
+    }
+  }
+  return null;
+}
+
 /**
  * 解析当前任务底部停靠清单（Hermesh 风格：紧贴输入框上方常驻，避免滚动丢进度）。
- * - 实时执行中优先取 `live.plan`；
- * - 回合结束后无缝承接最新回合的 `planSnapshot`（全完成时自动折叠为 1 行，未完成/失败时保持展开）。
+ * - 实时执行中优先取 `live.plan`（缺省时回填 `detail.live_plan` 内存快照）；
+ * - 回合结束后无缝承接最新回合的 `planSnapshot`（全完成时自动折叠为 1 行，未完成/失败时保持展开）；
+ * - 若历史 ACP 回合尚未落盘 `planSnapshot`，则兜底读取最新 `update_steps` / `update_plan` / `TodoWrite` 工具调用入参。
  */
 export function resolveDockedChecklist(
   detail: TaskDetail | undefined,
@@ -229,8 +298,9 @@ export function resolveDockedChecklist(
   const lastTurn = detail.turns[detail.turns.length - 1];
   const turnKey = lastTurn ? `${detail.task.id}:${lastTurn.id}` : detail.task.id;
 
-  if (isLiveTurn && live.plan) {
-    const normalized = normalizePlanPayload(live.plan);
+  const livePlan = live.plan ?? detail.live_plan ?? null;
+  if (isLiveTurn && livePlan) {
+    const normalized = normalizePlanPayload(livePlan);
     if (normalized) {
       return {
         data: normalized,
@@ -250,15 +320,31 @@ export function resolveDockedChecklist(
       break;
     }
   }
-  if (!latestSnapshot) return null;
+  if (latestSnapshot) {
+    const normalized = normalizePlanPayload(latestSnapshot.payload);
+    if (normalized) {
+      return {
+        data: normalized,
+        isLive: isLiveTurn,
+        scopeKey: turnKey,
+        persistedItemId: latestSnapshot.id,
+      };
+    }
+  }
 
-  const normalized = normalizePlanPayload(latestSnapshot.payload);
-  if (!normalized) return null;
-
-  return {
-    data: normalized,
-    isLive: isLiveTurn,
-    scopeKey: turnKey,
-    persistedItemId: latestSnapshot.id,
-  };
+  for (let i = detail.items.length - 1; i >= 0; i--) {
+    const it = detail.items[i];
+    if (it.turn_id === lastTurn.id && it.kind === "tool_call") {
+      const normalized = extractPlanFromToolCallPayload(it.payload);
+      if (normalized) {
+        return {
+          data: normalized,
+          isLive: isLiveTurn,
+          scopeKey: turnKey,
+          persistedItemId: null,
+        };
+      }
+    }
+  }
+  return null;
 }

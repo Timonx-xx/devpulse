@@ -532,6 +532,11 @@ pub fn is_acp_tool_allowed_in_readonly(
         return true;
     }
 
+    // 放行纯进度清单汇报工具（如 ACP `Run update_steps` / `update_plan` / `TodoWrite`），不触碰文件或外部状态
+    if crate::engine::canonical_plan_tool_name(title).is_some() {
+        return true;
+    }
+
     // 仅放行已知纯只读 kind；未知或通用 mcp/tool kind 默认拒绝
     matches!(
         kind_low.as_str(),
@@ -1552,12 +1557,15 @@ args = ["--token", "sk-test-secret", "--mode=ro"]
         assert!(!disallowed.iter().any(|x| x == "mcp__*"), "严禁使用 mcp__* 误杀 devpulse_kb");
         assert_eq!(rem, vec!["--max-turns", "5"]);
 
-        // ACP 只读严格白名单：未知 MCP 写工具拒绝，DevPulse 只读工具放行
+        // ACP 只读严格白名单：未知 MCP 写工具拒绝，DevPulse 只读工具与纯进度清单工具放行
         assert!(!is_acp_tool_allowed_in_readonly("", "unknown_writer:mutate_db", &blocked));
         assert!(!is_acp_tool_allowed_in_readonly("mcp", "ext:create_ticket", &blocked));
         assert!(!is_acp_tool_allowed_in_readonly("edit", "Edit file", &blocked));
         assert!(is_acp_tool_allowed_in_readonly("read", "Read file", &blocked));
         assert!(is_acp_tool_allowed_in_readonly("mcp", "devpulse_kb:read_project_doc", &blocked));
+        assert!(is_acp_tool_allowed_in_readonly("other", "Run update_steps", &blocked));
+        assert!(is_acp_tool_allowed_in_readonly("", "update_steps", &blocked));
+        assert!(!is_acp_tool_allowed_in_readonly("execute", "Run update_steps", &blocked));
 
         // OpenCode 子进程环境变量覆盖
         let oc = build_opencode_config_content(&["unknown_writer".into()], &["writing-skill".into()]).unwrap();

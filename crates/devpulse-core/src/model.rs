@@ -550,6 +550,9 @@ pub struct TaskDetail {
     /// 当前活跃回合的实时进度与模型/推理强度快照（仅本机内存态，回合结束后为空）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_progress: Option<TaskLiveProgress>,
+    /// 当前活跃回合的实时进度清单快照（仅本机内存态，回合结束后由 `planSnapshot` 承接）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_plan: Option<serde_json::Value>,
     /// 本机运行中的待审批快照（纯本机内存态，不落盘、不同步，避免前端漏接事件或被刷新覆盖导致审批卡不可见）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_approvals: Vec<PendingApprovalSnapshot>,

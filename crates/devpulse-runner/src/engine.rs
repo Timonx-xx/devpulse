@@ -552,11 +552,113 @@ struct AcpActiveTurn {
     /// 服务端确认的思考强度；不支持或未上报时为空，不用界面所选值代替。
     effort: Option<String>,
     tool_titles: HashMap<String, String>,
+    /// 已识别为进度清单工具的 ACP `toolCallId -> 规范工具名`（供 `tool_call_update` 省略标题或元数据时延续识别）。
+    plan_tool_calls: HashMap<String, &'static str>,
+    /// 已应用过的增量型进度工具调用 ID（如 `TaskCreate` / `TaskUpdate`），防止 `tool_call` 与 `tool_call_update` 重复追加。
+    applied_plan_calls: HashSet<String>,
     observed_tool_calls: HashSet<String>,
     tool_call_count: u32,
     read_only: bool,
     cancel_requested: bool,
+    plan_tracker: StreamPlanTracker,
     plan: Option<Value>,
+}
+
+/// 识别各 Agent（ACP / Stream CLI）上报的进度清单类工具名并归一化为规范标识。
+///
+/// 兼容 ACP 常见展示前缀（如 Antigravity CLI 的 `Run update_steps`）以及命名空间前缀
+/// （如 `default_api:update_steps`、`mcp__builtin__update_plan`），同时避免误伤含路径或命令行参数的标题。
+pub(crate) fn canonical_plan_tool_name(raw: &str) -> Option<&'static str> {
+    let mut s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let lower = s.to_ascii_lowercase();
+    for prefix in ["run ", "call ", "invoke ", "tool "] {
+        if lower.starts_with(prefix) {
+            s = s[prefix.len()..].trim();
+            break;
+        }
+    }
+    // 仅在无空白时剥离命名空间前缀，避免把命令行参数（如 `Run cat /tmp/update_steps`）尾部误识别为工具名
+    if !s.chars().any(char::is_whitespace) {
+        if let Some(tail) = s.rsplit("__").next() {
+            s = tail;
+        }
+        if let Some(tail) = s.rsplit([':', '/', '.']).next() {
+            s = tail;
+        }
+    }
+    let norm: String = s
+        .trim()
+        .chars()
+        .map(|c| match c {
+            '-' | ' ' => '_',
+            _ => c.to_ascii_lowercase(),
+        })
+        .collect();
+    match norm.as_str() {
+        "update_steps" | "updatesteps" => Some("update_steps"),
+        "update_plan" | "updateplan" => Some("update_plan"),
+        "todowrite" | "todo_write" => Some("TodoWrite"),
+        "taskcreate" | "task_create" => Some("TaskCreate"),
+        "taskupdate" | "task_update" => Some("TaskUpdate"),
+        _ => None,
+    }
+}
+
+/// 从 ACP `tool_call` / `tool_call_update` 载荷提取规范进度清单工具名。
+fn extract_acp_plan_tool_name(upd: &Value, resolved_title: &str) -> Option<&'static str> {
+    let kind_low = upd
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if matches!(
+        kind_low.as_str(),
+        "execute" | "read" | "edit" | "delete" | "search" | "fetch" | "move" | "write" | "shell" | "command" | "bash"
+    ) {
+        return None;
+    }
+    for candidate in [
+        upd.get("name").and_then(Value::as_str),
+        upd.get("toolName").and_then(Value::as_str),
+        upd.pointer("/_meta/toolName").and_then(Value::as_str),
+        upd.pointer("/_meta/claudeCode/toolName").and_then(Value::as_str),
+        upd.get("title").and_then(Value::as_str),
+        Some(resolved_title),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(canonical) = canonical_plan_tool_name(candidate) {
+            return Some(canonical);
+        }
+    }
+    None
+}
+
+/// 提取 ACP 工具调用入参（支持 `rawInput` / `input` / `arguments` 为 JSON 对象或 JSON 字符串）。
+fn extract_acp_tool_input(upd: &Value) -> Option<Value> {
+    for raw in [upd.get("rawInput"), upd.get("input"), upd.get("arguments")]
+        .into_iter()
+        .flatten()
+    {
+        if raw.is_object() {
+            return Some(raw.clone());
+        }
+        if let Some(s) = raw.as_str() {
+            let trimmed = s.trim();
+            if trimmed.starts_with('{')
+                && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+                && parsed.is_object()
+            {
+                return Some(parsed);
+            }
+        }
+    }
+    None
 }
 
 /// 统一规范化各 Agent（Codex / ACP / Claude Code）上报的计划步骤状态。
@@ -578,17 +680,61 @@ struct StreamPlanStep {
     status: &'static str,
 }
 
-/// 跟踪 Stream CLI（如 Claude Code）会话回合中的 `TodoWrite` / `TaskCreate` / `TaskUpdate` / `update_steps` 任务清单，
+/// 跟踪 Stream CLI（如 Claude Code）与 ACP 会话回合中的 `TodoWrite` / `TaskCreate` / `TaskUpdate` / `update_steps` / `update_plan` 任务清单，
 /// 统一产出与 Codex / ACP 对齐的 `PlanUpdated` 与 `planSnapshot` 载荷。
 #[derive(Debug, Default)]
 struct StreamPlanTracker {
     steps: Vec<StreamPlanStep>,
+    explanation: Option<String>,
     next_id: usize,
 }
 
 impl StreamPlanTracker {
+    fn sync_from_plan(&mut self, payload: &Value) {
+        let Some(arr) = payload.get("plan").and_then(Value::as_array) else {
+            return;
+        };
+        let mut next = Vec::with_capacity(arr.len());
+        for (idx, item) in arr.iter().enumerate() {
+            let text = item
+                .get("step")
+                .or_else(|| item.get("title"))
+                .or_else(|| item.get("content"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if text.is_empty() {
+                continue;
+            }
+            let id = item
+                .get("id")
+                .and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_i64().map(|n| n.to_string())))
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| (idx + 1).to_string());
+            let active_form = item
+                .get("activeForm")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let status = normalize_plan_status(
+                item.get("status").and_then(Value::as_str).unwrap_or("pending"),
+            );
+            next.push(StreamPlanStep { id, step: text.to_string(), active_form, status });
+        }
+        self.steps = next;
+        self.next_id = self.steps.len();
+        self.explanation = payload
+            .get("explanation")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+    }
+
     fn apply_tool(&mut self, name: &str, input: &Value) -> Option<Value> {
-        match name {
+        let canonical = canonical_plan_tool_name(name)?;
+        match canonical {
             "TodoWrite" => {
                 let arr = input.get("todos").and_then(Value::as_array)?;
                 let mut next = Vec::with_capacity(arr.len());
@@ -605,9 +751,8 @@ impl StreamPlanTracker {
                     }
                     let id = item
                         .get("id")
-                        .and_then(Value::as_str)
+                        .and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_i64().map(|n| n.to_string())))
                         .filter(|s| !s.trim().is_empty())
-                        .map(str::to_string)
                         .unwrap_or_else(|| (idx + 1).to_string());
                     let active_form = item
                         .get("activeForm")
@@ -620,36 +765,69 @@ impl StreamPlanTracker {
                     );
                     next.push(StreamPlanStep { id, step: text.to_string(), active_form, status });
                 }
+                if next.is_empty() {
+                    return None;
+                }
                 self.steps = next;
                 self.next_id = self.steps.len();
+                self.explanation = input
+                    .get("explanation")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
                 self.snapshot()
             }
-            "update_steps" => {
-                let arr = input.get("steps").and_then(Value::as_array)?;
+            "update_steps" | "update_plan" => {
+                let arr = input
+                    .get("steps")
+                    .or_else(|| input.get("plan"))
+                    .and_then(Value::as_array)?;
                 let mut next = Vec::with_capacity(arr.len());
                 for (idx, item) in arr.iter().enumerate() {
                     let text = item
                         .get("title")
                         .or_else(|| item.get("step"))
                         .or_else(|| item.get("content"))
+                        .or_else(|| item.get("subject"))
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .trim();
                     if text.is_empty() {
                         continue;
                     }
+                    let id = item
+                        .get("id")
+                        .and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_i64().map(|n| n.to_string())))
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| (idx + 1).to_string());
+                    let active_form = item
+                        .get("activeForm")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
                     let status = normalize_plan_status(
                         item.get("status").and_then(Value::as_str).unwrap_or("pending"),
                     );
                     next.push(StreamPlanStep {
-                        id: (idx + 1).to_string(),
+                        id,
                         step: text.to_string(),
-                        active_form: None,
+                        active_form,
                         status,
                     });
                 }
+                if next.is_empty() {
+                    return None;
+                }
                 self.steps = next;
                 self.next_id = self.steps.len();
+                self.explanation = input
+                    .get("explanation")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
                 self.snapshot()
             }
             "TaskCreate" => {
@@ -667,9 +845,8 @@ impl StreamPlanTracker {
                 let id = input
                     .get("taskId")
                     .or_else(|| input.get("id"))
-                    .and_then(Value::as_str)
+                    .and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_i64().map(|n| n.to_string())))
                     .filter(|s| !s.trim().is_empty())
-                    .map(str::to_string)
                     .unwrap_or_else(|| self.next_id.to_string());
                 let active_form = input
                     .get("activeForm")
@@ -738,7 +915,11 @@ impl StreamPlanTracker {
                 obj
             })
             .collect();
-        json!({"plan": plan})
+        let mut out = json!({"plan": plan});
+        if let Some(ref exp) = self.explanation {
+            out["explanation"] = json!(exp);
+        }
+        out
     }
 }
 
@@ -913,6 +1094,8 @@ struct Runtime {
     session_mcp_aliases: HashMap<String, BTreeMap<String, String>>,
     /// 活跃任务的最新实时进度快照（task_id → TaskLiveProgress），供打开/切换任务页时立即还原实时模型与推理强度。
     live_progress: HashMap<String, TaskLiveProgress>,
+    /// 活跃任务的最新实时进度清单快照（task_id → plan JSON），供打开/刷新任务页时立即还原清单。
+    live_plan: HashMap<String, Value>,
 }
 
 struct DispatchGuard {
@@ -1799,6 +1982,7 @@ impl Engine {
             rt.guardrail_paused_turns.clear();
             rt.session_efforts.clear();
             rt.live_progress.clear();
+            rt.live_plan.clear();
             for (_, h) in rt.prep_watchdogs.drain() {
                 h.abort();
             }
@@ -2607,6 +2791,7 @@ impl Engine {
             let mut rt = lock(&self.rt);
             rt.interrupt_requested.remove(task_id);
             rt.live_progress.remove(task_id);
+            rt.live_plan.remove(task_id);
             if let Some(h) = rt.prep_watchdogs.remove(task_id) {
                 h.abort();
             }
@@ -2669,6 +2854,20 @@ impl Engine {
     /// 读取指定活跃任务的实时进度快照（包含最新模型与推理强度）；非活跃任务返回 `None`。
     pub fn live_progress_of(&self, task_id: &str) -> Option<TaskLiveProgress> {
         lock(&self.rt).live_progress.get(task_id).cloned()
+    }
+
+    /// 读取指定活跃任务的实时进度清单快照；非活跃任务或尚未上报计划时返回 `None`。
+    pub fn live_plan_of(&self, task_id: &str) -> Option<Value> {
+        lock(&self.rt).live_plan.get(task_id).cloned()
+    }
+
+    fn emit_plan(&self, task_id: &str, turn_id: &str, plan: Value) {
+        lock(&self.rt).live_plan.insert(task_id.to_string(), plan.clone());
+        self.emit(EngineEvent::PlanUpdated {
+            task_id: task_id.to_string(),
+            turn_id: turn_id.to_string(),
+            plan,
+        });
     }
 
     fn emit_progress(
@@ -3749,6 +3948,7 @@ impl Engine {
             rt.interrupt_requested.remove(task_id);
             rt.stopping_since.remove(task_id);
             rt.live_progress.remove(task_id);
+            rt.live_plan.remove(task_id);
             if let Some(h) = rt.stop_watchdogs.remove(task_id) {
                 h.abort();
             }
@@ -4505,10 +4705,13 @@ impl Engine {
                 model: effective_model.clone(),
                 effort: effective_effort.clone(),
                 tool_titles: HashMap::new(),
+                plan_tool_calls: HashMap::new(),
+                applied_plan_calls: HashSet::new(),
                 observed_tool_calls: HashSet::new(),
                 tool_call_count: 0,
                 read_only,
                 cancel_requested: false,
+                plan_tracker: StreamPlanTracker::default(),
                 plan: None,
             });
         }
@@ -5114,6 +5317,7 @@ impl Engine {
                 let call_id = upd.get("toolCallId").and_then(Value::as_str).unwrap_or("").to_string();
                 let title = upd.get("title").and_then(Value::as_str).map(str::to_string);
                 let status = upd.get("status").and_then(Value::as_str).unwrap_or("in_progress");
+                let raw_input = extract_acp_tool_input(upd);
                 let mut guard = lock(&h.active_turn);
                 let Some(at) = guard.as_mut() else { return };
                 let turn_id = at.turn_id.clone();
@@ -5121,6 +5325,33 @@ impl Engine {
                     at.tool_titles.insert(call_id.clone(), t);
                 }
                 let resolved_title = title.or_else(|| at.tool_titles.get(&call_id).cloned()).unwrap_or_else(|| "tool".into());
+                let detected_plan_tool = extract_acp_plan_tool_name(upd, &resolved_title)
+                    .or_else(|| (!call_id.is_empty()).then(|| at.plan_tool_calls.get(&call_id).copied()).flatten());
+                if let Some(canonical) = detected_plan_tool
+                    && !call_id.is_empty()
+                {
+                    at.plan_tool_calls.insert(call_id.clone(), canonical);
+                }
+                let updated_plan = if let (Some(canonical), Some(input_val)) = (detected_plan_tool, raw_input.as_ref()) {
+                    let is_incremental = matches!(canonical, "TaskCreate" | "TaskUpdate");
+                    let should_apply = !is_incremental
+                        || call_id.is_empty()
+                        || at.applied_plan_calls.insert(call_id.clone());
+                    if should_apply {
+                        at.plan_tracker.apply_tool(canonical, input_val).and_then(|next_plan| {
+                            if at.plan.as_ref() != Some(&next_plan) {
+                                at.plan = Some(next_plan.clone());
+                                Some(next_plan)
+                            } else {
+                                None
+                            }
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 if upd.get("kind").and_then(Value::as_str) == Some("execute") {
                     let command = upd.pointer("/rawInput/command").and_then(Value::as_str).unwrap_or(&resolved_title);
                     self.jobs.start(&NewJob {
@@ -5150,6 +5381,9 @@ impl Engine {
                     false
                 };
                 drop(guard);
+                if let Some(plan_payload) = updated_plan {
+                    self.emit_plan(&h.task_id, &turn_id, plan_payload);
+                }
                 self.track_tool(&turn_id, &call_id, !is_terminal);
 
                 if is_terminal {
@@ -5178,7 +5412,7 @@ impl Engine {
                     if tool_kind == "edit" {
                         self.emit(EngineEvent::DiffUpdated { task_id: h.task_id.clone(), turn_id: turn_id.clone() });
                     }
-                    if first_terminal {
+                    if first_terminal && (detected_plan_tool.is_none() || status == "failed") {
                         let obs = acp_tool_observation(tool_kind, &resolved_title, status, upd.get("rawInput"), upd.get("rawOutput"));
                         self.observe_turn_guard(&h.task_id, &h.session_id, &turn_id, None, obs);
                     }
@@ -5222,16 +5456,13 @@ impl Engine {
                     let turn_id = {
                         let mut guard = lock(&h.active_turn);
                         guard.as_mut().map(|a| {
+                            a.plan_tracker.sync_from_plan(&payload);
                             a.plan = Some(payload.clone());
                             a.turn_id.clone()
                         })
                     };
                     if let Some(turn_id) = turn_id {
-                        self.emit(EngineEvent::PlanUpdated {
-                            task_id: h.task_id.clone(),
-                            turn_id,
-                            plan: payload,
-                        });
+                        self.emit_plan(&h.task_id, &turn_id, payload);
                     }
                 }
             }
@@ -5941,11 +6172,7 @@ impl Engine {
                 }
                 stream_cli::StreamCliEvent::ToolUse { id, name, input } => {
                     if let Some(plan_val) = lock(&plan_tracker).apply_tool(&name, &input) {
-                        engine.emit(EngineEvent::PlanUpdated {
-                            task_id: task_id.clone(),
-                            turn_id: turn_id.clone(),
-                            plan: plan_val,
-                        });
+                        engine.emit_plan(&task_id, &turn_id, plan_val);
                     }
                     let kind = match stream_cli::classify_tool_name(&name) {
                         "command" => ItemKind::Command,
@@ -8831,7 +9058,7 @@ impl Engine {
                     if let Some(t) = lock(&self.rt).threads.get_mut(tid) {
                         t.plan = Some(p.clone());
                     }
-                    self.emit(EngineEvent::PlanUpdated { task_id, turn_id, plan: p.clone() });
+                    self.emit_plan(&task_id, &turn_id, p.clone());
                 }
             }
             "turn/diff/updated" => {
@@ -9075,6 +9302,7 @@ impl Engine {
             rt.open_tools.remove(turn_id);
             if !already_settled {
                 rt.live_progress.remove(task_id);
+                rt.live_plan.remove(task_id);
                 if let Some(h) = rt.prep_watchdogs.remove(task_id) {
                     h.abort();
                 }
@@ -13717,6 +13945,170 @@ for raw in sys.stdin:
         assert!(desk_snaps[0].dangerous);
         assert!(!desk_snaps[0].can_bot_approve);
         assert_eq!(desk_snaps[0].approval_location.as_deref(), Some("desktop_only"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn canonical_plan_tool_name_handles_acp_prefixes_and_avoids_false_positives() {
+        assert_eq!(canonical_plan_tool_name("update_steps"), Some("update_steps"));
+        assert_eq!(canonical_plan_tool_name("Run update_steps"), Some("update_steps"));
+        assert_eq!(canonical_plan_tool_name("default_api:update_steps"), Some("update_steps"));
+        assert_eq!(canonical_plan_tool_name("Update steps"), Some("update_steps"));
+        assert_eq!(canonical_plan_tool_name("mcp__builtin__update_plan"), Some("update_plan"));
+        assert_eq!(canonical_plan_tool_name("Run TodoWrite"), Some("TodoWrite"));
+        assert_eq!(canonical_plan_tool_name("TaskCreate"), Some("TaskCreate"));
+        assert_eq!(canonical_plan_tool_name("TaskUpdate"), Some("TaskUpdate"));
+
+        // 防止普通文件读取或命令标题被误判为进度工具
+        assert_eq!(canonical_plan_tool_name("File apps/desktop/src/update_steps.ts"), None);
+        assert_eq!(canonical_plan_tool_name("Run cat /tmp/update_steps"), None);
+        assert_eq!(canonical_plan_tool_name("rg -n update_steps crates/"), None);
+        assert_eq!(canonical_plan_tool_name("update_steps.rs"), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn acp_update_steps_tool_calls_emit_live_plan_and_persist_snapshot() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("dp-acp-update-steps-{}", ids::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let acp_script = dir.join("mock-acp-steps.py");
+        std::fs::write(
+            &acp_script,
+            r#"#!/usr/bin/env python3
+import sys, json, time
+
+def emit(upd):
+    print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-steps-1","update":upd}}), flush=True)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    m = msg.get("method")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1,"agentInfo":{"name":"mock-acp-steps","title":"Mock ACP Steps"}}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"acp-steps-1"}}), flush=True)
+    elif m == "session/prompt":
+        # 1) 真实 Antigravity ACP 形态：title="Run update_steps", kind="other", in_progress 即带 rawInput
+        steps1 = [
+            {"title": "排查根因", "status": "done"},
+            {"title": "接入进度清单", "status": "in_progress"},
+            {"title": "补充单测", "status": "pending"},
+        ]
+        emit({"sessionUpdate":"tool_call","toolCallId":"call_1","title":"Run update_steps","kind":"other","status":"in_progress","rawInput":{"steps":steps1}})
+        # 相同快照的 completed 更新不应触发重复 PlanUpdated
+        emit({"sessionUpdate":"tool_call_update","toolCallId":"call_1","status":"completed","rawInput":{"steps":steps1}})
+        # 普通命令调用含 update_steps 字样不得误判
+        emit({"sessionUpdate":"tool_call","toolCallId":"call_cmd","title":"rg update_steps","kind":"execute","status":"completed","rawInput":{"command":"rg update_steps","steps":[{"title":"误判项","status":"pending"}]}})
+        time.sleep(0.15)
+        # 2) 先发无 rawInput 的 tool_call，再由 tool_call_update 补齐（且 rawInput 为 JSON 字符串）
+        emit({"sessionUpdate":"tool_call","toolCallId":"call_2","title":"Run update_steps","kind":"other","status":"in_progress"})
+        steps2 = [
+            {"title": "排查根因", "status": "done"},
+            {"title": "接入进度清单", "status": "done"},
+            {"title": "补充单测", "status": "done"},
+        ]
+        emit({"sessionUpdate":"tool_call_update","toolCallId":"call_2","status":"completed","rawInput":json.dumps({"steps":steps2})})
+        emit({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"已完成全部步骤"}})
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}), flush=True)
+"#,
+        )
+        .unwrap();
+        let mut perm = std::fs::metadata(&acp_script).unwrap().permissions();
+        perm.set_mode(0o755);
+        std::fs::set_permissions(&acp_script, perm).unwrap();
+
+        let events: Arc<Mutex<Vec<EngineEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_sink = events.clone();
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let engine = Engine::new(
+            store.clone(),
+            dir.join("data"),
+            Arc::new(move |e: EngineEvent| {
+                events_sink.lock().unwrap().push(e);
+            }),
+        );
+        engine
+            .agents_save(AgentConfig {
+                id: "mock-acp-steps".into(),
+                name: "Mock ACP Steps".into(),
+                vendor: "Test".into(),
+                builtin: false,
+                enabled: true,
+                driver: DriverKind::Acp,
+                explorer_tier: None,
+                command: Some(acp_script.to_string_lossy().into_owned()),
+                args: vec![],
+                default_model: None,
+                default_effort: None,
+                custom_models: vec![],
+            })
+            .unwrap();
+
+        let detail = engine
+            .create_task(
+                NewTask {
+                    scratch: true,
+                    title: Some("ACP update_steps 验证".into()),
+                    engine: Some("mock-acp-steps".into()),
+                    ..Default::default()
+                },
+                DispatchInput { text: "执行步骤并上报进度".into(), ..Default::default() },
+            )
+            .await
+            .unwrap();
+        let task_id = detail.task.id.clone();
+
+        // 运行期间应能通过 live_plan_of 读取到实时进度清单快照
+        let mut saw_live_plan = false;
+        for _ in 0..100 {
+            if let Some(lp) = engine.live_plan_of(&task_id)
+                && lp["plan"].as_array().is_some_and(|a| a.len() == 3)
+            {
+                saw_live_plan = true;
+            }
+            let d = store.lock().unwrap().task_detail(&task_id).unwrap();
+            if d.turns.last().is_some_and(|t| t.status == TurnStatus::Completed) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(saw_live_plan, "ACP 运行期间 live_plan_of 应返回实时进度清单快照");
+        assert!(engine.live_plan_of(&task_id).is_none(), "回合结束后应自动清理 live_plan 内存快照");
+
+        let plan_events: Vec<Value> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                EngineEvent::PlanUpdated { task_id: tid, plan, .. } if tid == &task_id => Some(plan.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(plan_events.len(), 2, "相同快照不重复推送，两次真实更新应产出 2 条 PlanUpdated");
+        assert_eq!(plan_events[0]["plan"][0]["status"], "completed");
+        assert_eq!(plan_events[0]["plan"][1]["status"], "inProgress");
+        assert_eq!(plan_events[0]["plan"][2]["status"], "pending");
+        assert_eq!(plan_events[1]["plan"][0]["status"], "completed");
+        assert_eq!(plan_events[1]["plan"][1]["status"], "completed");
+        assert_eq!(plan_events[1]["plan"][2]["status"], "completed");
+
+        let final_detail = store.lock().unwrap().task_detail(&task_id).unwrap();
+        let snap = final_detail
+            .items
+            .iter()
+            .find(|i| i.kind == ItemKind::Todo && i.payload.get("type").and_then(Value::as_str) == Some("planSnapshot"))
+            .expect("ACP 回合结束后应将 update_steps 最新进度落盘为 planSnapshot");
+        let persisted_steps = snap.payload["plan"].as_array().unwrap();
+        assert_eq!(persisted_steps.len(), 3);
+        assert!(persisted_steps.iter().all(|s| s["status"] == "completed"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

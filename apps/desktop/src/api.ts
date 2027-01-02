@@ -779,6 +779,7 @@ export interface TaskDetail {
   workspace_fallback?: WorkspaceFallbackInfo | null;
   security_policy?: TaskSecurityPolicy | null;
   live_progress?: TaskLiveProgress | null;
+  live_plan?: unknown | null;
   pending_approvals?: PendingApprovalSnapshot[];
   task: Task;
   sessions: Session[];

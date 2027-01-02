@@ -1003,6 +1003,12 @@ export const actions = {
               };
           nextLive = { ...s.live, [id]: { ...cur, progress: merged } };
         }
+        if (d.live_plan != null) {
+          const cur = nextLive[id] ?? emptyLive();
+          if (!cur.plan) {
+            nextLive = { ...nextLive, [id]: { ...cur, plan: d.live_plan } };
+          }
+        }
         let nextPending = s.pendingApprovals;
         if (Array.isArray(d.pending_approvals)) {
           const reconciled = new Set(s.pendingApprovals);
