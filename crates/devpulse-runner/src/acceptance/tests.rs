@@ -24,7 +24,7 @@ for raw in sys.stdin:
     if ns["fail"]:
         say({"type":"result","subtype":"error_during_execution","is_error":True,"result":ns["fail"]})
         continue
-    out = "全部完成，测试均已通过"
+    out = ns.get("out") or "全部完成，测试均已通过"
     say({"type":"assistant","message":{"model":"m","content":[{"type":"text","text":out}]}})
     say({"type":"result","subtype":"success","result":out,"usage":{"input_tokens":5,"output_tokens":2}})
 "#;
@@ -806,4 +806,76 @@ async fn phasing_clauses_do_not_pollute_items_and_scope_constraints_pass_via_dif
     assert_eq!(v.items[2].item.source.as_deref(), Some("scope"));
     let prompt = &lock(&calls)[0].prompt;
     assert!(prompt.contains("## 改动文件清单") && prompt.contains("- src/export.rs") && prompt.contains("[范围约束] 不要修改其他文件"));
+}
+
+/// 提前收尾拦截：普通模式检测到未闭环时不报「已完成」，置待处理、写未闭环提示并通知 Bot；
+/// 核验模式遇到回合内未完成清单直接拦截，不许通过。
+#[tokio::test]
+async fn premature_wrapup_warns_in_normal_mode_and_blocks_in_acceptance_mode() {
+    let rig = Rig::new(FEATURE);
+    let bot = Bot::pair(&rig);
+    // 1. 普通模式：Agent 回复含未勾选待办并提前收尾 -> 不得报已完成，提示未闭环
+    let unfinished_script = "open('src/export.rs','w').write('pub fn to_csv() -> u8 { 1 }\\n')\nout = '已先完成第一步：\\n- [x] 实现导出函数\\n- [ ] 补充单元测试与文档\\n其余留待下一轮处理。'";
+    rig.act(unfinished_script);
+    let r = bot
+        .call(
+            &rig,
+            "owner/start",
+            json!({"project_id": rig.project, "agent": "mock-worker", "text": "1. 实现导出函数\n2. 补充单元测试与文档", "verify": false}),
+        )
+        .await
+        .unwrap();
+    let normal_id = r["task_id"].as_str().unwrap().to_string();
+    for _ in 0..400 {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        if !rig.db().is_task_busy(&normal_id).unwrap() {
+            break;
+        }
+    }
+    assert_eq!(rig.status(&normal_id), TaskStatus::Attention, "普通模式提前收尾不得置 Done");
+    let n = rig.notices();
+    assert!(n.iter().any(|t| t.contains("未闭环")), "普通模式应提示未闭环：{n:?}");
+    assert!(!n.iter().any(|t| t == "已完成"), "普通模式未闭环不得报已完成：{n:?}");
+    let d = rig.db().task_detail(&normal_id).unwrap();
+    assert!(
+        d.items.iter().any(|i| i.kind == devpulse_core::model::ItemKind::Notice && i.payload["type"] == "unclosed_checklist"),
+        "应写入 unclosed_checklist 提示条目"
+    );
+    let news = bot.news(&rig);
+    assert_eq!(news.len(), 1);
+    assert_eq!(news[0]["body"]["completed"], json!(false));
+    assert_eq!(news[0]["body"]["unclosed"], json!(true));
+    assert!(news[0]["body"]["result_excerpt"].as_str().unwrap().contains("未闭环"));
+
+    // 2. 核验模式：即便测试与审查都给 done，但回合内 planSnapshot 仍有未完成步骤 -> 强制拦截为 Gap
+    rig.act(FEATURE);
+    rig.model(&["codex"], |_| {
+        Ok(r#"{"items":[{"n":1,"verdict":"done","code":[{"path":"src/export.rs","snippet":"pub fn to_csv() -> u8 { 1 }"}],"tests":[{"path":"src/export.rs","name":"csv_has_header"}]}],"omitted":[]}"#.into())
+    });
+    let verified_id = rig.create("导出支持 CSV").await;
+    rig.settle(&verified_id).await;
+    let last_turn = rig.db().task_detail(&verified_id).unwrap().turns.last().unwrap().id.clone();
+    rig.db()
+        .append_item(
+            &last_turn,
+            devpulse_core::model::ItemKind::Todo,
+            None,
+            &json!({
+                "type": "planSnapshot",
+                "plan": [
+                    {"step": "写代码", "status": "completed"},
+                    {"step": "补齐剩余文档", "status": "pending"}
+                ]
+            }),
+        )
+        .unwrap();
+    // 确认测试命令并触发带 turn_id 的核验：因为回合 Todo 仍有 pending，必须被拦截
+    rig.engine.acceptance_set_commands(&verified_id, &[RAN.into()]).await.unwrap();
+    rig.settle(&verified_id).await;
+    rig.engine.acceptance_begin(&verified_id, Some(&last_turn), true).unwrap();
+    let v = rig.settle(&verified_id).await;
+    assert_eq!(v.acceptance.state, AcceptanceState::Gap, "核验模式应拦截未完成清单的提前收尾");
+    assert_eq!(rig.status(&verified_id), TaskStatus::Attention);
+    assert!(v.acceptance.report.blocked);
+    assert!(v.acceptance.note.contains("提前收尾"), "note={}", v.acceptance.note);
 }

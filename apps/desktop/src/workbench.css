@@ -98,6 +98,8 @@ html[data-os] .btn.send.stop:disabled { opacity: 0.45; }
 /* ---------- 标记 ---------- */
 html[data-os] .tag { border-radius: var(--r-sm); font-weight: var(--fw-medium); }
 html[data-os] .tag.warn { margin: 0; border: 1px solid var(--warning-border); background: var(--warning-subtle); color: var(--warning-text); }
+html[data-os] .tag.danger { margin: 0; border: 1px solid var(--danger-border); background: var(--danger-subtle); color: var(--danger-text); }
+html[data-os] .notice.unclosed-notice { border: 1px solid var(--warning-border); background: var(--warning-subtle); color: var(--warning-text); }
 html[data-os] .approval .btn.ghost.danger { background: transparent; box-shadow: none; }
 html[data-os] .approval .btn.ghost.danger:hover:not(:disabled) { background: var(--danger-subtle); }
 html[data-os] .taskpage :is(.turn-bar, .approval, .sp-foot) .btn.small:not(.icon) { padding: 0 10px; }

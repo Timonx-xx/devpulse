@@ -407,7 +407,7 @@ function PermissionScopeEditor({
 
       <Row
         label="允许 Bot 在本机开任务"
-        desc="打开后，Bot 可以在上面授权的项目里调用本机 Agent 干活。任务强制在独立副本运行，涉及命令与改动的审批始终留在桌面由你确认。"
+        desc="打开后，Bot 可以在上面授权的项目里调用本机 Agent 干活。任务强制在独立副本运行，常规审批可由 Bot 代审（人不用盯），危险操作仍需桌面确认。"
       >
         <input
           className="switch"
@@ -421,16 +421,16 @@ function PermissionScopeEditor({
       {remote && (
         <div className="bot-iso-panel" data-testid="bot-iso-panel">
           <Row
-            label="桌面审批严格度"
-            desc="Bot 发起的本机任务绝不继承全局「全部允许」模式，所有危险操作或每一步均可锁定在桌面人工确认。"
+            label="审批策略"
+            desc="Bot 发起的本机任务绝不继承全局「全部允许」模式；常规操作可由 Bot 自动代审，危险操作始终锁定在桌面人工确认。"
           >
             <Select
-              label="桌面审批严格度"
+              label="审批策略"
               value={maxRuntimeMode}
               onChange={(v) => onMaxRuntimeModeChange(v === "supervised" ? "supervised" : "auto")}
               options={[
-                { value: "auto", label: "危险操作需桌面确认（推荐）" },
-                { value: "supervised", label: "每一步均需桌面确认（严格）" },
+                { value: "auto", label: "常规可代审，危险操作桌面确认（推荐）" },
+                { value: "supervised", label: "每步触发审批，危险操作仅桌面确认（严格）" },
               ]}
             />
           </Row>
@@ -1600,7 +1600,7 @@ export function PrivateBots() {
                 ? `仅限 ${b.allowed_agents.join("、")}`
                 : "全部已启用内置 Agent";
             const approvalText =
-              b.max_runtime_mode === "supervised" ? "每步严格桌面确认" : "危险操作需桌面确认";
+              b.max_runtime_mode === "supervised" ? "每步审批 · 危险仅桌面确认" : "常规可代审 · 危险桌面确认";
 
             return (
               <div key={b.id} className="bot-card" data-testid={`bot-card-${b.id}`}>
@@ -2143,7 +2143,7 @@ export function PrivateBots() {
                     <span className="bot-perm-dot">·</span>
                     <span>
                       {wizRemote
-                        ? `允许本机开任务（${wizMaxMode === "supervised" ? "每步桌面确认" : "危险操作桌面确认"}）`
+                        ? `允许本机开任务（${wizMaxMode === "supervised" ? "每步审批 · 危险仅桌面" : "常规可代审 · 危险桌面确认"}）`
                         : "仅单向接收派活"}
                     </span>
                   </div>

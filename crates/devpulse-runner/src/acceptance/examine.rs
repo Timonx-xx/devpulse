@@ -173,6 +173,26 @@ impl Engine {
             })
             .await?;
         }
+        // 提前收尾拦截：若触发本轮核验的执行回合仍有未完成 Todo/计划步骤，或原话仍有未纳入清单的要求，强制拦截不许报完成
+        if let Some(turn_id) = run.turn_id.as_deref()
+            && let Ok(detail) = self.acceptance_db().task_detail(id)
+        {
+            let turn_items: Vec<_> = detail.items.into_iter().filter(|i| i.turn_id == turn_id).collect();
+            let unfinished = crate::premature_wrapup::unfinished_plan_steps(&turn_items);
+            if !unfinished.is_empty() {
+                out.report.blocked = true;
+                if out.note.is_empty() {
+                    out.note = format!("执行清单仍有 {} 项未完成（提前收尾已拦截）", unfinished.len());
+                }
+            }
+        }
+        let missing = checklist::missing(&a.sources, &out.items);
+        if !missing.is_empty() {
+            out.report.blocked = true;
+            if out.note.is_empty() {
+                out.note = format!("原话仍有 {} 处要求未纳入验收清单（提前收尾已拦截）", missing.len());
+            }
+        }
         // 核验期间内容变了，前面查到的都不再对应
         let (dir, want) = (scene.root.clone(), tree.clone());
         if out.report.mutated.is_empty() && blocking(move || Ok(snapshot::worktree_tree(&dir)?)).await? != want {

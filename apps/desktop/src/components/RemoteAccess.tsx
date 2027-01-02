@@ -129,7 +129,7 @@ function DeviceDialog({ space, device, accountBots, onClose }: { space: string; 
   const target = accountBots.find((b) => b.id === bot);
   const grant = () => act("grant", {
     action: "bot/grant", bot, bot_pub_key: target?.bot_pub_key, bot_name: target?.bot_name || "Bot", hosted: target?.hosted === true,
-    projects: allProjects ? [] : projects, all_projects: allProjects, remote, max_runtime_mode: "supervised", ttl_days: Number(ttl),
+    projects: allProjects ? [] : projects, all_projects: allProjects, remote, max_runtime_mode: "auto", ttl_days: Number(ttl),
   }, () => ["已授权", `「${target?.bot_name || "Bot"}」可访问 ${device.name} 上的${allProjects ? "所有项目" : ` ${projects.length} 个项目`}`]);
   return (
     <Dialog title={`管理「${device.name}」`} wide onClose={onClose} actions={<button type="button" className="btn primary" onClick={onClose}>完成</button>}>
@@ -154,7 +154,7 @@ function DeviceDialog({ space, device, accountBots, onClose }: { space: string; 
             {!all && status.agents.some((a) => a.installable && !a.found) && <Row label=""><button type="button" className="btn ghost small" onClick={() => setAll(true)}>显示可安装的 Agent</button></Row>}
           </Group>
           {accountBots.length > 0 && (
-            <Group title="给 Bot 授权" note="只在那台电脑上生效，到期自动收回；每步操作仍需你审批。">
+            <Group title="给 Bot 授权" note="只在那台电脑上生效，到期自动收回；常规操作可由 Bot 代审，危险操作仍需桌面确认。">
               <Row label="Bot"><Select label="Bot" value={bot} options={accountBots.map((b) => ({ value: b.id, label: b.bot_name || "Bot", hint: b.fingerprint ?? undefined }))} onChange={setBot} /></Row>
               <Row label="授权所有项目" desc="包括那台电脑以后新增的项目"><input type="checkbox" className="switch" aria-label="授权那台电脑的所有项目" checked={allProjects} onChange={(e) => setAllProjects(e.target.checked)} /></Row>
               {!allProjects && <Row label="项目" stack>

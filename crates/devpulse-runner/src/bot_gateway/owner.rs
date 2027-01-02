@@ -310,20 +310,30 @@ pub(super) async fn execute(
     let respond_task_approval = async |approval_id_opt: Option<&str>, decision_raw: &str| -> Result<Value> {
         let decision = normalize_decision(decision_raw)?;
         let pending_list = e.pending_approvals_for_task(id);
-        let aid = match approval_id_opt.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(wanted) => {
-                if !pending_list.iter().any(|x| x["approval_id"].as_str() == Some(wanted)) {
-                    return Err("指定的审批请求不存在、已处理或不属于该任务".into());
-                }
-                wanted.to_string()
-            }
-            None => pending_list
-                .last()
-                .and_then(|x| x["approval_id"].as_str())
-                .map(str::to_owned)
-                .ok_or("当前任务没有待审批请求")?,
+        let target = match approval_id_opt.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(wanted) => pending_list
+                .iter()
+                .find(|x| x["approval_id"].as_str() == Some(wanted))
+                .ok_or("指定的审批请求不存在、已处理或不属于该任务")?,
+            None => pending_list.last().ok_or("当前任务没有待审批请求")?,
         };
-        e.respond_approval(&aid, decision).await?;
+        let aid = target["approval_id"]
+            .as_str()
+            .ok_or("审批请求缺少编号")?
+            .to_string();
+        let desktop_only = target["can_bot_approve"].as_bool() == Some(false)
+            || target["approval_location"].as_str() == Some("desktop_only");
+        if desktop_only && matches!(decision, "accept" | "acceptForSession") {
+            let why = target["danger_reason"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("涉及危险或受限操作");
+            return Err(format!(
+                "该操作不能由 Bot 代审批（{why}），请主人在桌面端确认；Bot 仅可传 --decline 或 --cancel 拒绝"
+            )
+            .into());
+        }
+        e.respond_approval_with_actor(&aid, decision, Some("bot")).await?;
         let remaining = e.pending_approvals_for_task(id);
         Ok(json!({
             "ok": true,
@@ -457,14 +467,27 @@ pub(super) async fn execute(
                 {
                     return respond_task_approval(None, decision).await;
                 }
-                let latest_id = pending_list
-                    .last()
+                let latest = pending_list.last();
+                let latest_id = latest
                     .and_then(|x| x["approval_id"].as_str())
                     .unwrap_or("");
-                let latest_cmd = pending_list
-                    .last()
+                let latest_cmd = latest
                     .and_then(|x| x["command"].as_str())
                     .unwrap_or("");
+                let latest_desktop_only = latest.is_some_and(|x| {
+                    x["can_bot_approve"].as_bool() == Some(false)
+                        || x["approval_location"].as_str() == Some("desktop_only")
+                });
+                if latest_desktop_only {
+                    let why = latest
+                        .and_then(|x| x["danger_reason"].as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("危险操作");
+                    return Err(format!(
+                        "当前任务正等待桌面确认（approval_id={latest_id}，操作：{latest_cmd}，原因：{why}），危险操作不可由 Bot 代批准，请提醒主人在桌面端确认或使用 remote approve --task {id} --decision decline 拒绝"
+                    )
+                    .into());
+                }
                 return Err(format!(
                     "当前任务正等待审批（approval_id={latest_id}，操作：{latest_cmd}），不能直接发送普通文本回复或纠偏；请先使用 remote approve --task {id} --decision accept|acceptForSession|decline|cancel（或 remote answer --task {id} --decision ... / --text 同意|拒绝）处理审批"
                 )
@@ -1446,6 +1469,229 @@ for line in sys.stdin:
         agent_text.contains("outcomes=allow_always,allow_always"),
         "expected both commands approved with allow_always, got: {agent_text}"
     );
+
+    e.shutdown().await;
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn bot_approval_allows_normal_silently_and_blocks_dangerous_to_desktop() {
+    tokio::time::timeout(Duration::from_secs(45), async {
+        bot_approval_allows_normal_silently_and_blocks_dangerous_to_desktop_inner().await;
+    })
+    .await
+    .expect("bot_approval_allows_normal_silently_and_blocks_dangerous_to_desktop timed out");
+}
+
+#[cfg(all(test, unix))]
+async fn bot_approval_allows_normal_silently_and_blocks_dangerous_to_desktop_inner() {
+    use crate::{agents::AgentConfig, git};
+    use devpulse_core::{bot::hash, model::TaskStatus};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let repo = root.join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    for args in [
+        vec!["init", "-q", "-b", "main"],
+        vec![
+            "-c",
+            "user.name=Bot",
+            "-c",
+            "user.email=b@example.org",
+            "commit",
+            "-qm",
+            "init",
+            "--allow-empty",
+        ],
+    ] {
+        git::run(&repo, &args).unwrap();
+    }
+    // 第 1 条请求常规命令 cargo test，第 2 条请求危险命令 rm -rf /tmp/danger
+    let script = root.join("mock_safe_and_danger.py");
+    std::fs::write(
+        &script,
+        r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    m = json.loads(line)
+    if "id" not in m:
+        continue
+    method = m.get("method", "")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":m["id"],"result":{"protocolVersion":1,"agentCapabilities":{}}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":m["id"],"result":{"sessionId":"s-sd"}}), flush=True)
+    elif method == "session/prompt":
+        for perm_id, cmd in [("perm-safe", "cargo test --workspace"), ("perm-danger", "rm -rf /tmp/danger")]:
+            print(json.dumps({
+                "jsonrpc":"2.0",
+                "id":perm_id,
+                "method":"session/request_permission",
+                "params":{
+                    "sessionId":"s-sd",
+                    "toolCall":{"toolCallId":perm_id,"title":cmd,"kind":"execute"},
+                    "options":[
+                        {"optionId":"allow_once","name":"Allow once","kind":"allow_once"},
+                        {"optionId":"reject_once","name":"Reject once","kind":"reject_once"}
+                    ]
+                }
+            }), flush=True)
+            for resp_line in sys.stdin:
+                rm = json.loads(resp_line)
+                if rm.get("id") == perm_id:
+                    break
+        print(json.dumps({"jsonrpc":"2.0","id":m["id"],"result":{"stopReason":"end_turn"}}), flush=True)
+    else:
+        print(json.dumps({"jsonrpc":"2.0","id":m["id"],"result":{}}), flush=True)
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let notifications: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let notify_sink = notifications.clone();
+    let e = Engine::new(
+        Arc::new(Mutex::new(Store::open_in_memory().unwrap())),
+        root.join("data"),
+        Arc::new(move |ev| {
+            if let EngineEvent::Notify { title, body, .. } = ev {
+                notify_sink.lock().unwrap().push((title, body));
+            }
+        }),
+    );
+    let cfg: AgentConfig = serde_json::from_value(json!({
+        "id": "custom-acp-sd",
+        "name": "Custom ACP SD",
+        "driver": "acp",
+        "command": script,
+        "enabled": true,
+        "builtin": false
+    }))
+    .unwrap();
+    e.agents_save(cfg).unwrap();
+    let project = db(&e)
+        .add_project("myproj", repo.to_str().unwrap(), None)
+        .unwrap()
+        .project
+        .id;
+    let bot = new_id();
+    let owner = Identity::generate().unwrap();
+    let peer = Identity::generate().unwrap();
+    save(&bot, &owner).unwrap();
+    {
+        let s = db(&e);
+        s.bot_invite(&bot, "127.0.0.1", None, &owner.public(), "ticket", std::slice::from_ref(&project), true)
+            .unwrap();
+        let code = s
+            .bot_claim(&bot, "ticket", &peer.public(), &hash("token"), &json!({"name": "Muse"}))
+            .unwrap();
+        s.bot_confirm(&bot, &code).unwrap();
+    }
+    let binding = db(&e).bots().unwrap().remove(0);
+    let f_start = peer.seal(&bot, &owner.public(), "owner/start", &json!({})).unwrap();
+    let started = execute(
+        &e,
+        &binding,
+        &f_start,
+        &json!({"project": "myproj", "agent": "custom-acp-sd", "text": "run safe then danger"}),
+    )
+    .await
+    .unwrap();
+    let task_id = started["task_id"].as_str().unwrap().to_string();
+
+    // 1. 等待第 1 条常规命令审批：不弹桌面通知、任务保持 Active、can_bot_approve=true、approval_location=desktop_or_bot
+    let safe_ap = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let list = e.pending_approvals_for_task(&task_id);
+            if let Some(first) = list.first() {
+                return first.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .expect("safe approval did not appear");
+    assert_eq!(safe_ap["can_bot_approve"], json!(true));
+    assert_eq!(safe_ap["approval_location"], json!("desktop_or_bot"));
+    assert_eq!(safe_ap["dangerous"], json!(false));
+    assert_eq!(db(&e).get_task(&task_id).unwrap().status, TaskStatus::Active, "Bot 可代审常规操作不应切 Attention 打扰用户");
+    assert!(notifications.lock().unwrap().is_empty(), "Bot 可代审常规操作不应弹桌面通知");
+    let news1: Vec<Value> = db(&e)
+        .bot_inbox_unpushed(&bot, 20)
+        .unwrap()
+        .into_iter()
+        .filter(|n| n["kind"] == "news.approval_needed")
+        .collect();
+    assert_eq!(news1.len(), 1);
+    assert_eq!(news1[0]["body"]["can_bot_approve"], json!(true));
+    assert_eq!(news1[0]["body"]["approval_location"], json!("desktop_or_bot"));
+
+    // Bot 代审批常规命令成功并记录 approvedBy=bot
+    let f_ap = peer.seal(&bot, &owner.public(), "owner/approve", &json!({})).unwrap();
+    let ap_ok = execute(&e, &binding, &f_ap, &json!({"task_id": task_id, "decision": "accept"}))
+        .await
+        .unwrap();
+    assert_eq!(ap_ok["ok"], json!(true));
+    let detail_mid = db(&e).task_detail(&task_id).unwrap();
+    assert!(
+        detail_mid.items.iter().any(|i| i.kind == devpulse_core::model::ItemKind::Notice
+            && i.payload["type"] == "approvalResolved"
+            && i.payload["approvedBy"] == "bot"),
+        "应记录 Bot 代审批标记"
+    );
+
+    // 2. 等待第 2 条危险命令审批：强制 desktop_only、置 Attention、弹桌面危险通知、拒绝 Bot 代批准
+    let danger_ap = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let list = e.pending_approvals_for_task(&task_id);
+            if let Some(first) = list.first()
+                && first["command"].as_str() == Some("rm -rf /tmp/danger")
+            {
+                return first.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .expect("danger approval did not appear");
+    assert_eq!(danger_ap["can_bot_approve"], json!(false));
+    assert_eq!(danger_ap["approval_location"], json!("desktop_only"));
+    assert_eq!(danger_ap["dangerous"], json!(true));
+    assert_eq!(db(&e).get_task(&task_id).unwrap().status, TaskStatus::Attention, "危险操作必须置 Attention 等待桌面确认");
+    assert!(
+        notifications.lock().unwrap().iter().any(|(t, _)| t.contains("危险操作需桌面确认")),
+        "危险操作必须发出桌面通知: {:?}",
+        notifications.lock().unwrap()
+    );
+
+    // Bot 尝试代批准（approve / answer「同意」）均必须被拒绝
+    let err_ap = execute(&e, &binding, &f_ap, &json!({"task_id": task_id, "decision": "accept"}))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err_ap.contains("不能由 Bot 代审批") && err_ap.contains("桌面端确认"), "unexpected err: {err_ap}");
+    let f_ans = peer.seal(&bot, &owner.public(), "owner/answer", &json!({})).unwrap();
+    let err_ans = execute(&e, &binding, &f_ans, &json!({"task_id": task_id, "text": "同意"}))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err_ans.contains("不能由 Bot 代审批"), "unexpected err: {err_ans}");
+
+    // Bot 拒绝危险操作允许放行（安全方向），或由桌面端处理
+    let dec_ok = execute(&e, &binding, &f_ap, &json!({"task_id": task_id, "decision": "decline"}))
+        .await
+        .unwrap();
+    assert_eq!(dec_ok["ok"], json!(true));
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while db(&e).is_task_busy(&task_id).unwrap() {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .expect("turn did not finish after declining danger approval");
 
     e.shutdown().await;
 }

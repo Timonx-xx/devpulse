@@ -504,6 +504,12 @@ struct PendingApproval {
     task_id: String,
     turn_id: String,
     backend: ApprovalBackend,
+    /// 是否属于危险操作
+    dangerous: bool,
+    /// 危险操作或强制桌面确认的可读中文原因
+    danger_reason: Option<String>,
+    /// 是否仅限桌面端（或手机签批）确认，禁止 Bot 代批准
+    desktop_only: bool,
 }
 
 struct AcpActiveTurn {
@@ -5144,6 +5150,7 @@ impl Engine {
             }
         }
         let mut force_human_by_plugin = false;
+        let mut force_human_reason: Option<String> = None;
         match hook_decision {
             crate::plugins::protocol::ApprovalTightenDecision::Deny { plugin, reason } => {
                 let _ = h.client.respond(id, acp::permission_response(&params, "cancel")).await;
@@ -5157,8 +5164,9 @@ impl Engine {
                 }
                 return;
             }
-            crate::plugins::protocol::ApprovalTightenDecision::ForceHuman { .. } => {
+            crate::plugins::protocol::ApprovalTightenDecision::ForceHuman { reason, .. } => {
                 force_human_by_plugin = true;
+                force_human_reason = Some(reason);
             }
             crate::plugins::protocol::ApprovalTightenDecision::Pass => {}
         }
@@ -5167,6 +5175,15 @@ impl Engine {
             let _ = h.client.respond(id, acp::permission_response(&params, "acceptForSession")).await;
             return;
         }
+        let (bot_id_opt, assessment) = self.assess_task_approval(
+            &h.task_id,
+            method,
+            &params,
+            force_human_by_plugin,
+            force_human_reason.as_deref(),
+        );
+        let is_bot_task = bot_id_opt.is_some();
+        let can_bot_approve = is_bot_task && assessment.can_bot_approve();
         let approval_id = ids::new_id();
         lock(&self.rt).approvals.insert(
             approval_id.clone(),
@@ -5177,6 +5194,9 @@ impl Engine {
                 task_id: h.task_id.clone(),
                 turn_id: turn_id.clone(),
                 backend: ApprovalBackend::Acp(h.client.clone()),
+                dangerous: assessment.dangerous,
+                danger_reason: assessment.danger_reason.clone(),
+                desktop_only: assessment.desktop_only,
             },
         );
         let title = params
@@ -5187,6 +5207,11 @@ impl Engine {
             "type": "approvalRequest",
             "approvalId": approval_id,
             "method": method,
+            "botManaged": is_bot_task,
+            "canBotApprove": can_bot_approve,
+            "approvalLocation": if can_bot_approve { "desktop_or_bot" } else { "desktop_only" },
+            "dangerous": assessment.dangerous,
+            "dangerReason": assessment.danger_reason,
             "params": {
                 "command": title,
                 "reason": params.pointer("/toolCall/kind").and_then(Value::as_str).unwrap_or("ACP 权限审批"),
@@ -5196,21 +5221,31 @@ impl Engine {
         if let Ok(Some(it)) = lock(&self.store).append_item(&turn_id, ItemKind::ApprovalRequest, None, &payload) {
             self.emit(EngineEvent::ItemAppended { task_id: h.task_id.clone(), item: it });
         }
-        self.notify_bot_approval_needed(&h.task_id, &turn_id, &approval_id, title, "acp");
+        self.notify_bot_approval_needed(&h.task_id, &turn_id, &approval_id, title, title, "acp", &assessment);
         if let Ok(s) = lock(&self.store).set_session_status(&h.session_id, SessionStatus::WaitingInput) {
             self.emit(EngineEvent::SessionUpdated { task_id: h.task_id.clone(), session: s });
         }
-        let _ = lock(&self.store).set_task_status(&h.task_id, TaskStatus::Attention);
+        if !can_bot_approve {
+            let _ = lock(&self.store).set_task_status(&h.task_id, TaskStatus::Attention);
+        }
         self.emit_task(&h.task_id);
-        self.emit(EngineEvent::Notify {
-            task_id: h.task_id.clone(),
-            title: "等待你的审批".into(),
-            body: format!("{}：{}", h.agent_id, title),
-            level: "warn".into(),
-            engine: Some(h.agent_id.clone()),
-            additions: None,
-            deletions: None,
-        });
+        if !can_bot_approve {
+            let (ntitle, nbody) = if assessment.dangerous {
+                let why = assessment.danger_reason.as_deref().unwrap_or("危险操作");
+                ("危险操作需桌面确认".into(), format!("{}：{}（{}）", h.agent_id, title, why))
+            } else {
+                ("等待你的审批".into(), format!("{}：{}", h.agent_id, title))
+            };
+            self.emit(EngineEvent::Notify {
+                task_id: h.task_id.clone(),
+                title: ntitle,
+                body: nbody,
+                level: "warn".into(),
+                engine: Some(h.agent_id.clone()),
+                additions: None,
+                deletions: None,
+            });
+        }
     }
 
     async fn dispatch_stream_cli(
@@ -5950,6 +5985,19 @@ impl Engine {
                         let _ = responder.respond(true, None);
                         return;
                     }
+                    let mut assess_params = input.clone();
+                    if let Some(obj) = assess_params.as_object_mut() {
+                        obj.insert("_tool_name".into(), json!(tool_name));
+                    }
+                    let (bot_id_opt, assessment) = engine.assess_task_approval(
+                        &task_id,
+                        "claude/can_use_tool",
+                        &assess_params,
+                        false,
+                        None,
+                    );
+                    let is_bot_task = bot_id_opt.is_some();
+                    let can_bot_approve = is_bot_task && assessment.can_bot_approve();
                     let approval_id = ids::new_id();
                     let title = if tool_name.eq_ignore_ascii_case("bash") {
                         input
@@ -5974,12 +6022,20 @@ impl Engine {
                             task_id: task_id.clone(),
                             turn_id: turn_id.clone(),
                             backend: ApprovalBackend::Claude(responder),
+                            dangerous: assessment.dangerous,
+                            danger_reason: assessment.danger_reason.clone(),
+                            desktop_only: assessment.desktop_only,
                         },
                     );
                     let payload = json!({
                         "type": "approvalRequest",
                         "approvalId": approval_id,
                         "method": "claude/can_use_tool",
+                        "botManaged": is_bot_task,
+                        "canBotApprove": can_bot_approve,
+                        "approvalLocation": if can_bot_approve { "desktop_or_bot" } else { "desktop_only" },
+                        "dangerous": assessment.dangerous,
+                        "dangerReason": assessment.danger_reason,
                         "params": {
                             "command": title,
                             "reason": format!("Claude 工具审批（{tool_name}）"),
@@ -5989,21 +6045,32 @@ impl Engine {
                     if let Ok(Some(it)) = lock(&engine.store).append_item(&turn_id, ItemKind::ApprovalRequest, None, &payload) {
                         engine.emit(EngineEvent::ItemAppended { task_id: task_id.clone(), item: it });
                     }
-                    engine.notify_bot_approval_needed(&task_id, &turn_id, &approval_id, &title, "claude_tool");
+                    let cmd_preview = input.get("command").and_then(Value::as_str).unwrap_or(&title);
+                    engine.notify_bot_approval_needed(&task_id, &turn_id, &approval_id, cmd_preview, &title, "claude_tool", &assessment);
                     if let Ok(s) = lock(&engine.store).set_session_status(&sess_id, SessionStatus::WaitingInput) {
                         engine.emit(EngineEvent::SessionUpdated { task_id: task_id.clone(), session: s });
                     }
-                    let _ = lock(&engine.store).set_task_status(&task_id, TaskStatus::Attention);
+                    if !can_bot_approve {
+                        let _ = lock(&engine.store).set_task_status(&task_id, TaskStatus::Attention);
+                    }
                     engine.emit_task(&task_id);
-                    engine.emit(EngineEvent::Notify {
-                        task_id: task_id.clone(),
-                        title: "等待你的审批".into(),
-                        body: format!("{}：{}", stream_agent_id, title),
-                        level: "warn".into(),
-                        engine: Some(stream_agent_id.clone()),
-                        additions: None,
-                        deletions: None,
-                    });
+                    if !can_bot_approve {
+                        let (ntitle, nbody) = if assessment.dangerous {
+                            let why = assessment.danger_reason.as_deref().unwrap_or("危险操作");
+                            ("危险操作需桌面确认".into(), format!("{}：{}（{}）", stream_agent_id, title, why))
+                        } else {
+                            ("等待你的审批".into(), format!("{}：{}", stream_agent_id, title))
+                        };
+                        engine.emit(EngineEvent::Notify {
+                            task_id: task_id.clone(),
+                            title: ntitle,
+                            body: nbody,
+                            level: "warn".into(),
+                            engine: Some(stream_agent_id.clone()),
+                            additions: None,
+                            deletions: None,
+                        });
+                    }
                 }
             };
 
@@ -7192,6 +7259,45 @@ impl Engine {
             .any(|a| a.task_id == task_id)
     }
 
+    /// 统一评估某任务审批请求的风险级别与是否必须留在桌面确认。
+    fn assess_task_approval(
+        &self,
+        task_id: &str,
+        method: &str,
+        params: &Value,
+        force_human_by_plugin: bool,
+        force_human_reason: Option<&str>,
+    ) -> (Option<String>, crate::approval_policy::ApprovalAssessment) {
+        let (bot_id_opt, workspace_root) = {
+            let s = lock(&self.store);
+            let bot_id = s.bot_remote(task_id).ok().flatten();
+            let ws = s
+                .current_session(task_id)
+                .ok()
+                .and_then(|sess| sess.cwd)
+                .or_else(|| {
+                    s.get_task(task_id)
+                        .ok()
+                        .and_then(|t| t.project_id)
+                        .and_then(|pid| s.get_project(&pid).ok())
+                        .and_then(|p| p.local_path)
+                });
+            (bot_id, ws)
+        };
+        let is_hosted = bot_id_opt
+            .as_deref()
+            .is_some_and(|b| crate::bot_gateway::is_hosted(self, b));
+        let assessment = crate::approval_policy::assess_approval(
+            method,
+            params,
+            workspace_root.as_deref(),
+            force_human_by_plugin,
+            force_human_reason,
+            is_hosted,
+        );
+        (bot_id_opt, assessment)
+    }
+
     /// 列出指定任务当前所有待审批请求（按 UUIDv7 时间升序，最后一项为最新待审批）。
     pub fn pending_approvals_for_task(&self, task_id: &str) -> Vec<Value> {
         let mut items: Vec<(String, Value)> = lock(&self.rt)
@@ -7220,6 +7326,10 @@ impl Engine {
                         "command": command,
                         "reason": reason,
                         "grant_root": a.params.get("grantRoot").and_then(Value::as_str),
+                        "dangerous": a.dangerous,
+                        "danger_reason": a.danger_reason,
+                        "can_bot_approve": !a.desktop_only,
+                        "approval_location": if a.desktop_only { "desktop_only" } else { "desktop_or_bot" },
                     }),
                 )
             })
@@ -7340,6 +7450,16 @@ impl Engine {
 
     /// 回应审批：`accept` / `acceptForSession` / `decline` / `cancel`。
     pub async fn respond_approval(self: &Arc<Self>, approval_id: &str, decision: &str) -> Result<()> {
+        self.respond_approval_with_actor(approval_id, decision, None).await
+    }
+
+    /// 回应审批并记录审批操作方（如 `Some("bot")`），便于界面与审计回溯。
+    pub async fn respond_approval_with_actor(
+        self: &Arc<Self>,
+        approval_id: &str,
+        decision: &str,
+        actor: Option<&str>,
+    ) -> Result<()> {
         if !["accept", "acceptForSession", "decline", "cancel"].contains(&decision) {
             return Err(EngineError::Invalid("未知审批决定".into()));
         }
@@ -7355,11 +7475,19 @@ impl Engine {
             }
             return Err(e);
         }
+        let mut resolved_payload = json!({
+            "type": "approvalResolved",
+            "approvalId": approval_id,
+            "decision": decision,
+        });
+        if let Some(by) = actor.filter(|s| !s.trim().is_empty()) {
+            resolved_payload["approvedBy"] = json!(by);
+        }
         if let Ok(Some(item)) = lock(&self.store).append_item(
             &pending.turn_id,
             ItemKind::Notice,
             None,
-            &json!({"type": "approvalResolved", "approvalId": approval_id, "decision": decision}),
+            &resolved_payload,
         ) {
             self.emit(EngineEvent::ItemAppended { task_id: pending.task_id.clone(), item });
         }
@@ -8575,8 +8703,64 @@ impl Engine {
         };
         // 开了核验的任务：执行结束不等于完成，由核验给出结论
         let acceptance = self.acceptance_turn_settled(task_id, effective_status, was_readonly);
+        // 普通模式提前收尾 / 未闭环检测：未达清单要求时不报「已完成」，置待处理并提示未闭环
+        let normal_unclosed = if effective_status == TurnStatus::Completed
+            && !was_readonly
+            && acceptance.is_none()
+            && !awaiting_exec
+            && !self.relay_open(task_id)
+        {
+            let (turn_items, drift_report) = {
+                let s = lock(&self.store);
+                let items = s
+                    .task_detail(task_id)
+                    .ok()
+                    .map(|d| d.items.into_iter().filter(|i| i.turn_id == turn_id).collect::<Vec<_>>())
+                    .unwrap_or_default();
+                let drift = s
+                    .get_task_requirement(task_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|_| s.latest_drift_report(task_id).ok().flatten());
+                (items, drift)
+            };
+            let ws_root_and_base = if matches!(session.workspace_mode, WorkspaceMode::Worktree | WorkspaceMode::InPlace)
+                && let (Some(cwd), Some(base)) = (session.cwd.as_deref(), session.base_commit.as_deref())
+                && Path::new(cwd).is_dir()
+            {
+                let target = git::default_target_branch(Path::new(cwd));
+                Some((PathBuf::from(cwd), base.to_string(), target))
+            } else {
+                None
+            };
+            let ws_ref = ws_root_and_base
+                .as_ref()
+                .map(|(p, b, t)| (p.as_path(), b.as_str(), t.as_deref()));
+            let rep = crate::premature_wrapup::inspect_normal_turn(
+                &turn_items,
+                &turn.prompt,
+                ws_ref,
+                drift_report.as_ref(),
+            );
+            rep.reasons
+        } else {
+            Vec::new()
+        };
+        if !normal_unclosed.is_empty() {
+            let summary = normal_unclosed.join("；");
+            let payload = json!({
+                "type": "unclosed_checklist",
+                "mode": "normal",
+                "reasons": normal_unclosed,
+                "text": format!("检测到任务未闭环（疑似提前收尾）：{summary}。请继续追问补齐，或开启「核验」模式逐条验收。"),
+            });
+            if let Ok(Some(item)) = lock(&self.store).append_item(turn_id, ItemKind::Notice, None, &payload) {
+                self.emit(EngineEvent::ItemAppended { task_id: task_id.into(), item });
+            }
+        }
         let task_status = match &acceptance {
             Some(a) if effective_status == TurnStatus::Completed => a.status,
+            None if effective_status == TurnStatus::Completed && !normal_unclosed.is_empty() => TaskStatus::Attention,
             _ => task_status,
         };
         let verifying = acceptance.as_ref().is_some_and(|a| a.verifying);
@@ -8647,6 +8831,7 @@ impl Engine {
                 &task,
                 effective_status,
                 effective_failure,
+                &normal_unclosed,
             );
         }
         // 先拍棒后快照再放行后续操作，快照里不会混进别的改动
@@ -8659,6 +8844,7 @@ impl Engine {
         self.emit(EngineEvent::SessionUpdated { task_id: task_id.into(), session });
         let (title, level) = match effective_status {
             TurnStatus::Completed if awaiting_exec => ("分析完成 · 待确认执行", "info"),
+            TurnStatus::Completed if !normal_unclosed.is_empty() => ("未闭环 · 检测到提前收尾", "warn"),
             TurnStatus::Completed => ("已完成", "success"),
             TurnStatus::Failed if quota_notice.is_some() => ("Agent 额度已耗尽 · 建议切换", "warn"),
             TurnStatus::Failed => ("任务失败", "error"),
@@ -8667,6 +8853,7 @@ impl Engine {
         };
         let body = match effective_failure {
             Some((_, m)) => format!("{}：{}", task.title, m),
+            None if !normal_unclosed.is_empty() => format!("{}：{}", task.title, normal_unclosed[0]),
             None => task.title.clone(),
         };
         self.emit(EngineEvent::TaskUpdated { task });
@@ -8732,6 +8919,7 @@ impl Engine {
             }
         }
         let mut force_human_by_plugin = false;
+        let mut force_human_reason: Option<String> = None;
         match hook_decision {
             crate::plugins::protocol::ApprovalTightenDecision::Deny { plugin, reason } => {
                 if let Some(s) = self.server.lock().await.clone() {
@@ -8752,8 +8940,9 @@ impl Engine {
                 }
                 return;
             }
-            crate::plugins::protocol::ApprovalTightenDecision::ForceHuman { .. } => {
+            crate::plugins::protocol::ApprovalTightenDecision::ForceHuman { reason, .. } => {
                 force_human_by_plugin = true;
+                force_human_reason = Some(reason);
             }
             crate::plugins::protocol::ApprovalTightenDecision::Pass => {}
         }
@@ -8773,6 +8962,15 @@ impl Engine {
             }
             return;
         }
+        let (bot_id_opt, assessment) = self.assess_task_approval(
+            &task_id,
+            method,
+            &params,
+            force_human_by_plugin,
+            force_human_reason.as_deref(),
+        );
+        let is_bot_task = bot_id_opt.is_some();
+        let can_bot_approve = is_bot_task && assessment.can_bot_approve();
         let approval_id = ids::new_id();
         lock(&self.rt).approvals.insert(
             approval_id.clone(),
@@ -8783,44 +8981,71 @@ impl Engine {
                 task_id: task_id.clone(),
                 turn_id: turn_id.clone(),
                 backend: ApprovalBackend::Codex,
+                dangerous: assessment.dangerous,
+                danger_reason: assessment.danger_reason.clone(),
+                desktop_only: assessment.desktop_only,
             },
         );
-        let payload = json!({"type": "approvalRequest", "approvalId": approval_id, "method": method, "params": params});
+        let payload = json!({
+            "type": "approvalRequest",
+            "approvalId": approval_id,
+            "method": method,
+            "botManaged": is_bot_task,
+            "canBotApprove": can_bot_approve,
+            "approvalLocation": if can_bot_approve { "desktop_or_bot" } else { "desktop_only" },
+            "dangerous": assessment.dangerous,
+            "dangerReason": assessment.danger_reason,
+            "params": params,
+        });
         if let Ok(Some(it)) = lock(&self.store).append_item(&turn_id, ItemKind::ApprovalRequest, None, &payload) {
             self.emit(EngineEvent::ItemAppended { task_id: task_id.clone(), item: it });
         }
         if let Ok(s) = lock(&self.store).set_session_status(&session_id, SessionStatus::WaitingInput) {
             self.emit(EngineEvent::SessionUpdated { task_id: task_id.clone(), session: s });
         }
-        let _ = lock(&self.store).set_task_status(&task_id, TaskStatus::Attention);
+        if !can_bot_approve {
+            let _ = lock(&self.store).set_task_status(&task_id, TaskStatus::Attention);
+        }
         self.emit_task(&task_id);
+        let cmd_str = params.get("command").and_then(Value::as_str).unwrap_or("");
         let what = if method.contains("commandExecution") {
-            format!("请求执行命令：{}", params.get("command").and_then(Value::as_str).unwrap_or(""))
+            format!("请求执行命令：{cmd_str}")
         } else if method.contains("fileChange") {
             "请求修改文件".to_string()
         } else {
             "请求额外权限".to_string()
         };
-        self.emit(EngineEvent::Notify {
-            task_id: task_id.clone(),
-            title: "等待你的审批".into(),
-            body: what.clone(),
-            level: "warn".into(),
-            engine: Some("codex".into()),
-            additions: None,
-            deletions: None,
-        });
-        self.notify_bot_approval_needed(&task_id, &turn_id, &approval_id, &what, "codex");
+        if !can_bot_approve {
+            let (ntitle, nbody) = if assessment.dangerous {
+                let why = assessment.danger_reason.as_deref().unwrap_or("危险操作");
+                ("危险操作需桌面确认".into(), format!("{what}（{why}）"))
+            } else {
+                ("等待你的审批".into(), what.clone())
+            };
+            self.emit(EngineEvent::Notify {
+                task_id: task_id.clone(),
+                title: ntitle,
+                body: nbody,
+                level: "warn".into(),
+                engine: Some("codex".into()),
+                additions: None,
+                deletions: None,
+            });
+        }
+        self.notify_bot_approval_needed(&task_id, &turn_id, &approval_id, cmd_str, &what, "codex", &assessment);
     }
 
-    /// 反向派活任务触发审批时，即时向关联私人 Bot 投递 `news.approval_needed`（附带 `approval_id`，支持桌面或已授权 Bot 代审批）。
+    /// 反向派活任务触发审批时，即时向关联私人 Bot 投递 `news.approval_needed`（附带 `approval_id`、风险标记与审批归属）。
+    #[allow(clippy::too_many_arguments)]
     fn notify_bot_approval_needed(
         &self,
         task_id: &str,
         turn_id: &str,
         approval_id: &str,
+        command: &str,
         summary: &str,
         tool_category: &str,
+        assessment: &crate::approval_policy::ApprovalAssessment,
     ) {
         let s = lock(&self.store);
         let Ok(Some(bot_id)) = s.bot_remote(task_id) else {
@@ -8837,9 +9062,12 @@ impl Engine {
             "device_id": device_id,
             "device_slug": device_slug,
             "tool_category": tool_category,
+            "command": command,
             "summary": summary,
-            "can_bot_approve": true,
-            "approval_location": "desktop_or_bot",
+            "dangerous": assessment.dangerous,
+            "danger_reason": assessment.danger_reason,
+            "can_bot_approve": assessment.can_bot_approve(),
+            "approval_location": assessment.approval_location(),
         });
         if s.bot_enqueue_news(&bot_id, task_id, turn_id, "news.approval_needed", &body).is_ok() {
             crate::bot_gateway::notify_inbox();
@@ -8847,6 +9075,7 @@ impl Engine {
     }
 
     /// 反向派活回合收敛后自动投递富上下文 `SessionNews`（`news.turn_done` / `news.turn_failed` / `news.turn_interrupted`）。
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn enqueue_bot_turn_news(
         &self,
         task_id: &str,
@@ -8855,6 +9084,7 @@ impl Engine {
         task: &Task,
         status: TurnStatus,
         failure: Option<(&str, &str)>,
+        unclosed_reasons: &[String],
     ) {
         let bot_id = {
             let s = lock(&self.store);
@@ -8864,6 +9094,10 @@ impl Engine {
             }
         };
         let acceptance = self.acceptance_for_bot(task_id);
+        let acceptance_unclosed = acceptance
+            .as_ref()
+            .is_some_and(|a| a["state"].as_str() == Some("gap"));
+        let is_unclosed = acceptance_unclosed || !unclosed_reasons.is_empty();
         let stat = self.diff_stat(task_id).unwrap_or_default();
         let additions: i64 = stat.iter().map(|i| i.additions).sum();
         let deletions: i64 = stat.iter().map(|i| i.deletions).sum();
@@ -8896,6 +9130,9 @@ impl Engine {
                 let head = if gaps.is_empty() { head.to_string() } else { format!("{head}：{}", gaps.join("；")) };
                 format!("【{head}】\n{last_text}")
             }
+            None if !unclosed_reasons.is_empty() => {
+                format!("【未闭环 · 疑似提前收尾：{}】\n{last_text}", unclosed_reasons.join("；"))
+            }
             None => last_text,
         };
         let truncated = last_text.chars().count() > 2000;
@@ -8917,6 +9154,9 @@ impl Engine {
             "agent": session.engine,
             "title": task.title,
             "branch": session.branch,
+            "completed": status == TurnStatus::Completed && !is_unclosed,
+            "unclosed": is_unclosed,
+            "premature_wrap_up": is_unclosed,
             "result_excerpt": excerpt,
             "result_truncated": truncated,
             "diff_stat": {
@@ -8927,6 +9167,9 @@ impl Engine {
             "changed_files": changed_files,
             "failure": failure.map(|(k, m)| json!({"code": k, "message": m})),
         });
+        if !unclosed_reasons.is_empty() {
+            body["unclosed_reasons"] = json!(unclosed_reasons);
+        }
         if let Some(a) = acceptance {
             body["acceptance"] = a;
         }
@@ -11925,6 +12168,9 @@ for raw in sys.stdin:
             task_id: d.task.id.clone(),
             turn_id: turn.id.clone(),
             backend: ApprovalBackend::Claude(stream_cli::ClaudeApprovalResponder::for_test()),
+            dangerous: false,
+            danger_reason: None,
+            desktop_only: false,
         });
         assert!(engine.respond_approval("ap", "accept").await.is_err());
         assert!(engine.approval_pending("ap"), "没送达时保留，可再次批准");
@@ -11974,6 +12220,9 @@ for raw in sys.stdin:
                 task_id: d.task.id.clone(),
                 turn_id: turn.id.clone(),
                 backend: ApprovalBackend::Codex,
+                dangerous: false,
+                danger_reason: None,
+                desktop_only: false,
             });
         }
         for intent in ["auto", "steer"] {
@@ -12076,6 +12325,9 @@ for raw in sys.stdin:
             task_id: "t".into(),
             turn_id: "u".into(),
             backend,
+            dangerous: false,
+            danger_reason: None,
+            desktop_only: false,
         };
         {
             let mut rt = lock(&engine.rt);

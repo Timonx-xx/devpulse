@@ -455,4 +455,87 @@ describe("审批卡置底吸底与单对话安全策略", () => {
     expect(alertEl?.textContent).toContain("模拟策略保存失败");
     expect(api.respondApproval).not.toHaveBeenCalled();
   });
+
+  test("危险操作审批卡标明仅桌面确认，Bot 可代审卡标明可由 Bot 代审，且渲染未闭环提示卡", async () => {
+    const base = makeDetail({
+      source: { kind: "private_bot", name: "Muse" },
+      security_policy: null,
+    });
+    const detail = makeDetail({
+      source: { kind: "private_bot", name: "Muse" },
+      security_policy: null,
+      items: [
+        ...base.items,
+        {
+          id: "i-bot-ok",
+          session_id: "sess-1",
+          turn_id: "turn-1",
+          seq: 6,
+          kind: "approval_request",
+          payload: {
+            approvalId: "ap-bot-ok",
+            method: "item/commandExecution/requestApproval",
+            botManaged: true,
+            canBotApprove: true,
+            approvalLocation: "desktop_or_bot",
+            dangerous: false,
+            params: { command: "cargo test --workspace", reason: "跑单测" },
+          },
+          created_at: Date.now(),
+        },
+        {
+          id: "i-bot-ok-res",
+          session_id: "sess-1",
+          turn_id: "turn-1",
+          seq: 7,
+          kind: "notice",
+          payload: { type: "approvalResolved", approvalId: "ap-bot-ok", decision: "accept", approvedBy: "bot" },
+          created_at: Date.now(),
+        },
+        {
+          id: "i-danger",
+          session_id: "sess-1",
+          turn_id: "turn-1",
+          seq: 8,
+          kind: "approval_request",
+          payload: {
+            approvalId: "ap-danger",
+            method: "item/commandExecution/requestApproval",
+            botManaged: true,
+            canBotApprove: false,
+            approvalLocation: "desktop_only",
+            dangerous: true,
+            dangerReason: "危险命令：递归删除文件（rm -r）",
+            params: { command: "rm -rf /tmp/demo", reason: "清理" },
+          },
+          created_at: Date.now(),
+        },
+        {
+          id: "i-unclosed",
+          session_id: "sess-1",
+          turn_id: "turn-1",
+          seq: 9,
+          kind: "notice",
+          payload: {
+            type: "unclosed_checklist",
+            mode: "normal",
+            reasons: ["执行清单仍有未完成项：补充单测"],
+            text: "检测到任务未闭环（疑似提前收尾）：执行清单仍有未完成项：补充单测。",
+          },
+          created_at: Date.now(),
+        },
+      ],
+    });
+    seedState(detail, ["ap-danger"], "auto");
+
+    await act(async () => {
+      root.render(<TaskPage taskId="task-ap-1" />);
+    });
+
+    const dock = container.querySelector("[data-testid='approval-dock']")!;
+    expect(dock.textContent).toContain("危险操作 · 仅桌面确认");
+    expect(dock.textContent).toContain("危险命令：递归删除文件（rm -r）");
+    expect(container.textContent).toContain("（Bot 代审）");
+    expect(container.querySelector(".unclosed-notice")?.textContent).toContain("检测到任务未闭环");
+  });
 });

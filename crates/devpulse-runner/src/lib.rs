@@ -3,6 +3,7 @@
 pub mod acceptance;
 pub mod agents;
 pub mod apifox;
+pub(crate) mod approval_policy;
 pub mod appserver;
 pub mod attach;
 pub mod auto_archive;
@@ -35,6 +36,7 @@ pub mod mcp_loopback;
 pub mod oplog;
 pub mod pds;
 pub mod plugins;
+pub(crate) mod premature_wrapup;
 pub mod project;
 pub mod quota;
 pub mod race;

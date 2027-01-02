@@ -629,6 +629,7 @@ pub fn wake_payload(bot_id: &str, device_id: Option<&str>, as_role: &str, intent
     let text = match intent {
         "test" => "这是一条测试唤醒，无需处理。".to_owned(),
         "room.speak" => "群聊轮到你发言，请运行 miaomo-bot pull 查看并回复。".to_owned(),
+        "news.approval_needed" => "任务触发待审批操作，请运行 miaomo-bot pull 查看；常规操作可用 miaomo-bot remote approve 代审批，危险操作需提醒主人在桌面确认。".to_owned(),
         _ => format!("你有 {} 条新消息，请运行 miaomo-bot pull 查看，处理完用 miaomo-bot ack 确认。", waiting.max(1)),
     };
     serde_json::json!({

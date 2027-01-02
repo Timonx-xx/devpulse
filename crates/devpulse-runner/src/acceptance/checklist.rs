@@ -126,6 +126,11 @@ pub fn is_scope_constraint(text: &str) -> bool {
     SCOPE.is_match(text) && !POSITIVE_WORK.is_match(text)
 }
 
+/// 原话是否明确包含 Git 提交/推送/合并交付要求。
+pub(crate) fn has_git_deliverable(text: &str) -> bool {
+    GIT.is_match(text)
+}
+
 /// 按原话定类。拿不准时宁可交给用户实测，也不让机器替界面与体验放行。
 pub fn classify(text: &str) -> ItemKind {
     if !platforms(text).is_empty() || DEVICE.is_match(text) {

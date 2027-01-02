@@ -6,9 +6,9 @@
 //! - 普通任务没有核验记录，以下各入口对它们只做一次存在性查询，不写库、不调用模型。
 
 mod actions;
-mod checklist;
+pub(crate) mod checklist;
 mod examine;
-mod facts;
+pub(crate) mod facts;
 mod review;
 pub(crate) mod model;
 #[cfg(test)]
@@ -396,7 +396,7 @@ impl Engine {
     /// 给发起任务的 Bot 发结果；必须等结论出来再发。
     fn acceptance_bot_news(&self, task_id: &str, turn_id: &str) {
         let (Ok(task), Ok(session)) = ({ self.acceptance_db().get_task(task_id) }, { self.acceptance_db().current_session(task_id) }) else { return };
-        self.enqueue_bot_turn_news(task_id, turn_id, &session, &task, TurnStatus::Completed, None);
+        self.enqueue_bot_turn_news(task_id, turn_id, &session, &task, TurnStatus::Completed, None, &[]);
     }
 
     /// 给 Bot 看的结论与当前任务自己的未通过项；不含未完成项数量，也不含命令、日志与路径。

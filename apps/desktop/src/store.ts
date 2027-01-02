@@ -995,7 +995,7 @@ export const actions = {
     if (e.type === "delta") return queueDelta(e);
     flushPendingDeltas();   // 其余事件可能清空或替换实时输出，先落下已收到的增量以保持顺序
     if (e.type === "quota_changed") return quotaSubs.forEach((f) => f());
-    if (e.type === "item_appended" && e.item.kind === "approval_request") pulse({ kind: "ask" });
+    if (e.type === "item_appended" && e.item.kind === "approval_request" && !(e.item.payload?.botManaged && e.item.payload?.canBotApprove)) pulse({ kind: "ask" });
     else if (e.type === "turn_updated" && e.turn.ended_at && !state.briefs[e.task_id]?.acceptance) pulse({ kind: "done" });
     switch (e.type) {
       case "task_updated":

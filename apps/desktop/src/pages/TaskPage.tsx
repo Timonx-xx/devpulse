@@ -1498,10 +1498,16 @@ function TurnView({
     [items, turn, showFailureCard],
   );
   const blocks = useMemo(() => groupItems(visibleItems), [visibleItems]);
-  const resolved = useMemo(() => {
+  const { resolved, resolvedBy } = useMemo(() => {
     const m: Record<string, string> = {};
-    for (const i of items) if (i.kind === "notice" && i.payload?.type === "approvalResolved") m[i.payload.approvalId] = i.payload.decision;
-    return m;
+    const by: Record<string, string> = {};
+    for (const i of items) {
+      if (i.kind === "notice" && i.payload?.type === "approvalResolved") {
+        m[i.payload.approvalId] = i.payload.decision;
+        if (typeof i.payload.approvedBy === "string") by[i.payload.approvalId] = i.payload.approvedBy;
+      }
+    }
+    return { resolved: m, resolvedBy: by };
   }, [items]);
   const hasKbNotice = useMemo(() => items.some((i) => i.kind === "notice" && i.payload?.type === "knowledge"), [items]);
   const l2Expanded = useMemo<L2ExpandedItem[]>(() => {
@@ -1559,6 +1565,7 @@ function TurnView({
             taskId={taskId}
             pending={pending}
             resolved={resolved}
+            resolvedBy={resolvedBy}
             projectId={projectId}
             isLastTurn={isLastTurn}
             running={running}
@@ -1759,6 +1766,7 @@ function ItemView({
   taskId,
   pending,
   resolved,
+  resolvedBy,
   projectId,
   isLastTurn,
   running,
@@ -1784,6 +1792,7 @@ function ItemView({
   taskId: string;
   pending: Set<string>;
   resolved: Record<string, string>;
+  resolvedBy?: Record<string, string>;
   projectId: string | null;
   isLastTurn: boolean;
   running: boolean;
@@ -1848,11 +1857,19 @@ function ItemView({
       return <div className="msg agent" {...agentAnchor}><Markdown inThread text={p.text ?? ""} /></div>;
     case "approval_request":
       if (dockedApprovalIds?.has(p.approvalId)) return null;
-      return <ApprovalCard taskId={taskId} payload={p} active={pending.has(p.approvalId)} decision={resolved[p.approvalId]} />;
+      return <ApprovalCard taskId={taskId} payload={p} active={pending.has(p.approvalId)} decision={resolved[p.approvalId]} approvedBy={resolvedBy?.[p.approvalId]} />;
     case "error":
       return <div className="err-card"><Icon name="alert" /><span>{extractErrorItemText(p)}</span></div>;
     case "notice":
       if (p.type === "approvalResolved") return null;
+      if (p.type === "unclosed_checklist") {
+        return (
+          <div className="notice unclosed-notice" role="status">
+            <Icon name="alert" size={13} />
+            <span>{p.text ?? "检测到任务未闭环（疑似提前收尾），请核对剩余项。"}</span>
+          </div>
+        );
+      }
       if (p.type === "attachments") return <div className="att-msg"><AttachStrip list={p.files ?? []} /></div>;
       if (p.type === "phase") {
         return (
@@ -2102,6 +2119,7 @@ function ApprovalCard({
   payload,
   active,
   decision,
+  approvedBy,
   docked = false,
   otherApprovalIds = [],
   onAllowAllSession,
@@ -2110,6 +2128,7 @@ function ApprovalCard({
   payload: any;
   active: boolean;
   decision?: string;
+  approvedBy?: string;
   docked?: boolean;
   otherApprovalIds?: string[];
   onAllowAllSession?: () => Promise<boolean | { ok: boolean; error?: string }>;
@@ -2120,6 +2139,10 @@ function ApprovalCard({
   const isPermissions = payload.method === "item/permissions/requestApproval";
   const isAcp = payload.method === "session/request_permission";
   const isCmd = payload.method?.includes("commandExecution") || isAcp;
+  const isDangerous = Boolean(payload.dangerous);
+  const isBotManaged = Boolean(payload.botManaged);
+  const canBotApprove = isBotManaged && payload.canBotApprove === true;
+  const dangerReason: string | null = typeof payload.dangerReason === "string" && payload.dangerReason.trim() ? payload.dangerReason : null;
   useEffect(() => {
     setErrMsg(null);
   }, [payload.approvalId]);
@@ -2166,9 +2189,20 @@ function ApprovalCard({
   };
   return (
     <div className={"approval" + (active ? " active" : "") + (docked ? " docked" : "")} data-approval-id={payload.approvalId}>
-      <div className="approval-h">{!active && <Icon name="shield" />}<span>{isAcp ? (active ? "等待审批：ACP 权限请求" : "ACP 权限请求") : isCmd ? (active ? "等待审批命令" : "请求执行命令") : payload.method?.includes("fileChange") ? (active ? "等待审批：修改文件" : "请求修改文件") : active ? "等待审批：额外权限" : "请求额外权限"}</span>{active && <span className="tag warn">需人工确认</span>}</div>
+      <div className="approval-h">
+        {!active && <Icon name="shield" />}
+        <span>{isAcp ? (active ? "等待审批：ACP 权限请求" : "ACP 权限请求") : isCmd ? (active ? "等待审批命令" : "请求执行命令") : payload.method?.includes("fileChange") ? (active ? "等待审批：修改文件" : "请求修改文件") : active ? "等待审批：额外权限" : "请求额外权限"}</span>
+        {active && (
+          isDangerous
+            ? <span className="tag danger">危险操作 · 仅桌面确认</span>
+            : canBotApprove
+              ? <span className="tag">可由 Bot 代审</span>
+              : <span className="tag warn">需人工确认</span>
+        )}
+      </div>
       {isCmd && <pre className="out">{params.command}</pre>}
       {isPermissions && <pre className="out">{JSON.stringify(params.permissions ?? {}, null, 2)}</pre>}
+      {dangerReason && <div className="muted small">风险提示：{dangerReason}</div>}
       {params.reason && <div className="muted small">原因：{params.reason}</div>}
       {params.grantRoot && <div className="muted small">申请写入目录：{params.grantRoot}</div>}
       {active ? (
@@ -2190,7 +2224,10 @@ function ApprovalCard({
           {errMsg && <div className="approval-err" role="alert">{errMsg}</div>}
         </>
       ) : (
-        <div className="muted small">{isPermissions && decision === "accept" ? "本回合已允许" : decision ? DECISION_LABEL[decision] ?? decision : "已失效"}</div>
+        <div className="muted small">
+          {isPermissions && decision === "accept" ? "本回合已允许" : decision ? DECISION_LABEL[decision] ?? decision : "已失效"}
+          {approvedBy === "bot" ? "（Bot 代审）" : ""}
+        </div>
       )}
     </div>
   );

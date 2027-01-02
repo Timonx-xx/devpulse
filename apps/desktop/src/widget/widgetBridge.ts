@@ -54,8 +54,16 @@ export function buildWidgetSnapshotFromStore(
     const isUnread = Boolean(slice.unread[task.id]);
     const relay = brief?.relay ?? null;
     const relayBroken = !!relay && relayPhase(relay) === "broken";
+    const latestPendingApproval = detail?.items
+      ?.slice()
+      .reverse()
+      .find((it) => it.kind === "approval_request" && typeof it.payload?.approvalId === "string" && slice.pendingApprovals.has(it.payload.approvalId));
+    const quietBotApproval =
+      task.status === "active" &&
+      Boolean(latestPendingApproval?.payload?.botManaged && latestPendingApproval?.payload?.canBotApprove);
     const hasPendingApproval =
-      !relayBroken && (
+      !relayBroken &&
+      !quietBotApproval && (
       slice.pendingApprovals.has(task.id) ||
       brief?.awaiting_confirmation === true ||
       lastTurn?.status === "waiting_input" ||
