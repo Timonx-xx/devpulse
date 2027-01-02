@@ -183,6 +183,8 @@ export function TaskChecklist({
   if (!normalized || !summary) return null;
 
   const paused = waiting && summary.state === "running";
+  const isMoving = summary.state === "running" && !paused;
+  const isIndeterminate = isMoving && summary.percent === 0;
   const headline = checklistHeadline(summary, isLive) + (paused ? " · 等待审批" : "");
   const doneCount = summary.completed;
   const counterText = `${doneCount}/${summary.total}`;
@@ -253,8 +255,18 @@ export function TaskChecklist({
         </span>
       </button>
 
-      <div className="tcheck-bar" aria-hidden="true">
-        <div className={"tcheck-bar-fill st-" + summary.state} style={{ width: `${summary.percent}%` }} />
+      <div
+        className={"tcheck-bar" + (isMoving ? " is-moving" : "") + (paused ? " is-waiting" : "")}
+        aria-hidden="true"
+      >
+        <div
+          className={
+            "tcheck-bar-fill st-" +
+            summary.state +
+            (isIndeterminate ? " is-indeterminate" : isMoving ? " is-flowing" : "")
+          }
+          style={isIndeterminate ? undefined : { width: `${summary.percent}%` }}
+        />
       </div>
 
       {open && (

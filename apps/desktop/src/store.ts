@@ -939,7 +939,32 @@ export const actions = {
       set((s) => {
         const nextErr = { ...s.detailErrors };
         delete nextErr[id];
-        return { details: { ...s.details, [id]: d }, detailErrors: nextErr };
+        let nextLive = s.live;
+        if (d.live_progress) {
+          const snap = d.live_progress;
+          const cur = s.live[id] ?? emptyLive();
+          const prev = cur.progress;
+          const merged: LiveProgress = prev
+            ? {
+                ...prev,
+                model: prev.model || snap.model || null,
+                effort: prev.effort || snap.effort || null,
+                startedAt: Math.min(prev.startedAt, snap.started_at || prev.startedAt),
+                frozenAt: prev.frozenAt ?? snap.frozen_at ?? null,
+              }
+            : {
+                stage: snap.stage,
+                label: snap.label,
+                model: snap.model ?? null,
+                effort: snap.effort ?? null,
+                startedAt: snap.started_at,
+                lastActivityAt: snap.last_activity_at,
+                frozenAt: snap.frozen_at ?? null,
+                steps: [{ stage: snap.stage, label: snap.label, at: snap.started_at }],
+              };
+          nextLive = { ...s.live, [id]: { ...cur, progress: merged } };
+        }
+        return { details: { ...s.details, [id]: d }, detailErrors: nextErr, live: nextLive };
       });
     } catch (e) {
       const message = errText(e);

@@ -17,6 +17,8 @@ import { Icon, type IconName } from "./Icon";
 import { PushConfirmDialog } from "./CommitDialog";
 import { useMergeGate } from "./MergeGate";
 import { effortLabel } from "./ModelPicker";
+import { inferEffortFromModel } from "../modelChoice";
+import { normalizePlanPayload, summarizeChecklist } from "../taskChecklist";
 import { workspaceModeLabel } from "../workspaceMode";
 
 export function ProjectDot({ id }: { id: string | null }) {
@@ -89,12 +91,23 @@ function Row({ icon, lead, title, action, children }: { icon?: IconName; lead?: 
 const RowBtn = ({ icon, label, onClick }: { icon: IconName; label: string; onClick: () => void }) =>
   <button type="button" className="btn icon ghost mini" title={label} aria-label={label} onClick={onClick}><Icon name={icon} size={13} /></button>;
 
-/** 运行中的当前进展，单独成块；计时与进展同源于实时事件。 */
+/** 运行中的当前进展，单独成块；计时与进展同源于实时事件，底部附实时进度条。 */
 function RunCard({ taskId, elapsed }: { taskId: string; elapsed: number }) {
   const progress = useProgress(taskId, true, "");
+  const live = useStore((x) => x.live?.[taskId]);
+  const plan = live?.plan ? normalizePlanPayload(live.plan) : null;
+  const planSummary = plan ? summarizeChecklist(plan, true) : null;
+  const pct = planSummary ? planSummary.percent : 0;
+  const indeterminate = !planSummary || pct === 0;
   return <section className="info-card running" aria-label="当前进展">
     <div className="ic-head"><span className="run-dots" aria-hidden="true"><i /><i /><i /></span><span>正在执行</span><b className="ic-time">{clock(elapsed)}</b></div>
     <div className="ic-progress">{progress ? plainText(progress) : "执行中"}</div>
+    <div className="ic-bar" aria-hidden="true">
+      <div
+        className={"ic-bar-fill" + (indeterminate ? " is-indeterminate" : " is-flowing")}
+        style={indeterminate ? undefined : { width: `${pct}%` }}
+      />
+    </div>
   </section>;
 }
 
@@ -184,26 +197,27 @@ export function SessionInfo({ detail, project, glance, remoteUrl, close, act = {
   const lastEffortUsage = usage.findLast((u) => sessionTurnIds.has(u.turn_id) && !!u.effort);
   const forkMatch = detail.fork?.source_engine === s.engine ? detail.fork : null;
   const agentCfg = agents.find((a) => a.id === s.engine);
-  const displayModel =
-    bill?.model ||
-    live?.progress?.model ||
-    lastModelUsage?.model ||
-    forkMatch?.model ||
-    agentCfg?.default_model ||
-    null;
-  const displayEffort =
-    bill?.effort ||
-    live?.progress?.effort ||
-    lastEffortUsage?.effort ||
-    forkMatch?.effort ||
-    agentCfg?.default_effort ||
-    null;
   const acceptance = useStore((x) => x.briefs?.[task.id]?.acceptance);
   const checked = acceptanceStatus(acceptance, task.status);
   const execView = resolveTaskExecutionView(task, s, last, live, null, acceptance);
   const now = useNow(execView.shouldTick);
   const clockNow = execView.isStopping ? (execView.frozenAt ?? now) : now;
   const active = execView.isActiveOrStopping && (last?.status === "running" || last?.status === "waiting_input");
+  const displayModel = (active
+    ? live?.progress?.model || bill?.model
+    : bill?.model || live?.progress?.model) ||
+    lastModelUsage?.model ||
+    forkMatch?.model ||
+    agentCfg?.default_model ||
+    null;
+  const displayEffort = (active
+    ? live?.progress?.effort || bill?.effort
+    : bill?.effort || live?.progress?.effort) ||
+    lastEffortUsage?.effort ||
+    forkMatch?.effort ||
+    agentCfg?.default_effort ||
+    inferEffortFromModel(displayModel) ||
+    null;
   const elapsed = turns.reduce((sum, t) => {
     const end = t.ended_at ?? (active && t === last ? clockNow : null);
     return sum + (end != null && t.started_at != null ? Math.max(0, end - t.started_at) : 0);

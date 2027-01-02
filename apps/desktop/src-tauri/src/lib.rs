@@ -2413,7 +2413,9 @@ async fn local_git_commits(
 
 #[tauri::command]
 fn task_detail(st: State<'_, AppState>, id: String) -> CmdResult<TaskDetail> {
-    store(&st).task_detail(&id).map_err(err)
+    let mut detail = store(&st).task_detail(&id).map_err(err)?;
+    detail.live_progress = st.engine.live_progress_of(&id);
+    Ok(detail)
 }
 
 #[tauri::command]

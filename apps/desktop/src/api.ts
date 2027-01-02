@@ -747,11 +747,21 @@ export interface WorkspaceFallbackInfo {
 export interface TaskFork { source_task_id: string; source_title: string; source_engine: string; model: string | null; effort: string | null }
 /** 单对话安全策略（对标 Hermesh：只读 / 每次询问 / 工作区自动 / 全部允许） */
 export type TaskSecurityPolicy = "read_only" | "supervised" | "auto" | "full_access";
+export interface TaskLiveProgress {
+  stage: string;
+  label: string;
+  model?: string | null;
+  effort?: string | null;
+  started_at: number;
+  last_activity_at: number;
+  frozen_at?: number | null;
+}
 export interface TaskDetail {
   source?: TaskSource | null;
   fork?: TaskFork | null;
   workspace_fallback?: WorkspaceFallbackInfo | null;
   security_policy?: TaskSecurityPolicy | null;
+  live_progress?: TaskLiveProgress | null;
   task: Task;
   sessions: Session[];
   turns: Turn[];

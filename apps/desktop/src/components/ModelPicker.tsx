@@ -4,23 +4,12 @@ import { AgentMark } from "./AgentMark";
 import { Fragment, useEffect, useRef, useState } from "react";
 import { agentDisplayName } from "../agent";
 import { api, errText, type AgentConfig, type ModelInfo } from "../api";
-import { choiceKey, fitEffort, loadChoice, resolveChoice, saveChoice, type ModelChoice } from "../modelChoice";
+import { choiceKey, effortLabel, fitEffort, loadChoice, resolveChoice, saveChoice, type ModelChoice } from "../modelChoice";
 import { actions, toast, useStore } from "../store";
 import { Icon } from "./Icon";
 import { Menu } from "./Menu";
 
-const EFFORT: Record<string, string> = {
-  none: "不推理",
-  minimal: "极低",
-  low: "低",
-  medium: "中",
-  high: "高",
-  xhigh: "很高",
-  max: "最高",
-  ultra: "极限",
-  persistent: "持续",
-};
-export const effortLabel = (e: string | null | undefined) => (e ? EFFORT[e] ?? e : "");
+export { effortLabel };
 
 const cache = new Map<string, ModelInfo[]>();
 const inflight = new Map<string, Promise<ModelInfo[]>>();

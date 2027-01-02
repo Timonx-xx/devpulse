@@ -658,6 +658,11 @@ h3 { font-size: var(--fs-body); margin: 24px 0 8px; padding: 0 2px; display: fle
 .live-row { display: flex; align-items: center; gap: 8px; min-height: 26px; overflow: hidden; white-space: nowrap; } .live-row code { overflow: hidden; text-overflow: ellipsis; }
 .working { display: flex; align-items: center; gap: 8px; margin: 16px 0; font-size: var(--fs-reading); } .working time { color: var(--text-tertiary); font-size: var(--fs-body); font-variant-numeric: tabular-nums; }
 .working .run-dots i { width: 4px; height: 4px; }
+.live-status-card .working { margin: 12px 0 8px; }
+.live-bar { position: relative; height: 3px; border-radius: var(--r-pill); background: var(--border-subtle); overflow: hidden; margin-bottom: 8px; }
+.live-bar-fill { position: relative; height: 100%; border-radius: var(--r-pill); background: var(--accent); overflow: hidden; transition: width var(--t-mid) var(--ease); }
+.live-bar-fill.is-indeterminate { width: 36%; will-change: transform; }
+.live-bar-fill.is-flowing::after { content: ""; position: absolute; inset: 0; background: linear-gradient(90deg, transparent, var(--bg-canvas), transparent); opacity: .48; will-change: transform; }
 .loading { display: inline-flex; align-items: center; gap: 8px; font-size: var(--fs-body); } .loading .run-dots i { background: var(--text-tertiary); }
 .shimmer { background: linear-gradient(90deg, var(--text-tertiary) 30%, var(--text-primary) 50%, var(--text-tertiary) 70%); background-size: 200% 100%; -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent; animation: shimmer 2.5s linear infinite; }
 @keyframes shimmer { from { background-position: 200% 0; } to { background-position: -200% 0; } }
@@ -696,11 +701,13 @@ h3 { font-size: var(--fs-body); margin: 24px 0 8px; padding: 0 2px; display: fle
 .tcheck-count.st-failed { color: var(--danger-text); }
 .tcheck-chev { flex: none; color: var(--text-tertiary); transition: transform var(--t-fast) var(--ease); transform: rotate(-90deg); }
 .tcheck.is-open .tcheck-chev { transform: rotate(0deg); }
-.tcheck-bar { height: 2px; background: var(--border-subtle); overflow: hidden; }
-.tcheck-bar-fill { height: 100%; background: var(--text-tertiary); transition: width var(--t-mid) var(--ease), background var(--t-fast) var(--ease); }
+.tcheck-bar { position: relative; height: 3px; background: var(--border-subtle); overflow: hidden; }
+.tcheck-bar-fill { position: relative; height: 100%; overflow: hidden; background: var(--text-tertiary); transition: width var(--t-mid) var(--ease), background var(--t-fast) var(--ease); }
 .tcheck-bar-fill.st-running { background: var(--accent); }
 .tcheck-bar-fill.st-completed { background: var(--success); }
 .tcheck-bar-fill.st-failed { background: var(--danger); }
+.tcheck-bar-fill.is-indeterminate { width: 36%; border-radius: var(--r-pill); will-change: transform; }
+.tcheck-bar-fill.is-flowing::after { content: ""; position: absolute; inset: 0; background: linear-gradient(90deg, transparent, var(--bg-canvas), transparent); opacity: .48; will-change: transform; }
 .tcheck-body { padding: 6px 8px 8px; }
 .tcheck-note { margin: 0 4px 6px; padding: 4px 8px; border-radius: var(--r-sm); background: var(--fill-hover); font-size: var(--fs-caption); line-height: 17px; color: var(--text-secondary); }
 .tcheck-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; max-height: 224px; overflow-y: auto; }
@@ -725,8 +732,16 @@ h3 { font-size: var(--fs-body); margin: 24px 0 8px; padding: 0 2px; display: fle
 @media (prefers-reduced-motion: no-preference) {
   .tcheck-dot-active { animation: tcheck-pulse 1.6s ease-in-out infinite; }
   .tcheck-ring.is-running .tcheck-ring-core { animation: tcheck-pulse 1.6s ease-in-out infinite; }
+  .tcheck:not(.is-waiting) .tcheck-ring.is-running > svg { animation: tcheck-ring-spin 2.4s linear infinite; }
+  .tcheck-bar-fill.is-indeterminate,
+  .live-bar-fill.is-indeterminate { animation: dp-bar-glide 1.5s cubic-bezier(.4, 0, .2, 1) infinite; }
+  .tcheck-bar-fill.is-flowing::after,
+  .live-bar-fill.is-flowing::after { animation: dp-bar-sweep 1.8s linear infinite; }
 }
 @keyframes tcheck-pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: .55; transform: scale(.86); } }
+@keyframes tcheck-ring-spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+@keyframes dp-bar-glide { 0% { transform: translateX(-110%); } 100% { transform: translateX(300%); } }
+@keyframes dp-bar-sweep { 0% { transform: translateX(-100%); } 100% { transform: translateX(200%); } }
 
 /* ---------- 会话选字回复与持久化高亮 ---------- */
 .sel-toolbar { position: fixed; z-index: 165; display: inline-flex; align-items: center; gap: 2px; padding: 4px; border-radius: var(--r-lg); animation: pop var(--t-mid) var(--ease); }

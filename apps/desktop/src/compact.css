@@ -94,10 +94,10 @@ html[data-os] .drift-card { max-width: 320px; padding: 8px 10px 6px; }
 html[data-os] .drift-card :is(b, small) { display: block; overflow-wrap: anywhere; line-height: 18px; }
 html[data-os] .drift-card small { font-size: var(--fs-caption); color: var(--text-tertiary); }
 html[data-os] .drift-card small.bad { color: var(--danger-text); }
-/* 进度：一行摘要，等待审批时停用蓝色 */
+/* 进度：一行摘要 + 细进度轨，等待审批时停用蓝色与动效 */
 html[data-os] .tcheck-dock { border-color: var(--border-subtle); background: var(--bg-surface); box-shadow: none; }
 html[data-os] .tcheck-head { min-height: 34px; }
-html[data-os] .tcheck-bar { display: none; }
+html[data-os] .tcheck-bar { display: block; }
 html[data-os] :is(.tcheck-title, .tcheck-preview.is-live) { font-weight: var(--fw-medium); }
 html[data-os] .tcheck.is-collapsed :is(.tcheck-title, .tcheck-sep) { display: none; }
 html[data-os] .tcheck-count.st-running { color: var(--text-tertiary); }
@@ -105,6 +105,9 @@ html[data-os] .tcheck-row.is-in_progress { background: none; }
 html[data-os] .tcheck-row.is-in_progress .tcheck-step-badge { background: none; box-shadow: none; }
 html[data-os] .tcheck.is-waiting .tcheck-ring-arc { stroke: var(--light-attention); }
 html[data-os] .tcheck.is-waiting :is(.tcheck-ring-core, .tcheck-dot-active) { fill: var(--light-attention); background: var(--light-attention); box-shadow: none; animation: none; }
+html[data-os] .tcheck.is-waiting .tcheck-ring > svg { animation: none; }
+html[data-os] .tcheck.is-waiting .tcheck-bar-fill { background: var(--light-attention); animation: none; }
+html[data-os] .tcheck.is-waiting .tcheck-bar-fill::after { display: none; }
 html[data-os] .tcheck.is-waiting .tcheck-step-badge { display: none; }
 html[data-os] .tcheck.is-waiting .tcheck-state-tag { background: var(--warning-subtle); color: var(--warning-text); }
 /* 运行状态：点分隔的一行文字；久无输出时由提醒接替 */

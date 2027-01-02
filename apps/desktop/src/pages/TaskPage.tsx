@@ -50,6 +50,7 @@ import { KbContextBill, type L2ExpandedItem } from "../components/KbContextBill"
 import { useExpertFlags } from "../expertMode";
 import { BotFeedback, useBotTimes } from "../components/PrivateBots";
 import { AgentPicker, ModelPicker, useAgentModel } from "../components/ModelPicker";
+import { effortLabel, inferEffortFromModel } from "../modelChoice";
 import { AgentReadyGuardBanner, checkLocalAgentReadiness } from "../components/AgentReadyGuard";
 import { clock, fmtTok, useNow } from "../time";
 import { Icon } from "../components/Icon";
@@ -796,6 +797,18 @@ export function TaskPage({ taskId }: { taskId: string }) {
                 }}
                 live={live}
                 usage={detail.usage.find((u) => u.turn_id === t.id)}
+                fallbackModel={
+                  detail.usage.findLast((u) => !!u.model)?.model ??
+                  (detail.fork?.source_engine === session.engine ? detail.fork.model : null) ??
+                  agents.find((a) => a.id === session.engine)?.default_model ??
+                  null
+                }
+                fallbackEffort={
+                  detail.usage.findLast((u) => !!u.effort)?.effort ??
+                  (detail.fork?.source_engine === session.engine ? detail.fork.effort : null) ??
+                  agents.find((a) => a.id === session.engine)?.default_effort ??
+                  null
+                }
               />
             ))}
             {deviceId === session.exec_device && !running && lastTurn && ["completed", "failed", "interrupted"].includes(lastTurn.status) &&
@@ -812,6 +825,16 @@ export function TaskPage({ taskId }: { taskId: string }) {
                 agentName={agentDisplayName(session.engine, agents)}
                 startedAt={live.progress?.startedAt ?? task.created_at}
                 live={live}
+                fallbackModel={
+                  (detail.fork?.source_engine === session.engine ? detail.fork.model : null) ??
+                  agents.find((a) => a.id === session.engine)?.default_model ??
+                  null
+                }
+                fallbackEffort={
+                  (detail.fork?.source_engine === session.engine ? detail.fork.effort : null) ??
+                  agents.find((a) => a.id === session.engine)?.default_effort ??
+                  null
+                }
                 stopping={stopping}
                 onCancel={handleForceStop}
               />
@@ -1041,6 +1064,8 @@ export function LiveStatusCard({
   startedAt,
   live,
   usage,
+  fallbackModel,
+  fallbackEffort,
   planStep,
   retryPrompt,
   onCancel,
@@ -1054,6 +1079,8 @@ export function LiveStatusCard({
   startedAt: number | null;
   live: ReturnType<typeof liveOf>;
   usage?: TurnUsage;
+  fallbackModel?: string | null;
+  fallbackEffort?: string | null;
   planStep?: string;
   retryPrompt?: string;
   onCancel?: () => void | Promise<void>;
@@ -1090,8 +1117,18 @@ export function LiveStatusCard({
   const toolRunning = Object.keys(live.running).length > 0;
   const stalled = !isStopping && !waitingInput && idleMs >= (toolRunning ? Math.max(stallThresholdMs, TOOL_STALL_THRESHOLD_MS) : stallThresholdMs);
 
-  const activeModel = progress?.model || usage?.model || null;
-  const activeEffort = progress?.effort || usage?.effort || null;
+  const activeModel = progress?.model || usage?.model || fallbackModel || null;
+  const activeEffort =
+    progress?.effort ||
+    usage?.effort ||
+    fallbackEffort ||
+    inferEffortFromModel(activeModel) ||
+    null;
+  const activeEffortText = effortLabel(activeEffort);
+  const planNorm = useMemo(() => (live.plan ? normalizePlanPayload(live.plan) : null), [live.plan]);
+  const planSummary = useMemo(() => (planNorm ? summarizeChecklist(planNorm, true) : null), [planNorm]);
+  const barPercent = planSummary ? planSummary.percent : 0;
+  const barIndeterminate = !planSummary || barPercent === 0;
   const activeStage = progress?.stage ?? "streaming";
   const activeLabel = external && isStopping ? "正在终止…" : disconnected ? "连接中断，等待心跳" : external && waitingInput ? "等待回答" : isStopping
     ? (progress?.stage === "stopping" && progress?.label ? progress.label : "正在终止并回收子进程…")
@@ -1130,11 +1167,31 @@ export function LiveStatusCard({
           {isStopping ? <Icon name="stop" size={13} /> : <span className="run-dots"><i /><i /><i /></span>}
           <span className={isStopping ? "" : "shimmer"}>{activeLabel}</span>
           <span className="pill">{agentName}</span>
-          {activeModel && <span className="pill">{activeModel}</span>}
-          {activeEffort && <span className="pill">{activeEffort}</span>}
+          {activeModel && <span className="pill" data-testid="live-model">{activeModel}</span>}
+          {activeEffortText && (
+            <span className="pill" data-testid="live-effort" title={`推理强度：${activeEffortText}`}>
+              强度 {activeEffortText}
+            </span>
+          )}
           <time className="muted small" data-testid="live-elapsed-time">已用时 {clock(elapsedMs)}</time>
         </div>
       </div>
+      {!isStopping && !stalled && (
+        <div
+          className="live-bar"
+          data-testid="live-progress-bar"
+          role="progressbar"
+          aria-label="当前执行进度"
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={barIndeterminate ? undefined : barPercent}
+        >
+          <div
+            className={"live-bar-fill" + (barIndeterminate ? " is-indeterminate" : " is-flowing")}
+            style={barIndeterminate ? undefined : { width: `${barPercent}%` }}
+          />
+        </div>
+      )}
       {steps.length > 0 && (
         <div className="row-flex small muted" style={{ flexWrap: "wrap", gap: 6, marginTop: 6 }}>
           {steps.map((s, idx) => {
@@ -1461,8 +1518,12 @@ function TurnView({
   onSwitchAgent,
   live,
   usage,
+  fallbackModel,
+  fallbackEffort,
 }: {
   usage?: TurnUsage;
+  fallbackModel?: string | null;
+  fallbackEffort?: string | null;
   agentId: string;
   agentName: string;
   turn: Turn;
@@ -1610,6 +1671,8 @@ function TurnView({
           startedAt={turn.started_at}
           live={live}
           usage={usage}
+          fallbackModel={fallbackModel}
+          fallbackEffort={fallbackEffort}
           planStep={liveActiveStep}
           retryPrompt={turn.prompt}
           stopping={stopping}
@@ -2365,6 +2428,7 @@ function Composer({
   const agents = useStore((s) => s.agents);
   const globalMode = useStore((s) => s.settings?.mode);
   const live = useStore((s) => liveOf(s, taskId));
+  const detailUsage = useStore((s) => s.details?.[taskId]?.usage);
   const [agentId, setAgentId] = useState<string>(sessionEngine);
   const [localPolicy, setLocalPolicy] = useState<TaskSecurityPolicy | null>(securityPolicy);
   const [savingPolicy, setSavingPolicy] = useState(false);
@@ -2575,20 +2639,44 @@ function Composer({
         <div className="cmp-bar">
           <div className="bar-start">
             <button className="btn icon ghost attach" title="添加图片或文件" aria-label="添加图片或文件" onClick={att.choose}><Icon name="plus" size={18} /></button>
-            {running && (
-              <span className="as-text">
-                <AgentMark engine={sessionEngine} name={agentDisplayName(sessionEngine, agents)} />
-                {agentDisplayName(sessionEngine, agents)}
-                {(live.progress?.model || (agentId === sessionEngine && modelChoice.model)) && (
-                  <small>
-                    · {live.progress?.model || modelChoice.model}
-                    {(live.progress?.effort || modelChoice.effort) ? ` (${live.progress?.effort || modelChoice.effort})` : ""}
-                  </small>
-                )}
-              </span>
-            )}
-            {!running && relayLeg === null && <AgentPicker value={agentId} onChange={onSelectAgent} />}
-            {!running && relayLeg === null && <ModelPicker agentId={agentId} value={modelChoice} onChange={onChangeModel} />}
+            {(running || preparing) && (() => {
+              const sessionAgentCfg = agents.find((a) => a.id === sessionEngine);
+              const lastModel = detailUsage?.findLast((u) => !!u.model)?.model ?? null;
+              const lastEffort = detailUsage?.findLast((u) => !!u.effort)?.effort ?? null;
+              const liveModel =
+                live.progress?.model ||
+                lastModel ||
+                (agentId === sessionEngine ? modelChoice.model : null) ||
+                (fork?.source_engine === sessionEngine ? fork.model : null) ||
+                sessionAgentCfg?.default_model ||
+                null;
+              const liveEffort =
+                live.progress?.effort ||
+                lastEffort ||
+                (agentId === sessionEngine ? modelChoice.effort : null) ||
+                (fork?.source_engine === sessionEngine ? fork.effort : null) ||
+                sessionAgentCfg?.default_effort ||
+                inferEffortFromModel(liveModel) ||
+                null;
+              const liveEffortText = effortLabel(liveEffort);
+              return (
+                <span className="as-text" data-testid="composer-live-status">
+                  <AgentMark engine={sessionEngine} name={agentDisplayName(sessionEngine, agents)} />
+                  <span>{agentDisplayName(sessionEngine, agents)}</span>
+                  {(liveModel || liveEffortText) && (
+                    <small
+                      data-testid="composer-live-model"
+                      title={`模型：${liveModel ?? "默认"} · 推理强度：${liveEffortText || "未上报"}`}
+                    >
+                      {liveModel ? `· ${liveModel}` : ""}
+                      {liveEffortText ? ` · 强度 ${liveEffortText}` : ""}
+                    </small>
+                  )}
+                </span>
+              );
+            })()}
+            {!running && !preparing && relayLeg === null && <AgentPicker value={agentId} onChange={onSelectAgent} />}
+            {!running && !preparing && relayLeg === null && <ModelPicker agentId={agentId} value={modelChoice} onChange={onChangeModel} />}
             {!sessionEngine.startsWith("bot:") && relayLeg === null && (
               <SecurityPolicyPicker
                 value={effectivePolicy}

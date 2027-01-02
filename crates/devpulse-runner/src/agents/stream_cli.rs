@@ -305,6 +305,7 @@ pub struct ObservedRateWindow {
 pub enum StreamCliEvent {
     SessionId(String),
     Model(String),
+    Effort(String),
     Delta { item_id: String, kind: String, text: String },
     Reasoning(String),
     AgentText(String),
@@ -1551,6 +1552,16 @@ pub fn process_json_event(
         "system" => {
             if let Some(model) = v.get("model").and_then(Value::as_str).filter(|s| !s.is_empty()) {
                 on_event(StreamCliEvent::Model(model.to_string()));
+            }
+            if let Some(effort) = v
+                .get("effort")
+                .or_else(|| v.get("reasoning_effort"))
+                .or_else(|| v.get("reasoningEffort"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                on_event(StreamCliEvent::Effort(effort.to_string()));
             }
         }
         "stream_event" => {
