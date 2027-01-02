@@ -510,6 +510,8 @@ struct PendingApproval {
     danger_reason: Option<String>,
     /// 是否仅限桌面端（或手机签批）确认，禁止 Bot 代批准
     desktop_only: bool,
+    /// 是否由私人 Bot 托管该任务
+    bot_managed: bool,
 }
 
 struct AcpActiveTurn {
@@ -5319,6 +5321,7 @@ impl Engine {
                 dangerous: assessment.dangerous,
                 danger_reason: assessment.danger_reason.clone(),
                 desktop_only: assessment.desktop_only,
+                bot_managed: is_bot_task,
             },
         );
         let title = params
@@ -6166,6 +6169,7 @@ impl Engine {
                             dangerous: assessment.dangerous,
                             danger_reason: assessment.danger_reason.clone(),
                             desktop_only: assessment.desktop_only,
+                            bot_managed: is_bot_task,
                         },
                     );
                     let payload = json!({
@@ -7399,6 +7403,71 @@ impl Engine {
             .approvals
             .values()
             .any(|a| a.task_id == task_id)
+    }
+
+    /// 该任务是否存在需要桌面人工确认（非 Bot 可免打扰代审）的待审批请求。
+    pub fn has_desktop_pending_approval_for_task(&self, task_id: &str) -> bool {
+        lock(&self.rt)
+            .approvals
+            .values()
+            .any(|a| a.task_id == task_id && !(a.bot_managed && !a.desktop_only))
+    }
+
+    /// 列出指定任务当前所有待审批的结构化快照（按 UUIDv7 时间升序，最后一项为最新待审批），
+    /// 供 `TaskDetail.pending_approvals` 回填，防止前端漏接事件或被刷新覆盖导致审批卡不可见。
+    pub fn pending_approval_snapshots_for_task(&self, task_id: &str) -> Vec<PendingApprovalSnapshot> {
+        let mut items: Vec<(String, PendingApprovalSnapshot)> = lock(&self.rt)
+            .approvals
+            .iter()
+            .filter(|(_, a)| a.task_id == task_id)
+            .map(|(aid, a)| {
+                let command = a
+                    .params
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .or_else(|| a.params.pointer("/toolCall/title").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let reason = a
+                    .params
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .or_else(|| a.params.pointer("/toolCall/kind").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let grant_root = a
+                    .params
+                    .get("grantRoot")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let can_bot_approve = a.bot_managed && !a.desktop_only;
+                (
+                    aid.clone(),
+                    PendingApprovalSnapshot {
+                        approval_id: aid.clone(),
+                        turn_id: a.turn_id.clone(),
+                        method: a.method.clone(),
+                        command,
+                        reason,
+                        grant_root,
+                        dangerous: a.dangerous,
+                        danger_reason: a.danger_reason.clone(),
+                        bot_managed: a.bot_managed,
+                        can_bot_approve,
+                        approval_location: Some(
+                            if can_bot_approve { "desktop_or_bot" } else { "desktop_only" }.into(),
+                        ),
+                        params: a.params.clone(),
+                    },
+                )
+            })
+            .collect();
+        items.sort_by(|a, b| a.0.cmp(&b.0));
+        items.into_iter().map(|(_, v)| v).collect()
     }
 
     /// 统一评估某任务审批请求的风险级别与是否必须留在桌面确认。
@@ -9127,6 +9196,7 @@ impl Engine {
                 dangerous: assessment.dangerous,
                 danger_reason: assessment.danger_reason.clone(),
                 desktop_only: assessment.desktop_only,
+                bot_managed: is_bot_task,
             },
         );
         let payload = json!({
@@ -12314,6 +12384,7 @@ for raw in sys.stdin:
             dangerous: false,
             danger_reason: None,
             desktop_only: false,
+            bot_managed: false,
         });
         assert!(engine.respond_approval("ap", "accept").await.is_err());
         assert!(engine.approval_pending("ap"), "没送达时保留，可再次批准");
@@ -12366,6 +12437,7 @@ for raw in sys.stdin:
                 dangerous: false,
                 danger_reason: None,
                 desktop_only: false,
+                bot_managed: false,
             });
         }
         for intent in ["auto", "steer"] {
@@ -12471,6 +12543,7 @@ for raw in sys.stdin:
             dangerous: false,
             danger_reason: None,
             desktop_only: false,
+            bot_managed: false,
         };
         {
             let mut rt = lock(&engine.rt);
@@ -13011,6 +13084,67 @@ print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "re
             }
             other => panic!("期望 TaskProgress，实际 {other:?}"),
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_approval_snapshots_and_desktop_flag_reflect_runtime_approvals() {
+        let dir = std::env::temp_dir().join(format!("dp-appr-snap-{}", devpulse_core::ids::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let engine = Engine::new(store.clone(), dir.clone(), Arc::new(|_| {}));
+
+        {
+            let mut rt = lock(&engine.rt);
+            rt.approvals.insert(
+                "01-ap-bot-quiet".into(),
+                PendingApproval {
+                    rpc_id: json!(1),
+                    method: "item/commandExecution/requestApproval".into(),
+                    params: json!({"command": "cargo test", "reason": "跑测试"}),
+                    task_id: "task-bot".into(),
+                    turn_id: "turn-1".into(),
+                    backend: ApprovalBackend::Codex,
+                    dangerous: false,
+                    danger_reason: None,
+                    desktop_only: false,
+                    bot_managed: true,
+                },
+            );
+            rt.approvals.insert(
+                "02-ap-desktop".into(),
+                PendingApproval {
+                    rpc_id: json!(2),
+                    method: "session/request_permission".into(),
+                    params: json!({"toolCall": {"title": "rm -rf /tmp/demo", "kind": "execute"}}),
+                    task_id: "task-desktop".into(),
+                    turn_id: "turn-2".into(),
+                    backend: ApprovalBackend::Codex,
+                    dangerous: true,
+                    danger_reason: Some("危险命令：递归删除文件".into()),
+                    desktop_only: true,
+                    bot_managed: true,
+                },
+            );
+        }
+
+        // Bot 可静默代审任务不算桌面待处理，但打开详情时快照依然可见
+        assert!(!engine.has_desktop_pending_approval_for_task("task-bot"));
+        let bot_snaps = engine.pending_approval_snapshots_for_task("task-bot");
+        assert_eq!(bot_snaps.len(), 1);
+        assert!(bot_snaps[0].bot_managed && bot_snaps[0].can_bot_approve);
+        assert_eq!(bot_snaps[0].command.as_deref(), Some("cargo test"));
+
+        // 危险操作桌面确认任务必须计入桌面待处理并返回完整快照
+        assert!(engine.has_desktop_pending_approval_for_task("task-desktop"));
+        let desk_snaps = engine.pending_approval_snapshots_for_task("task-desktop");
+        assert_eq!(desk_snaps.len(), 1);
+        assert_eq!(desk_snaps[0].approval_id, "02-ap-desktop");
+        assert_eq!(desk_snaps[0].command.as_deref(), Some("rm -rf /tmp/demo"));
+        assert!(desk_snaps[0].dangerous);
+        assert!(!desk_snaps[0].can_bot_approve);
+        assert_eq!(desk_snaps[0].approval_location.as_deref(), Some("desktop_only"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
