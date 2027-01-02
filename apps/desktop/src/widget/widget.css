@@ -162,8 +162,8 @@ html.widget-window #root {
 .kitten-coat { fill: var(--paper); }
 .kitten-toy { stroke: #4986db; }
 .theme-dark .kitten-toy { stroke: #8bb8ff; }
-.kitten-head { transform-origin: 690px 524px; transition: transform 220ms ease-out; }
-.kitten-tail { transform-origin: 284px 664px; transition: transform 300ms ease-out; }
+.kitten-head { transform-origin: 690px 524px; transition: transform 320ms ease-out; }
+.kitten-tail { transform-origin: 284px 664px; transition: transform 420ms ease-out; }
 .kitten[data-awake="true"] .kitten-tail { transform: rotate(10deg); }
 .kitten[data-awake="true"] .kitten-head,
 .kitten[data-mood="attention"] .kitten-head { transform: rotate(-8deg); }
@@ -172,7 +172,7 @@ html.widget-window #root {
 
 
 .wgt-stage[data-mode="relay"][data-animate="true"] .kitten-head {
-  animation: wgt-relay-watch 2s ease-in-out infinite;
+  animation: wgt-relay-watch 4s ease-in-out infinite;
 }
 @keyframes wgt-relay-watch {
   0%, 100% { transform: rotate(-2deg); }
@@ -211,7 +211,7 @@ html.widget-window #root {
   }
 }
 
-/* ========== 接力：毛线球沿抛物线从上一棒抛进当前棒（2.0s，直线位移与拱高分两层） ========== */
+/* ========== 接力：毛线球沿抛物线从上一棒抛进当前棒（4.0s 舒缓节奏，直线位移与拱高分两层） ========== */
 .relay-arc { fill: none; stroke: var(--relay-idle); stroke-width: 10; stroke-linecap: round; stroke-dasharray: 20 24; }
 .relay-arc.tail, .relay-arc.ok { stroke: var(--trail-stroke); }
 .relay-arc.now { stroke: var(--accent); opacity: 0.62; }
@@ -227,12 +227,12 @@ html.widget-window #root {
 .relay-more text { fill: var(--text-tertiary); }
 .relay-more.is-done circle { stroke: var(--relay-ok); stroke-dasharray: none; }
 .relay-more.is-done text { fill: var(--success-text); }
-.relay-ripple { fill: none; stroke: var(--accent); stroke-width: 9; opacity: 0; animation: wgt-relay-ripple 2s ease-out infinite; }
-.relay-catch { animation: wgt-relay-catch 2s linear infinite; will-change: transform; }
-.relay-x { opacity: 0; animation: wgt-relay-x 2s linear infinite; will-change: transform, opacity; }
-.relay-y { animation: wgt-relay-y 2s linear infinite; will-change: transform; }
-.relay-x.g1, .relay-y.g1 { animation-delay: 0.07s; }
-.relay-x.g2, .relay-y.g2 { animation-delay: 0.14s; }
+.relay-ripple { fill: none; stroke: var(--accent); stroke-width: 9; opacity: 0; animation: wgt-relay-ripple 4s ease-out infinite; }
+.relay-catch { animation: wgt-relay-catch 4s linear infinite; will-change: transform; }
+.relay-x { opacity: 0; animation: wgt-relay-x 4s linear infinite; will-change: transform, opacity; }
+.relay-y { animation: wgt-relay-y 4s linear infinite; will-change: transform; }
+.relay-x.g1, .relay-y.g1 { animation-delay: 0.14s; }
+.relay-x.g2, .relay-y.g2 { animation-delay: 0.28s; }
 
 
 @keyframes wgt-relay-x {

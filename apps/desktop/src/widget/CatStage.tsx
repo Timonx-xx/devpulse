@@ -211,20 +211,21 @@ export function CatStage({
     const transition = !paused && !hidden && !reducedMotion && count === 1 &&
       start.balls.length === 1 && elapsed.current === 0 && start.y !== first.y;
     let id = 0, duration = 0, last = 0;
+    const transitionMs = 600;
     function draw(now: number) {
       const dt = last ? Math.min(now - last, 60) : 0;
       last = now;
       duration += dt;
-      if (moving && (!transition || duration >= 400)) elapsed.current += dt;
+      if (moving && (!transition || duration >= transitionMs)) elapsed.current += dt;
       const next = paused && shouldAnimate && start.balls.length === count && !reducedMotion
         ? start : yarnPose(elapsed.current, count, status);
-      if (transition && duration < 400) {
-        const t = duration / 400;
+      if (transition && duration < transitionMs) {
+        const t = duration / transitionMs;
         const f = t * t * (3 - 2 * t);
         for (const k of ["y", "lean", "curl"] as const) next[k] = start[k] + (next[k] - start[k]) * f;
         next.balls[0].y = next.y + (start.balls[0].y - start.y) * (1 - f);
         next.balls[0].x += (start.balls[0].x - next.balls[0].x) * (1 - f);
-        if (status === "failed") next.balls[0].x += Math.sin(t * 18) * Math.sin(t * Math.PI) * 23;
+        if (status === "failed") next.balls[0].x += Math.sin(t * 14) * Math.sin(t * Math.PI) * 23;
         if (status === "unread") next.balls[0].y -= Math.sin(t * Math.PI) * 88;
       }
       pose.current = next;
@@ -239,7 +240,7 @@ export function CatStage({
         el.setAttribute("transform", `translate(${x} ${y})`);
         textures[i]?.setAttribute("transform", `rotate(${(next.y - y) * .09})`);
       });
-      if (moving || (transition && duration < 400)) id = requestAnimationFrame(draw);
+      if (moving || (transition && duration < transitionMs)) id = requestAnimationFrame(draw);
     }
     draw(0);
     return () => cancelAnimationFrame(id);

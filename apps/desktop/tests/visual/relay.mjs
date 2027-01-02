@@ -95,9 +95,9 @@ const TOSS = `(() => {
   const x = document.querySelector(".relay-x.g0"), y = x?.firstElementChild;
   if (matchMedia("(prefers-reduced-motion: reduce)").matches) { if (x) throw new Error("减弱动态效果时仍在抛球"); return; }
   const at = (el, ms) => { const a = el.getAnimations()[0]; a.pause(); a.currentTime = ms; const m = new DOMMatrix(getComputedStyle(el).transform); return [Math.round(m.e), Math.round(m.f)]; };
-  const got = JSON.stringify([at(x, 100), at(y, 100), at(x, 640), at(y, 640), at(x, 1120), at(y, 1120)]);
+  const got = JSON.stringify([at(x, 200), at(y, 200), at(x, 1280), at(y, 1280), at(x, 2240), at(y, 2240)]);
   if (got !== "[[0,0],[0,0],[93,-100],[0,-195],[185,-200],[0,0]]") throw new Error("抛球轨迹不对 " + got);
-  at(x, 640); at(y, 640);
+  at(x, 1280); at(y, 1280);
 })()`;
 export function relayMotionScenes(now) {
   const w = widgetTask, toss = widgetScene("widget-relay-run", [w("a", "running", RELAYS.run)]);

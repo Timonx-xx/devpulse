@@ -1,5 +1,12 @@
 // @vitest-environment happy-dom
-import { pawThread, yarnPose } from "../src/widget/yarnMotion";
+import {
+  MULTI_TOSS_BEAT_MS,
+  SINGLE_TOSS_CYCLE_MS,
+  SINGLE_TOSS_FLIGHT_MS,
+  SINGLE_TOSS_LAUNCH_MS,
+  pawThread,
+  yarnPose,
+} from "../src/widget/yarnMotion";
 import { agentAsset } from "../src/components/agentAssets";
 import { KNOWN_AGENT_YARN_TONES, WIDGET_STAGE_METRICS } from "../src/widget/widgetModel";
 import { act } from "react";
@@ -494,7 +501,8 @@ describe("前爪拨球与品牌毛线球", () => {
   it("线头固定在前爪，另一端随球移动", () => {
     expect(pawThread(0, { x: 1030, y: 524 }, 192)).toMatch(/^M855 798 C.* 1030 524$/);
     for (const count of [1, 2, 3]) {
-      for (let ms = 0; ms < 2400; ms += 20) {
+      const span = count === 1 ? SINGLE_TOSS_CYCLE_MS : count * MULTI_TOSS_BEAT_MS;
+      for (let ms = 0; ms < span; ms += 40) {
         const { balls, y, curl } = yarnPose(ms, count, "running");
         for (const ball of balls) {
           const d = pawThread(Math.min(0, (y - 625) / 32), ball, curl);
@@ -506,21 +514,25 @@ describe("前爪拨球与品牌毛线球", () => {
     }
   });
 
-  it("起抛、落回和卸力共用拨球节拍", () => {
-    for (let ms = 0; ms <= 1860; ms += 5) {
+  it("起抛、落回和卸力共用舒缓拨球节拍", () => {
+    const landMs = SINGLE_TOSS_LAUNCH_MS + SINGLE_TOSS_FLIGHT_MS;
+    expect(SINGLE_TOSS_CYCLE_MS).toBeGreaterThanOrEqual(3600);
+    expect(SINGLE_TOSS_FLIGHT_MS).toBeGreaterThanOrEqual(1000);
+    expect(MULTI_TOSS_BEAT_MS).toBeGreaterThanOrEqual(1600);
+    for (let ms = 0; ms <= SINGLE_TOSS_CYCLE_MS; ms += 10) {
       const { balls: [ball], y } = yarnPose(ms, 1, "running");
-      if (ms > 280 && ms < 840) expect(ball.y).toBeLessThan(y);
+      if (ms > SINGLE_TOSS_LAUNCH_MS && ms < landMs) expect(ball.y).toBeLessThan(y);
       else expect(ball.y).toBeCloseTo(y);
     }
-    expect(yarnPose(840, 1, "running").y).toBeLessThan(yarnPose(980, 1, "running").y);
-    expect(yarnPose(0, 1, "running")).toEqual(yarnPose(1860, 1, "running"));
+    expect(yarnPose(landMs, 1, "running").y).toBeLessThan(yarnPose(2060, 1, "running").y);
+    expect(yarnPose(0, 1, "running")).toEqual(yarnPose(SINGLE_TOSS_CYCLE_MS, 1, "running"));
   });
 
   it("最大尺寸下，悬停放大也不会裁掉球顶", () => {
     const {winH, svgH} = WIDGET_STAGE_METRICS.lg;
     const top = winH - svgH - 6;
     let min = Infinity;
-    for (let ms = 0; ms < 1860; ms++) {
+    for (let ms = 0; ms < SINGLE_TOSS_CYCLE_MS; ms += 2) {
       const {balls, radius} = yarnPose(ms, 1, "running");
       min = Math.min(min, top + (balls[0].y + 35 - radius * 1.035) * svgH / 935);
     }
@@ -529,9 +541,9 @@ describe("前爪拨球与品牌毛线球", () => {
 
   it("2、3 颗球轮流落回爪边，球体在周期内互不重叠", () => {
     for (const count of [2, 3]) {
-      for (let ms = 0; ms < count * 780; ms += 10) {
+      for (let ms = 0; ms < count * MULTI_TOSS_BEAT_MS; ms += 20) {
         const { balls, radius, y } = yarnPose(ms, count, "running");
-        if (ms % 780 === 0) expect(balls.some(b => Math.abs(b.y - y) < .01)).toBe(true);
+        if (ms % MULTI_TOSS_BEAT_MS === 0) expect(balls.some(b => Math.abs(b.y - y) < .01)).toBe(true);
         for (let i = 0; i < balls.length; i++) {
           const a = balls[i], b = balls[(i + 1) % count];
           expect(Math.hypot(a.x - b.x, a.y - b.y)).toBeGreaterThan(2 * radius);
@@ -546,7 +558,7 @@ describe("前爪拨球与品牌毛线球", () => {
       for (const side of ["left", "right"] as const) {
         const regions = computeHitRegions({size, side, hasActiveBalls: true, hasHeadBall: true, hasPopover: false});
         const points = [{x:284,y:90}, {x:522,y:90}, {x:754,y:85}];
-        for (let t = 0; t < 2340; t += 20) {
+        for (let t = 0; t < 3 * MULTI_TOSS_BEAT_MS; t += 40) {
           for (const n of [1,2,3]) points.push(...yarnPose(t,n,"running").balls);
         }
         const missed = points.filter(p => {
