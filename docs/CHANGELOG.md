@@ -1,5 +1,14 @@
 # 变更记录
 
+## devpulse：修复群聊文案与旧 Hub 404 提示、失败卡去重与名称一致、悬浮按钮遮挡及 Windows miaomo-bot 安装（v0.2.177）（Hub 同步：无需升级，跨设备群聊仍需 Schema 15）
+
+- **Hub 同步说明（Schema 仍为 v15）**：本次改动全部位于桌面端、`miaomo-bot` CLI 与安装脚本，不涉及 Hub 数据库迁移或协议变更；跨设备群聊仍需 Hub 升级至 Schema 15。
+- **1. 群聊页文案清理与跨设备对齐（`RoomsPage.tsx`、`rooms.css`）**：清理群聊空态与新建弹窗 2 处「私人 Bot」残留文案；跨设备模式下新建按钮与弹窗标题统一为「新建跨设备群聊」，说明文案改为端到端加密且不再提及「关联项目」，空 Bot 列表明确提示通过当前团队中心绑定。
+- **2. 旧 Hub 跨设备 404 改人话升级提示（`src-tauri/hub.rs`、`RoomsPage.tsx`、`miaomo-bot/personal_room.rs`）**：请求 `/api/mesh` 遇到旧版 Hub 返回 HTTP 404/405（或旧版预个人群接口返回「房间或成员不可用」）时，统一翻译为中文升级指引，暂停后台轮询并提供一键「切回本机群聊」与「重试」入口。
+- **3. 失败卡报错去重与名称一致（`TaskPage.tsx`、`PilotChecklist.tsx`、`pilot.ts`）**：失败回合已由底部失败卡展示完整错误时，自动去重步骤流内重复的 `error` 条目（含 `bot_failed`）；失败卡展开详情时若原始报错与摘要一致不再重复渲染 `<pre>`；`dispatchFailure` 统一使用 Agent 显示名（含已绑定 Bot 名），不再在未扫描 `discoveredAgents` 时回退原始 ID 或向非 Codex Agent 展示 `codex login` / 安装命令，并禁用 `bot:*` 的本机 CLI 探活。
+- **4. 返回分屏悬浮按钮防遮挡（`SplitCanvas.tsx`、`styles.css`、`rooms.css`）**：将 `.split-back` 由 `position: absolute` 右下角悬浮改为正常文档流底栏 `.split-back-bar`，同时移除 `.room-layout` 的 `height: 100%`，避免遮挡群聊「发送」按钮及其他页面右下角控件。
+- **5. Windows `miaomo-bot` CLI 自动安装与 PowerShell 配对（`miaomo-bot/update.rs`、`src-tauri/lib.rs`、`private_bots.rs`、`PrivateBots.tsx`、`botConnect.ts`、`install-bot.ps1`）**：新增 `inspect_installed` 与 `ensure_installed`（校验 SHA-256 与 `--version` 试运行后装入 `%LOCALAPPDATA%\miaomo-bot\miaomo-bot.exe` 并自动写入用户 PATH）；Windows 桌面端启动自动确保安装，「设置 → Bot」检测未安装时展示一键安装与复制安装命令横幅；配对向导「仅终端命令」新增 `Windows PowerShell` / `macOS · Linux` 平台切换，同时加固 `install-bot.ps1` 覆盖运行中 `.exe` 的逻辑。
+
 ## v0.2.176 · 群聊与团队中心
 
 - 个人群支持已绑定 Bot、主 Bot、点名轮次、圆桌讨论、上下文用量、结论卡和派活授权。群聊始终归个人所有，其他成员与管理员无权查看。普通成员可绑定私人 Bot，默认勾选当前团队中本人有权访问的本机项目。

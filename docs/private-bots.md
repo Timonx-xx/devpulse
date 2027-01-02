@@ -121,13 +121,14 @@ miaomo-bot emit --turn <TURN_ID> --kind completed --text '已完成测试计划'
 - `remote start --policy read_only` 开的任务禁止修改文件，完成后直接结束，不需要确认；后续回复仍为只读，需要改代码时显式指定其他 `--policy`。
 - `remote status --task <任务>` 返回任务状态与 `archived`、`archived_at`；归档后的任务仍可查询。需要桌面端 v0.2.173 及以上。
 
-## 升级 miaomo-bot
+## 安装与升级 miaomo-bot
 
-- **自动升级（v0.2.172 起）**：`miaomo-bot` 每天最多检查一次新版，校验 SHA-256 并试运行通过后才替换，失败时保留当前版本。`daemon` 在 macOS / Linux 上升级后自动重启，Windows 在下次启动时生效。设置 `MIAOMO_BOT_AUTO_UPDATE=0` 可关闭；手动升级用 `miaomo-bot update`。
+- **Windows 自动安装与一键安装（v0.2.177 起）**：Windows 桌面端启动后若检测到本机未安装 `miaomo-bot`，会自动从最新正式版下载、校验 SHA-256 并安装到 `%LOCALAPPDATA%\miaomo-bot\miaomo-bot.exe`，同时自动写入当前用户的 `PATH` 环境变量（新开 PowerShell / 终端窗口即可直接使用）；在「设置 → Bot」顶部检测到未安装时也可直接点 **「一键安装 miaomo-bot」** 或复制 PowerShell 安装命令。「连接 Bot」第 2 步「仅终端命令」同步支持切换 **macOS / Linux** 与 **Windows PowerShell**。
+- **自动升级（v0.2.172 起）**：`miaomo-bot` 每天最多检查一次新版，校验 SHA-256 并试运行通过后才替换，失败时保留当前版本。`daemon` 在 macOS / Linux 上升级后自动重启，Windows 在下次启动时生效。设置 `MIAOMO_BOT_AUTO_UPDATE=0` 可关闭自动安装与升级；手动升级用 `miaomo-bot update`。
 - **v0.2.171 及更早的版本**没有自升级能力：
   - 装在本机默认位置（macOS / Linux `~/.local/bin`，Windows `%LOCALAPPDATA%\miaomo-bot`）的，由桌面端启动后自动升级；
   - 桌面端生成的配对命令会先把旧版升级再配对；
-  - 其他服务器上的旧版需手动运行一次安装脚本：`curl -fsSL https://raw.githubusercontent.com/Timonx-xx/miaomo/main/scripts/install-bot.sh | sh`。已在运行的 `daemon` 需重启一次。
+  - 其他服务器上的旧版需手动运行一次安装脚本：macOS / Linux 执行 `curl -fsSL https://raw.githubusercontent.com/Timonx-xx/miaomo/main/scripts/install-bot.sh | sh`，Windows PowerShell 执行 `irm https://raw.githubusercontent.com/Timonx-xx/miaomo/main/scripts/install-bot.ps1 | iex`。已在运行的 `daemon` 需重启一次。
 - **凭据文件权限**：macOS / Linux 为 `0600`；Windows 关闭权限继承，只允许当前用户与 SYSTEM 访问，旧文件在下次读取时自动收紧。
 
 ## 6. 崩溃安全守护（`daemon`）与极简唤醒配置（Wake 2.0）
