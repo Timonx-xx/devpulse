@@ -31,6 +31,7 @@ import { DiffView } from "../components/DiffView";
 import { CommitDialog, PushConfirmDialog } from "../components/CommitDialog";
 import { confirmDialog, promptDialog } from "../components/Modals";
 import { useMergeGate } from "../components/MergeGate";
+import { resolveDisplayMergeTarget } from "../mergeTarget";
 import { startCapsuleFromTask } from "./CapsulesPage";
 import { LOCAL_SNAPSHOTS_ENABLED } from "../localSnapshots";
 import { layout } from "../layout";
@@ -952,6 +953,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
       {panel === "changes" && !foreign && (
         <ChangesPanel
           detail={detail}
+          glance={glance}
           tick={live.diffTick}
           onSideChat={(file, diff) => openSideChat({ context: { file_path: file, source_label: "改动", quote: diff.slice(0, 4000) } })}
           onClose={() => setPanel(null)}
@@ -1004,9 +1006,27 @@ function RaceChip({ taskId }: { taskId: string }) {
   );
 }
 
-/** 工作区概况，顶栏角标、改动条与右侧栏共用一次查询。undefined 读取中，null 不可用。 */
+/** 工作区概况，顶栏角标、改动条与右侧栏共用一次查询；窗口恢复聚焦时自动复核，避免外部合并发版后状态滞后。 */
 function useTaskGlance(id: string, on: boolean, stamp: string): TaskGlance | null | undefined {
   const [got, setGot] = useState<{ id: string; value: TaskGlance | null }>();
+  const [focusTick, setFocusTick] = useState(0);
+  useEffect(() => {
+    if (!on) return;
+    let last = 0;
+    const bump = () => {
+      if (document.visibilityState === "hidden") return;
+      const now = Date.now();
+      if (now - last < 1500) return;
+      last = now;
+      setFocusTick((n) => n + 1);
+    };
+    window.addEventListener("focus", bump);
+    document.addEventListener("visibilitychange", bump);
+    return () => {
+      window.removeEventListener("focus", bump);
+      document.removeEventListener("visibilitychange", bump);
+    };
+  }, [on]);
   useEffect(() => {
     if (!on || !api.taskGlance) return;
     let alive = true;
@@ -1016,7 +1036,7 @@ function useTaskGlance(id: string, on: boolean, stamp: string): TaskGlance | nul
       if (value) actions.cacheDiffTotal?.(id, { additions: value.additions, deletions: value.deletions });
     }, () => { if (alive) setGot({ id, value: null }); });
     return () => { alive = false; };
-  }, [id, on, stamp]);
+  }, [id, on, stamp, focusTick]);
   return !on ? null : got?.id === id ? got.value : undefined;
 }
 
@@ -2742,12 +2762,14 @@ async function confirmSharedDirectory(taskId: string): Promise<boolean> {
 
 function ChangesPanel({
   detail,
+  glance,
   tick,
   onSideChat,
   onClose,
   onWorkspaceChanged,
 }: {
   detail: TaskDetail;
+  glance?: TaskGlance | null;
   tick: number;
   onSideChat?: (file: string, diff: string) => void;
   onClose: () => void;
@@ -2786,7 +2808,8 @@ function ChangesPanel({
     setPreCommitOpen(true);
   };
 
-  const merge = useMergeGate(detail, onWorkspaceChanged);
+  const mergeTarget = resolveDisplayMergeTarget(glance, glance?.project_branch, session.branch);
+  const merge = useMergeGate(detail, onWorkspaceChanged, mergeTarget);
 
   const canGitCommit = session.workspace_mode === "worktree" || session.workspace_mode === "in_place";
   const total = files?.reduce((a, f) => [a[0] + f.additions, a[1] + f.deletions], [0, 0]) ?? [0, 0];
@@ -2828,7 +2851,11 @@ function ChangesPanel({
       {more && (
         <Menu anchor={{ el: moreBtn.current!, align: "right" }} onClose={() => setMore(false)}>
           <MenuItem icon="shield" disabled={!files?.length} onClick={() => { setMore(false); openCommitGate(); }}>偏离检后提交…</MenuItem>
-          {session.workspace_mode === "worktree" && <MenuItem icon="merge" onClick={() => { setMore(false); void merge.open(); }}>合并到主检出…</MenuItem>}
+          {session.workspace_mode === "worktree" && (
+            <MenuItem icon="merge" onClick={() => { setMore(false); void merge.open(mergeTarget); }}>
+              {mergeTarget ? `合并到 ${mergeTarget}…` : "合并到目标分支…"}
+            </MenuItem>
+          )}
         </Menu>
       )}
       {commitOpen && (

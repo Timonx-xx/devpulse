@@ -3,6 +3,7 @@ import { api, type TaskDetail, type TaskGlance, type TaskReport, type TurnItem }
 import { DiffCount } from "./DeliveryCard";
 import { Icon } from "./Icon";
 import { useMergeGate } from "./MergeGate";
+import { resolveDisplayMergeTarget } from "../mergeTarget";
 import { usePane } from "../pane";
 
 // 只统计独立测试命令的退出状态，不用 Agent 文案或复合命令末尾的退出码判断通过。
@@ -61,17 +62,25 @@ export function SessionSummary({ detail, glance, fresh = false, onShowChanges, o
   const [open, setOpen] = useState(false);
   const [enter] = useState(fresh);
   const [mergedTo, setMergedTo] = useState<string | null>(null);
-  const merge = useMergeGate(detail, (target) => { setMergedTo(target); onMerged?.(); });
-  // 合并落在项目目录当前检出的分支上，不一定是默认分支，按钮照实写
+  // 合并默认落在用户指定目标或项目目录当前检出的分支上，按钮照实写并支持在弹窗中切换
   const canMerge = git && session.workspace_mode === "worktree" && !!task.project_id && !!session.branch;
   const step = mergedTo ? "merged" : git ? nextStep(glance, canMerge) : null;
   const [checkout, setCheckout] = useState<string | null>(null);
   useEffect(() => {
+    setMergedTo(null);
+  }, [task.id, glance?.target_ref, glance?.target_pinned]);
+  useEffect(() => {
     if (step !== "merge") return;
+    if (glance?.target_pinned || glance?.project_branch) {
+      setCheckout(glance.project_branch ?? null);
+      return;
+    }
     let active = true;
     api.gitCurrentBranch(`project:${task.project_id}`).then((b) => { if (active) setCheckout(b); }, () => {});
     return () => { active = false; };
-  }, [step, task.project_id]);
+  }, [step, task.project_id, glance?.target_pinned, glance?.project_branch]);
+  const mergeTarget = resolveDisplayMergeTarget(glance, checkout, session.branch);
+  const merge = useMergeGate(detail, (target) => { setMergedTo(target); onMerged?.(); }, mergeTarget);
   useEffect(() => {
     if (!open || !git) return;
     let active = true;
@@ -96,8 +105,8 @@ export function SessionSummary({ detail, glance, fresh = false, onShowChanges, o
       <span className="tb-acts">
         {changed && onShowChanges && <button type="button" className="btn small" onClick={onShowChanges}>看改动</button>}
         {step === "commit" && onCommit && <button type="button" className={"btn small" + main} onClick={onCommit}>提交…</button>}
-        {step === "merge" && <button type="button" className={"btn small" + (shaky ? "" : main)} onClick={merge.open}>合并到 {checkout ?? "项目目录"}…</button>}
-        {step === "merged" && <span className="tb-done"><Icon name="merge" size={14} />已合并到 {mergedTo ?? glance?.target_ref ?? "目标分支"}</span>}
+        {step === "merge" && <button type="button" className={"btn small" + (shaky ? "" : main)} onClick={() => void merge.open(mergeTarget)}>合并到 {mergeTarget ?? "项目目录"}…</button>}
+        {step === "merged" && <span className="tb-done"><Icon name="merge" size={14} />已合并到 {mergedTo ?? glance?.merged_into ?? glance?.target_ref ?? "目标分支"}</span>}
         <button type="button" className="btn icon ghost" aria-expanded={open} aria-label={open ? "收起用量与提交明细" : "展开用量与提交明细"} title={open ? "收起明细" : "用量与提交明细"} onClick={() => setOpen(!open)}><Icon name="chevronDown" size={14} className={open ? "flip" : ""} /></button>
       </span>
     </div>

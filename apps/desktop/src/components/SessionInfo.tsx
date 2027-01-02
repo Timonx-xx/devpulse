@@ -1,5 +1,5 @@
 import { acceptanceStatus } from "../acceptance";
-import { useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { AgentMark } from "./AgentMark";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, timeAgo, type TaskDetail, type TaskGlance, type TaskSource } from "../api";
@@ -14,8 +14,10 @@ import { sourceCaption, sourceLabels, taskSource } from "../taskSource";
 import { clock, fmtTok, useNow } from "../time";
 import { FeishuLogo } from "./SourceBadge";
 import { Icon, type IconName } from "./Icon";
+import { Menu, MenuItem } from "./Menu";
 import { PushConfirmDialog } from "./CommitDialog";
 import { useMergeGate } from "./MergeGate";
+import { candidateMergeTargets, resolveDisplayMergeTarget, type MergeTargetOption } from "../mergeTarget";
 import { effortLabel } from "./ModelPicker";
 import { inferEffortFromModel } from "../modelChoice";
 import { normalizePlanPayload, summarizeChecklist } from "../taskChecklist";
@@ -137,28 +139,79 @@ function FallbackCard({ detail, projectName, onDone }: { detail: TaskDetail; pro
   </section>;
 }
 
-/** 改动与分支去向：标题写状态，盒子里写分支与目标，底部只给一个最顺手的下一步。 */
+/** 改动与分支去向：标题写状态，盒子里写分支与实际合并目标（支持切换），底部只给一个最顺手的下一步。 */
 function DeliverySection({ detail, glance, remoteUrl, local, machine, act }: {
   detail: TaskDetail; glance?: TaskGlance | null; remoteUrl?: string | null; local: boolean; machine: string; act: InfoActions;
 }) {
   const [pushing, setPushing] = useState(false);
-  const merge = useMergeGate(detail, act.refreshed);
+  const [targetMenuOpen, setTargetMenuOpen] = useState(false);
+  const [targetOptions, setTargetOptions] = useState<MergeTargetOption[] | null>(null);
+  const [targetBusy, setTargetBusy] = useState(false);
+  const [pendingTarget, setPendingTarget] = useState<string | null>(null);
+  const targetBtnRef = useRef<HTMLButtonElement>(null);
   const s = detail.sessions.at(-1)!;
   const branch = (local && glance?.branch) || s.branch;
   const acceptance = useStore((x) => x.briefs?.[detail.task.id]?.acceptance);
   const d = local && glance ? deliveryOf(glance, acceptance) : null;
+  const resolvedTarget = resolveDisplayMergeTarget(glance, glance?.project_branch, branch);
+  const target = pendingTarget ?? resolvedTarget;
+  useEffect(() => {
+    setPendingTarget(null);
+  }, [detail.task.id, glance?.target_ref, glance?.project_branch, glance?.target_pinned]);
+  const merge = useMergeGate(detail, act.refreshed, target);
   if (!d && !branch) return null;
-  const target = glance?.target_ref && glance.target_ref !== branch ? glance.target_ref : null;
   const changed = !!glance && (glance.files > 0 || glance.additions + glance.deletions > 0);
   const commit = glance?.last_commit;
   const url = d && branch ? deliveryUrl(remoteUrl ?? null, branch, target, d.tone === "pushed") : null;
   const open = url?.includes("/compare/") ? "在浏览器中对比分支" : "在浏览器中打开仓库";
   const label = d?.label ?? (!local ? "远程设备执行" : glance ? "工作区没有改动" : glance === null ? "当前工作区不可用" : "读取改动…");
-  const mergeable = s.workspace_mode === "worktree" && !!detail.task.project_id && !!branch;
+  const mergeable = local && s.workspace_mode === "worktree" && !!detail.task.project_id && !!branch;
+  const canSwitchTarget = mergeable && !!target;
+  const otherMergedNote =
+    local && glance?.target_pinned && glance.merged_into && target && glance.merged_into !== target && d?.tone !== "merged"
+      ? `已合入 ${glance.merged_into}，尚未合入 ${target}`
+      : null;
+  const openTargetMenu = () => {
+    if (!canSwitchTarget || !detail.task.project_id) return;
+    setTargetMenuOpen(true);
+    setTargetOptions(null);
+    void api.gitOverview(`project:${detail.task.project_id}`, null, 1).then(
+      (ov) => {
+        setTargetOptions(
+          candidateMergeTargets(ov?.branches ?? [], branch, {
+            currentBranch: ov?.status?.branch ?? glance?.project_branch ?? null,
+            preferredTarget: target,
+          }),
+        );
+      },
+      () => {
+        setTargetOptions(
+          target ? [{ name: target, current: target === glance?.project_branch, isDefault: target === "main" || target === "master", checkedOutElsewhere: false }] : [],
+        );
+      },
+    );
+  };
+  const selectTarget = async (nextTarget: string | null) => {
+    setTargetMenuOpen(false);
+    if (nextTarget === target && (nextTarget !== null || !glance?.target_pinned)) return;
+    setTargetBusy(true);
+    if (nextTarget) setPendingTarget(nextTarget);
+    try {
+      if (typeof api.taskSetMergeTarget === "function") {
+        await api.taskSetMergeTarget(detail.task.id, nextTarget);
+      }
+      act.refreshed?.();
+    } catch (e) {
+      setPendingTarget(null);
+      toastError(e, "切换合并目标分支失败");
+    } finally {
+      setTargetBusy(false);
+    }
+  };
   const next: [string, () => void] | null = !local || !glance ? null
     : d?.tone === "dirty" ? (act.changes ? ["看改动", act.changes] : null)
     : d?.tone === "unpushed" ? ["推送分支…", () => setPushing(true)]
-    : d?.tone === "pushed" && mergeable && target ? [`合并到 ${target}…`, merge.open]
+    : d?.tone === "pushed" && mergeable && target ? [`合并到 ${target}…`, () => void merge.open(target)]
     : act.git ? [d?.tone === "merged" ? "查看提交图" : "打开代码与分支", act.git] : null;
   return <section className={"info-card" + (d ? " " + d.tone : "")} aria-label="改动与分支">
     <div className="ic-head"><Icon name={!local ? "device" : d?.icon === "gitDirty" || !d ? "diff" : d.icon} size={14} /><span className="ic-label" title={d?.note || undefined}>{label}</span>
@@ -167,10 +220,59 @@ function DeliverySection({ detail, glance, remoteUrl, local, machine, act }: {
       <div><Icon name="branch" size={13} /><code title={branch}>{branch}</code>
         <CopyButton text={branch} label="复制分支名" />
         {url && <button type="button" className="thc-act" title={open} aria-label={open} onClick={() => { openUrl(url).catch(toastError); }}><Icon name="external" size={13} /></button>}</div>
-      <div className="muted"><span>{target ? `合入目标 → ${target}` : "当前分支"}</span>{commit && <code title={commit.subject}>{commit.short}</code>}</div>
+      <div className="muted">
+        {canSwitchTarget ? (
+          <button
+            ref={targetBtnRef}
+            type="button"
+            className="branch-target-btn"
+            disabled={targetBusy}
+            aria-haspopup="menu"
+            aria-expanded={targetMenuOpen}
+            title="点击切换合并目标分支"
+            onClick={openTargetMenu}
+          >
+            <span>合入目标 → {target}</span>
+            <Icon name="chevronDown" size={11} />
+          </button>
+        ) : (
+          <span>{target ? `合入目标 → ${target}` : "当前分支"}</span>
+        )}
+        {commit && <code title={commit.subject}>{commit.short}</code>}
+      </div>
     </div>}
+    {otherMergedNote && <div className="ic-note">{otherMergedNote}</div>}
     {!local && <div className="ic-note">改动详情仅在执行设备（{machine}）上可见</div>}
     {next && <button type="button" className="btn small" onClick={next[1]}>{next[0]}</button>}
+    {targetMenuOpen && targetBtnRef.current && (
+      <Menu anchor={{ el: targetBtnRef.current, align: "left" }} onClose={() => setTargetMenuOpen(false)}>
+        <div className="menu-caption">切换合并目标分支</div>
+        {targetOptions === null ? (
+          <div className="menu-caption">正在读取分支…</div>
+        ) : targetOptions.length === 0 ? (
+          <div className="menu-caption">暂无可切换的本地分支</div>
+        ) : (
+          targetOptions.map((opt) => (
+            <MenuItem
+              key={opt.name}
+              icon={opt.name === target ? "check" : "branch"}
+              onClick={() => void selectTarget(opt.name)}
+            >
+              <span>
+                {opt.name}
+                {opt.current ? " · 当前检出" : opt.checkedOutElsewhere ? " · 其他工作区" : ""}
+              </span>
+            </MenuItem>
+          ))
+        )}
+        {glance?.target_pinned && (
+          <>
+            <hr />
+            <MenuItem icon="swap" onClick={() => void selectTarget(null)}>跟随项目当前分支</MenuItem>
+          </>
+        )}
+      </Menu>
+    )}
     {pushing && <PushConfirmDialog target={`task:${detail.task.id}`} onClose={() => setPushing(false)} onPushed={() => act.refreshed?.()} />}
     {merge.dialog}
   </section>;
