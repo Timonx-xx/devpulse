@@ -425,3 +425,100 @@ test("展示原生税、规则冲突裁决明细与派活前一键改判按钮�
   });
   expect(onFlipSlot).toHaveBeenCalledWith("commit_convention", "devpulse");
 });
+
+test("Skills 静态标题目录展示目录数、折叠目录桶、本轮实读与手动排除", async () => {
+  const onChangePrefs = vi.fn();
+  const manifest: KnowledgeManifest = {
+    total_kb_entries: 45,
+    l0_count: 1,
+    l0_tokens: 180,
+    l0_degraded_count: 0,
+    l1_count: 20,
+    l1_tokens: 320,
+    guardrail_count: 1,
+    injected_count: 21,
+    injected_tokens: 500,
+    full_corpus_tokens: 24000,
+    saved_percent: 97,
+    l0_budget: 500,
+    l1_budget: 1200,
+    total_budget: 1700,
+    skipped_low_relevance: 24,
+    index_mode: "static_index",
+    collapsed_count: 24,
+    collapsed_buckets: [
+      { label: "docs/CHANGELOG.md & .ai/changes/（变更流水，2 篇）", prefix: ".ai/changes/", kind: "changes", count: 2 },
+      { label: "@apifox/（接口摘要，22 个接口 · 主要模块：/orders, /pay）", prefix: "@apifox/", kind: "apifox", count: 22 },
+    ],
+    items: [
+      {
+        path: ".ai/AGENT_RULES.md",
+        title: "开发规范",
+        category: "rule",
+        policy: "priority",
+        layer: "L0",
+        mode: "full",
+        guardrail: false,
+        manual: false,
+        stale: false,
+        estimated_tokens: 180,
+        full_tokens: 180,
+        summary: "研发红线",
+      },
+      {
+        path: "docs/overview.md",
+        title: "项目速览",
+        category: "guide",
+        policy: "normal",
+        layer: "L1",
+        mode: "index",
+        guardrail: false,
+        manual: false,
+        stale: false,
+        estimated_tokens: 16,
+        full_tokens: 1200,
+        summary: "项目概览",
+      },
+    ],
+  };
+
+  await act(async () => {
+    root.render(
+      <KbContextBill
+        projectId="proj-1"
+        manifest={manifest}
+        l2Expanded={[{ path: "docs/overview.md", title: "项目速览", source: "local_read" }]}
+        editable
+        pinned={[]}
+        excluded={[]}
+        onChangePrefs={onChangePrefs}
+      />,
+    );
+  });
+
+  const headText = container.textContent ?? "";
+  expect(headText).toContain("知识目录 21 篇（已折叠 24 篇）");
+  expect(headText).toContain("· 本轮查阅 1 篇");
+
+  await act(async () => {
+    container.querySelector<HTMLButtonElement>(".kb-bill-head")!.click();
+  });
+  const bodyText = container.textContent ?? "";
+  expect(bodyText).toContain("折叠目录（共 24 篇");
+  expect(bodyText).toContain("@apifox/（接口摘要，22 个接口");
+
+  // 一键将目录条目固定为必读
+  const pinBtn = container.querySelector<HTMLButtonElement>('button[aria-label="置顶 项目速览"]')!;
+  expect(pinBtn).toBeTruthy();
+  await act(async () => {
+    pinBtn.click();
+  });
+  expect(onChangePrefs).toHaveBeenCalledWith(["docs/overview.md"], []);
+
+  // 手动移除条目即加入 excluded
+  const rmBtn = container.querySelector<HTMLButtonElement>('button[aria-label="移除 项目速览"]')!;
+  await act(async () => {
+    rmBtn.click();
+  });
+  expect(onChangePrefs).toHaveBeenCalledWith([], ["docs/overview.md"]);
+});

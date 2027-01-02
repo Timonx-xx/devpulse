@@ -203,7 +203,17 @@ export function KbContextBill({
   }
 
   const hasProfileInfo = !!manifest.task_profile;
-  if (manifest.injected_count === 0 && expandedList.length === 0 && excluded.length === 0 && !editable && !hasProfileInfo) {
+  const isStaticIndex = manifest.index_mode === "static_index";
+  const collapsedBuckets = manifest.collapsed_buckets ?? [];
+  const collapsedCount = manifest.collapsed_count ?? 0;
+  if (
+    manifest.injected_count === 0 &&
+    collapsedCount === 0 &&
+    expandedList.length === 0 &&
+    excluded.length === 0 &&
+    !editable &&
+    !hasProfileInfo
+  ) {
     return null;
   }
 
@@ -225,13 +235,21 @@ export function KbContextBill({
   const hasAnyMetaRow = showTokenBill || showInjectionDetails;
   const hasFooterActions = canManualAdd || (showInjectionDetails && !!onChangeProfile) || canToggleGlobal;
 
-  const summaryText = showTokenBill
-    ? (manifest.injected_count > 0
+  const summaryText = isStaticIndex
+    ? showTokenBill
+      ? manifest.injected_count > 0 || collapsedCount > 0
+        ? `知识目录 ${manifest.injected_count} 篇${collapsedCount > 0 ? `（另有 ${collapsedCount} 篇已折叠）` : ""} · 约 ${formatTokenBrief(manifest.injected_tokens)} token`
+        : "按需查阅项目资料"
+      : manifest.injected_count > 0 || collapsedCount > 0
+        ? `知识目录 ${manifest.injected_count} 篇${collapsedCount > 0 ? `（已折叠 ${collapsedCount} 篇）` : ""}`
+        : "按需查阅项目资料"
+    : showTokenBill
+      ? manifest.injected_count > 0
         ? `已添加项目资料 · 约 ${formatTokenBrief(manifest.injected_tokens)} token`
-        : "需要时再查阅项目资料")
-    : (manifest.injected_count > 0
+        : "需要时再查阅项目资料"
+      : manifest.injected_count > 0
         ? `已参考 ${manifest.injected_count} 篇项目资料`
-        : "按需查阅项目资料");
+        : "按需查阅项目资料";
 
   return (
     <div className={"kb-bill" + (compact ? " compact" : "") + (open ? " open" : "")}>
@@ -254,7 +272,11 @@ export function KbContextBill({
           )}
           {expandedList.length > 0 && (
             <span className="kb-bill-tail accent">
-              {showInjectionDetails ? `· 按需查阅 ${expandedList.length} 篇` : `· 已查阅 ${expandedList.length} 篇`}
+              {isStaticIndex
+                ? `· 本轮查阅 ${expandedList.length} 篇`
+                : showInjectionDetails
+                  ? `· 按需查阅 ${expandedList.length} 篇`
+                  : `· 已查阅 ${expandedList.length} 篇`}
             </span>
           )}
           {showTokenBill && nonCachedActual !== null && (
@@ -346,9 +368,11 @@ export function KbContextBill({
           ) : (
             <div className="kb-bill-plain-note" data-testid="kb-plain-note">
               <span>
-                {items.length > 0
-                  ? "AI 会自动参考以下项目文档，无需手动复制粘贴。"
-                  : "AI 会先查看代码，需要时再自动查阅项目文档。"}
+                {isStaticIndex
+                  ? "仅向 Agent 提供项目静态标题目录，无关任务可 0 读取，需要时自主按需选读。"
+                  : items.length > 0
+                    ? "AI 会自动参考以下项目文档，无需手动复制粘贴。"
+                    : "AI 会先查看代码，需要时再自动查阅项目文档。"}
               </span>
               {hintText && <span className="muted">{hintText}</span>}
             </div>
@@ -538,12 +562,13 @@ export function KbContextBill({
             <div className="kb-bill-list">
               {items.map((it) => {
                 const isExcluded = excludedSet.has(it.path);
+                const canPinFromIndex = Boolean(isStaticIndex && editable && onChangePrefs && it.layer === "L1" && !it.manual && !isExcluded);
                 return (
                   <div key={it.path} className={"kb-bill-row" + (isExcluded ? " is-excluded" : "")}>
                     {showInjectionDetails && (
                       <>
                         <span className={"kb-badge " + (it.layer === "L0" ? "l0" : "l1")}>
-                          {it.layer === "L0" ? "核心" : "参考"}
+                          {it.layer === "L0" ? (isStaticIndex ? "必读" : "核心") : isStaticIndex ? "目录" : "参考"}
                         </span>
                         <span className={"kb-badge " + (it.mode === "pointer_degraded" ? "warn" : "mute")}>
                           {MODE_LABEL[it.mode] ?? it.mode}
@@ -567,11 +592,22 @@ export function KbContextBill({
                         ~{formatTokenBrief(it.estimated_tokens)} token
                       </span>
                     )}
+                    {canPinFromIndex && (
+                      <button
+                        type="button"
+                        className="kb-bill-link-act"
+                        title="固定为本任务必读正文"
+                        aria-label={`置顶 ${it.title}`}
+                        onClick={() => handleAdd(it.path)}
+                      >
+                        必读
+                      </button>
+                    )}
                     {editable && onChangePrefs && !isExcluded && (
                       <button
                         type="button"
                         className="kb-bill-rm"
-                        title="从本任务参考资料中移除"
+                        title="从本任务参考资料中移除（不会自动加回）"
                         aria-label={`移除 ${it.title}`}
                         onClick={() => handleRemove(it.path)}
                       >
@@ -582,9 +618,24 @@ export function KbContextBill({
                 );
               })}
             </div>
-          ) : hasAnyMetaRow ? (
+          ) : hasAnyMetaRow && collapsedBuckets.length === 0 ? (
             <div className="muted small">Agent 会先查看代码，需要时再查阅文档。</div>
           ) : null}
+
+          {collapsedBuckets.length > 0 && (
+            <div className="kb-bill-sub" data-testid="kb-collapsed-buckets">
+              <div className="kb-bill-sub-h">
+                折叠目录（共 {collapsedCount} 篇，Agent 需要时按目录钻取或检索）
+              </div>
+              <div className="kb-bill-chips">
+                {collapsedBuckets.map((b, idx) => (
+                  <span key={`${b.kind}-${b.prefix}-${idx}`} className="kb-bill-chip" title={b.prefix || b.label}>
+                    <span>{b.label}</span>
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
 
           {expandedList.length > 0 && (
             <div className="kb-bill-sub">

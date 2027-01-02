@@ -970,8 +970,10 @@ export function NewTaskPage({
 
   const contextSummaryText = scratch
     ? "临时会话"
-    : kbPlan && kbPlan.injected_count > 0
-      ? `参考资料 ${kbPlan.injected_count} 篇`
+    : kbPlan && (kbPlan.injected_count > 0 || (kbPlan.collapsed_count ?? 0) > 0)
+      ? kbPlan.index_mode === "static_index"
+        ? `知识目录 ${kbPlan.injected_count}${(kbPlan.collapsed_count ?? 0) > 0 ? `+` : ""} 篇`
+        : `参考资料 ${kbPlan.injected_count} 篇`
       : visibleConflictCount > 0
         ? `${visibleConflictCount} 处重复设置`
         : null;

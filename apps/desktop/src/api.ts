@@ -41,7 +41,7 @@ export interface KbApi { method: string; path: string; name: string; module: str
 export interface KbEntry {
   path: string; root: string; source_kind: string; scope: string;
   title: string; category: KbCategory; policy: KbPolicy; weight: number;
-  tags: string[]; covers: string[]; inferred: boolean; summary: string; updated_at: number; verified: string | null;
+  tags: string[]; covers: string[]; inferred: boolean; description?: string; summary: string; updated_at: number; verified: string | null;
   freshness: { state: "fresh" | "stale" | "unlinked" | "unknown"; changed: string[] };
   api: KbApi | null;
 }
@@ -54,6 +54,7 @@ export interface KbHealth {
   refs: { path: string; title: string; category: KbCategory; uses: number; links: number }[];
   unreferenced: number;
   long_docs: { path: string; title: string; tokens: number; limit: number; bytes: number; reason: "budget" | "read" | "skipped" }[];
+  indexability_issues?: { path: string; title: string; reason: "generic_title" | "duplicate_title" | "missing_headings" | string; detail: string }[];
 }
 export interface KbHit { path: string; line: number | null; snippet: string; title?: string; category?: KbCategory }
 export interface KbSnapshot {
@@ -241,6 +242,14 @@ export interface AgentExtensionOverrides {
   projects: Record<string, Record<string, AgentOverrideScope>>;
 }
 
+export interface CollapsedBucket {
+  label: string;
+  prefix: string;
+  kind: "changes" | "archive" | "apifox" | "directory" | "other" | string;
+  count: number;
+  sample_titles?: string[];
+}
+
 export interface KnowledgeManifest {
   total_kb_entries: number;
   l0_count: number;
@@ -276,6 +285,9 @@ export interface KnowledgeManifest {
   disabled_native_extensions?: string[];
   plugin_injected_tokens?: number;
   plugin_degraded_count?: number;
+  index_mode?: "static_index" | string;
+  collapsed_count?: number;
+  collapsed_buckets?: CollapsedBucket[];
 }
 export interface TaskKbPrefs {
   pinned: string[];

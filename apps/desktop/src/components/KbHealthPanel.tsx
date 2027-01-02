@@ -176,7 +176,7 @@ export function KbHealthPanel({
             {stale > 0 && <button className="link kbh-more" onClick={() => onShowCategory("all", true)}>查看全部 {stale} 篇{ATTR_LABEL.stale}</button>}
           </Card>
 
-          <Card title="引用排行" note={`派活：正文被附带或被 Agent 展开的回合数，仅本机记录；互链：链接到它的文档数。${data.unreferenced ? `${data.unreferenced} 篇从未被引用` : ""}`}>
+          <Card title="引用排行" note={`派活：正文直注或 Agent 自主选读的回合数（仅列入静态目录不计），仅本机记录；互链：链接到它的文档数。${data.unreferenced ? `${data.unreferenced} 篇从未被引用` : ""}`}>
             {!refs.length ? <p className="kbh-empty">还没有文档被引用</p> : <Rows items={refs} render={(r) => (
               <button key={r.path} className="kbh-row kbh-ref" title={r.path} onClick={() => onOpenDoc(r.path)}>
                 <span className="kbh-name">{r.title}</span>
@@ -212,6 +212,26 @@ export function KbHealthPanel({
                 ? <div key={d.path} className="kbh-row kbh-long" title={d.path}>{inner}</div>
                 : <button key={d.path} className="kbh-row kbh-long" title={d.path} onClick={() => onOpenDoc(d.path)}>{inner}</button>;
             }} />}
+          </Card>
+
+          <Card title="可索引性体检" note="检查不利于 Agent 仅凭静态标题目录准确选读的活跃文档（标题笼统、重复标题或超长缺少二级标题）">
+            {!(data.indexability_issues?.length) ? (
+              <p className="kbh-empty">所有活跃文档标题清晰，利于 Agent 按需选读</p>
+            ) : (
+              <Rows
+                items={data.indexability_issues}
+                render={(it) => {
+                  const tag = it.reason === "generic_title" ? "标题笼统" : it.reason === "duplicate_title" ? "标题重复" : "缺少分节";
+                  return (
+                    <button key={`${it.reason}-${it.path}`} className="kbh-row kbh-long" title={`${it.path}：${it.detail}`} onClick={() => onOpenDoc(it.path)}>
+                      <span className="kbh-name">{it.title}</span>
+                      <span className="kbh-n">{tag}</span>
+                      <span className="kbh-sub">{it.detail}</span>
+                    </button>
+                  );
+                }}
+              />
+            )}
           </Card>
           </div>
         </div>

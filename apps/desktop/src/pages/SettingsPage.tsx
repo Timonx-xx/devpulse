@@ -810,8 +810,9 @@ function AutoArchiveSection({ s, save }: { s: EngineSettings; save: (next: Engin
 
 interface Edit { s: EngineSettings; setS: (s: EngineSettings) => void; save: (s: EngineSettings) => void }
 
-const L0_PRESETS = [400, 800, 1800];
-const L1_PRESETS = [200, 400, 1000];
+const INDEX_BUDGET_PRESETS = [600, 1200, 2000];
+const DEFAULT_INDEX_BUDGET = 1200;
+const DEFAULT_L0_BUDGET = 500;
 
 function Prompt({ s, setS, save }: Edit) {
   const expertFlags = useExpertFlags();
@@ -819,79 +820,57 @@ function Prompt({ s, setS, save }: Edit) {
   const [show, setShow] = useState(false);
   const [showKbBudget, setShowKbBudget] = useState(false);
   const [showGuardAdvanced, setShowGuardAdvanced] = useState(false);
-  const l0Cap = s.kb_l0_max_tokens || 800;
-  const l1Cap = s.kb_l1_max_tokens || 400;
-  const isCustomBudget = !!s.kb_budget_customized || l0Cap !== 800 || l1Cap !== 400;
+  const indexCap = s.kb_l1_max_tokens || DEFAULT_INDEX_BUDGET;
+  const isCustomBudget = !!s.kb_budget_customized || indexCap !== DEFAULT_INDEX_BUDGET;
   const kbBudgetVisible = showKbBudget || expertFlags.tokenBill || expertFlags.injectionDetails || isCustomBudget;
-  const [l0Input, setL0Input] = useState(String(l0Cap));
-  const [l1Input, setL1Input] = useState(String(l1Cap));
-  useEffect(() => { setL0Input(String(s.kb_l0_max_tokens || 800)); }, [s.kb_l0_max_tokens]);
-  useEffect(() => { setL1Input(String(s.kb_l1_max_tokens || 400)); }, [s.kb_l1_max_tokens]);
+  const [indexInput, setIndexInput] = useState(String(indexCap));
+  useEffect(() => { setIndexInput(String(s.kb_l1_max_tokens || DEFAULT_INDEX_BUDGET)); }, [s.kb_l1_max_tokens]);
   useEffect(() => { api.basePrompt().then(setText).catch(() => {}); }, []);
 
-  const commitL0 = (raw?: number) => {
-    const n = raw ?? Number.parseInt(l0Input.trim(), 10);
-    const maxL0 = s.kb_budget_customized ? 4000 : 1800;
-    if (!Number.isFinite(n) || n < 200 || n > maxL0) {
-      toast("核心内容上限无效", `请输入 200～${maxL0} 之间的整数`, "warn");
-      setL0Input(String(l0Cap));
+  const commitIndexBudget = (raw?: number) => {
+    const n = raw ?? Number.parseInt(indexInput.trim(), 10);
+    const maxCap = s.kb_budget_customized ? 2500 : 2000;
+    if (!Number.isFinite(n) || n < 300 || n > maxCap) {
+      toast("知识目录预算上限无效", `请输入 300～${maxCap} 之间的整数`, "warn");
+      setIndexInput(String(indexCap));
       return;
     }
-    setL0Input(String(n));
-    if (n !== s.kb_l0_max_tokens) {
+    setIndexInput(String(n));
+    if (n !== s.kb_l1_max_tokens || s.kb_budget_version !== 3) {
       save({
         ...s,
-        kb_l0_max_tokens: n,
-        kb_budget_customized: n !== 800 || l1Cap !== 400,
-        kb_budget_version: 2,
-      });
-    }
-  };
-
-  const commitL1 = (raw?: number) => {
-    const n = raw ?? Number.parseInt(l1Input.trim(), 10);
-    const maxL1 = s.kb_budget_customized ? 2500 : 1000;
-    if (!Number.isFinite(n) || n < 100 || n > maxL1) {
-      toast("索引上限无效", `请输入 100～${maxL1} 之间的整数`, "warn");
-      setL1Input(String(l1Cap));
-      return;
-    }
-    setL1Input(String(n));
-    if (n !== s.kb_l1_max_tokens) {
-      save({
-        ...s,
+        kb_l0_max_tokens: s.kb_budget_customized ? (s.kb_l0_max_tokens || DEFAULT_L0_BUDGET) : DEFAULT_L0_BUDGET,
         kb_l1_max_tokens: n,
-        kb_budget_customized: l0Cap !== 800 || n !== 400,
-        kb_budget_version: 2,
+        kb_budget_customized: n !== DEFAULT_INDEX_BUDGET,
+        kb_budget_version: 3,
       });
     }
   };
 
   const resetTierDefaults = () => {
-    setL0Input("800");
-    setL1Input("400");
+    setIndexInput(String(DEFAULT_INDEX_BUDGET));
     save({
       ...s,
-      kb_l0_max_tokens: 800,
-      kb_l1_max_tokens: 400,
+      kb_l0_max_tokens: DEFAULT_L0_BUDGET,
+      kb_l1_max_tokens: DEFAULT_INDEX_BUDGET,
       kb_budget_customized: false,
-      kb_budget_version: 2,
+      kb_budget_version: 3,
     });
-    toast("已恢复默认上限", "新任务将使用默认设置", "success");
+    toast("已恢复默认上限", "新任务将使用默认知识目录预算（1200 tok）", "success");
   };
 
   return (
     <>
-      <Group title="项目知识库" note="根据任务和 Agent 自动调整参考资料的用量。">
+      <Group title="项目知识库" note="向 Agent 提供项目静态标题目录，按需自主选读，超大知识库自动按目录分层折叠。">
         <label className="fr">
-          <div className="fr-t">自动引用项目资料<small>先提供相关规范和索引，需要时再读取详情</small></div>
+          <div className="fr-t">自动提供项目知识目录<small>发送静态标题汇总供 Agent 自主选读，不预塞无关正文</small></div>
           <input type="checkbox" className="switch" checked={!s.knowledge_off} onChange={(e) => save({ ...s, knowledge_off: !e.target.checked })} />
         </label>
         {!s.knowledge_off && (
           <>
             <Row
-              label="资料用量上限"
-              desc={isCustomBudget ? `当前自定义：核心 ${l0Cap} / 索引 ${l1Cap} tok` : "默认按任务与 Agent 自动分配，无需手动调整"}
+              label="知识目录预算上限"
+              desc={isCustomBudget ? `当前自定义：${indexCap} tok（超预算自动按目录折叠）` : "默认 1200 tok（约 60～80 篇平铺，超大库自动分层折叠）"}
             >
               <button
                 type="button"
@@ -904,77 +883,43 @@ function Prompt({ s, setS, save }: Edit) {
               </button>
             </Row>
             {kbBudgetVisible && (
-              <>
-            <Row label="核心内容上限" desc="优先提供项目规范和操作指南">
-              <div className="archive-days">
-                <div className="archive-presets" role="group" aria-label="核心内容上限预设">
-                  {L0_PRESETS.map((v) => (
-                    <button
-                      key={v}
-                      type="button"
-                      className={"preset-chip" + (l0Cap === v ? " on" : "")}
-                      aria-pressed={l0Cap === v}
-                      onClick={() => commitL0(v)}
-                    >
-                      {v}
+              <Row label="目录 Token 上限" desc="控制静态标题目录体积，超出后自动按目录折叠">
+                <div className="archive-days">
+                  <div className="archive-presets" role="group" aria-label="知识目录预算上限预设">
+                    {INDEX_BUDGET_PRESETS.map((v) => (
+                      <button
+                        key={v}
+                        type="button"
+                        className={"preset-chip" + (indexCap === v ? " on" : "")}
+                        aria-pressed={indexCap === v}
+                        onClick={() => commitIndexBudget(v)}
+                      >
+                        {v}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="archive-days-input">
+                    <input
+                      type="number"
+                      className="input"
+                      aria-label="知识目录预算上限"
+                      min={300}
+                      max={s.kb_budget_customized ? 2500 : 2000}
+                      step={100}
+                      value={indexInput}
+                      onChange={(e) => setIndexInput(e.target.value)}
+                      onBlur={() => commitIndexBudget()}
+                      onKeyDown={(e) => { if (e.key === "Enter") commitIndexBudget(); }}
+                    />
+                    <span className="muted small">tok</span>
+                  </div>
+                  {isCustomBudget && (
+                    <button type="button" className="btn small ghost" onClick={resetTierDefaults}>
+                      恢复默认上限
                     </button>
-                  ))}
+                  )}
                 </div>
-                <div className="archive-days-input">
-                  <input
-                    type="number"
-                    className="input"
-                    aria-label="核心内容 Token 上限"
-                    min={200}
-                    max={s.kb_budget_customized ? 4000 : 1800}
-                    step={100}
-                    value={l0Input}
-                    onChange={(e) => setL0Input(e.target.value)}
-                    onBlur={() => commitL0()}
-                    onKeyDown={(e) => { if (e.key === "Enter") commitL0(); }}
-                  />
-                  <span className="muted small">tok</span>
-                </div>
-              </div>
-            </Row>
-            <Row label="索引上限" desc="包含相关文档目录和问题复盘">
-              <div className="archive-days">
-                <div className="archive-presets" role="group" aria-label="索引上限预设">
-                  {L1_PRESETS.map((v) => (
-                    <button
-                      key={v}
-                      type="button"
-                      className={"preset-chip" + (l1Cap === v ? " on" : "")}
-                      aria-pressed={l1Cap === v}
-                      onClick={() => commitL1(v)}
-                    >
-                      {v}
-                    </button>
-                  ))}
-                </div>
-                <div className="archive-days-input">
-                  <input
-                    type="number"
-                    className="input"
-                    aria-label="索引 Token 上限"
-                    min={100}
-                    max={s.kb_budget_customized ? 2500 : 1000}
-                    step={100}
-                    value={l1Input}
-                    onChange={(e) => setL1Input(e.target.value)}
-                    onBlur={() => commitL1()}
-                    onKeyDown={(e) => { if (e.key === "Enter") commitL1(); }}
-                  />
-                  <span className="muted small">tok</span>
-                </div>
-                {isCustomBudget && (
-                  <button type="button" className="btn small ghost" onClick={resetTierDefaults}>
-                    恢复默认上限
-                  </button>
-                )}
-              </div>
-            </Row>
-              </>
+              </Row>
             )}
           </>
         )}

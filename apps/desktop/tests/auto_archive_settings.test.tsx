@@ -18,8 +18,10 @@ const { mockApi, mockState, mockGo, mockSaveSettings, mockToast } = vi.hoisted((
       model: null,
       effort: null,
       knowledge_off: false,
-      kb_l0_max_tokens: 800,
-      kb_l1_max_tokens: 400,
+      kb_l0_max_tokens: 500,
+      kb_l1_max_tokens: 1200,
+      kb_budget_customized: false,
+      kb_budget_version: 3,
       auto_scaffold_kb: true,
       auto_archive_enabled: true,
       auto_archive_days: 7,
@@ -366,29 +368,24 @@ test("formatArchiveWhen 倒计时大白话边界覆盖", () => {
   expect(formatArchiveWhen({ status: "upcoming", remaining_ms: 3 * MS_DAY })).toBe("3 天后归档");
 });
 
-test("规范设置区分两类上限，并解释超时提醒", async () => {
+test("规范设置提供单一知识目录预算上限，并解释超时提醒", async () => {
   await act(async () => { root.render(<SettingsPage initial="prompt" />); });
   const form = container.querySelector(".set-form")!;
-  expect(form.textContent).toContain("自动引用项目资料");
+  expect(form.textContent).toContain("自动提供项目知识目录");
   expect(form.textContent).not.toMatch(/Tier|注入|档位|MCP|L[012]|熔断/);
-  // 高级注入预算与高级保护参数默认折叠
-  expect(form.querySelector('input[aria-label="核心内容 Token 上限"]')).toBeNull();
+  // 高级预算与高级保护参数默认折叠
+  expect(form.querySelector('input[aria-label="知识目录预算上限"]')).toBeNull();
   expect(form.textContent).not.toContain("只提醒，不停止任务");
 
   await act(async () => form.querySelector<HTMLButtonElement>('[data-testid="kb-budget-toggle"]')!.click());
   await act(async () => form.querySelector<HTMLButtonElement>('[data-testid="guard-advanced-toggle"]')!.click());
 
   expect(form.textContent).toContain("只提醒，不停止任务");
-  for (const [label, value] of [["核心内容", "800"], ["索引", "400"]]) {
-    const input = form.querySelector<HTMLInputElement>(`input[aria-label="${label} Token 上限"]`);
-    expect(input?.value).toBe(value);
-  }
+  const input = form.querySelector<HTMLInputElement>('input[aria-label="知识目录预算上限"]');
+  expect(input?.value).toBe("1200");
   const presetChips = [...form.querySelectorAll<HTMLButtonElement>("button.preset-chip")];
-  expect(presetChips.length).toBe(6);
-  const chip800 = presetChips.find((b) => b.textContent === "800");
-  const chip400L1 = presetChips.filter((b) => b.textContent === "400")[1];
-  expect(chip800?.classList.contains("on")).toBe(true);
-  expect(chip800?.getAttribute("aria-pressed")).toBe("true");
-  expect(chip400L1?.classList.contains("on")).toBe(true);
-  expect(chip400L1?.getAttribute("aria-pressed")).toBe("true");
+  expect(presetChips.map((b) => b.textContent)).toEqual(["600", "1200", "2000"]);
+  const chip1200 = presetChips.find((b) => b.textContent === "1200");
+  expect(chip1200?.classList.contains("on")).toBe(true);
+  expect(chip1200?.getAttribute("aria-pressed")).toBe("true");
 });
