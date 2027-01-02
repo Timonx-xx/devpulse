@@ -759,12 +759,27 @@ export interface TaskLiveProgress {
   last_activity_at: number;
   frozen_at?: number | null;
 }
+export interface PendingApprovalSnapshot {
+  approval_id: string;
+  turn_id: string;
+  method: string;
+  command?: string | null;
+  reason?: string | null;
+  grant_root?: string | null;
+  dangerous?: boolean;
+  danger_reason?: string | null;
+  bot_managed?: boolean;
+  can_bot_approve?: boolean;
+  approval_location?: string | null;
+  params?: any;
+}
 export interface TaskDetail {
   source?: TaskSource | null;
   fork?: TaskFork | null;
   workspace_fallback?: WorkspaceFallbackInfo | null;
   security_policy?: TaskSecurityPolicy | null;
   live_progress?: TaskLiveProgress | null;
+  pending_approvals?: PendingApprovalSnapshot[];
   task: Task;
   sessions: Session[];
   turns: Turn[];

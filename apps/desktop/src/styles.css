@@ -821,7 +821,7 @@ mark.dp-hl.dp-hl-flash { box-shadow: 0 0 0 2px var(--accent), 0 0 0 5px var(--ac
 .approval-h { display: flex; align-items: center; gap: 8px; font-weight: var(--fw-strong); margin-bottom: 8px; } .approval.active .approval-h .icon { color: var(--warning-text); }
 .approval-a { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
 .approval-err { margin-top: 8px; font-size: var(--fs-caption); color: var(--danger-text); line-height: 1.45; }
-.approval-dock { position: relative; pointer-events: auto; max-width: calc(var(--conv-w) + 40px); margin: 0 auto 8px; border-radius: var(--r-lg); background: var(--bg-canvas); box-shadow: var(--shadow-lift); }
+.approval-dock { position: relative; pointer-events: auto; max-width: calc(var(--conv-w) + 40px); max-height: min(44vh, 320px); overflow-y: auto; margin: 0 auto 8px; border-radius: var(--r-lg); background: var(--bg-canvas); box-shadow: var(--shadow-lift); }
 .approval-dock .approval { margin: 0; }
 .approval-dock .approval .out { max-height: 150px; overflow: auto; }
 .approval-dock-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 12px 0; font-size: var(--fs-caption); color: var(--text-secondary); }
@@ -834,7 +834,7 @@ mark.dp-hl.dp-hl-flash { box-shadow: 0 0 0 2px var(--accent), 0 0 0 5px var(--ac
 .policy-select.is-read-only .icon { color: var(--info-text); }
 .err-card { display: flex; gap: 8px; background: var(--bg-bubble); border: 1px solid var(--border-default); color: var(--text-primary); padding: 12px 12px; border-radius: var(--r-lg); margin: 12px 0; white-space: pre-wrap; overflow-wrap: anywhere; } .err-card .icon { margin-top: 2px; color: var(--danger-text); }
 .notice { display: flex; align-items: flex-start; justify-content: center; gap: 6px; text-align: center; color: var(--text-tertiary); font-size: var(--fs-caption); margin: 12px 0; }
-.cmp-dock { position: absolute; left: 0; right: 0; bottom: 0; padding: 0 24px 16px; pointer-events: none; }
+.cmp-dock { position: absolute; z-index: 3; left: 0; right: 0; bottom: 0; padding: 0 24px 16px; pointer-events: none; }
 .cmp-dock::before { content: ""; position: absolute; inset: -28px 0 0; background: linear-gradient(transparent, var(--bg-canvas) 72%); }
 .cmp { position: relative; pointer-events: auto; max-width: calc(var(--conv-w) + 40px); margin: 0 auto; border-radius: var(--r-2xl); }
 .cmp textarea { display: block; width: 100%; border: 0; outline: none; resize: none; background: none; padding: 16px 16px 2px; font-size: var(--fs-reading); line-height: 21px; }

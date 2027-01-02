@@ -270,9 +270,13 @@ export default function App() {
     const unSync = listen("dp-sync", () => { pulse({ kind: "sync" }); return actions.onSynced().catch(() => {}); });
     const refreshMentions = () => { void actions.refreshFeishuMentions(); };
     const refreshLinked = () => { void actions.refreshFeishuLinked(); };
+    const onWindowFocus = () => {
+      refreshMentions();
+      void actions.refreshPendingApprovals?.();
+    };
     const unFeishu = listen("dp-feishu-updated", () => { refreshMentions(); refreshLinked(); });
     const unFeishuBot = listen("dp-feishu-bot-status", refreshLinked);
-    window.addEventListener("focus", refreshMentions);
+    window.addEventListener("focus", onWindowFocus);
     const unFeishuNotify = listen<{ title: string; body?: string }>("dp-feishu-notify", (ev) => {
       actions.recordNotification({
         kind: "feishu",
@@ -358,7 +362,7 @@ export default function App() {
       unSync.then((f) => f());
       unFeishu.then((f) => f());
       unFeishuBot.then((f) => f());
-      window.removeEventListener("focus", refreshMentions);
+      window.removeEventListener("focus", onWindowFocus);
       unFeishuNotify.then((f) => f());
       unUpdateProgress.then((f) => f());
       unUpdateRollback.then((f) => f());

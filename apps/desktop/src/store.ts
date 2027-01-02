@@ -365,8 +365,28 @@ export const pulse = (p: Pulse) => pulseSubs.forEach((f) => f(p));
 const quotaSubs = new Set<() => void>();
 export const onQuota = (f: () => void) => { quotaSubs.add(f); return () => { quotaSubs.delete(f); }; };
 
+let pendingMutationSeq = 0;
+const pendingMutations: Array<{ seq: number; op: "add" | "del"; id: string }> = [];
+function recordPendingMutation(op: "add" | "del", id: string) {
+  if (!id) return;
+  pendingMutationSeq += 1;
+  pendingMutations.push({ seq: pendingMutationSeq, op, id });
+  if (pendingMutations.length > 128) pendingMutations.splice(0, pendingMutations.length - 128);
+}
+function replayPendingSince(base: Set<string>, startSeq: number): Set<string> {
+  const next = new Set(base);
+  for (const m of pendingMutations) {
+    if (m.seq > startSeq) {
+      if (m.op === "add") next.add(m.id);
+      else next.delete(m.id);
+    }
+  }
+  return next;
+}
+
 export const actions = {
   async refresh() {
+    const startSeq = pendingMutationSeq;
     const [tasks, projects, pending, spaces, hubSpaces] = await Promise.all([
       api.listTasks(),
       api.listProjects(),
@@ -384,7 +404,8 @@ export const actions = {
     ) {
       nextView = { kind: "overview" };
     }
-    set({ tasks, tasksLoaded: true, projects, spaces, hubSpaces, activeSpaceId, view: nextView, pendingApprovals: new Set(pending) });
+    const mergedPending = replayPendingSince(new Set(pending), startSeq);
+    set({ tasks, tasksLoaded: true, projects, spaces, hubSpaces, activeSpaceId, view: nextView, pendingApprovals: mergedPending });
     restoreSplit(activeSpaceId);
     await Promise.all([
       loadBriefs(),
@@ -927,6 +948,23 @@ export const actions = {
   backToSplit() {
     if (state.split) applySplit(state.split);
   },
+  async refreshPendingApprovals() {
+    if (typeof api.pendingApprovals !== "function") return;
+    const startSeq = pendingMutationSeq;
+    try {
+      const pending = await api.pendingApprovals();
+      if (!Array.isArray(pending)) return;
+      const merged = replayPendingSince(new Set(pending), startSeq);
+      set((s) => {
+        if (s.pendingApprovals.size === merged.size && [...merged].every((id) => s.pendingApprovals.has(id))) {
+          return {};
+        }
+        return { pendingApprovals: merged };
+      });
+    } catch {
+      /* 兜底同步失败时保留现有审批集 */
+    }
+  },
   async loadDetail(id: string) {
     set((s) => {
       if (!(id in s.detailErrors)) return {};
@@ -934,6 +972,7 @@ export const actions = {
       delete nextErr[id];
       return { detailErrors: nextErr };
     });
+    const startSeq = pendingMutationSeq;
     try {
       const d = await api.taskDetail(id);
       set((s) => {
@@ -964,7 +1003,27 @@ export const actions = {
               };
           nextLive = { ...s.live, [id]: { ...cur, progress: merged } };
         }
-        return { details: { ...s.details, [id]: d }, detailErrors: nextErr, live: nextLive };
+        let nextPending = s.pendingApprovals;
+        if (Array.isArray(d.pending_approvals)) {
+          const reconciled = new Set(s.pendingApprovals);
+          const liveIds = new Set(
+            d.pending_approvals
+              .map((a) => a?.approval_id)
+              .filter((x): x is string => typeof x === "string" && x.length > 0),
+          );
+          for (const it of d.items ?? []) {
+            if (
+              it.kind === "approval_request" &&
+              typeof it.payload?.approvalId === "string" &&
+              !liveIds.has(it.payload.approvalId)
+            ) {
+              reconciled.delete(it.payload.approvalId);
+            }
+          }
+          for (const aid of liveIds) reconciled.add(aid);
+          nextPending = replayPendingSince(reconciled, startSeq);
+        }
+        return { details: { ...s.details, [id]: d }, detailErrors: nextErr, live: nextLive, pendingApprovals: nextPending };
       });
     } catch (e) {
       const message = errText(e);
@@ -1034,6 +1093,7 @@ export const actions = {
           );
         } else if (e.task.status === "attention") {
           patchLive(e.task.id, (l) => (l.progress?.stage === "stopping" ? { ...l, progress: null } : l));
+          scheduleRefreshPendingApprovals();
         }
         set((s) => {
           const d = s.details[e.task.id];
@@ -1064,6 +1124,10 @@ export const actions = {
           else sessions[i] = e.session;
           return { ...d, sessions };
         });
+        if (e.session.status === "waiting_input") {
+          refreshBriefs();
+          scheduleRefreshPendingApprovals();
+        }
         break;
       case "turn_updated":
         patchDetail(e.task_id, (d) => {
@@ -1139,13 +1203,17 @@ export const actions = {
           delete running[eid];
           return { ...l, deltas, running, progress };
         });
-        if (e.item.kind === "approval_request") {
-          set((s) => ({ pendingApprovals: new Set([...s.pendingApprovals, e.item.payload.approvalId]) }));
+        if (e.item.kind === "approval_request" && typeof e.item.payload?.approvalId === "string") {
+          const aid = e.item.payload.approvalId;
+          recordPendingMutation("add", aid);
+          set((s) => ({ pendingApprovals: new Set([...s.pendingApprovals, aid]) }));
         }
-        if (e.item.kind === "notice" && e.item.payload?.type === "approvalResolved") {
+        if (e.item.kind === "notice" && e.item.payload?.type === "approvalResolved" && typeof e.item.payload?.approvalId === "string") {
+          const aid = e.item.payload.approvalId;
+          recordPendingMutation("del", aid);
           set((s) => {
             const p = new Set(s.pendingApprovals);
-            p.delete(e.item.payload.approvalId);
+            p.delete(aid);
             return { pendingApprovals: p };
           });
         }
@@ -1280,13 +1348,20 @@ async function loadDevices() {
 /** 应用分屏布局并把当前页面对齐到焦点格。 */
 function applySplit(ws: SplitWorkspace) {
   const view = viewOfSlot(focusedSlot(ws).content);
+  const visibleIds = visibleTaskIds(ws, view);
   set((s) => {
     const unread = { ...s.unread };
-    for (const id of visibleTaskIds(ws, view)) delete unread[id];
+    for (const id of visibleIds) delete unread[id];
     return { split: ws, view, unread };
   });
   if (view.kind === "task") markTaskViewed(view.id);
   saveSplit();
+  for (const id of visibleIds) {
+    const task = state.tasks.find((t) => t.id === id);
+    if (!state.details[id] || task?.status === "attention" || state.briefs[id]?.awaiting_confirmation) {
+      void actions.loadDetail(id);
+    }
+  }
 }
 
 /** 退回单格；`show` 为真时停留在剩下的窗格，否则保持当前页面。 */
@@ -1335,6 +1410,14 @@ let briefTimer: ReturnType<typeof setTimeout> | undefined;
 function refreshBriefs() {
   clearTimeout(briefTimer);
   briefTimer = setTimeout(loadBriefs, 150);
+}
+
+let pendingRefreshTimer: ReturnType<typeof setTimeout> | undefined;
+function scheduleRefreshPendingApprovals() {
+  clearTimeout(pendingRefreshTimer);
+  pendingRefreshTimer = setTimeout(() => {
+    void actions.refreshPendingApprovals();
+  }, 150);
 }
 
 let gitMarksTimer: ReturnType<typeof setTimeout> | undefined;

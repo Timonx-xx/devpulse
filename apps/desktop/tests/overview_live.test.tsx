@@ -97,6 +97,34 @@ test("其他空间的审批直接答复，不切换空间；打开任务时才�
   expect(getState()).toMatchObject({ activeSpaceId: "b", view: { kind: "task", id: "外包任务" } });
 });
 
+test("全局 pendingApprovals 为空但任务详情带有 pending_approvals 快照时，待处理行仍直接露出审批入口", async () => {
+  seed({
+    pendingApprovals: new Set(),
+    details: {
+      外包任务: {
+        task: task("外包任务", "b", "p3", "attention"),
+        sessions: [],
+        turns: [],
+        items: [],
+        usage: [],
+        pending_approvals: [
+          {
+            approval_id: "ap-snap-ov",
+            turn_id: "t1",
+            method: "item/commandExecution/requestApproval",
+            command: "git status",
+            params: { command: "git status" },
+          },
+        ],
+      },
+    },
+  });
+  await mount();
+  expect(section("待处理").textContent).toContain("git status");
+  await click(btn("允许一次", section("待处理")));
+  expect(respond).toHaveBeenCalledWith("ap-snap-ov", "accept");
+});
+
 test("筛选只作用于任务列表，待处理始终可见；空项目给出说明", async () => {
   await mount();
   await click(btn("devpulse", section("任务链路")));

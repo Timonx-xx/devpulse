@@ -1191,7 +1191,19 @@ impl Store {
             .last()
             .and_then(|s| self.get_session_workspace_fallback(&s.id).ok().flatten());
         let security_policy = self.task_security_policy_get(task_id)?;
-        Ok(TaskDetail { source, fork, workspace_fallback, security_policy, live_progress: None, task, sessions, turns, items, usage })
+        Ok(TaskDetail {
+            source,
+            fork,
+            workspace_fallback,
+            security_policy,
+            live_progress: None,
+            pending_approvals: Vec::new(),
+            task,
+            sessions,
+            turns,
+            items,
+            usage,
+        })
     }
 
     /// 读取单任务安全策略覆盖（`read_only` / `supervised` / `auto` / `full_access`；未设置返回 `None`）。

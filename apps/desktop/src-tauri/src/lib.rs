@@ -2240,7 +2240,13 @@ fn list_tasks(st: State<'_, AppState>) -> CmdResult<Vec<Task>> {
 
 #[tauri::command]
 fn task_briefs(st: State<'_, AppState>) -> CmdResult<Vec<TaskBrief>> {
-    store(&st).task_briefs().map_err(err)
+    let mut briefs = store(&st).task_briefs().map_err(err)?;
+    for b in &mut briefs {
+        if st.engine.has_desktop_pending_approval_for_task(&b.task_id) {
+            b.awaiting_confirmation = true;
+        }
+    }
+    Ok(briefs)
 }
 
 #[tauri::command]
@@ -2415,6 +2421,7 @@ async fn local_git_commits(
 fn task_detail(st: State<'_, AppState>, id: String) -> CmdResult<TaskDetail> {
     let mut detail = store(&st).task_detail(&id).map_err(err)?;
     detail.live_progress = st.engine.live_progress_of(&id);
+    detail.pending_approvals = st.engine.pending_approval_snapshots_for_task(&id);
     Ok(detail)
 }
 

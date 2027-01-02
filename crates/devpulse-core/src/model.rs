@@ -507,6 +507,32 @@ pub struct TaskLiveProgress {
     pub frozen_at: Option<i64>,
 }
 
+/// 单任务实时待审批快照（仅驻留本机内存，不落盘、不同步，供打开/刷新待处理任务时立即还原审批卡）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PendingApprovalSnapshot {
+    pub approval_id: String,
+    pub turn_id: String,
+    pub method: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_root: Option<String>,
+    #[serde(default)]
+    pub dangerous: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub danger_reason: Option<String>,
+    #[serde(default)]
+    pub bot_managed: bool,
+    #[serde(default)]
+    pub can_bot_approve: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_location: Option<String>,
+    #[serde(default)]
+    pub params: serde_json::Value,
+}
+
 /// 任务详情视图（任务 + 当前会话 + 回合 + 条目）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskDetail {
@@ -524,6 +550,9 @@ pub struct TaskDetail {
     /// 当前活跃回合的实时进度与模型/推理强度快照（仅本机内存态，回合结束后为空）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_progress: Option<TaskLiveProgress>,
+    /// 本机运行中的待审批快照（纯本机内存态，不落盘、不同步，避免前端漏接事件或被刷新覆盖导致审批卡不可见）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_approvals: Vec<PendingApprovalSnapshot>,
     pub task: Task,
     pub sessions: Vec<Session>,
     pub turns: Vec<Turn>,
