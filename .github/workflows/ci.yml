@@ -86,7 +86,9 @@ jobs:
         run: cargo test --locked -p miaomo-bot
 
       - name: Run acceptance verification runner tests
-        run: cargo test --locked -p devpulse-runner --lib -- verify:: acceptance::facts acceptance::checklist
+        run: >
+          cargo test --locked -p devpulse-runner --lib --
+          verify:: acceptance::facts acceptance::checklist
 
   e2e-simulation:
     name: Full-Chain E2E Simulation (Fake Feishu + Sandbox Hub + Fake Agent)
