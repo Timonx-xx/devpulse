@@ -6,6 +6,7 @@
  */
 
 import { api, type DiffLineTotals, type Task, type TaskBrief, type TaskDetail } from "../api";
+import { resolvePendingApprovals } from "../approvalDock";
 import { runningStep } from "../liveStep";
 import { phaseLabel, relayPhase, stoppedHint } from "../relayTrack";
 import { getState, type Live } from "../store";
@@ -54,16 +55,14 @@ export function buildWidgetSnapshotFromStore(
     const isUnread = Boolean(slice.unread[task.id]);
     const relay = brief?.relay ?? null;
     const relayBroken = !!relay && relayPhase(relay) === "broken";
-    const latestPendingApproval = detail?.items
-      ?.slice()
-      .reverse()
-      .find((it) => it.kind === "approval_request" && typeof it.payload?.approvalId === "string" && slice.pendingApprovals.has(it.payload.approvalId));
+    const latestPendingApproval = resolvePendingApprovals(detail, slice.pendingApprovals).items.at(-1);
     const quietBotApproval =
       task.status === "active" &&
       Boolean(latestPendingApproval?.payload?.botManaged && latestPendingApproval?.payload?.canBotApprove);
     const hasPendingApproval =
       !relayBroken &&
       !quietBotApproval && (
+      Boolean(latestPendingApproval) ||
       slice.pendingApprovals.has(task.id) ||
       brief?.awaiting_confirmation === true ||
       lastTurn?.status === "waiting_input" ||

@@ -1,5 +1,6 @@
 import { DiffCount } from "../components/DeliveryCard";
 import { RunBoard, RunCard } from "../overview/RunCard";
+import { approvalSummaryText, resolvePendingApprovals } from "../approvalDock";
 import { needsConfirmation } from "../taskGroups";
 import { useEffect, useState, type ReactNode } from "react";
 import { api, timeAgo, type SyncStatus, type Task, type TaskBrief } from "../api";
@@ -88,6 +89,8 @@ function LiveView() {
   const activeId = useStore((s) => activeSpaceOf(s)?.id ?? null);
   const hub = useStore(activeTeamOf);
   const briefs = useStore((s) => s.briefs);
+  const details = useStore((s) => s.details);
+  const pending = useStore((s) => s.pendingApprovals);
   const devices = useStore((s) => s.devices);
   const localId = useStore((s) => s.deviceId);
   const live = useStore((s) => s.live);
@@ -114,11 +117,13 @@ function LiveView() {
 
   const tasks = allTasks.filter((t) => !t.archived_at && (spaceName.has(t.space_id) || t.space_id === activeId)).sort((a, b) => rank(a) - rank(b));
   const own = tasks.filter((t) => t.space_id === activeId && matches(t));
-  const attention = tasks.filter((t) => needsConfirmation(t, briefs[t.id]));
+  const hasLivePending = (t: Task) => !t.archived_at && t.status === "attention" && resolvePendingApprovals(details?.[t.id], pending).items.length > 0;
+  const attention = tasks.filter((t) => needsConfirmation(t, briefs[t.id]) || hasLivePending(t));
+  const attentionIds = new Set(attention.map((t) => t.id));
   const working = tasks.filter((t) => t.status === "active" && matches(t) && onDevice(t));
   // 停下的接力留在原位，能看到停在哪一棒；待处理里同时有入口
   const heldRelays = attention.filter((t) => briefs[t.id]?.relay && briefs[t.id].relay!.status !== "done" && matches(t) && onDevice(t));
-  const other = own.filter((t) => t.status === "attention" && !needsConfirmation(t, briefs[t.id]));
+  const other = own.filter((t) => t.status === "attention" && !attentionIds.has(t.id));
   const done = own.filter((t) => t.status === "done");
   const stopped = own.filter((t) => t.status === "stopped");
   const diffTotals = useStore((s) => s.diffTotals);
@@ -231,32 +236,47 @@ function LiveView() {
 /** 待处理：需要审批的可直接在此答复；失败的给出原因。 */
 function AttentionRow({ t, b, project, place, tag, onOpen }: { t: Task; b?: TaskBrief; project: string; place: string; tag?: ReactNode; onOpen: () => void }) {
   const pending = useStore((s) => s.pendingApprovals);
-  const [ask, setAsk] = useState<any>(null);
+  const cachedDetail = useStore((s) => s.details?.[t.id]);
+  const cachedView = resolvePendingApprovals(cachedDetail, pending);
+  const cachedAsk = cachedView.items.at(-1)?.payload ?? null;
+  const [fetchedAsk, setFetchedAsk] = useState<{ payload: any; count: number } | null>(null);
   const [busy, setBusy] = useState(false);
   const failed = b?.turn_status === "failed";
+  const waiting = needsConfirmation(t, b) || (!t.archived_at && t.status === "attention" && !failed);
   useEffect(() => {
-    setAsk(null);
-    if (!needsConfirmation(t, b)) return;
+    setFetchedAsk(null);
+    if (!waiting) return;
     let off = false;
     api.taskDetail(t.id).then((d) => {
-      if (!off) setAsk([...d.items].reverse().find((i) => i.kind === "approval_request" && pending.has(i.payload?.approvalId))?.payload ?? null);
+      if (off || !d) return;
+      const view = resolvePendingApprovals(d, pending);
+      const latest = view.items.at(-1)?.payload ?? null;
+      setFetchedAsk(latest ? { payload: latest, count: view.items.length } : null);
     }).catch(() => {});
     return () => { off = true; };
-  }, [t.id, t.updated_at, pending, b]);
+  }, [t.id, t.updated_at, t.last_activity_at, pending, b, waiting]);
+  const ask = fetchedAsk?.payload ?? cachedAsk;
+  const pendingCount = fetchedAsk?.count ?? cachedView.items.length;
   const answer = async (d: string) => {
+    if (!ask?.approvalId) return;
     setBusy(true);
     try { await api.respondApproval(ask.approvalId, d); } catch (e) { toastError(e); } finally { setBusy(false); }
   };
   const cmd = ask?.params?.command;
-  const waiting = needsConfirmation(t, b);
-  const why = failed ? `失败：${b?.failure_message ?? "未提供原因"}` : cmd ? <code>{cmd}</code> : ask ? (ask.method?.includes("fileChange") ? "请求修改文件" : "请求额外权限") : null;
+  const why = failed
+    ? `失败：${b?.failure_message ?? "未提供原因"}`
+    : cmd
+      ? <code>{cmd}</code>
+      : ask
+        ? approvalSummaryText(ask)
+        : null;
   return (
     <div className="lrow">
       <button type="button" className="lrow-hit" aria-label={`打开任务：${t.title}`} onClick={onOpen} />
       <span className={"tile " + (waiting ? "warn" : "bad")}><Icon name={waiting ? "shield" : "alert"} /></span>
-      <span className="lrow-t"><b>{t.title}</b><small>{why ? <>{project} · {why}</> : waiting ? `${place} · 等待确认` : place}</small></span>
+      <span className="lrow-t"><b>{t.title}</b><small>{why ? <>{project} · {why}{pendingCount > 1 ? `（共 ${pendingCount} 条待审批）` : ""}</> : waiting ? `${place} · 等待确认` : place}</small></span>
       {tag}
-      {ask ? <><button type="button" className="btn primary" disabled={busy} onClick={() => answer("accept")}>允许一次</button><button type="button" className="btn" disabled={busy} onClick={() => answer("decline")}>拒绝</button></>
+      {ask ? <><button type="button" className="btn primary" disabled={busy} onClick={() => void answer("accept")}>允许一次</button><button type="button" className="btn" disabled={busy} onClick={() => void answer("decline")}>拒绝</button></>
         : <button type="button" className="btn" onClick={onOpen}>打开任务</button>}
     </div>
   );

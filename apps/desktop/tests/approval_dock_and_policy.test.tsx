@@ -538,4 +538,41 @@ describe("审批卡置底吸底与单对话安全策略", () => {
     expect(container.textContent).toContain("（Bot 代审）");
     expect(container.querySelector(".unclosed-notice")?.textContent).toContain("检测到任务未闭环");
   });
+
+  test("前端 pendingApprovals 漏接事件为空时，仍可凭 detail.pending_approvals 快照渲染底部审批卡并展示 Claude 命令", async () => {
+    const base = makeDetail({ items: [] });
+    const detail = makeDetail({
+      items: [base.items[0]].filter(Boolean),
+      pending_approvals: [
+        {
+          approval_id: "ap-snap-claude",
+          turn_id: "turn-1",
+          method: "claude/can_use_tool",
+          command: "Bash: pnpm test",
+          reason: "Claude 工具审批（Bash）",
+          dangerous: false,
+          bot_managed: false,
+          can_bot_approve: false,
+          approval_location: "desktop_only",
+          params: { command: "Bash: pnpm test" },
+        },
+      ],
+    });
+    // 故意置空全局 pendingApprovals，模拟刷新覆盖或漏接 dp-event
+    seedState(detail, []);
+
+    await act(async () => {
+      root.render(<TaskPage taskId="task-ap-1" />);
+    });
+
+    const dock = container.querySelector("[data-testid='approval-dock']")!;
+    expect(dock).not.toBeNull();
+    expect(dock.textContent).toContain("等待审批：工具调用");
+    expect(dock.textContent).toContain("Bash: pnpm test");
+    const allowBtn = Array.from(dock.querySelectorAll("button")).find((b) => b.textContent === "允许一次")!;
+    await act(async () => {
+      allowBtn.click();
+    });
+    expect(api.respondApproval).toHaveBeenCalledWith("ap-snap-claude", "accept");
+  });
 });

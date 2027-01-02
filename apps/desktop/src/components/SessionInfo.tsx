@@ -1,4 +1,5 @@
 import { acceptanceStatus } from "../acceptance";
+import { approvalSummaryText, resolvePendingApprovals, type PendingApprovalItem } from "../approvalDock";
 import { useState, type ReactNode } from "react";
 import { AgentMark } from "./AgentMark";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -81,6 +82,8 @@ export interface InfoActions {
   sync?: () => void;
   openProject?: () => void;
   bill?: () => void;
+  /** 定位并聚焦底部吸底审批卡。 */
+  focusApproval?: () => void;
   /** 推送、合并或重新检测后刷新工作区状态。 */
   refreshed?: () => void;
 }
@@ -90,6 +93,49 @@ function Row({ icon, lead, title, action, children }: { icon?: IconName; lead?: 
 }
 const RowBtn = ({ icon, label, onClick }: { icon: IconName; label: string; onClick: () => void }) =>
   <button type="button" className="btn icon ghost mini" title={label} aria-label={label} onClick={onClick}><Icon name={icon} size={13} /></button>;
+
+/** 待审批入口卡：任务暂停等待审批时替代旋转的「正在执行」卡，提供直达审批与快捷放行入口。 */
+function ApprovalInfoCard({
+  items,
+  onFocusApproval,
+}: {
+  items: PendingApprovalItem[];
+  onFocusApproval?: () => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const latest = items.at(-1);
+  if (!latest) return null;
+  const isDangerous = Boolean(latest.payload?.dangerous);
+  const summary = approvalSummaryText(latest.payload);
+  const respond = async (decision: "accept" | "decline") => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await api.respondApproval(latest.approvalId, decision);
+    } catch (e) {
+      toastError(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <section className="info-card warn" data-testid="session-info-approval" aria-label="等待审批">
+      <div className="ic-head">
+        <Icon name="shield" size={14} />
+        <span className="ic-label">{isDangerous ? "危险操作 · 等待审批" : "等待你的审批"}</span>
+        {items.length > 1 && <span className="tag warn">{items.length} 条</span>}
+      </div>
+      <div className="ic-text" title={summary}><code>{summary}</code></div>
+      <div className="ic-acts">
+        <button type="button" className="btn small primary" disabled={busy} onClick={() => void respond("accept")}>允许一次</button>
+        <button type="button" className="btn small" disabled={busy} onClick={() => void respond("decline")}>拒绝</button>
+        {onFocusApproval && (
+          <button type="button" className="btn small ghost" onClick={onFocusApproval}>审批卡</button>
+        )}
+      </div>
+    </section>
+  );
+}
 
 /** 运行中的当前进展，单独成块；计时与进展同源于实时事件，底部附实时进度条。 */
 function RunCard({ taskId, elapsed }: { taskId: string; elapsed: number }) {
@@ -188,7 +234,9 @@ export function SessionInfo({ detail, project, glance, remoteUrl, close, act = {
   const local = useStore(x => x.deviceId) === s.exec_device;
   const agents = useStore(x => x.agents);
   const live = useStore(x => x.live?.[task.id]);
+  const pending = useStore(x => x.pendingApprovals);
   const flags = useExpertFlags();
+  const pendingApprovals = local ? resolvePendingApprovals(detail, pending).items : [];
   const sessionTurns = turns.filter((t) => t.session_id === s.id);
   const sessionTurnIds = new Set(sessionTurns.map((t) => t.id));
   const last = sessionTurns.at(-1);
@@ -236,7 +284,8 @@ export function SessionInfo({ detail, project, glance, remoteUrl, close, act = {
     </header>
     <div className="rp-scroll">
       {fallback && <FallbackCard detail={detail} projectName={project} onDone={act.refreshed} />}
-      {active && last?.status === "running" && !execView.isStopping && <RunCard taskId={task.id} elapsed={last.started_at ? Math.max(0, clockNow - last.started_at) : 0} />}
+      {pendingApprovals.length > 0 && <ApprovalInfoCard items={pendingApprovals} onFocusApproval={act.focusApproval} />}
+      {pendingApprovals.length === 0 && active && last?.status === "running" && !execView.isStopping && <RunCard taskId={task.id} elapsed={last.started_at ? Math.max(0, clockNow - last.started_at) : 0} />}
       <DeliverySection detail={detail} glance={glance} remoteUrl={remoteUrl} local={local} machine={machine} act={act} />
       <section className="info-card" aria-label="环境">
         <h4>环境</h4>

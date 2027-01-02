@@ -1,4 +1,4 @@
-import type { EngineSettings, TaskDetail, TaskSecurityPolicy, TurnItem } from "./api";
+import type { EngineSettings, PendingApprovalSnapshot, TaskDetail, TaskSecurityPolicy, TurnItem } from "./api";
 
 export interface PendingApprovalItem {
   itemId: string;
@@ -15,20 +15,87 @@ export interface PendingApprovalsView {
   ids: Set<string>;
 }
 
+function payloadFromSnapshot(snap: PendingApprovalSnapshot): any {
+  const baseParams = snap.params && typeof snap.params === "object" ? { ...snap.params } : {};
+  if (snap.command && !baseParams.command) baseParams.command = snap.command;
+  if (snap.reason && !baseParams.reason) baseParams.reason = snap.reason;
+  if (snap.grant_root && !baseParams.grantRoot) baseParams.grantRoot = snap.grant_root;
+  return {
+    type: "approvalRequest",
+    approvalId: snap.approval_id,
+    method: snap.method,
+    botManaged: Boolean(snap.bot_managed),
+    canBotApprove: Boolean(snap.can_bot_approve),
+    approvalLocation: snap.approval_location ?? (snap.can_bot_approve ? "desktop_or_bot" : "desktop_only"),
+    dangerous: Boolean(snap.dangerous),
+    dangerReason: snap.danger_reason ?? null,
+    params: baseParams,
+  };
+}
+
+function mergeSnapshotIntoPayload(payload: any, snap?: PendingApprovalSnapshot): any {
+  if (!snap) return payload;
+  const mergedParams = {
+    ...(snap.params && typeof snap.params === "object" ? snap.params : {}),
+    ...(payload?.params && typeof payload.params === "object" ? payload.params : {}),
+  };
+  if (snap.command && !mergedParams.command) mergedParams.command = snap.command;
+  if (snap.reason && !mergedParams.reason) mergedParams.reason = snap.reason;
+  if (snap.grant_root && !mergedParams.grantRoot) mergedParams.grantRoot = snap.grant_root;
+  return {
+    ...payload,
+    method: payload?.method || snap.method,
+    botManaged: payload?.botManaged ?? Boolean(snap.bot_managed),
+    canBotApprove: payload?.canBotApprove ?? Boolean(snap.can_bot_approve),
+    approvalLocation: payload?.approvalLocation ?? snap.approval_location ?? undefined,
+    dangerous: payload?.dangerous ?? Boolean(snap.dangerous),
+    dangerReason: payload?.dangerReason ?? snap.danger_reason ?? null,
+    params: mergedParams,
+  };
+}
+
+/** 统一提取审批卡的操作摘要文本（兼容 Codex / ACP / Claude Code）。 */
+export function approvalSummaryText(payload: any): string {
+  const params = payload?.params ?? {};
+  const direct = params.command ?? params?.toolCall?.title ?? payload?.command;
+  if (typeof direct === "string" && direct.trim()) return direct.trim();
+  if (payload?.method?.includes("fileChange")) return "请求修改文件";
+  if (payload?.method === "item/permissions/requestApproval") return "请求额外权限";
+  if (payload?.method === "claude/can_use_tool") return "请求调用工具";
+  if (payload?.method === "session/request_permission") return "请求执行受限操作";
+  return "请求操作确认";
+}
+
 /**
  * 提取当前任务所有尚未处理的活跃审批请求，按回合与条目顺序排列（最新在末尾）。
- * 已处理或已失效的历史审批保留在对话时间线中作为留痕，不进入吸底审批区。
+ * 同时融合前端实时 `pending` 集合与后端 `detail.pending_approvals` 内存态快照，
+ * 避免漏接事件或刷新覆盖导致待处理审批卡不可见；已处理的历史审批保留在对话时间线中作为留痕。
  */
 export function resolvePendingApprovals(
   detail: TaskDetail | undefined,
-  pending: Set<string>,
+  pending?: ReadonlySet<string>,
 ): PendingApprovalsView {
-  if (!detail || !pending || pending.size === 0) {
+  if (!detail) {
+    return { items: [], ids: new Set() };
+  }
+
+  const snapshots = Array.isArray(detail.pending_approvals) ? detail.pending_approvals : [];
+  const snapshotById = new Map<string, PendingApprovalSnapshot>();
+  const activeIds = new Set<string>(pending ?? []);
+  for (const snap of snapshots) {
+    if (snap && typeof snap.approval_id === "string" && snap.approval_id) {
+      snapshotById.set(snap.approval_id, snap);
+      activeIds.add(snap.approval_id);
+    }
+  }
+  if (activeIds.size === 0) {
     return { items: [], ids: new Set() };
   }
 
   const resolved = new Set<string>();
-  for (const item of detail.items) {
+  const allItems = Array.isArray(detail.items) ? detail.items : [];
+  const allTurns = Array.isArray(detail.turns) ? detail.turns : [];
+  for (const item of allItems) {
     if (
       item.kind === "notice" &&
       item.payload?.type === "approvalResolved" &&
@@ -39,21 +106,21 @@ export function resolvePendingApprovals(
   }
 
   const turnOrder = new Map<string, number>();
-  detail.turns.forEach((turn, idx) => {
+  allTurns.forEach((turn, idx) => {
     turnOrder.set(turn.id, turn.ordinal || idx + 1);
   });
 
   const orderedItems: TurnItem[] = [];
   const seenItemIds = new Set<string>();
-  for (const turn of detail.turns) {
-    for (const item of detail.items) {
+  for (const turn of allTurns) {
+    for (const item of allItems) {
       if (item.turn_id === turn.id && !seenItemIds.has(item.id)) {
         seenItemIds.add(item.id);
         orderedItems.push(item);
       }
     }
   }
-  for (const item of detail.items) {
+  for (const item of allItems) {
     if (!seenItemIds.has(item.id)) {
       seenItemIds.add(item.id);
       orderedItems.push(item);
@@ -66,7 +133,7 @@ export function resolvePendingApprovals(
     if (item.kind !== "approval_request") continue;
     const approvalId = item.payload?.approvalId;
     if (typeof approvalId !== "string" || !approvalId) continue;
-    if (resolved.has(approvalId) || !pending.has(approvalId)) continue;
+    if (resolved.has(approvalId) || !activeIds.has(approvalId)) continue;
     if (byApprovalId.has(approvalId)) {
       byApprovalId.delete(approvalId);
     }
@@ -75,7 +142,19 @@ export function resolvePendingApprovals(
       turnId: item.turn_id,
       turnOrdinal: turnOrder.get(item.turn_id) ?? 0,
       approvalId,
-      payload: item.payload,
+      payload: mergeSnapshotIntoPayload(item.payload, snapshotById.get(approvalId)),
+    });
+  }
+
+  // 兜底：后端内存已有活跃审批但 detail.items 尚未落盘/同步到对应条目时，仍直接展示审批卡
+  for (const snap of snapshots) {
+    if (!snap?.approval_id || resolved.has(snap.approval_id) || byApprovalId.has(snap.approval_id)) continue;
+    byApprovalId.set(snap.approval_id, {
+      itemId: `live:${snap.approval_id}`,
+      turnId: snap.turn_id,
+      turnOrdinal: turnOrder.get(snap.turn_id) ?? allTurns.length,
+      approvalId: snap.approval_id,
+      payload: payloadFromSnapshot(snap),
     });
   }
 

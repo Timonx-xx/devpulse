@@ -26,6 +26,7 @@ html[data-os] .taskpage .sp-files { padding: 8px 10px; }
 .ic-diff { font-family: var(--mono); font-size: var(--fs-caption); white-space: nowrap; }
 .ic-time { font-family: var(--mono); font-weight: var(--fw-strong); }
 .ic-text, .ic-progress { font-size: var(--fs-caption); line-height: 18px; color: var(--text-secondary); overflow-wrap: anywhere; }
+.ic-acts { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .ic-progress { color: var(--text-primary); display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; overflow: hidden; }
 .ic-bar { position: relative; height: 3px; border-radius: var(--r-pill); background: var(--border-subtle); overflow: hidden; }
 .ic-bar-fill { position: relative; height: 100%; border-radius: var(--r-pill); background: var(--accent); overflow: hidden; transition: width var(--t-mid) var(--ease); }

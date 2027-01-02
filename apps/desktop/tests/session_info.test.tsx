@@ -147,3 +147,35 @@ test("运行中优先展示实时模型与后缀推导强度，当前进展卡�
   expect(barFill).not.toBeNull();
   expect(barFill!.className).toContain("is-indeterminate");
 });
+
+test("任务处于待审批时，右侧信息面板展示等待审批入口卡并隐藏旋转中的当前进展卡", async () => {
+  const focusApproval = vi.fn();
+  const base = detail("running");
+  const waitingDetail = {
+    ...base,
+    task: { ...base.task, status: "attention" },
+    sessions: [{ ...base.sessions[0], status: "waiting_input" }],
+    pending_approvals: [
+      {
+        approval_id: "ap-side-1",
+        turn_id: "u",
+        method: "item/commandExecution/requestApproval",
+        command: "cargo test --workspace",
+        dangerous: false,
+        bot_managed: false,
+        can_bot_approve: false,
+        params: { command: "cargo test --workspace" },
+      },
+    ],
+  } as unknown as TaskDetail;
+  (getState() as any).pendingApprovals = new Set();
+  await render(waitingDetail, glance, { focusApproval });
+  expect(card("当前进展")).toBeNull();
+  const apCard = card("等待审批")!;
+  expect(apCard).not.toBeNull();
+  expect(apCard.textContent).toContain("等待你的审批");
+  expect(apCard.textContent).toContain("cargo test --workspace");
+  const jumpBtn = [...apCard.querySelectorAll("button")].find((b) => b.textContent === "审批卡")!;
+  await act(async () => jumpBtn.click());
+  expect(focusApproval).toHaveBeenCalledTimes(1);
+});

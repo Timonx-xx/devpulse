@@ -79,6 +79,7 @@ export function TaskPage({ taskId }: { taskId: string }) {
   const detail = useStore((s) => s.details[taskId]);
   const detailError = useStore((s) => s.detailErrors?.[taskId]);
   const taskMeta = useStore((s) => s.tasks?.find((t) => t.id === taskId));
+  const brief = useStore((s) => s.briefs?.[taskId]);
   const live = useStore((s) => liveOf(s, taskId));
   const jobs = useStore((s) => s.jobs?.[taskId]);
   const runningJobs = jobs?.filter((j) => j.status === "running").length ?? 0;
@@ -413,6 +414,30 @@ export function TaskPage({ taskId }: { taskId: string }) {
     [foreignNow, detail, pending],
   );
   const latestPendingApprovalId = pendingApprovalsView.items.at(-1)?.approvalId ?? null;
+  // 若任务已切入待处理/等待审批但当前未解析出审批卡（例如分屏缓存陈旧或偶发漏接事件），自动补拉详情与待审批列表
+  const syncedWaitingStampRef = useRef<string | null>(null);
+  const waitingHintStamp =
+    !foreignNow &&
+    !detailError &&
+    !!detail &&
+    (taskMeta?.status === "attention" ||
+      detail.task.status === "attention" ||
+      session?.status === "waiting_input" ||
+      brief?.awaiting_confirmation === true ||
+      brief?.turn_status === "waiting_input")
+      ? `${taskId}:${taskMeta?.updated_at ?? detail.task.updated_at}:${taskMeta?.last_activity_at ?? detail.task.last_activity_at}:${session?.status ?? ""}:${brief?.awaiting_confirmation ? 1 : 0}:${brief?.turn_status ?? ""}`
+      : null;
+  useEffect(() => {
+    if (!waitingHintStamp) {
+      syncedWaitingStampRef.current = null;
+      return;
+    }
+    if (pendingApprovalsView.items.length > 0) return;
+    if (syncedWaitingStampRef.current === waitingHintStamp) return;
+    syncedWaitingStampRef.current = waitingHintStamp;
+    void actions.loadDetail?.(taskId);
+    void actions.refreshPendingApprovals?.();
+  }, [waitingHintStamp, pendingApprovalsView.items.length, taskId]);
 
   useEffect(() => {
     const el = scroller.current;
@@ -926,6 +951,11 @@ export function TaskPage({ taskId }: { taskId: string }) {
           sync: () => actions.go({ kind: "settings", pane: "sync" }),
           openProject: places.project ? () => { api.taskOpenFolder(task.id, "project").catch((e) => toastError(e, "打开目录失败")); } : undefined,
           bill: foreign ? undefined : () => threadRef.current?.querySelector(".turn:last-of-type .turn-kb-wrap")?.scrollIntoView({ block: "center", behavior: "smooth" }),
+          focusApproval: foreign ? undefined : () => {
+            const el = root.current?.querySelector<HTMLElement>('[data-testid="approval-dock"]');
+            el?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+            el?.querySelector<HTMLButtonElement>(".approval-a button")?.focus();
+          },
           refreshed: workspaceChanged,
         }} />}
       {panel === "jobs" && <JobsPanel taskId={task.id} jobs={jobs} foreign={foreign} onClose={() => setPanel(null)} />}
@@ -1678,6 +1708,7 @@ function TurnView({
           stopping={stopping}
           waitingInput={
             turn.status === "waiting_input" ||
+            (isLastTurn && (dockedApprovalIds?.size ?? 0) > 0) ||
             items.some(
               (i) =>
                 i.kind === "approval_request" &&
@@ -2201,7 +2232,8 @@ function ApprovalCard({
   const params = payload.params ?? {};
   const isPermissions = payload.method === "item/permissions/requestApproval";
   const isAcp = payload.method === "session/request_permission";
-  const isCmd = payload.method?.includes("commandExecution") || isAcp;
+  const isClaude = payload.method === "claude/can_use_tool";
+  const isCmd = payload.method?.includes("commandExecution") || isAcp || isClaude || Boolean(params.command);
   const isDangerous = Boolean(payload.dangerous);
   const isBotManaged = Boolean(payload.botManaged);
   const canBotApprove = isBotManaged && payload.canBotApprove === true;
@@ -2254,7 +2286,7 @@ function ApprovalCard({
     <div className={"approval" + (active ? " active" : "") + (docked ? " docked" : "")} data-approval-id={payload.approvalId}>
       <div className="approval-h">
         {!active && <Icon name="shield" />}
-        <span>{isAcp ? (active ? "等待审批：ACP 权限请求" : "ACP 权限请求") : isCmd ? (active ? "等待审批命令" : "请求执行命令") : payload.method?.includes("fileChange") ? (active ? "等待审批：修改文件" : "请求修改文件") : active ? "等待审批：额外权限" : "请求额外权限"}</span>
+        <span>{isAcp ? (active ? "等待审批：ACP 权限请求" : "ACP 权限请求") : isClaude ? (active ? "等待审批：工具调用" : "工具调用请求") : isCmd ? (active ? "等待审批命令" : "请求执行命令") : payload.method?.includes("fileChange") ? (active ? "等待审批：修改文件" : "请求修改文件") : active ? "等待审批：额外权限" : "请求额外权限"}</span>
         {active && (
           isDangerous
             ? <span className="tag danger">危险操作 · 仅桌面确认</span>
