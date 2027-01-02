@@ -279,6 +279,8 @@ pub struct LocalTaskGitTarget {
     pub cwd: Option<String>,
     pub branch: Option<String>,
     pub base_commit: Option<String>,
+    /// 用户为该任务手动指定的合并目标分支（仅本机元信息，不同步）。
+    pub target_branch: Option<String>,
 }
 
 /// 一个回合消耗的 Token。`cached` 含在 `input` 内，`reasoning` 含在 `output` 内。

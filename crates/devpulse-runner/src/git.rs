@@ -372,6 +372,44 @@ pub(crate) fn run_bytes(cwd: &Path, args: &[&str]) -> Result<Vec<u8>> {
     Ok(out.stdout)
 }
 
+fn run_with_stdin(cwd: &Path, args: &[&str], input: &[u8]) -> Result<String> {
+    use std::io::Write;
+    let mut cmd = std::process::Command::new(git_bin()?);
+    #[cfg(windows)]
+    cmd.args(["-c", "core.longpaths=true"]);
+    #[cfg(windows)]
+    let clean_cwd = crate::storage::clean_path(cwd);
+    #[cfg(windows)]
+    let cwd_guard = crate::win_longpath::resolve_short_dir(&clean_cwd);
+    #[cfg(windows)]
+    let effective_cwd = cwd_guard.path();
+    #[cfg(not(windows))]
+    let effective_cwd = cwd;
+    cmd.args(["-c", "core.quotepath=false"])
+        .args(args)
+        .current_dir(effective_cwd)
+        .env("PATH", tool_path())
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = quiet_std(&mut cmd).spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(input);
+    }
+    let out = child.wait_with_output()?;
+    #[cfg(windows)]
+    drop(cwd_guard);
+    if !out.status.success() {
+        return Err(GitError::Failed {
+            args: args.join(" "),
+            stderr: sanitize_stderr(&String::from_utf8_lossy(&out.stderr)),
+        });
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
+}
+
 pub fn is_repo(path: &Path) -> bool {
     run(path, &["rev-parse", "--is-inside-work-tree"]).map(|s| s == "true").unwrap_or(false)
 }
@@ -1662,8 +1700,18 @@ pub struct Glance {
     pub dirty_files: usize,
     /// 尚未推送至远端的本地提交数（无上游跟踪分支时回退为 `commits`）。
     pub commits_ahead: i64,
-    /// 目标主干分支名（如 `main` / `master`），用于展示「已合并至 …」。
+    /// 当前生效的合并目标分支名（优先用户指定目标，其次项目主目录当前检出分支，其次默认主干）；
+    /// 若未显式指定目标且改动已合入主干/项目检出分支，则为实际合入的分支名。
     pub target_ref: Option<String>,
+    /// 项目主目录当前实际检出的分支名（与任务分支相同时为空）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_branch: Option<String>,
+    /// 用户是否为该任务显式指定了合并目标分支。
+    #[serde(default)]
+    pub target_pinned: bool,
+    /// 已检测到的实际合入分支名（即使当前切换了其他目标分支，也可提示已合入的分支）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged_into: Option<String>,
     /// Hermesh 语义对齐的 Git 交付状态。
     pub git_state: GitDeliveryState,
 }
@@ -1714,15 +1762,171 @@ fn upstream_ahead_count(cwd: &Path, branch: Option<&str>) -> Option<i64> {
     None
 }
 
-fn is_merged_into_target(cwd: &Path, head: &str, target: &str) -> bool {
-    for r in [format!("refs/heads/{target}"), format!("refs/remotes/origin/{target}")] {
-        if let Some(t_oid) = commit_exists(cwd, &r)
-            && is_ancestor(cwd, head, &t_oid)
+/// 解析目标分支对应的全部本地与远端提交 OID（去重，兼容任意远端名）。
+fn target_oids_for_branch(cwd: &Path, target: &str) -> Vec<String> {
+    let mut oids = Vec::new();
+    let mut push = |oid: String| {
+        if !oids.contains(&oid) {
+            oids.push(oid);
+        }
+    };
+    if let Some(oid) = commit_exists(cwd, &format!("refs/heads/{target}")) {
+        push(oid);
+    }
+    if let Some(oid) = commit_exists(cwd, &format!("refs/remotes/origin/{target}")) {
+        push(oid);
+    }
+    if let Some(oid) = commit_exists(cwd, &format!("refs/remotes/{target}")) {
+        push(oid);
+    }
+    if let Ok(raw) = run(cwd, &["for-each-ref", "--format=%(refname)%09%(objectname)", "refs/remotes"]) {
+        for line in raw.lines() {
+            let Some((refname, oid)) = line.split_once('\t') else { continue };
+            if refname.ends_with("/HEAD") {
+                continue;
+            }
+            if let Some(rest) = refname.strip_prefix("refs/remotes/")
+                && let Some((_, short)) = rest.split_once('/')
+                && short == target
+            {
+                push(oid.to_string());
+            }
+        }
+    }
+    oids
+}
+
+fn stable_patch_ids(cwd: &Path, patch: &[u8]) -> Vec<String> {
+    if patch.is_empty() {
+        return Vec::new();
+    }
+    let Ok(out) = run_with_stdin(cwd, &["patch-id", "--stable"], patch) else {
+        return Vec::new();
+    };
+    out.lines()
+        .filter_map(|l| l.split_whitespace().next())
+        .filter(|id| !id.is_empty() && !id.chars().all(|c| c == '0'))
+        .map(str::to_string)
+        .collect()
+}
+
+/// 检查 `head`（相对基线 `effective_base`）的提交或净改动是否已完整合入单个目标提交 `t_oid`：
+/// 1. 祖先链判定（普通 merge / fast-forward merge）；
+/// 2. `git cherry` 逐提交 patch-id 判定（rebase / cherry-pick 合并）；
+/// 3. Squash merge 判定：先走零写库 `diff --quiet` 快路径，目标后续再改同文件时回退 `git patch-id --stable` 精确比对。
+fn is_merged_into_oid(cwd: &Path, head: &str, effective_base: Option<&str>, t_oid: &str) -> bool {
+    if is_ancestor(cwd, head, t_oid) {
+        return true;
+    }
+
+    let mb = merge_base(cwd, t_oid, head);
+    // 目标提交相对分叉点没有任何推进，不可能已通过 rebase/cherry-pick/squash 合入本分支
+    if mb.as_deref() == Some(t_oid) {
+        return false;
+    }
+
+    // 2. Rebase / Cherry-pick：每个提交的 patch-id 均已在目标提交中出现
+    let limit = effective_base.filter(|b| !b.is_empty() && is_ancestor(cwd, b, head));
+    let cherry_out = match limit {
+        Some(lim) => run(cwd, &["cherry", t_oid, head, lim]),
+        None => run(cwd, &["cherry", t_oid, head]),
+    };
+    if let Ok(out) = cherry_out {
+        let mut saw_any = false;
+        let mut all_merged = true;
+        for line in out.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            saw_any = true;
+            if !line.starts_with("- ") {
+                all_merged = false;
+                break;
+            }
+        }
+        if saw_any && all_merged {
+            return true;
+        }
+    }
+
+    // 3. Squash merge：比较分叉点到 HEAD 的净改动是否已完整落入目标分支
+    let Some(base_ref) = mb.as_deref().or(limit) else {
+        return false;
+    };
+    if base_ref == head {
+        return false;
+    }
+    let Ok(names_raw) = run_bytes(cwd, &["diff", "--no-ext-diff", "--name-only", "-z", base_ref, head]) else {
+        return false;
+    };
+    let changed_files: Vec<String> = names_raw
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect();
+    if changed_files.is_empty() {
+        return false;
+    }
+
+    // 3a. 快路径：任务改动的全部文件在目标分支中与 HEAD 内容一致
+    if changed_files.len() <= 200 {
+        let mut args: Vec<&str> = vec!["diff", "--no-ext-diff", "--quiet", t_oid, head, "--"];
+        args.extend(changed_files.iter().map(String::as_str));
+        if let Ok(out) = run_raw(cwd, &args)
+            && out.status.success()
         {
             return true;
         }
     }
+
+    // 3b. 目标分支在 squash 合并后又修改了同一文件：比对分支净 diff 与目标分支候选非合并提交的 stable patch-id
+    let Ok(branch_patch) = run_bytes(cwd, &["diff", "--no-ext-diff", base_ref, head]) else {
+        return false;
+    };
+    let Some(branch_pid) = stable_patch_ids(cwd, &branch_patch).into_iter().next() else {
+        return false;
+    };
+    let range = format!("{base_ref}..{t_oid}");
+    let Ok(cands_raw) = run(
+        cwd,
+        &["log", "--no-merges", "--format=%H", "-n", "30", &range, "--", &changed_files[0]],
+    ) else {
+        return false;
+    };
+    let cands: Vec<&str> = cands_raw.lines().map(str::trim).filter(|s| !s.is_empty()).collect();
+    if cands.is_empty() {
+        return false;
+    }
+    let mut show_args: Vec<&str> = vec!["show", "--no-ext-diff", "--format=commit %H"];
+    show_args.extend(cands);
+    if let Ok(target_patches) = run_bytes(cwd, &show_args) {
+        return stable_patch_ids(cwd, &target_patches).iter().any(|pid| pid == &branch_pid);
+    }
     false
+}
+
+fn is_merged_into_target(cwd: &Path, head: &str, effective_base: Option<&str>, target: &str) -> bool {
+    for t_oid in target_oids_for_branch(cwd, target) {
+        if is_merged_into_oid(cwd, head, effective_base, &t_oid) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 检查分支 `branch` 是否已合入目标分支 `target`（支持普通/快进/变基/拣选/压缩合并，供合并前门禁复用）。
+pub fn is_branch_merged_into(repo: &Path, branch: &str, target: &str) -> bool {
+    if branch == target {
+        return true;
+    }
+    let Some(head) = commit_exists(repo, &format!("refs/heads/{branch}")).or_else(|| commit_exists(repo, branch)) else {
+        return false;
+    };
+    if target == "HEAD" {
+        if let Some(cur) = current_branch(repo) {
+            return cur == branch || is_merged_into_target(repo, &head, None, &cur);
+        }
+        return commit_exists(repo, "HEAD")
+            .is_some_and(|t_oid| is_merged_into_oid(repo, &head, None, &t_oid));
+    }
+    is_merged_into_target(repo, &head, None, target)
 }
 
 pub fn glance(cwd: &Path, base: &str) -> Result<Glance> {
@@ -1730,6 +1934,17 @@ pub fn glance(cwd: &Path, base: &str) -> Result<Glance> {
 }
 
 pub fn glance_with_context(cwd: &Path, base: &str, expected_branch: Option<&str>, in_place: bool) -> Result<Glance> {
+    glance_with_targets(cwd, base, expected_branch, in_place, None, None)
+}
+
+pub fn glance_with_targets(
+    cwd: &Path,
+    base: &str,
+    expected_branch: Option<&str>,
+    in_place: bool,
+    project_repo: Option<&Path>,
+    preferred_target: Option<&str>,
+) -> Result<Glance> {
     let effective = resolve_diff_base(cwd, base, expected_branch, in_place);
     let stat = diff_stat(cwd, &effective)?;
     let branch = current_branch(cwd);
@@ -1737,19 +1952,70 @@ pub fn glance_with_context(cwd: &Path, base: &str, expected_branch: Option<&str>
         .parse()
         .unwrap_or(0);
     let dirty_files = working_tree_dirty_count(cwd).unwrap_or(0);
-    let target_ref = default_target_branch(cwd);
+    let repo_for_targets = project_repo.filter(|p| p.is_dir() && is_repo(p)).unwrap_or(cwd);
+    let default_target = default_target_branch(repo_for_targets).or_else(|| default_target_branch(cwd));
+    let project_branch = project_repo
+        .filter(|p| p.is_dir() && is_repo(p))
+        .and_then(current_branch)
+        .filter(|b| branch.as_deref() != Some(b.as_str()));
+    let pinned_target = preferred_target
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter(|b| branch.as_deref() != Some(*b))
+        .filter(|b| !target_oids_for_branch(repo_for_targets, b).is_empty())
+        .map(str::to_string);
+    let target_pinned = pinned_target.is_some();
+    let active_target = pinned_target
+        .clone()
+        .or_else(|| project_branch.clone())
+        .or_else(|| default_target.clone());
     let head = head_commit(cwd);
-    let is_task_branch = branch.as_deref().is_some_and(|b| target_ref.as_deref() != Some(b));
     let ahead_opt = upstream_ahead_count(cwd, branch.as_deref());
+
+    let mut target_ref = active_target.clone();
+    let mut merged_into: Option<String> = None;
+    let mut is_merged = false;
+
+    if commits > 0
+        && let Some(ref h) = head
+    {
+        let merged_active = active_target
+            .as_deref()
+            .is_some_and(|t| branch.as_deref() != Some(t) && is_merged_into_target(repo_for_targets, h, Some(&effective), t));
+        if target_pinned {
+            is_merged = merged_active;
+            if merged_active {
+                merged_into = active_target.clone();
+            } else {
+                for fallback in [project_branch.as_deref(), default_target.as_deref()].into_iter().flatten() {
+                    if active_target.as_deref() == Some(fallback) || branch.as_deref() == Some(fallback) {
+                        continue;
+                    }
+                    if is_merged_into_target(repo_for_targets, h, Some(&effective), fallback) {
+                        merged_into = Some(fallback.to_string());
+                        break;
+                    }
+                }
+            }
+        } else if merged_active {
+            is_merged = true;
+            merged_into = active_target.clone();
+            target_ref = active_target.clone();
+        } else if let Some(ref dt) = default_target
+            && active_target.as_deref() != Some(dt.as_str())
+            && branch.as_deref() != Some(dt.as_str())
+            && is_merged_into_target(repo_for_targets, h, Some(&effective), dt)
+        {
+            is_merged = true;
+            merged_into = Some(dt.clone());
+            target_ref = Some(dt.clone());
+        }
+    }
 
     let (git_state, commits_ahead) = if dirty_files > 0 {
         (GitDeliveryState::Dirty, ahead_opt.unwrap_or(commits))
     } else if commits > 0 {
-        if is_task_branch
-            && let Some(ref h) = head
-            && let Some(ref target) = target_ref
-            && is_merged_into_target(cwd, h, target)
-        {
+        if is_merged {
             (GitDeliveryState::Merged, 0)
         } else if let Some(ahead) = ahead_opt {
             if ahead == 0 {
@@ -1774,6 +2040,9 @@ pub fn glance_with_context(cwd: &Path, base: &str, expected_branch: Option<&str>
         dirty_files,
         commits_ahead,
         target_ref,
+        project_branch,
+        target_pinned,
+        merged_into,
         git_state,
     })
 }
@@ -1844,36 +2113,58 @@ pub fn batch_task_git_marks(targets: &[devpulse_core::model::LocalTaskGitTarget]
             }
         }
 
-        let target_ref = default_target_branch(&repo);
-        let mut merged_branches: HashSet<String> = HashSet::new();
-        if let Some(ref target) = target_ref {
-            let mut target_oids: HashSet<String> = HashSet::new();
-            for candidate in [format!("refs/heads/{target}"), format!("refs/remotes/origin/{target}")] {
-                let Some(oid) = local_refs
-                    .get(target)
-                    .filter(|_| candidate.starts_with("refs/heads/"))
-                    .map(|r| r.oid.clone())
-                    .or_else(|| remote_refs.get(&candidate).cloned())
-                else {
-                    continue;
-                };
-                if !target_oids.insert(oid) {
+        let default_target = default_target_branch(&repo);
+        let project_branch = current_branch(&repo);
+        let mut candidate_targets: Vec<String> = Vec::new();
+        let mut add_cand = |name: Option<&str>| {
+            if let Some(n) = name.map(str::trim).filter(|s| !s.is_empty())
+                && !candidate_targets.iter().any(|x| x == n)
+            {
+                candidate_targets.push(n.to_string());
+            }
+        };
+        add_cand(project_branch.as_deref());
+        add_cand(default_target.as_deref());
+        for t in &list {
+            add_cand(t.target_branch.as_deref());
+        }
+
+        let mut merged_by_target: HashMap<String, HashSet<String>> = HashMap::new();
+        for target in &candidate_targets {
+            let mut merged_set: HashSet<String> = HashSet::new();
+            let mut seen_oids: HashSet<String> = HashSet::new();
+            let mut refs_to_check: Vec<(String, String)> = Vec::new();
+            if let Some(r) = local_refs.get(target) {
+                refs_to_check.push((format!("refs/heads/{target}"), r.oid.clone()));
+            }
+            for (rname, roid) in &remote_refs {
+                if let Some(rest) = rname.strip_prefix("refs/remotes/")
+                    && (rest == target || rest.split_once('/').is_some_and(|(_, short)| short == target))
+                {
+                    refs_to_check.push((rname.clone(), roid.clone()));
+                }
+            }
+            for (candidate_ref, oid) in refs_to_check {
+                if !seen_oids.insert(oid) {
                     continue;
                 }
-                if let Ok(m) = run(&repo, &["for-each-ref", &format!("--merged={candidate}"), "--format=%(refname:short)", "refs/heads"]) {
+                if let Ok(m) = run(&repo, &["for-each-ref", &format!("--merged={candidate_ref}"), "--format=%(refname:short)", "refs/heads"]) {
                     for b in m.lines().map(str::trim).filter(|s| !s.is_empty()) {
-                        merged_branches.insert(b.to_string());
+                        merged_set.insert(b.to_string());
                     }
                 }
             }
+            merged_by_target.insert(target.clone(), merged_set);
         }
 
         for t in list {
             let Some(branch) = t.branch.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
                 continue;
             };
-            // 直接在默认主干分支上运行的 InPlace 任务与其他任务共享主干移动，批量扫描不误挂分支交付徽标
-            if t.workspace_mode == WorkspaceMode::InPlace && target_ref.as_deref() == Some(branch) {
+            // 直接在默认主干或项目当前分支上运行的 InPlace 任务与其他任务共享分支移动，批量扫描不误挂交付徽标
+            if t.workspace_mode == WorkspaceMode::InPlace
+                && (default_target.as_deref() == Some(branch) || project_branch.as_deref() == Some(branch))
+            {
                 continue;
             }
             let Some(lref) = local_refs.get(branch) else {
@@ -1884,7 +2175,44 @@ pub fn batch_task_git_marks(targets: &[devpulse_core::model::LocalTaskGitTarget]
                 continue;
             }
 
-            let is_merged = target_ref.as_deref() != Some(branch) && merged_branches.contains(branch);
+            let pinned = t
+                .target_branch
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != branch)
+                .filter(|s| local_refs.contains_key(*s) || remote_refs.keys().any(|r| r.strip_prefix("refs/remotes/").is_some_and(|rest| rest == *s || rest.split_once('/').is_some_and(|(_, short)| short == *s))));
+            let active_target = pinned
+                .or_else(|| project_branch.as_deref().filter(|b| *b != branch))
+                .or_else(|| default_target.as_deref().filter(|b| *b != branch));
+
+            let check_merged_into = |target: &str| -> bool {
+                if target == branch {
+                    return false;
+                }
+                if merged_by_target.get(target).is_some_and(|s| s.contains(branch)) {
+                    return true;
+                }
+                is_merged_into_target(&repo, &lref.oid, t.base_commit.as_deref(), target)
+            };
+
+            let merged_target = if let Some(target) = active_target {
+                if check_merged_into(target) {
+                    Some(target.to_string())
+                } else if pinned.is_none()
+                    && let Some(dt) = default_target.as_deref()
+                    && dt != target
+                    && check_merged_into(dt)
+                {
+                    Some(dt.to_string())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let is_merged = merged_target.is_some();
+            let resolved_target = merged_target.or_else(|| active_target.map(str::to_string));
             let is_pushed = if is_merged {
                 false
             } else if let Some(ref up) = lref.upstream {
@@ -1919,7 +2247,7 @@ pub fn batch_task_git_marks(targets: &[devpulse_core::model::LocalTaskGitTarget]
                 TaskGitMark {
                     state,
                     branch: Some(branch.to_string()),
-                    target_ref: target_ref.clone(),
+                    target_ref: resolved_target,
                     dirty_files,
                     commits_ahead: if state == GitDeliveryState::Unpushed { lref.ahead.max(1) } else { 0 },
                 },
@@ -2645,6 +2973,12 @@ pub fn checkout(repo: &Path, branch: &str) -> Result<OpResult> {
 
 /// 合并 `branch` 到当前分支（`--no-ff`，冲突时保留合并状态并返回冲突列表）。
 pub fn merge(repo: &Path, branch: &str, message: Option<&str>) -> Result<OpResult> {
+    merge_into(repo, branch, None, message)
+}
+
+/// 合并 `branch` 到指定目标分支 `target_branch`（省略时合入当前检出分支；
+/// 指定其他目标分支前先校验源/目标工作区均干净且目标分支未被其他 worktree 占用，再切换并执行 `--no-ff` 合并）。
+pub fn merge_into(repo: &Path, branch: &str, target_branch: Option<&str>, message: Option<&str>) -> Result<OpResult> {
     valid_ref_name(branch)?;
     let st = status(repo)?;
     if st.merging {
@@ -2654,6 +2988,37 @@ pub fn merge(repo: &Path, branch: &str, message: Option<&str>) -> Result<OpResul
         return Err(GitError::Invalid("工作区有未提交改动，请先提交后再合并".into()));
     }
     ensure_source_clean(repo, branch)?;
+
+    if let Some(target) = target_branch.map(str::trim).filter(|s| !s.is_empty()) {
+        valid_ref_name(target)?;
+        if target == branch {
+            return Err(GitError::Invalid(format!("目标分支不能与源分支相同（{branch}）")));
+        }
+        let cur = current_branch(repo);
+        if cur.as_deref() != Some(target) {
+            if !branch_exists(repo, target)
+                && run(repo, &["show-ref", "--verify", "--quiet", &format!("refs/remotes/{target}")]).is_err()
+            {
+                return Err(GitError::Invalid(format!("目标分支 {target} 不存在，请先获取远端或重新选择")));
+            }
+            if let Some(other) = branch_worktree_path(repo, target)? {
+                let other_canon = crate::storage::clean_path(
+                    &std::fs::canonicalize(devpulse_core::store::prepare_long_fs_path(&other)).unwrap_or(other.clone()),
+                );
+                let repo_canon = crate::storage::clean_path(
+                    &std::fs::canonicalize(devpulse_core::store::prepare_long_fs_path(repo)).unwrap_or_else(|_| repo.to_path_buf()),
+                );
+                if other_canon != repo_canon {
+                    return Err(GitError::Invalid(format!(
+                        "目标分支 {target} 正被其他工作区（{}）检出，请先在该工作区切换分支后再合并",
+                        other.display()
+                    )));
+                }
+            }
+            checkout(repo, target)?;
+        }
+    }
+
     let before_head = head_commit(repo);
     let undo_branch = current_branch(repo);
     let undo = create_undo_point(repo, &format!("before merge {branch}"))?;
@@ -3683,6 +4048,7 @@ mod tests {
                 cwd: Some(wt_clean.to_string_lossy().into()),
                 branch: Some("devpulse/clean".into()),
                 base_commit: Some(base_clean),
+                target_branch: None,
             },
             LocalTaskGitTarget {
                 task_id: "t-unpushed".into(),
@@ -3691,6 +4057,7 @@ mod tests {
                 cwd: Some(wt_unpushed.to_string_lossy().into()),
                 branch: Some("devpulse/unpushed".into()),
                 base_commit: Some(base_unpushed),
+                target_branch: None,
             },
             LocalTaskGitTarget {
                 task_id: "t-pushed".into(),
@@ -3699,6 +4066,7 @@ mod tests {
                 cwd: Some(wt_pushed.to_string_lossy().into()),
                 branch: Some("devpulse/pushed".into()),
                 base_commit: Some(base_pushed),
+                target_branch: None,
             },
             LocalTaskGitTarget {
                 task_id: "t-merged".into(),
@@ -3707,6 +4075,7 @@ mod tests {
                 cwd: Some(wt_merged.to_string_lossy().into()),
                 branch: Some("devpulse/merged".into()),
                 base_commit: Some(base_merged),
+                target_branch: None,
             },
             LocalTaskGitTarget {
                 task_id: "t-pushed-dirty".into(),
@@ -3715,6 +4084,7 @@ mod tests {
                 cwd: Some(wt_pushed_dirty.to_string_lossy().into()),
                 branch: Some("devpulse/pushed-dirty".into()),
                 base_commit: Some(base_pd),
+                target_branch: None,
             },
         ];
 
@@ -3777,6 +4147,7 @@ mod tests {
                 cwd: Some(wt1.to_string_lossy().into()),
                 branch: Some("devpulse/diff-active".into()),
                 base_commit: Some(base.clone()),
+                target_branch: None,
             },
             LocalTaskGitTarget {
                 task_id: "t-released".into(),
@@ -3785,6 +4156,7 @@ mod tests {
                 cwd: Some(wt2.to_string_lossy().into()),
                 branch: Some("devpulse/diff-released".into()),
                 base_commit: Some(base),
+                target_branch: None,
             },
         ];
 
@@ -3975,6 +4347,142 @@ mod tests {
         assert!(prot_main && msg_main.contains("受保护分支") && msg_main.contains("main"));
         let (prot_feat, msg_feat) = format_branch_protection_notice(Some("feat"));
         assert!(!prot_feat && msg_feat.contains("分支保护提醒") && msg_feat.contains("feat"));
+    }
+
+    #[test]
+    fn merged_detection_handles_squash_cherry_pick_and_multi_branch_targets() {
+        use devpulse_core::model::{LocalTaskGitTarget, WorkspaceMode};
+
+        let repo = tempdir::TempDir::new();
+        let p = repo.path();
+        run(p, &["init", "-b", "main"]).unwrap();
+        run(p, &["config", "user.name", "Test"]).unwrap();
+        run(p, &["config", "user.email", "test@example.com"]).unwrap();
+        std::fs::write(p.join("README.md"), "init\n").unwrap();
+        std::fs::write(p.join("app.txt"), "base\n").unwrap();
+        commit_all(p, "chore: init").unwrap();
+        run(p, &["branch", "dev"]).unwrap();
+
+        let wt_root = tempdir::TempDir::new();
+
+        // 1. Squash merge 到 main 且之后 main 继续推进（含再改同一文件），仍应识别为已合并
+        let wt_squash = wt_root.path().join("squash");
+        let base_squash = add_worktree(p, &wt_squash, "devpulse/squash-feat").unwrap();
+        std::fs::write(wt_squash.join("app.txt"), "base\nfeature line 1\n").unwrap();
+        commit_all(&wt_squash, "feat: step 1").unwrap();
+        std::fs::write(wt_squash.join("app.txt"), "base\nfeature line 1\nfeature line 2\n").unwrap();
+        commit_all(&wt_squash, "feat: step 2").unwrap();
+        run(p, &["merge", "--squash", "devpulse/squash-feat"]).unwrap();
+        run(p, &["commit", "-m", "feat: squash merged release"]).unwrap();
+        // 模拟发版后继续改同一文件（触发 patch-id 兜底路径）
+        std::fs::write(p.join("app.txt"), "base\nfeature line 1\nfeature line 2\nrelease v1.0\n").unwrap();
+        commit_all(p, "chore: release bump").unwrap();
+
+        let gl_squash = glance_with_targets(&wt_squash, &base_squash, Some("devpulse/squash-feat"), false, Some(p), None).unwrap();
+        assert_eq!(gl_squash.git_state, GitDeliveryState::Merged);
+        assert_eq!(gl_squash.target_ref.as_deref(), Some("main"));
+        assert_eq!(gl_squash.merged_into.as_deref(), Some("main"));
+
+        // 2. Cherry-pick 到 main（提交哈希不同），也应识别为已合并
+        let wt_cherry = wt_root.path().join("cherry");
+        let base_cherry = add_worktree(p, &wt_cherry, "devpulse/cherry-feat").unwrap();
+        std::fs::write(wt_cherry.join("cherry.txt"), "picked\n").unwrap();
+        commit_all(&wt_cherry, "fix: cherry picked").unwrap();
+        let cherry_sha = head_commit(&wt_cherry).unwrap();
+        run(p, &["cherry-pick", &cherry_sha]).unwrap();
+
+        let gl_cherry = glance_with_targets(&wt_cherry, &base_cherry, Some("devpulse/cherry-feat"), false, Some(p), None).unwrap();
+        assert_eq!(gl_cherry.git_state, GitDeliveryState::Merged);
+        assert_eq!(gl_cherry.target_ref.as_deref(), Some("main"));
+
+        // 3. 多分支：主目录切到 dev，新建分支合入 dev 后应显示已合入 dev；切目标为 main 时应显示未合入 main 且提示已合入 dev
+        checkout(p, "dev").unwrap();
+        let wt_dev = wt_root.path().join("dev-task");
+        let base_dev = add_worktree(p, &wt_dev, "devpulse/dev-only").unwrap();
+        std::fs::write(wt_dev.join("dev.txt"), "dev change\n").unwrap();
+        commit_all(&wt_dev, "feat: dev change").unwrap();
+
+        let gl_before = glance_with_targets(&wt_dev, &base_dev, Some("devpulse/dev-only"), false, Some(p), None).unwrap();
+        assert_eq!(gl_before.git_state, GitDeliveryState::Unpushed);
+        assert_eq!(gl_before.target_ref.as_deref(), Some("dev"));
+        assert_eq!(gl_before.project_branch.as_deref(), Some("dev"));
+        assert!(!gl_before.target_pinned);
+
+        // 主目录切回 main，通过 merge_into 直接指定目标分支 dev 完成切换与合并
+        checkout(p, "main").unwrap();
+        let mr = merge_into(p, "devpulse/dev-only", Some("dev"), None).unwrap();
+        assert!(mr.ok, "merge_into dev failed: {}", mr.message);
+        assert_eq!(current_branch(p).as_deref(), Some("dev"));
+
+        let gl_after_dev = glance_with_targets(&wt_dev, &base_dev, Some("devpulse/dev-only"), false, Some(p), None).unwrap();
+        assert_eq!(gl_after_dev.git_state, GitDeliveryState::Merged);
+        assert_eq!(gl_after_dev.target_ref.as_deref(), Some("dev"));
+        assert_eq!(gl_after_dev.merged_into.as_deref(), Some("dev"));
+
+        // 显式将目标切换为 main：尚未合入 main，同时带出已合入 dev 的提示
+        let gl_pinned_main = glance_with_targets(&wt_dev, &base_dev, Some("devpulse/dev-only"), false, Some(p), Some("main")).unwrap();
+        assert_eq!(gl_pinned_main.git_state, GitDeliveryState::Unpushed);
+        assert_eq!(gl_pinned_main.target_ref.as_deref(), Some("main"));
+        assert!(gl_pinned_main.target_pinned);
+        assert_eq!(gl_pinned_main.merged_into.as_deref(), Some("dev"));
+
+        // 主目录虽在 dev，但此前已合入 main 发版的分支仍保持已合并至 main
+        let gl_old_main = glance_with_targets(&wt_squash, &base_squash, Some("devpulse/squash-feat"), false, Some(p), None).unwrap();
+        assert_eq!(gl_old_main.git_state, GitDeliveryState::Merged);
+        assert_eq!(gl_old_main.target_ref.as_deref(), Some("main"));
+
+        // 4. 侧栏批量标记同样准确覆盖 squash / cherry-pick / 多分支 / 用户锁定目标
+        let marks = batch_task_git_marks(&[
+            LocalTaskGitTarget {
+                task_id: "t-squash".into(),
+                project_path: Some(p.to_string_lossy().into()),
+                workspace_mode: WorkspaceMode::Worktree,
+                cwd: Some(wt_squash.to_string_lossy().into()),
+                branch: Some("devpulse/squash-feat".into()),
+                base_commit: Some(base_squash),
+                target_branch: None,
+            },
+            LocalTaskGitTarget {
+                task_id: "t-cherry".into(),
+                project_path: Some(p.to_string_lossy().into()),
+                workspace_mode: WorkspaceMode::Worktree,
+                cwd: Some(wt_cherry.to_string_lossy().into()),
+                branch: Some("devpulse/cherry-feat".into()),
+                base_commit: Some(base_cherry),
+                target_branch: None,
+            },
+            LocalTaskGitTarget {
+                task_id: "t-dev".into(),
+                project_path: Some(p.to_string_lossy().into()),
+                workspace_mode: WorkspaceMode::Worktree,
+                cwd: Some(wt_dev.to_string_lossy().into()),
+                branch: Some("devpulse/dev-only".into()),
+                base_commit: Some(base_dev.clone()),
+                target_branch: None,
+            },
+            LocalTaskGitTarget {
+                task_id: "t-dev-pinned-main".into(),
+                project_path: Some(p.to_string_lossy().into()),
+                workspace_mode: WorkspaceMode::Worktree,
+                cwd: Some(wt_dev.to_string_lossy().into()),
+                branch: Some("devpulse/dev-only".into()),
+                base_commit: Some(base_dev),
+                target_branch: Some("main".into()),
+            },
+        ]);
+        assert_eq!(marks["t-squash"].state, GitDeliveryState::Merged);
+        assert_eq!(marks["t-squash"].target_ref.as_deref(), Some("main"));
+        assert_eq!(marks["t-cherry"].state, GitDeliveryState::Merged);
+        assert_eq!(marks["t-cherry"].target_ref.as_deref(), Some("main"));
+        assert_eq!(marks["t-dev"].state, GitDeliveryState::Merged);
+        assert_eq!(marks["t-dev"].target_ref.as_deref(), Some("dev"));
+        assert_eq!(marks["t-dev-pinned-main"].state, GitDeliveryState::Unpushed);
+        assert_eq!(marks["t-dev-pinned-main"].target_ref.as_deref(), Some("main"));
+
+        // 5. 目标分支与源分支同名或主目录有未提交改动时，merge_into 安全拒绝
+        assert!(merge_into(p, "devpulse/dev-only", Some("devpulse/dev-only"), None).is_err());
+        std::fs::write(p.join("README.md"), "dirty\n").unwrap();
+        assert!(merge_into(p, "devpulse/dev-only", Some("main"), None).is_err());
     }
 
     /// 极简临时目录（避免额外依赖）。

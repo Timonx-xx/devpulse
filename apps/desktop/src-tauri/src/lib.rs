@@ -2682,9 +2682,19 @@ async fn task_report(st: State<'_, AppState>, id: String) -> CmdResult<git::Task
 }
 
 #[tauri::command]
-async fn task_glance(st: State<'_, AppState>, id: String) -> CmdResult<Option<git::Glance>> {
+async fn task_glance(st: State<'_, AppState>, id: String, target_branch: Option<String>) -> CmdResult<Option<git::Glance>> {
     let engine = st.engine.clone();
-    tauri::async_runtime::spawn_blocking(move || engine.glance(&id).map_err(err)).await.map_err(err)?
+    tauri::async_runtime::spawn_blocking(move || engine.glance_for_target(&id, target_branch.as_deref()).map_err(err))
+        .await
+        .map_err(err)?
+}
+
+#[tauri::command]
+async fn task_set_merge_target(st: State<'_, AppState>, id: String, target_branch: Option<String>) -> CmdResult<()> {
+    let engine = st.engine.clone();
+    tauri::async_runtime::spawn_blocking(move || engine.set_task_merge_target(&id, target_branch.as_deref()).map_err(err))
+        .await
+        .map_err(err)?
 }
 
 #[tauri::command]
@@ -2804,7 +2814,12 @@ async fn git_overview(st: State<'_, AppState>, target: String, rev: Option<Strin
 }
 
 #[tauri::command]
-async fn git_pre_merge_check(st: State<'_, AppState>, target: String, branch: String) -> CmdResult<Vec<project::HookFinding>> {
+async fn git_pre_merge_check(
+    st: State<'_, AppState>,
+    target: String,
+    branch: String,
+    target_branch: Option<String>,
+) -> CmdResult<Vec<project::HookFinding>> {
     let repo = repo_of(&st, &target)?;
     let settings = st.engine.settings();
     let project_id = target
@@ -2815,7 +2830,7 @@ async fn git_pre_merge_check(st: State<'_, AppState>, target: String, branch: St
         .map(str::to_string);
     let drift_findings = if let Some(pid) = project_id.as_deref() {
         let s = store(&st);
-        drift::pre_merge_drift_findings(&s, &settings, pid, &repo, &branch)
+        drift::pre_merge_drift_findings(&s, &settings, pid, &repo, &branch, target_branch.as_deref())
     } else {
         Vec::new()
     };
@@ -2826,7 +2841,7 @@ async fn git_pre_merge_check(st: State<'_, AppState>, target: String, branch: St
         .await;
     tauri::async_runtime::spawn_blocking(move || {
         git::ensure_source_clean(&repo, &branch).map_err(err)?;
-        let mut findings = project::pre_merge_check(&repo, &branch);
+        let mut findings = project::pre_merge_check_into(&repo, &branch, target_branch.as_deref());
         findings.extend(drift_findings);
         for pf in plugin_gate_findings {
             findings.push(project::HookFinding {
@@ -2846,7 +2861,7 @@ enum GitOp {
     Pull,
     Push { branch: Option<String> },
     Checkout { branch: String },
-    Merge { branch: String, message: Option<String> },
+    Merge { branch: String, message: Option<String>, target_branch: Option<String> },
     MergeAbort,
     Undo { undo_ref: String },
     Commit { message: String },
@@ -2871,9 +2886,9 @@ async fn git_op(st: State<'_, AppState>, target: String, op: GitOp) -> CmdResult
                 *message = coauthor::append_co_authored_by(message, &co.trailer);
             }
         }
-        GitOp::Merge { branch, message } => {
+        GitOp::Merge { branch, message, target_branch } => {
             let s = store(&st);
-            drift::enforce_mandatory_gate(
+            drift::enforce_mandatory_gate_with_target(
                 &s,
                 &settings,
                 &target,
@@ -2881,6 +2896,7 @@ async fn git_op(st: State<'_, AppState>, target: String, op: GitOp) -> CmdResult
                 "pre_merge",
                 message.as_deref(),
                 Some(branch),
+                target_branch.as_deref(),
             )?;
         }
         _ => {}
@@ -2891,7 +2907,9 @@ async fn git_op(st: State<'_, AppState>, target: String, op: GitOp) -> CmdResult
             GitOp::Pull => git::pull(&repo),
             GitOp::Push { branch } => git::push(&repo, branch.as_deref()),
             GitOp::Checkout { branch } => git::checkout(&repo, &branch),
-            GitOp::Merge { branch, message } => git::merge(&repo, &branch, message.as_deref()),
+            GitOp::Merge { branch, message, target_branch } => {
+                git::merge_into(&repo, &branch, target_branch.as_deref(), message.as_deref())
+            }
             GitOp::MergeAbort => git::merge_abort(&repo),
             GitOp::Undo { undo_ref } => git::undo_to(&repo, &undo_ref),
             GitOp::Commit { message } => git::commit_all(&repo, &message),
@@ -4672,6 +4690,7 @@ pub fn run() {
             list_tasks,
             task_briefs,
             task_glance,
+            task_set_merge_target,
             task_git_marks,
             task_diff_totals,
             task_report,
