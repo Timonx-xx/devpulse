@@ -525,7 +525,7 @@ pub(super) async fn execute(
             e.dispatch(id, input).await?;
         }
         "waive" | "waived" | "tested" | "drop" | "dropped" | "dismiss" | "accept" | "defer" | "close" | "acceptance" | "verify" => {
-            return Err("免验、实测确认、收下与关闭挂账只能由主人在桌面端操作".into());
+            return Err("免验、实测确认、收下与关闭未完成项只能由主人在桌面端操作".into());
         }
         _ => return Err("operation".into()),
     }

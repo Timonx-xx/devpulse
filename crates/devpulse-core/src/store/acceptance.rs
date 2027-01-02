@@ -1,6 +1,6 @@
 //! 核验交付的本机持久化：不进 `change_log`，不同步到 Hub，随任务删除。
 //!
-//! 挂账不单独建表，由未关闭的条目查询得出，避免两份状态不一致。
+//! 未完成项不单独建表，由未关闭的条目查询得出，避免两份状态不一致。
 
 use std::collections::HashMap;
 
@@ -119,7 +119,7 @@ pub struct AcceptanceReport {
 pub struct Acceptance {
     pub task_id: String,
     pub state: AcceptanceState,
-    /// 缺口的整体原因，如「核验中断」
+    /// 未通过的整体原因，如「核验中断」
     pub note: String,
     /// 本轮派发前的状态，只读追问结束后恢复
     #[serde(skip)]
@@ -168,7 +168,7 @@ fn yes() -> bool {
     true
 }
 
-/// 项目里仍未闭环的一条，附来源任务。
+/// 项目里仍保留的未完成项，附来源任务。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct OpenItem {
     #[serde(flatten)]
@@ -418,13 +418,13 @@ impl Store {
         Ok(())
     }
 
-    /// 用户明确关闭一条挂账。
+    /// 用户明确关闭一条未完成项。
     pub fn close_acceptance_item(&mut self, id: &str) -> Result<()> {
         self.conn.execute("UPDATE acceptance_items SET closed_by='user',updated_at=?2 WHERE id=?1", params![id, now_ms()])?;
         Ok(())
     }
 
-    /// 项目里的挂账：任务收下、停止或归档后仍未闭环的条目。已带入其他任务且仍在清单里的不重复列出。
+    /// 项目的未完成项：任务收下、停止或归档后仍未完成的条目。已带入其他任务且仍在清单里的不重复列出。
     pub fn open_acceptance_items(&self, project_id: &str) -> Result<Vec<OpenItem>> {
         let mut st = self.conn.prepare(&format!(
             "SELECT {ITEM_COLS},k.title FROM acceptance_items i
@@ -471,7 +471,7 @@ impl Store {
         )?)
     }
 
-    /// 自动归档要避开的任务：还在跑、还在核验或有缺口。
+    /// 自动归档要避开的任务：还在跑、还在核验或有未通过项。
     pub fn has_open_acceptance(&self, task_id: &str) -> Result<bool> {
         self.acceptance_blocks_done(task_id)
     }
@@ -524,7 +524,7 @@ fn save_verdict(conn: &Connection, i: &AcceptanceItem, now: i64) -> Result<()> {
     Ok(())
 }
 
-/// 带入的条目有了有效证据，沿来源一路关闭原来的挂账。
+/// 带入的条目有了有效证据，沿来源一路关闭原来的未完成项。
 fn close_origins(conn: &Connection, task_id: &str, now: i64) -> Result<()> {
     conn.execute(
         "WITH RECURSIVE src(id) AS (
@@ -639,13 +639,13 @@ mod tests {
         let old = task(&mut s, &p);
         s.create_acceptance(&old).unwrap();
         let ids = s.add_acceptance_items(&old, &[one("甲"), one("乙"), one("丙")]).unwrap();
-        assert!(s.open_acceptance_items(&p).unwrap().is_empty(), "进行中的任务不算挂账");
+        assert!(s.open_acceptance_items(&p).unwrap().is_empty(), "进行中的任务不算未完成保留项");
         s.decide_acceptance_item(&ids[0], Some(Decision::Waived), None).unwrap();
         s.decide_acceptance_item(&ids[1], Some(Decision::Deferred), None).unwrap();
         s.decide_acceptance_item(&ids[2], Some(Decision::Dropped), None).unwrap();
         s.settle_acceptance(&old, AcceptanceState::Accepted, "", None).unwrap();
         let open = |s: &Store| s.open_acceptance_items(&p).unwrap().into_iter().map(|o| o.item.text).collect::<std::collections::BTreeSet<_>>();
-        assert_eq!(open(&s), ["甲".to_string(), "乙".into()].into(), "免验默认挂账，不做了的不挂");
+        assert_eq!(open(&s), ["甲".to_string(), "乙".into()].into(), "免验默认保留为未完成项，不做了的不保留");
 
         let new = task(&mut s, &p);
         s.create_acceptance(&new).unwrap();

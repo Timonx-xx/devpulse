@@ -17,7 +17,7 @@ import { resolveTaskExecutionView } from "../src/taskState";
 import { buildWidgetSnapshotFromStore } from "../src/widget/widgetBridge";
 import { formatCompletedMeta } from "../src/widget/widgetModel";
 
-const HEAD: Record<AcceptanceState, string> = { running: "执行中", verifying: "核验中", gap: "有缺口 · 3/5", passed: "核验通过 5/5", accepted: "已收下 · 免验 2 项" };
+const HEAD: Record<AcceptanceState, string> = { running: "执行中", verifying: "核验中", gap: "2 项未通过核验", passed: "核验通过 5/5", accepted: "已收下 · 未完成保留 2 项" };
 const STATUS: Record<AcceptanceState, Task["status"]> = { running: "active", verifying: "active", gap: "attention", passed: "done", accepted: "done" };
 const brief = (state: AcceptanceState, stale = false): TaskBrief => ({
   task_id: "t", engine: "codex", model: null, exec_device: "d", branch: "fix/pay", turns: 1, turn_status: "completed", started_at: 1, ended_at: Date.now(), failure_message: null,
@@ -58,7 +58,7 @@ for (const state of ["running", "verifying", "gap"] as const)
     for (const [name, text] of Object.entries(await outlets(state))) expect(text, name).not.toMatch(/已完成|核验通过 \d|可以归档/);
   });
 
-test("有缺口、通过与收下在主要出口使用同一句结论", async () => {
+test("未通过、通过与收下在主要出口使用同一句结论", async () => {
   for (const state of ["gap", "passed", "accepted"] as const) {
     const o = await outlets(state);
     for (const k of ["任务页状态", "通知中心", "信息栏", "悬停卡", "导出"] as const) expect(o[k], `${state} ${k}`).toContain(HEAD[state]);
@@ -76,9 +76,9 @@ test("普通任务的文案不变", () => {
   expect(resolveTaskExecutionView(task("passed"), detail("passed").sessions[0], detail("passed").turns[0]).statusLabel).toBe("已完成");
 });
 
-test("合并确认列出核验缺口，但不阻断", async () => {
+test("合并确认列出未通过核验项，但不阻断", async () => {
   await outlets("gap");
-  expect(acceptanceFindings("t")).toEqual([{ level: "warn", rule: "acceptance", message: "有缺口 · 3/5，合并不代表核验通过" }]);
+  expect(acceptanceFindings("t")).toEqual([{ level: "warn", rule: "acceptance", message: "2 项未通过核验，合并不代表核验通过" }]);
   await outlets("passed");
   expect(acceptanceFindings("t")).toEqual([]);
 });

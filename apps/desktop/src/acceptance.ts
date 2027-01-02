@@ -6,7 +6,7 @@ export type AcceptanceTone = "ok" | "warn" | "run" | "mute";
 /** 核验任务的统一状态文案；普通任务返回 null，由各处沿用原来的说法。 */
 export function acceptanceStatus(a: AcceptanceBrief | null | undefined, task?: TaskStatus): { label: string; tone: AcceptanceTone } | null {
   if (!a || a.state === "running") return null;
-  // 停止有自己的说法，缺口在清单里看
+  // 停止有自己的说法，未通过项在清单里看
   if (task === "stopped") return null;
   return { label: a.headline, tone: a.state === "verifying" ? "run" : a.state === "gap" || a.stale ? "warn" : a.state === "passed" ? "ok" : "mute" };
 }
@@ -14,7 +14,7 @@ export function acceptanceStatus(a: AcceptanceBrief | null | undefined, task?: T
 /** 一轮执行结束不等于任务完成：开了核验的任务不说「已完成」。 */
 export const turnDoneText = (a: AcceptanceBrief | null | undefined) => (a ? "本轮执行结束" : "已完成");
 
-/** 核验还没闭环（通过后又改动的也算）。 */
+/** 核验还没通过（通过后又改动的也算）。 */
 export const acceptanceOpen = (a: AcceptanceBrief | null | undefined) => !!a && (a.stale || (a.state !== "passed" && a.state !== "accepted"));
 
 /** 合并确认框里的核验提醒；不阻断合并。 */

@@ -44,7 +44,7 @@ const NO_ITEMS: &str = "还没有验收清单";
 pub struct AcceptanceOptions {
     /// 已关联需求的验收标准
     pub criteria: Vec<AcceptanceCriterion>,
-    /// 从项目挂账带入的条目编号
+    /// 从项目未完成项带入的条目编号
     pub carry: Vec<String>,
 }
 
@@ -257,7 +257,7 @@ impl Engine {
         let (state, note) = match status {
             TurnStatus::Completed if !read_only => (AcceptanceState::Verifying, a.note.clone()),
             TurnStatus::Completed => match a.resume_state {
-                // 只读追问不改变结论：原来有缺口的仍有缺口
+                // 只读追问不改变结论：原来未通过的仍未通过
                 Some(st) if st != AcceptanceState::Running => (st, a.note.clone()),
                 _ => (AcceptanceState::Gap, "只完成了分析，还没有执行".into()),
             },
@@ -291,7 +291,7 @@ impl Engine {
         }
     }
 
-    /// 用户停止核验。任务停在有缺口，可以重跑。
+    /// 用户停止核验。任务停在未通过状态，可以重跑。
     pub fn acceptance_stop(&self, task_id: &str) -> bool {
         self.acceptance_abort(task_id);
         {
@@ -399,7 +399,7 @@ impl Engine {
         self.enqueue_bot_turn_news(task_id, turn_id, &session, &task, TurnStatus::Completed, None);
     }
 
-    /// 给 Bot 看的结论与当前任务自己的缺口；不含挂账数量，也不含命令、日志与路径。
+    /// 给 Bot 看的结论与当前任务自己的未通过项；不含未完成项数量，也不含命令、日志与路径。
     pub(crate) fn acceptance_for_bot(&self, task_id: &str) -> Option<serde_json::Value> {
         let headline = self.acceptance_headline(task_id)?;
         let s = self.acceptance_db();

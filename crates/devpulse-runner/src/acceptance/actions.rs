@@ -94,20 +94,20 @@ impl Engine {
         );
         let carried: Vec<String> = s.acceptance_items(task_id).ok()?.into_iter().filter(|i| i.origin_item_id.is_some() && i.decision.is_none() && i.passed != Some(true)).map(|i| format!("\n- {}", i.text)).collect();
         if !carried.is_empty() {
-            out.push_str("\n本项目之前没闭环、这次一并完成的条目：");
+            out.push_str("\n本项目之前的未完成项、这次一并完成的条目：");
             out.extend(carried);
         }
         Some(out)
     }
 
-    // ------------------------------------------------------------ 项目的未闭环
+    // ------------------------------------------------------------ 项目的未完成项
 
-    /// 项目里还没闭环的条目。只在本机读取，不进同步、飞书、胶囊与 Bot。
+    /// 项目里还没完成的条目。只在本机读取，不进同步、飞书、胶囊与 Bot。
     pub fn acceptance_open(&self, project_id: &str) -> Result<Vec<OpenItem>> {
         Ok(self.acceptance_db().open_acceptance_items(project_id)?)
     }
 
-    /// 用户明确关闭一条挂账。
+    /// 用户明确关闭一条未完成项。
     pub fn acceptance_close(&self, item_id: &str) -> Result<()> {
         let mut s = self.acceptance_db();
         let i = s.acceptance_item(item_id)?;
@@ -118,7 +118,7 @@ impl Engine {
         Ok(())
     }
 
-    /// 把挂账带进新任务，作为新条目重新核验；通过时由结算关闭原条目。
+    /// 把未完成项带进新任务，作为新条目重新核验；通过时由结算关闭原条目。
     pub(crate) fn acceptance_carry(&self, task_id: &str, ids: &[String]) -> Result<()> {
         if ids.is_empty() {
             return Ok(());
@@ -169,7 +169,7 @@ impl Engine {
     pub async fn acceptance_decide(self: &Arc<Self>, task_id: &str, item_ids: &[String], decision: Option<Decision>) -> Result<AcceptanceView> {
         self.acceptance_local(task_id)?;
         if decision == Some(Decision::Deferred) {
-            return Err(invalid("挂账请用「收下并挂账」"));
+            return Err(invalid("保留未完成项请用「先收下，保留未完成项」"));
         }
         let tree = if decision == Some(Decision::Tested) {
             self.acceptance_idle(task_id)?;
@@ -192,7 +192,7 @@ impl Engine {
         self.acceptance_resettle(task_id).await
     }
 
-    /// 收下并挂账：剩余缺口记为挂账，任务完成但不显示通过。
+    /// 先收下，保留未完成项：剩余未通过项保留到项目未完成项列表，任务完成但不显示通过。
     pub async fn acceptance_accept(self: &Arc<Self>, task_id: &str) -> Result<AcceptanceView> {
         self.acceptance_idle(task_id)?;
         self.acceptance_abort(task_id);
@@ -217,7 +217,7 @@ impl Engine {
         self.acceptance_view_now(task_id).await
     }
 
-    /// 退回修改：把缺口连同原因发给执行者，不产生新条目。
+    /// 退回修改：把未通过项连同原因发给执行者，不产生新条目。
     pub async fn acceptance_return(self: &Arc<Self>, task_id: &str, note: &str) -> Result<Turn> {
         self.acceptance_idle(task_id)?;
         let v = self.acceptance_view_now(task_id).await?;

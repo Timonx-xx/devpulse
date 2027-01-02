@@ -345,7 +345,7 @@ export interface AcceptanceItem {
   decision: AcceptanceDecision | "deferred" | null; origin_item_id: string | null;
   standing: "pending" | "gap" | "passed" | "tested" | "waived" | "deferred" | "dropped";
 }
-/** 项目里还没闭环的条目；只在本机显示。 */
+/** 项目里的未完成项；只在本机显示。 */
 export type OpenAcceptanceItem = Omit<AcceptanceItem, "standing"> & { task_id: string; task_title: string };
 export interface NewAcceptanceItem { text: string; kind: AcceptanceItemKind; platform?: string | null; required: boolean }
 /** 一次核验的整体事实；`waiting` 说明命令为什么没有运行。 */
@@ -358,7 +358,7 @@ export interface AcceptanceView {
   task_id: string; state: AcceptanceState; note: string; drafting: boolean; stale: boolean; report: AcceptanceReport;
   headline: string; tally: { total: number; ok: number; waived: number; deferred: number; gaps: number }; items: AcceptanceItem[]; missing: string[];
 }
-/** 派活时打开核验：`criteria` 为关联需求的验收标准，`carry` 为带入的挂账条目。 */
+/** 派活时打开核验：`criteria` 为关联需求的验收标准，`carry` 为带入的未完成项。 */
 export interface AcceptanceOptions { criteria?: AcceptanceCriterion[]; carry?: string[] }
 export interface RelayBriefLeg { role: RelayRole; engine: string; status: RelayLeg["status"] }
 /** 接力进度摘要，概览与小组件用；`held` 为全自动在当前棒停下。 */

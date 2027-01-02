@@ -10,8 +10,8 @@ import { Select } from "./Select";
 
 const KIND: Record<AcceptanceItemKind, string> = { feature: "功能与修复", ui: "界面与体验", platform: "指定平台", git: "提交与合并", release: "安装包与发布" };
 const MARK: Record<AcceptanceItem["standing"], [IconName, string, string]> = {
-  pending: ["circle", "mute", "未核验"], gap: ["alert", "warn", "有缺口"], passed: ["checkCircle", "ok", "已核验"], tested: ["checkCircle", "ok", "你已实测"],
-  waived: ["minusCircle", "mute", "免验"], deferred: ["flag", "mute", "已挂账"], dropped: ["minusCircle", "mute", "不做了"],
+  pending: ["circle", "mute", "未核验"], gap: ["alert", "warn", "未通过核验"], passed: ["checkCircle", "ok", "已核验"], tested: ["checkCircle", "ok", "你已实测"],
+  waived: ["minusCircle", "mute", "免验"], deferred: ["flag", "mute", "已保留为未完成项"], dropped: ["minusCircle", "mute", "不做了"],
 };
 const isGap = (i: AcceptanceItem) => i.required && (i.standing === "gap" || i.standing === "pending");
 
@@ -41,7 +41,7 @@ export function AcceptanceCard({ taskId, view, busy, onView }: { taskId: string;
   const [acting, setActing] = useState(false);
   const { items, tally, state } = view;
   useEffect(() => { setPicked([]); setEditing(null); setShown(null); setAdding(""); }, [taskId]);
-  // 有缺口要用户处理时展开一次，其余时候不打扰
+  // 有未通过项要用户处理时展开一次，其余时候不打扰
   useEffect(() => { if (state === "gap") setOpen(true); else if (state === "passed" || state === "accepted") setOpen(false); }, [taskId, state]);
 
   const gaps = items.filter(isGap);
@@ -69,14 +69,14 @@ export function AcceptanceCard({ taskId, view, busy, onView }: { taskId: string;
     if (await confirmDialog("确认已亲自实测？", <><p>以下 {list.length} 条按当前内容记为通过，内容再变需要重新确认。</p>{listOf(list)}</>, { okText: "我已实测" })) await decide(list, "tested");
   };
   const waive = async () => {
-    if (await confirmDialog("免验这些条目？", <><p>不显示为通过，并留在项目的未闭环列表。</p>{listOf(chosen)}</>, { okText: "免验" })) await decide(chosen, "waived");
+    if (await confirmDialog("免验这些条目？", <><p>不显示为通过，并保留在项目的未完成项列表里。</p>{listOf(chosen)}</>, { okText: "免验" })) await decide(chosen, "waived");
   };
   const giveBack = async () => {
-    const note = await promptDialog("退回修改", "", { okText: "退回", multiline: true, body: <p>缺口和原因会一并发给执行者，可以补充哪里不对。</p> });
+    const note = await promptDialog("退回修改", "", { okText: "退回", multiline: true, body: <p>未通过项和原因会一并发给执行者，可以补充哪里不对。</p> });
     if (note !== null) await act(async () => { await api.acceptanceReturn(taskId, note); toast("已退回修改", "", "success"); }, "退回失败");
   };
   const accept = async () => {
-    if (await confirmDialog("收下并挂账？", <><p>任务会标为完成，{gaps.length ? `以下 ${gaps.length} 条` : "未解决的问题"}留在项目的未闭环列表。</p>{listOf(gaps)}</>, { okText: "收下并挂账" }))
+    if (await confirmDialog("先收下，保留未完成项？", <><p>任务标为完成，{gaps.length ? `以下 ${gaps.length} 条` : ""}未完成项保留在项目列表里，下次开新任务可带入继续做。</p>{listOf(gaps)}</>, { okText: "先收下，保留未完成项" }))
       await act(() => api.acceptanceAccept(taskId), "操作失败");
   };
 
@@ -131,7 +131,7 @@ export function AcceptanceCard({ taskId, view, busy, onView }: { taskId: string;
               <span />
               {chosen.length > 0 && <button type="button" className="btn small" disabled={acting} onClick={waive}>免验</button>}
               {chosen.length > 0 && <button type="button" className="btn small" disabled={acting} onClick={() => decide(chosen, "dropped")}>不做了</button>}
-              {state === "gap" && !chosen.length && <button type="button" className="btn small" disabled={acting} onClick={accept}>收下并挂账</button>}
+              {state === "gap" && !chosen.length && <button type="button" className="btn small" disabled={acting} onClick={accept}>先收下，保留未完成项</button>}
               {gaps.length > 0 && <button type="button" className="btn small" disabled={acting} onClick={tested}>我已实测{chosen.length > 0 && ` ${chosen.length} 条`}</button>}
               {state === "gap" && !chosen.length && <button type="button" className="btn small primary" disabled={acting} onClick={giveBack}>退回修改</button>}
             </div>

@@ -22,7 +22,7 @@ const item = (id: string, o: Partial<AcceptanceItem> = {}): AcceptanceItem => ({
   evidence: { code: ["src/a.ts:3"], tests: [], note: "" }, decision: null, origin_item_id: null, standing: "gap", ...o,
 });
 export const view = (o: Partial<AcceptanceView> = {}): AcceptanceView => ({
-  task_id: "t", state: "gap", note: "", drafting: false, stale: false, headline: "有缺口 2 项", missing: ["顺便修复空指针"],
+  task_id: "t", state: "gap", note: "", drafting: false, stale: false, headline: "2 项未通过核验", missing: ["顺便修复空指针"],
   report: { tree: "", commands: [], cases: null, mutated: [], skips: [], waiting: null, scripts: [], truncated: [], review: null, reviewer: null, review_note: "", blocked: false, at: 0 },
   tally: { total: 3, ok: 1, waived: 0, deferred: 0, gaps: 2 }, items: [item("a"), item("b", { kind: "ui", reason: "需要你实测" }), item("c", { standing: "passed", passed: true, reason: "" })], ...o,
 });
@@ -30,9 +30,9 @@ const show = (v: AcceptanceView, busy = false) => act(async () => root.render(<>
 const button = (t: string) => [...document.querySelectorAll<HTMLButtonElement>("button")].filter((b) => b.textContent!.trim() === t).at(-1)!;
 const click = (b: HTMLElement) => act(async () => b.click());
 
-test("有缺口时展开，给出三个处理动作；依据点开才显示", async () => {
+test("有未通过项时展开，给出三个处理动作；依据点开才显示", async () => {
   await show(view());
-  for (const t of ["退回修改", "我已实测", "收下并挂账", "重新核验"]) expect(button(t), t).toBeTruthy();
+  for (const t of ["退回修改", "我已实测", "先收下，保留未完成项", "重新核验"]) expect(button(t), t).toBeTruthy();
   expect(button("免验")).toBeFalsy();
   expect(el.textContent).not.toContain("src/a.ts:3");
   await click(button("条目 a"));
@@ -52,14 +52,19 @@ test("我已实测要先确认；勾选后只作用于勾选的条目", async ()
   expect(onView).toHaveBeenCalled();
 });
 
-test("收下并挂账、退回修改走各自命令", async () => {
-  api.acceptanceAccept.mockResolvedValue(view({ state: "accepted" }));
+test("先收下保留未完成项、退回修改走各自命令，确认框写清说明", async () => {
+  api.acceptanceAccept.mockResolvedValue(view({ state: "accepted", headline: "已收下 · 未完成保留 2 项" }));
   await show(view());
-  await click(button("收下并挂账"));
-  await click(button("收下并挂账"));
+  await click(button("先收下，保留未完成项"));
+  const dlg = document.querySelector(".dialog")!;
+  expect(dlg.textContent).toContain("先收下，保留未完成项？");
+  expect(dlg.textContent).toContain("任务标为完成");
+  expect(dlg.textContent).toContain("未完成项保留在项目列表里，下次开新任务可带入继续做");
+  await click(button("先收下，保留未完成项"));
   expect(api.acceptanceAccept).toHaveBeenCalledWith("t");
   api.acceptanceReturn.mockResolvedValue({});
   await click(button("退回修改"));
+  expect(document.querySelector(".dialog")!.textContent).toContain("未通过项和原因会一并发给执行者");
   await click(button("退回"));
   expect(api.acceptanceReturn).toHaveBeenCalledWith("t", "");
 });

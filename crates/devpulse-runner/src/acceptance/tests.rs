@@ -166,8 +166,8 @@ async fn finished_turn_never_reports_done_before_the_verdict() {
     assert_eq!(v.acceptance.state, AcceptanceState::Gap);
     assert_eq!(rig.status(&id), TaskStatus::Attention);
     let n = rig.notices();
-    assert!(n.iter().all(|t| !t.contains("完成") && !t.contains("通过")), "{n:?}");
-    assert!(n.iter().any(|t| t.contains("缺口")), "{n:?}");
+    assert!(n.iter().all(|t| !t.contains("已完成") && !t.contains("核验通过")), "{n:?}");
+    assert!(n.iter().any(|t| t.contains("未通过核验")), "{n:?}");
     let b = rig.db().task_briefs().unwrap().remove(0).acceptance.unwrap();
     assert_eq!(b.state, AcceptanceState::Gap);
 }
@@ -189,7 +189,7 @@ async fn plain_task_is_untouched() {
     assert!(rig.notices().contains(&"已完成".to_string()));
 }
 
-/// 场景 8：有缺口时追问一句只读问题，缺口不会被洗成完成。
+/// 场景 8：有未通过项时追问一句只读问题，不会被洗成完成。
 #[tokio::test]
 async fn s08_read_only_question_keeps_the_gap() {
     let rig = Rig::new(EDIT);
@@ -204,10 +204,10 @@ async fn s08_read_only_question_keeps_the_gap() {
         assert_eq!(v.acceptance.state, AcceptanceState::Gap, "只读={read_only}");
         assert_eq!(rig.status(&id), TaskStatus::Attention);
     }
-    assert!(rig.notices().iter().any(|t| t.starts_with("已回答 · 有缺口")));
+    assert!(rig.notices().iter().any(|t| t.starts_with("已回答 · ") && t.contains("未通过核验")));
 }
 
-/// 场景 10：有缺口且闲置超过归档期限，不归档，工作区保留。
+/// 场景 10：有未通过项且闲置超过归档期限，不归档，工作区保留。
 #[tokio::test]
 async fn s10_gap_is_protected_from_auto_archive() {
     let rig = Rig::new("pass");
@@ -297,7 +297,7 @@ async fn user_decisions_drive_the_verdict_and_never_look_like_a_pass() {
     let rig = Rig::new(EDIT);
     let id = rig.create("1. 修复空指针\n2. 设置页加一个入口\n3. 补单元测试").await;
     let v = rig.settle(&id).await;
-    assert_eq!(v.headline, "有缺口 3 项 · 测试命令待确认");
+    assert_eq!(v.headline, "3 项未通过核验 · 测试命令待确认");
     let e = &rig.engine;
     let v = e.acceptance_decide(&id, &ids(&v, |i| i.kind == ItemKind::Ui), Some(Decision::Tested)).await.unwrap();
     assert_eq!((v.tally.ok, v.tally.gaps), (1, 2));
@@ -309,12 +309,12 @@ async fn user_decisions_drive_the_verdict_and_never_look_like_a_pass() {
     // 撤销「不做了」，缺口回来
     let v = e.acceptance_decide(&id, &ids(&v, |i| i.decision == Some(Decision::Dropped)), None).await.unwrap();
     assert_eq!((v.acceptance.state, rig.status(&id)), (AcceptanceState::Gap, TaskStatus::Attention));
-    // 收下并挂账
+    // 先收下，保留未完成项
     let v = e.acceptance_accept(&id).await.unwrap();
-    assert_eq!(v.headline, "已收下 · 免验 1 项 · 挂账 1 项");
+    assert_eq!(v.headline, "已收下 · 免验 1 项 · 未完成保留 1 项");
     assert_eq!(rig.status(&id), TaskStatus::Done);
     let open = rig.db().open_acceptance_items(&rig.project).unwrap();
-    assert_eq!(open.len(), 2, "免验与挂账都留在账上");
+    assert_eq!(open.len(), 2, "免验与未完成保留项都留在项目列表里");
     // 收下之后又加一条：不再算完成
     let v = e.acceptance_add(&id, NewItem { text: "再核对一次".into(), required: true, ..Default::default() }).await.unwrap();
     assert_eq!(v.acceptance.state, AcceptanceState::Gap);
@@ -365,7 +365,7 @@ async fn s02_claimed_tests_are_run_by_the_runner() {
     assert!(v.items[0].item.reason.contains("未测"));
     let v = rig.confirm(&id, &[&fake_tests(3, 1)]).await;
     assert_eq!((v.acceptance.state, v.acceptance.note.as_str()), (AcceptanceState::Gap, "测试未通过"));
-    // 测试没过时，用户逐条实测也不能变成通过，只能收下挂账
+    // 测试没过时，用户逐条实测也不能变成通过，只能先收下并保留未完成项
     let v = rig.decide(&v, Decision::Tested).await;
     assert_eq!(v.acceptance.state, AcceptanceState::Gap);
     assert!(rig.engine.acceptance_accept(&id).await.unwrap().headline.starts_with("已收下"));
@@ -635,13 +635,13 @@ async fn oversized_and_sensitive_files_cannot_be_judged() {
     assert!(!lock(&calls)[0].prompt.contains("abcdef"), "敏感文件正文不能发给模型");
 }
 
-/// 挂账 → 带入 → 通过后关闭原条目；全程只留在本机。
+/// 未完成项 → 带入 → 通过后关闭原条目；全程只留在本机。
 #[tokio::test]
 async fn open_items_carry_over_close_with_evidence_and_stay_local() {
     let rig = Rig::new(EDIT);
     let id = rig.create("1. 设置页加一个导出入口\n2. 首页加一个导入入口").await;
     rig.settle(&id).await;
-    assert!(rig.engine.acceptance_open(&rig.project).unwrap().is_empty(), "任务还开着，不算挂账");
+    assert!(rig.engine.acceptance_open(&rig.project).unwrap().is_empty(), "任务还开着，不算未完成保留项");
     rig.engine.acceptance_accept(&id).await.unwrap();
     let open = rig.engine.acceptance_open(&rig.project).unwrap();
     assert_eq!(open.len(), 2);
@@ -654,7 +654,7 @@ async fn open_items_carry_over_close_with_evidence_and_stay_local() {
     let next = rig.engine.create_task(input, DispatchInput { text: "列表页加一个筛选按钮".into(), acceptance: Some(opts), ..Default::default() }).await.unwrap().task.id;
     let n = rig.settle(&next).await;
     assert_eq!(n.items.len(), 2, "带入的条目不挤掉这次的要求");
-    assert!(rig.received().contains("之前没闭环") && rig.received().contains("设置页加一个导出入口"));
+    assert!(rig.received().contains("之前的未完成项") && rig.received().contains("设置页加一个导出入口"));
     assert!(rig.engine.acceptance_open(&rig.project).unwrap().is_empty(), "带入后不重复提醒");
     rig.confirm(&next, &[&fake_tests(1, 0)]).await;
     let n = rig.engine.acceptance_view(&next).await.unwrap().unwrap();
@@ -725,7 +725,7 @@ async fn bot_starts_verified_tasks_and_hears_back_only_after_the_verdict() {
     assert_eq!(news.len(), 1);
     let text = news[0]["body"]["result_excerpt"].as_str().unwrap();
     let first = text.lines().next().unwrap();
-    assert!(first.contains("缺口") && first.contains("导出入口") && first.contains("导入入口"), "{text}");
+    assert!(first.contains("未通过核验") && first.contains("导出入口") && first.contains("导入入口"), "{text}");
     assert_eq!(news[0]["body"]["acceptance"]["gaps"].as_array().unwrap().len(), 2);
 
     // 不带 verify 就是普通任务
@@ -737,7 +737,7 @@ async fn bot_starts_verified_tasks_and_hears_back_only_after_the_verdict() {
     assert!(rig.db().acceptance(r["task_id"].as_str().unwrap()).unwrap().is_none());
 }
 
-/// Bot 不能替主人免验、确认实测、收下或关闭挂账；挂账数量也不告诉它。
+/// Bot 不能替主人免验、确认实测、收下或关闭未完成项；未完成项数量也不告诉它。
 #[tokio::test]
 async fn s11_bot_cannot_waive_or_close_anything() {
     let rig = Rig::new(EDIT);
@@ -764,9 +764,10 @@ async fn s11_bot_cannot_waive_or_close_anything() {
     let open = rig.engine.acceptance_open(&rig.project).unwrap();
     assert_eq!(open.len(), 2);
     assert!(bot.call(&rig, "owner/close", json!({"task_id": id, "items": [open[0].item.id]})).await.is_err());
-    assert_eq!(rig.engine.acceptance_open(&rig.project).unwrap().len(), 2, "挂账仍在");
+    assert_eq!(rig.engine.acceptance_open(&rig.project).unwrap().len(), 2, "未完成项仍在");
     let st = bot.call(&rig, "owner/status", json!({"task_id": id})).await.unwrap();
     assert_eq!(st["acceptance"]["headline"], "已收下");
+    assert!(!st["acceptance"].to_string().contains("未完成保留"));
     assert!(!st["acceptance"].to_string().contains("挂账"));
 }
 

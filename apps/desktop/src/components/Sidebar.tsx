@@ -638,7 +638,7 @@ function TaskMenu({ task, x, y, onClose }: { task: Task; x: number; y: number; o
           重命名…
         </MenuItem>
         {task.status !== "done" && <MenuItem icon="checkCircle" onClick={run(async () => {
-          if (acceptanceOpen(getState().briefs?.[task.id]?.acceptance)) { toast("还有核验缺口", "请在任务页处理缺口，或选择「收下并挂账」", "warn"); return; }
+          if (acceptanceOpen(getState().briefs?.[task.id]?.acceptance)) { toast("还有未通过核验项", "请在任务页处理未通过项，或选择「先收下，保留未完成项」", "warn"); return; }
           await api.updateTask(task.id, { op: "status", status: "done" });
         })}>标记完成</MenuItem>}
         <MenuItem

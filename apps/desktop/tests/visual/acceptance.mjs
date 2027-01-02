@@ -1,4 +1,4 @@
-/** 核验交付：验收清单的四种结果、新建任务的开关与未闭环条目。 */
+/** 核验交付：验收清单的四种结果、新建任务的开关与未完成项。 */
 const item = (ordinal, text, o = {}) => ({
   id: `i${ordinal}`, ordinal, quote: text, text, kind: "feature", platform: null, required: true, passed: false, reason: "", standing: "gap",
   evidence: { code: ["src/export/csv.ts:42"], tests: ["导出含表头"], note: "" }, decision: null, origin_item_id: null, ...o,
@@ -9,7 +9,7 @@ const view = (state, headline, items, o = {}) => ({
   task_id: "t3", state, note: "", drafting: false, stale: false, headline, missing: [], report,
   tally: { total: items.length, ok: items.filter((i) => i.standing === "passed").length, waived: 0, deferred: 0, gaps: items.filter((i) => i.standing === "gap").length }, items, ...o,
 });
-const gap = view("gap", "有缺口 3 项", [
+const gap = view("gap", "3 项未通过核验", [
   item(1, "订单导出支持 CSV 格式", passed),
   item(2, "导出文件名带上日期", { reason: "已实现，未测" }),
   item(3, "设置页加一个默认格式选项", { kind: "ui", reason: "需要你实测" }),
@@ -30,7 +30,7 @@ export function acceptanceScenes() {
     ["acceptance-gap", t3, null, at(gap)],
     ["acceptance-passed", t3, null, at(ok)],
     ["acceptance-stale", t3, null, at({ ...ok, stale: true, headline: "需重新核验" })],
-    ["acceptance-accepted", t3, null, at({ ...gap, state: "accepted", headline: "已收下（挂账 3 项）" })],
+    ["acceptance-accepted", t3, null, at({ ...gap, state: "accepted", headline: "已收下 · 未完成保留 3 项" })],
     ["acceptance-new", { kind: "new", projectId: "p1" }, label("核验"), { cmd: { acceptance_open: open } }],
   ];
 }

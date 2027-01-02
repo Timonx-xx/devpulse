@@ -14,7 +14,7 @@ pub enum AcceptanceState {
     Verifying,
     Gap,
     Passed,
-    /// 用户接受了剩余缺口
+    /// 用户接受了剩余未完成项
     Accepted,
 }
 
@@ -100,7 +100,7 @@ pub enum Decision {
     Waived,
     /// 不做了
     Dropped,
-    /// 收下任务时挂账
+    /// 先收下任务时保留为未完成项
     Deferred,
 }
 
@@ -159,9 +159,9 @@ pub struct AcceptanceItem {
     pub tree: Option<String>,
     pub decision: Option<Decision>,
     pub decision_tree: Option<String>,
-    /// 由哪条挂账带入
+    /// 由哪条未完成项带入
     pub origin_item_id: Option<String>,
-    /// 挂账关闭方式：`evidence` / `user`
+    /// 未完成项关闭方式：`evidence` / `user`
     pub closed_by: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
@@ -200,7 +200,7 @@ impl AcceptanceItem {
         if self.passed.is_none() && self.decision.is_none() { Standing::Pending } else { Standing::Gap }
     }
 
-    /// 是否还挂在账上：免验与收下时挂账的都算，只有有效证据或用户明确操作才能关闭。
+    /// 是否仍为未完成项：免验与先收下时保留的都算，只有有效证据或用户明确操作才能关闭。
     pub fn outstanding(&self) -> bool {
         self.required
             && self.closed_by.is_none()
@@ -252,18 +252,18 @@ pub fn headline(state: AcceptanceState, t: &Tally, note: &str) -> String {
         AcceptanceState::Running => "执行中".into(),
         AcceptanceState::Verifying => "核验中".into(),
         AcceptanceState::Passed => format!("核验通过 {}/{}", t.ok, t.total),
-        AcceptanceState::Gap if t.gaps > 0 && !note.is_empty() => format!("有缺口 {} 项 · {note}", t.gaps),
-        AcceptanceState::Gap if t.gaps > 0 => format!("有缺口 {} 项", t.gaps),
-        AcceptanceState::Gap if !note.is_empty() => format!("有缺口 · {note}"),
-        AcceptanceState::Gap => "有缺口".into(),
+        AcceptanceState::Gap if t.gaps > 0 && !note.is_empty() => format!("{} 项未通过核验 · {note}", t.gaps),
+        AcceptanceState::Gap if t.gaps > 0 => format!("{} 项未通过核验", t.gaps),
+        AcceptanceState::Gap if !note.is_empty() => format!("未通过核验 · {note}"),
+        AcceptanceState::Gap => "未通过核验".into(),
         AcceptanceState::Accepted => {
             let mut out = "已收下".to_string();
             if t.waived > 0 {
                 out.push_str(&format!(" · 免验 {} 项", t.waived));
             }
-            // 收下之后内容又变时，没有免验的条目会重新变成缺口，同样算挂账
+            // 收下之后内容又变时，没有免验的条目会重新变成未通过项，同样计入未完成保留
             if t.deferred + t.gaps > 0 {
-                out.push_str(&format!(" · 挂账 {} 项", t.deferred + t.gaps));
+                out.push_str(&format!(" · 未完成保留 {} 项", t.deferred + t.gaps));
             }
             if t.waived + t.deferred + t.gaps == 0 && !note.is_empty() {
                 out.push_str(&format!(" · {note}"));
@@ -322,7 +322,7 @@ mod tests {
         let mut w = item(ItemKind::Feature);
         w.decision = Some(Decision::Waived);
         assert_eq!(conclude(&[a.clone(), w.clone()], Some("t1"), false), AcceptanceState::Accepted, "免验不显示通过");
-        assert!(w.outstanding(), "免验默认挂账");
+        assert!(w.outstanding(), "免验默认保留为未完成项");
         w.decision = Some(Decision::Dropped);
         assert_eq!(conclude(&[w], Some("t1"), false), AcceptanceState::Gap, "全部取消不等于通过");
 
@@ -334,8 +334,8 @@ mod tests {
     #[test]
     fn headlines_never_call_waived_passed() {
         let t = Tally { total: 5, ok: 3, waived: 1, deferred: 1, gaps: 0 };
-        assert_eq!(headline(AcceptanceState::Accepted, &t, ""), "已收下 · 免验 1 项 · 挂账 1 项");
-        assert_eq!(headline(AcceptanceState::Gap, &Tally { gaps: 2, ..t }, "测试未通过"), "有缺口 2 项 · 测试未通过");
+        assert_eq!(headline(AcceptanceState::Accepted, &t, ""), "已收下 · 免验 1 项 · 未完成保留 1 项");
+        assert_eq!(headline(AcceptanceState::Gap, &Tally { gaps: 2, ..t }, "测试未通过"), "2 项未通过核验 · 测试未通过");
         assert_eq!(headline(AcceptanceState::Passed, &Tally { total: 5, ok: 5, ..Default::default() }, ""), "核验通过 5/5");
     }
 }
