@@ -1,5 +1,16 @@
 # 变更记录
 
+## devpulse：攒版统一发版（v0.2.186，Hub 同步：无需升级，Schema 仍为 v17）
+
+- **Hub 同步说明（Schema 仍为 v17，零迁移）**：本版为桌面端与 Runner 增量更新，无需升级自托管 Hub，直接升级桌面端即可生效。
+- **1. ACP 接入 `update_steps` 进度清单显示与实时快照回填（`devpulse-core/src/model.rs`、`store/mod.rs`、`devpulse-runner/src/engine.rs`、`agents/mcp_merge.rs`、`src-tauri/src/lib.rs`、`api.ts`、`store.ts`、`taskChecklist.ts`）**：
+  - 统一解析 ACP 原生 `plan` 与 `update_steps` 等进度工具调用，驱动停靠在输入舱上方的任务进度清单实时更新；
+  - `TaskDetail` 新增活跃 `live_plan` 快照回填（切页、分屏或刷新运行中任务立即还原），并在回合结束时稳定落库 `planSnapshot`。
+- **2. 重建标准 Windows 黑底白猫 `icon.ico` 并增加 NSIS 图标缓存刷新（`src-tauri/icons/icon.ico`、`32x32.png`、`64x64.png`、`128x128@2x.png`、`windows/hooks.nsh`、`tauri.conf.json`、`build.rs`、`notify.rs`、`widget.rs`、`icon_containers.test.ts`）**：
+  - 从 `docs/assets/brand/miaomo-dark-1024.png` 重新生成全新标准 7 档 DPI 尺寸（16/24/32/48/64/128 为未压缩 32-bit BGRA DIB + AND 掩码、`planes=1`，256 为 PNG）的黑底圆角方形白猫 `icon.ico` 与配套 PNG，消除 `01d3041` 恢复旧全 PNG `planes=0` blob 带来的 Windows 图标渲染与缓存问题；
+  - 配置 NSIS `installerHooks`（`windows/hooks.nsh`），在安装与更新完成后调用 `SHChangeNotify` 主动刷新 Windows Shell 图标缓存；
+  - `build.rs` 显式监听图标与 NSIS 钩子文件变更防构建缓存复用旧资源，`notify.rs` 改为按字节内容比对刷新 Windows 通知图标，前后端测试补充 DIB 帧与像素门禁。
+
 ## devpulse：攒版统一发版（v0.2.185，Hub 同步：可选升级，Schema 仍为 v17）
 
 - **Hub 同步说明（Schema 仍为 v17，零迁移）**：常规桌面端、本机/中继 Bot 派活、待处理审批可见与合并分支切换均随桌面端与 `miaomo-bot` 升级即生效；仅使用自托管 Hub 远程 MCP `start_task` 的可选 `title` 字段时建议同步升级 Hub。

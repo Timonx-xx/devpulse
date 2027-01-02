@@ -4,6 +4,12 @@
 
 ## 近期重点版本速览
 
+### [v0.2.186](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.186) devpulse：攒版统一发版（ACP 接入 `update_steps` 进度清单与实时快照回填、重构 Windows 黑底白猫标准多尺寸 `icon.ico` 与 NSIS 图标缓存刷新 · **无需升级 Hub，Schema 仍为 v17**）
+
+- **ACP 进度清单与实时快照回填**：ACP Agent（含支持 `update_steps` 等进度工具调用或原生 `plan` 事件的驱动）运行中自动同步任务进度清单，支持 `TaskDetail` 内存态 `live_plan` 实时回填（切页/刷新立即还原当前进度）与回合末 `planSnapshot` 落库，进度环、步骤计数与流动进度条全引擎统一。
+- **Windows 黑底白猫标准图标重制与缓存刷新**：从新版黑底白猫母图重新生成标准 7 档 DPI（16/24/32/48/64/128 为 32-bit BGRA DIB、`planes=1`，256 为 PNG）`icon.ico` 与 `32×32`/`64×64`/`128×128@2x` PNG，替代 `01d3041` 沿用的旧全 PNG `planes=0` 资源；补充 NSIS 安装/升级后 `SHChangeNotify` 钩子自动刷新 Windows Shell 图标缓存，并增加构建资源变更监听与通知图标字节校验。
+- **Hub 同步说明**：无需升级 Hub（Schema 保持 v17 零迁移），桌面端直接升级即可。
+
 ### [v0.2.185](https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.185) devpulse：攒版统一发版（Bot 默认放行常规操作、移除并发限流与限流文案纠偏、派活独立标题与清理、待处理审批可见、合并目标分支切换 · **Schema 仍为 v17，仅远程 MCP `title` 需选升 Hub**）
 
 - **Bot 派活默认放行常规操作 + 「本会话允许」粘住**：私人 Bot 派活默认对工作区内常规操作自动放行，不再频繁弹审批打扰；递归删除、提权、`git push` / `reset --hard`、越界或敏感路径写入、扩展系统权限及插件 `force_human` 等危险操作继续强制桌面确认并硬拒绝 Bot 代批准。普通本机任务与严格模式下点击「本会话允许」后会粘住当前会话后续常规操作（危险操作仍拦截）。
