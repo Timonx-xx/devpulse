@@ -1,14 +1,35 @@
 import { Select } from "../components/Select";
 import { invoke } from "@tauri-apps/api/core";
-import { useEffect, useRef, useState } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type KeyboardEvent,
+  type RefObject,
+} from "react";
+import { createPortal } from "react-dom";
 import { actions, scopedProjectsOf, toastError, useStore } from "../store";
 import { AgentMark } from "../components/AgentMark";
-import { marks } from "../components/agentAssets";
 import { Dialog } from "../components/Dialog";
 import { Icon } from "../components/Icon";
+import {
+  applyRoomMention,
+  botBrandEngine,
+  botMonogramHue,
+  filterRoomMentionBots,
+  findMentionedRoomBot,
+  orderRoomMembers,
+  resolveRoomTarget,
+  roomMentionAt,
+  type RoomBot,
+  type RoomMentionOption,
+} from "../roomMentions";
 import "./rooms.css";
 
-type Bot = { id: string; name: string; key?: string };
+type Bot = RoomBot & { wakeError?: string | null };
 type Message = { text: string; author: string; conclusion: boolean; at: number };
 type Room = {
   id: string;
@@ -47,6 +68,174 @@ export function humanizeRoomError(raw: unknown): { message: string; needsHubUpgr
   return { message: text || "加载群聊失败，请稍后重试。", needsHubUpgrade: false };
 }
 
+function BotLogo({ name, size = "md" }: { name: string; size?: "xs" | "sm" | "md" }) {
+  const engine = botBrandEngine(name);
+  if (engine) {
+    return (
+      <span className={`room-bot-badge brand size-${size}`} aria-hidden="true">
+        <AgentMark engine={engine} />
+      </span>
+    );
+  }
+  const initial = [...name.trim()][0]?.toUpperCase() || "B";
+  const hue = botMonogramHue(name);
+  return (
+    <span
+      className={`room-bot-badge monogram size-${size}`}
+      style={{ "--h": hue } as CSSProperties}
+      aria-hidden="true"
+    >
+      {initial}
+    </span>
+  );
+}
+
+function BotLogoStack({
+  members,
+  lead,
+  label,
+  size = "sm",
+}: {
+  members: string[];
+  lead: string;
+  label: (id: string) => string;
+  size?: "xs" | "sm";
+}) {
+  const ordered = orderRoomMembers(members, lead);
+  if (!ordered.length) return null;
+  const names = ordered.map((id) => label(id));
+  return (
+    <span
+      className={`room-logo-stack size-${size}`}
+      aria-label={`参与 Bot：${names.join("、")}`}
+    >
+      {ordered.map((id, i) => {
+        const botName = label(id);
+        const isLead = id === lead;
+        return (
+          <span
+            key={id}
+            className="room-logo-item"
+            data-lead={isLead ? "true" : undefined}
+            style={{ zIndex: ordered.length - i }}
+            title={isLead ? `${botName}（主 Bot）` : botName}
+          >
+            <BotLogo name={botName} size={size} />
+          </span>
+        );
+      })}
+    </span>
+  );
+}
+
+function caretAnchor(el: HTMLTextAreaElement, at: number) {
+  const box = el.getBoundingClientRect();
+  if (!box.width && !box.height) {
+    return { left: 16, top: 16, bottom: 36 };
+  }
+  const cs = getComputedStyle(el);
+  const mirror = document.createElement("div");
+  const mark = document.createElement("span");
+  for (const k of [
+    "font",
+    "letterSpacing",
+    "lineHeight",
+    "padding",
+    "border",
+    "boxSizing",
+    "wordBreak",
+    "overflowWrap",
+    "tabSize",
+  ] as const) {
+    mirror.style[k] = cs[k];
+  }
+  Object.assign(mirror.style, {
+    position: "fixed",
+    visibility: "hidden",
+    whiteSpace: "pre-wrap",
+    left: `${box.left}px`,
+    top: `${box.top}px`,
+    width: `${box.width}px`,
+  });
+  mirror.textContent = el.value.slice(0, at);
+  mark.textContent = "@";
+  mirror.append(mark);
+  document.body.append(mirror);
+  const rect = mark.getBoundingClientRect();
+  mirror.remove();
+  return {
+    left: rect.left || box.left + 12,
+    top: (rect.top || box.top) - el.scrollTop,
+    bottom: (rect.bottom || box.bottom) - el.scrollTop,
+  };
+}
+
+function RoomMentionList({
+  input,
+  from,
+  items,
+  index,
+  onPick,
+  onHover,
+}: {
+  input: RefObject<HTMLTextAreaElement | null>;
+  from: number;
+  items: RoomMentionOption[];
+  index: number;
+  onPick: (opt: RoomMentionOption) => void;
+  onHover: (i: number) => void;
+}) {
+  const box = useRef<HTMLDivElement>(null);
+  const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
+  useLayoutEffect(() => {
+    const el = input.current;
+    const b = box.current;
+    if (!el || !b) return;
+    const p = caretAnchor(el, from);
+    const h = b.offsetHeight || 160;
+    const w = b.offsetWidth || 240;
+    const above = p.top - h - 6;
+    const below = p.bottom + 6;
+    const top = above >= 8 ? above : Math.min(below, Math.max(8, innerHeight - h - 8));
+    setPos({
+      left: Math.max(8, Math.min(p.left, Math.max(8, innerWidth - w - 8))),
+      top,
+    });
+  }, [from, items.length]);
+  useEffect(() => {
+    box.current?.querySelector("[aria-selected=true]")?.scrollIntoView?.({ block: "nearest" });
+  }, [index]);
+  return createPortal(
+    <div
+      ref={box}
+      className="menu glass mention-list room-mention-list"
+      role="listbox"
+      aria-label="选择群内 Bot"
+      style={pos ?? { left: 16, top: 16 }}
+      onMouseDown={(e) => e.preventDefault()}
+    >
+      {items.map((opt, i) => (
+        <button
+          key={opt.id}
+          type="button"
+          role="option"
+          tabIndex={-1}
+          aria-selected={i === index}
+          onMouseMove={() => onHover(i)}
+          onClick={() => onPick(opt)}
+        >
+          <BotLogo name={opt.name} size="xs" />
+          <span className="room-mention-label">
+            <span>{opt.name}</span>
+            {opt.isLead && <small>主 Bot</small>}
+          </span>
+        </button>
+      ))}
+    </div>,
+    document.body,
+  );
+}
+
 export function RoomsPage() {
   const projects = useStore(scopedProjectsOf);
   const hubs = useStore((s) => s.hubSpaces);
@@ -61,6 +250,7 @@ export function RoomsPage() {
     />
   );
 }
+
 function Chat({
   project,
   setProject,
@@ -90,7 +280,11 @@ function Chat({
   const [busy, setBusy] = useState(false);
   const [errorInfo, setErrorInfo] = useState<{ message: string; needsHubUpgrade: boolean } | null>(null);
   const [card, setCard] = useState("");
+  const [caret, setCaret] = useState(-1);
+  const [mentionIdx, setMentionIdx] = useState(0);
+  const [mentionClosedAt, setMentionClosedAt] = useState<number | null>(null);
   const scroll = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
   const seq = useRef(0);
   const pausePoll = useRef(false);
   const current = entries.find((x) => x.room.id === selected) ?? entries[0];
@@ -101,6 +295,51 @@ function Chat({
   const recent = r?.history.slice(-12) ?? [];
   const usage = recent.reduce((n, m) => n + Math.min(450, Array.from(m.text).length), 0);
   const hubNeedsUpgrade = remote && Boolean(errorInfo?.needsHubUpgrade);
+  const pendingWakeError = !remote
+    ? pending
+        .map((t) => {
+          const b = bots.find((x) => x.id === t.bot);
+          return b?.wakeError ? `${b.name}：${b.wakeError}` : null;
+        })
+        .find(Boolean) ?? null
+    : null;
+
+  const mentionHit = r && caret >= 0 ? roomMentionAt(draft, caret) : null;
+  const mentionKey = mentionHit ? `${mentionHit.from}:${mentionHit.query}` : "";
+  const mentionItems = useMemo(
+    () => (r && mentionHit ? filterRoomMentionBots(r.members, r.lead, bots, mentionHit.query) : []),
+    [r?.id, r?.members.join(","), r?.lead, bots, mentionKey],
+  );
+  const mentionOpen = !!mentionHit && mentionItems.length > 0 && mentionClosedAt !== mentionHit.from;
+  const mentionedBotId = useMemo(
+    () => (r ? findMentionedRoomBot(draft, r.members, bots) : null),
+    [r?.id, r?.members.join(","), bots, draft],
+  );
+
+  useEffect(() => setMentionIdx(0), [mentionKey]);
+  useEffect(() => {
+    if (!mentionHit) setMentionClosedAt(null);
+  }, [!mentionHit]);
+
+  const syncCaret = () => {
+    const el = inputRef.current;
+    if (el && document.activeElement === el) {
+      setCaret(el.selectionStart === el.selectionEnd ? el.selectionStart : -1);
+    }
+  };
+
+  const pickMention = (opt: RoomMentionOption) => {
+    if (!mentionHit) return;
+    const { next, caret: nextCaret } = applyRoomMention(draft, mentionHit.from, caret, opt.name);
+    setMentionClosedAt(mentionHit.from);
+    setDraft(next);
+    setCaret(nextCaret);
+    requestAnimationFrame(() => {
+      inputRef.current?.focus();
+      inputRef.current?.setSelectionRange(nextCaret, nextCaret);
+    });
+  };
+
   async function load() {
     const n = ++seq.current;
     try {
@@ -137,13 +376,21 @@ function Chat({
           hosted?: boolean;
           grant_expired: boolean;
           profile: { name?: string };
+          wake_history?: { intent?: string; ok?: number | boolean; error?: string | null }[];
         }[]
       >("list")
         .then((rows) =>
           setBots(
             rows
               .filter((b) => !b.hosted && b.enabled && b.peer && !b.grant_expired)
-              .map((b) => ({ id: b.id, name: b.profile.name || "Bot" })),
+              .map((b) => {
+                const latestRoomWake = b.wake_history?.find((h) => h.intent === "room.speak");
+                const wakeError =
+                  latestRoomWake && !latestRoomWake.ok && latestRoomWake.error
+                    ? latestRoomWake.error
+                    : null;
+                return { id: b.id, name: b.profile.name || "Bot", wakeError };
+              }),
           ),
         )
         .catch(toastError);
@@ -164,6 +411,8 @@ function Chat({
     setDraft("");
     setTarget("");
     setRound(false);
+    setCaret(-1);
+    setMentionClosedAt(null);
   }, [r?.id]);
   async function act(op: string, body: object = {}) {
     if (busy) return;
@@ -181,7 +430,12 @@ function Chat({
       if (op === "create" && typeof result === "string") select(result);
       if (op === "approve" && typeof result === "object")
         actions.go({ kind: "new", prompt: result.prompt, projectId: result.project ?? undefined });
-      if (op === "send") setDraft("");
+      if (op === "send") {
+        setDraft("");
+        setTarget("");
+        setCaret(-1);
+        setMentionClosedAt(null);
+      }
       show("");
       await load();
     } catch (e) {
@@ -199,13 +453,43 @@ function Chat({
     show(create ? "create" : "configure");
   }
   const send = () => {
-    if (cloud && draft.trim().startsWith("/派活 ")) {
-      setCloudDraft(draft.trim().slice(4).trim());
+    const trimmed = draft.trim();
+    if (!trimmed || !r) return;
+    if (cloud && trimmed.startsWith("/派活 ")) {
+      setCloudDraft(trimmed.slice(4).trim());
       setDraft("");
+      setCaret(-1);
       return;
     }
-    if (draft.trim()) void act("send", { text: draft.trim(), target: target || r.lead, roundtable: round });
+    const resolvedTarget = resolveRoomTarget(trimmed, target, r, bots);
+    void act("send", { text: trimmed, target: resolvedTarget, roundtable: round });
   };
+
+  const onInputKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (mentionOpen && !e.nativeEvent.isComposing) {
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        setMentionIdx((i) => (i + (e.key === "ArrowDown" ? 1 : -1) + mentionItems.length) % mentionItems.length);
+        return;
+      }
+      if ((e.key === "Enter" && !e.metaKey && !e.ctrlKey && !e.shiftKey) || e.key === "Tab") {
+        e.preventDefault();
+        pickMention(mentionItems[mentionIdx] ?? mentionItems[0]);
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setMentionClosedAt(mentionHit!.from);
+        return;
+      }
+    }
+    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+      e.preventDefault();
+      send();
+    }
+  };
+
   return (
     <div className="room-layout">
       <aside>
@@ -236,7 +520,10 @@ function Chat({
         )}
         {entries.map(({ room }) => (
           <button className="room-row" key={room.id} aria-pressed={room.id === r?.id} onClick={() => select(room.id)}>
-            <strong>{room.name}</strong>
+            <span className="room-row-head">
+              <strong>{room.name}</strong>
+              <BotLogoStack members={room.members} lead={room.lead} label={label} size="xs" />
+            </span>
             <small>{room.history.at(-1)?.text || "暂无消息"}</small>
           </button>
         ))}
@@ -267,33 +554,37 @@ function Chat({
         ) : (
           <>
             <header className="room-line">
-              <strong>{r.name}</strong>
-              <small>
-                {r.members.length} 个 Bot{pending.length ? " · 正在讨论" : ""}
-              </small>
-              {pending.length > 0 && (
-                <button className="btn small" onClick={() => act("stop")}>
-                  停止讨论
+              <div className="room-title-cluster">
+                <strong>{r.name}</strong>
+                <BotLogoStack members={r.members} lead={r.lead} label={label} size="sm" />
+                <small>
+                  {r.members.length} 个 Bot{pending.length ? " · 正在讨论" : ""}
+                </small>
+              </div>
+              <div className="room-actions">
+                {pending.length > 0 && (
+                  <button className="btn small" onClick={() => act("stop")}>
+                    停止讨论
+                  </button>
+                )}
+                <button className="btn ghost" onClick={() => settings(false)}>
+                  群设置
                 </button>
-              )}
-              <button className="btn ghost" onClick={() => settings(false)}>
-                群设置
-              </button>
+              </div>
             </header>
             <div className="room-feed" ref={scroll}>
               {!r.history.length && (
-                <div className="room-empty">默认由 {label(r.lead)} 回复，也可指定其他成员或发起圆桌讨论。</div>
+                <div className="room-empty">默认由 {label(r.lead)} 回复，也可输入 @ 指定其他成员或发起圆桌讨论。</div>
               )}
               {r.history.map((m, i) => {
                 const mine = !r.members.includes(m.author);
                 const isBot = r.members.includes(m.author);
                 const sender = mine ? "我" : label(m.author);
-                const engine = sender.toLowerCase().split(/[ ._-]/)[0];
                 return (
                   <article key={i} className={mine ? "mine" : ""}>
                     {isBot && (
                       <span className="room-avatar">
-                        {marks.has(engine) ? <AgentMark engine={engine} /> : <Icon name="chat" />}
+                        <BotLogo name={sender} size="md" />
                       </span>
                     )}
                     <div>
@@ -308,7 +599,16 @@ function Chat({
                   </article>
                 );
               })}
-              {pending.length > 0 && <small>{pending.map((t) => label(t.bot)).join("、")} 正在思考…</small>}
+              {pending.length > 0 && (
+                <div className="room-pending-note">
+                  <small>{pending.map((t) => label(t.bot)).join("、")} 正在思考…</small>
+                  {pendingWakeError && (
+                    <small className="room-wake-warn">
+                      最近唤醒异常（{pendingWakeError}），请检查「设置 → Bot」唤醒配置或确认 Bot 处理程序已启动
+                    </small>
+                  )}
+                </div>
+              )}
             </div>
             {proposal && (
               <div className="room-grant">
@@ -343,26 +643,39 @@ function Chat({
               </div>
               <div className="room-input">
                 <textarea
+                  ref={inputRef}
                   value={draft}
                   disabled={busy}
-                  onChange={(e) => setDraft(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-                      e.preventDefault();
-                      send();
-                    }
+                  onChange={(e) => {
+                    setDraft(e.target.value);
+                    setCaret(e.target.selectionStart);
                   }}
-                  placeholder="发送消息，输入 /派活 和任务内容可申请派活"
+                  onSelect={syncCaret}
+                  onKeyUp={syncCaret}
+                  onClick={syncCaret}
+                  onBlur={() => setCaret(-1)}
+                  onKeyDown={onInputKeyDown}
+                  placeholder="发送消息（默认主 Bot 回复），输入 @ 快速选 Bot，输入 /派活 申请任务"
                 />
+                {mentionOpen && (
+                  <RoomMentionList
+                    input={inputRef}
+                    from={mentionHit!.from}
+                    items={mentionItems}
+                    index={mentionIdx}
+                    onPick={pickMention}
+                    onHover={setMentionIdx}
+                  />
+                )}
                 <div className="room-line">
                   <Select
                     label="指定回复成员"
                     disabled={round}
-                    value={target}
+                    value={mentionedBotId ?? target}
                     onChange={setTarget}
                     options={[
                       { value: "", label: "主 Bot · " + label(r.lead) },
-                      ...r.members.map((id) => ({ value: id, label: "@" + label(id) })),
+                      ...orderRoomMembers(r.members, r.lead).map((id) => ({ value: id, label: "@" + label(id) })),
                     ]}
                   />
                   <button

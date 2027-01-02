@@ -924,7 +924,7 @@ impl Store {
         let sql = format!(
             "SELECT json_object('cmd_seq',seq,'turn_id',turn,'kind',kind,'as_role',role,'route_slot',slot,'body',json(body),'state',state,'delivery_count',delivery_count)
              FROM bot_inbox i
-             WHERE bot=?1 AND {state_cond} AND seq>?2 AND (?3 IS NULL OR role=?3)
+             WHERE bot=?1 AND {state_cond} AND seq>?2 AND (?3 IS NULL OR i.kind='room.speak' OR role=?3)
                AND EXISTS(
                  SELECT 1 FROM external_bots b
                  WHERE b.id=i.bot AND b.enabled=1 AND (

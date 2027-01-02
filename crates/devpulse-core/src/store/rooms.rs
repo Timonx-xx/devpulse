@@ -92,10 +92,12 @@ fn only_bound_bot_can_spend_ticket_and_stop_clears_inbox() {
         .unwrap();
     s.bot_confirm(&bot, &code).unwrap();
     let room = s.change_room(None, "create", &spec).unwrap();
-    let msg = json!({"id":room,"text":"hello"});
+    let msg = json!({"id":room,"text":"hello","target":""});
     s.change_room(None, "send", &msg).unwrap();
-    let item = s.bot_pull(&bot, None, 0).unwrap().remove(0);
+    let item = s.bot_pull(&bot, Some("muse"), 0).unwrap().remove(0);
     assert_eq!(item["kind"], "room.speak");
+    assert_eq!(item["body"]["is_lead"], true);
+    assert_eq!(item["body"]["bot"], bot);
     let reply = json!({"id":room,"ticket":item["body"]["ticket"],"text":"world"});
     assert!(s.change_room(Some("other"), "reply", &reply).is_err());
     s.change_room(Some(&bot), "reply", &reply).unwrap();

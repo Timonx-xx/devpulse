@@ -1,0 +1,239 @@
+// @vitest-environment happy-dom
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+
+const { mocks, storeState } = vi.hoisted(() => ({
+  mocks: {
+    invoke: vi.fn(),
+    toastError: vi.fn(),
+    go: vi.fn(),
+  },
+  storeState: {
+    projects: [{ id: "p1", name: "demo-repo", space_id: "personal" }],
+    hubSpaces: [],
+  } as any,
+}));
+
+vi.mock("@tauri-apps/api/core", () => ({ invoke: mocks.invoke }));
+vi.mock("../src/store", () => ({
+  useStore: (sel: (s: any) => any) => sel(storeState),
+  scopedProjectsOf: (s: any) => s.projects,
+  actions: { go: mocks.go },
+  toastError: mocks.toastError,
+}));
+
+import { RoomsPage } from "../src/pages/RoomsPage";
+import {
+  applyRoomMention,
+  botBrandEngine,
+  filterRoomMentionBots,
+  findMentionedRoomBot,
+  orderRoomMembers,
+  resolveRoomTarget,
+  roomMentionAt,
+} from "../src/roomMentions";
+
+Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+
+const MUSE_ID = "bot-muse";
+const CLAUDE_ID = "bot-claude";
+const CODEX_ID = "bot-codex";
+
+const BOTS = [
+  { id: MUSE_ID, name: "Muse" },
+  { id: CLAUDE_ID, name: "Claude Code" },
+  { id: CODEX_ID, name: "Codex" },
+];
+
+let host: HTMLDivElement;
+let root: Root;
+
+function setNativeTextareaValue(el: HTMLTextAreaElement, value: string, caret = value.length) {
+  const desc = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!;
+  desc.set!.call(el, value);
+  el.setSelectionRange(caret, caret);
+  el.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
+beforeEach(() => {
+  mocks.invoke.mockReset();
+  mocks.toastError.mockReset();
+  mocks.go.mockReset();
+  host = document.body.appendChild(document.createElement("div"));
+  root = createRoot(host);
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  host.remove();
+});
+
+test("roomMentions 纯逻辑：品牌识别、排序、@ 触发筛选、替换与默认主 Bot 路由", () => {
+  expect(botBrandEngine("Claude Code")).toBe("claude");
+  expect(botBrandEngine("我的 Codex")).toBe("codex");
+  expect(botBrandEngine("Muse")).toBeNull();
+
+  expect(orderRoomMembers([CLAUDE_ID, MUSE_ID, CLAUDE_ID], MUSE_ID)).toEqual([MUSE_ID, CLAUDE_ID]);
+
+  expect(roomMentionAt("@", 1)).toEqual({ from: 0, query: "" });
+  expect(roomMentionAt("你好 @cl", 6)).toEqual({ from: 3, query: "cl" });
+  expect(roomMentionAt("dev@example.com", 7)).toBeNull();
+  expect(roomMentionAt("@\nhello", 7)).toBeNull();
+
+  const all = filterRoomMentionBots([CLAUDE_ID, MUSE_ID], MUSE_ID, BOTS, "");
+  expect(all.map((x) => [x.id, x.isLead])).toEqual([
+    [MUSE_ID, true],
+    [CLAUDE_ID, false],
+  ]);
+  expect(filterRoomMentionBots([CLAUDE_ID, MUSE_ID], MUSE_ID, BOTS, "cl").map((x) => x.id)).toEqual([CLAUDE_ID]);
+
+  expect(applyRoomMention("帮我看下 @cl", 5, 8, "Claude Code")).toEqual({
+    next: "帮我看下 @Claude Code ",
+    caret: 18,
+  });
+  expect(applyRoomMention("@cl 看看", 0, 3, "Claude Code")).toEqual({
+    next: "@Claude Code 看看",
+    caret: 12,
+  });
+
+  const room = { members: [MUSE_ID, CLAUDE_ID, CODEX_ID], lead: MUSE_ID };
+  // 未 @ 且未手动指定 -> 默认主 Bot（Muse）
+  expect(findMentionedRoomBot("哈喽", room.members, BOTS)).toBeNull();
+  expect(resolveRoomTarget("哈喽", "", room, BOTS)).toBe(MUSE_ID);
+  // 显式 @Claude Code -> 命中 Claude Code
+  expect(resolveRoomTarget("@Claude Code 帮我看下", "", room, BOTS)).toBe(CLAUDE_ID);
+  expect(resolveRoomTarget("请 @claude code 检查一下", "", room, BOTS)).toBe(CLAUDE_ID);
+  // 显式 @ 优先于旧的下拉选择
+  expect(resolveRoomTarget("@Codex 看看", CLAUDE_ID, room, BOTS)).toBe(CODEX_ID);
+  // 下拉选择无效时兜底主 Bot
+  expect(resolveRoomTarget("哈喽", "non-existent", room, BOTS)).toBe(MUSE_ID);
+});
+
+test("群聊页：名称右侧叠放参与 Bot logo、输入 @ 弹菜单快速选 Bot、未 @ 默认主 Bot 回复", async () => {
+  const sendCalls: any[] = [];
+  const roomState = {
+    id: "room-1",
+    name: "测试群聊",
+    members: [CLAUDE_ID, MUSE_ID],
+    lead: MUSE_ID,
+    rounds: 2,
+    topic: "t1",
+    pending: [] as { bot: string; expires: number }[],
+    history: [] as { text: string; author: string; conclusion: boolean; at: number }[],
+    conclusion: "",
+  };
+
+  mocks.invoke.mockImplementation(async (_cmd: string, args: any) => {
+    if (args?.action === "list") {
+      return [
+        {
+          id: MUSE_ID,
+          enabled: 1,
+          peer: "pk-muse",
+          grant_expired: false,
+          profile: { name: "Muse" },
+          wake_history: [
+            {
+              intent: "room.speak",
+              ok: 0,
+              error: "HTTP 401：未配置 Authorization",
+            },
+          ],
+        },
+        {
+          id: CLAUDE_ID,
+          enabled: 1,
+          peer: "pk-claude",
+          grant_expired: false,
+          profile: { name: "Claude Code" },
+          wake_history: [],
+        },
+      ];
+    }
+    if (args?.action === "rooms") return [roomState];
+    if (args?.action === "room/send") {
+      sendCalls.push(args.data);
+      roomState.history = [
+        ...roomState.history,
+        { text: args.data.text, author: "", conclusion: false, at: Date.now() },
+      ];
+      roomState.pending = [{ bot: args.data.target, expires: Date.now() + 600_000 }];
+      return true;
+    }
+    return true;
+  });
+
+  await act(async () => {
+    root.render(<RoomsPage />);
+  });
+  await vi.waitFor(() => expect(host.querySelector("header strong")?.textContent).toBe("测试群聊"));
+
+  // 1) 顶栏名称右侧 & 左侧列表名称右侧均展示参与 Bot 叠放 logo（主 Bot Muse 在最前）
+  const headerStack = host.querySelector("header .room-title-cluster .room-logo-stack")!;
+  expect(headerStack).toBeTruthy();
+  const headerItems = [...headerStack.querySelectorAll<HTMLElement>(".room-logo-item")];
+  expect(headerItems).toHaveLength(2);
+  expect(headerItems[0].getAttribute("data-lead")).toBe("true");
+  expect(headerItems[0].title).toContain("Muse");
+  expect(headerItems[0].textContent).toBe("M");
+  expect(headerItems[1].title).toContain("Claude Code");
+  expect(headerItems[1].querySelector('.agent-mark[data-engine="claude"]')).toBeTruthy();
+
+  const sidebarStack = host.querySelector(".room-row .room-row-head .room-logo-stack")!;
+  expect(sidebarStack).toBeTruthy();
+  expect(sidebarStack.querySelectorAll(".room-logo-item")).toHaveLength(2);
+
+  // 2) 未 @ 直接发送「哈喽」 -> 默认由主 Bot Muse 回复，并在 pending 时显示最近唤醒异常提示
+  const textarea = host.querySelector<HTMLTextAreaElement>(".room-input textarea")!;
+  await act(async () => {
+    textarea.focus();
+    setNativeTextareaValue(textarea, "哈喽");
+  });
+  const sendBtn = [...host.querySelectorAll<HTMLButtonElement>(".room-input button")].find(
+    (b) => b.textContent?.trim() === "发送",
+  )!;
+  await act(async () => sendBtn.click());
+  await vi.waitFor(() => expect(sendCalls).toHaveLength(1));
+  expect(sendCalls[0]).toMatchObject({ id: "room-1", text: "哈喽", target: MUSE_ID, roundtable: false });
+  await vi.waitFor(() => expect(host.textContent).toContain("最近唤醒异常"));
+
+  // 3) 输入 @ 弹出快捷菜单，支持筛选并用回车/点击快速选 Bot
+  await act(async () => {
+    textarea.focus();
+    setNativeTextareaValue(textarea, "@");
+  });
+  await vi.waitFor(() => expect(document.body.querySelector('[role="listbox"][aria-label="选择群内 Bot"]')).toBeTruthy());
+  const opts = [...document.body.querySelectorAll<HTMLButtonElement>('[role="listbox"][aria-label="选择群内 Bot"] [role="option"]')];
+  expect(opts.map((o) => o.textContent)).toEqual(["MMuse主 Bot", "Claude Code"]);
+
+  // 继续输入 cl 筛选并点击选择 Claude Code
+  await act(async () => {
+    setNativeTextareaValue(textarea, "@cl");
+  });
+  await vi.waitFor(() =>
+    expect(document.body.querySelectorAll('[role="listbox"][aria-label="选择群内 Bot"] [role="option"]')).toHaveLength(1),
+  );
+  const claudeOpt = document.body.querySelector<HTMLButtonElement>(
+    '[role="listbox"][aria-label="选择群内 Bot"] [role="option"]',
+  )!;
+  await act(async () => claudeOpt.click());
+  expect(textarea.value).toBe("@Claude Code ");
+  expect(document.body.querySelector('[role="listbox"][aria-label="选择群内 Bot"]')).toBeNull();
+
+  // 补全内容后发送 -> target 为 Claude Code
+  await act(async () => {
+    setNativeTextareaValue(textarea, "@Claude Code 帮我看下");
+  });
+  await act(async () => sendBtn.click());
+  await vi.waitFor(() => expect(sendCalls).toHaveLength(2));
+  expect(sendCalls[1]).toMatchObject({ id: "room-1", text: "@Claude Code 帮我看下", target: CLAUDE_ID });
+
+  // 4) 下一条消息未 @ -> 自动回到默认主 Bot Muse
+  await act(async () => {
+    setNativeTextareaValue(textarea, "继续讨论");
+  });
+  await act(async () => sendBtn.click());
+  await vi.waitFor(() => expect(sendCalls).toHaveLength(3));
+  expect(sendCalls[2]).toMatchObject({ id: "room-1", text: "继续讨论", target: MUSE_ID });
+});

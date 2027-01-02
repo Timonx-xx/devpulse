@@ -127,7 +127,22 @@ impl Room {
             .map(|m| json!([m.author, clip(&m.text, 450)]))
             .collect();
         recent.reverse();
-        json!({"room":self.id,"ticket":t.id,"expires":t.expires,"topic":self.topic,"members":self.members,"summary":t.summary,"digest":self.digest,"conclusion":self.conclusion,"recent":recent,"instruction":"只用自身能力讨论，不派活、不调用工具。用 room send 回复或 room pass 跳过。summary 时整理结论，否则可用 mention 指定一个成员 ID。"})
+        json!({
+            "room": self.id,
+            "room_name": self.name,
+            "ticket": t.id,
+            "expires": t.expires,
+            "topic": self.topic,
+            "members": self.members,
+            "lead": self.lead,
+            "bot": t.bot,
+            "is_lead": t.bot == self.lead,
+            "summary": t.summary,
+            "digest": self.digest,
+            "conclusion": self.conclusion,
+            "recent": recent,
+            "instruction": "你已被指定发言（未 @ 指定他人时默认由主 Bot 回复）。只用自身能力讨论，不派活、不调用工具。用 room send 回复，仅在确无内容可补充时用 room pass 跳过。summary 时整理结论，否则可用 mention 指定一个成员 ID。"
+        })
     }
     pub fn owner(&mut self, action: &str, v: &Value) -> Result<Value, String> {
         match action {
@@ -154,7 +169,20 @@ impl Room {
             }
             "send" => {
                 let text = field(v, "text")?;
-                let target = v["target"].as_str().unwrap_or(&self.lead).to_string();
+                let default_target = if self.members.contains(&self.lead) {
+                    self.lead.as_str()
+                } else {
+                    self.members
+                        .first()
+                        .map(String::as_str)
+                        .ok_or("房间内没有可用成员")?
+                };
+                let target = v["target"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(default_target)
+                    .to_string();
                 if !self.members.contains(&target) {
                     return Err("只能点名房间成员".into());
                 }
@@ -239,6 +267,30 @@ mod tests {
     fn room() -> Room {
         Room::create(&json!({"name":"test","members":["a","b"],"lead":"a"})).unwrap()
     }
+    #[test]
+    fn empty_or_missing_target_defaults_to_lead_with_lead_context() {
+        let mut r = room();
+        for payload in [
+            json!({"text": "哈喽"}),
+            json!({"text": "哈喽", "target": ""}),
+            json!({"text": "哈喽", "target": "   "}),
+            json!({"text": "哈喽", "target": Value::Null}),
+        ] {
+            r.owner("send", &payload).unwrap();
+            assert_eq!(r.pending.len(), 1);
+            assert_eq!(r.pending[0].bot, "a");
+            let ctx = r.context(&r.pending[0]);
+            assert_eq!(ctx["lead"], "a");
+            assert_eq!(ctx["bot"], "a");
+            assert_eq!(ctx["is_lead"], true);
+            assert_eq!(ctx["room_name"], "test");
+        }
+        r.owner("send", &json!({"text": "@b 你好", "target": "b"}))
+            .unwrap();
+        assert_eq!(r.pending[0].bot, "b");
+        assert_eq!(r.context(&r.pending[0])["is_lead"], false);
+    }
+
     #[test]
     fn budget_and_replay() {
         let mut r = room();

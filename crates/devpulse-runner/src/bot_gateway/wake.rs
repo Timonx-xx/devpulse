@@ -585,8 +585,40 @@ pub async fn send(v: &Value) -> Result<u128> {
     send_with_record(None, v).await
 }
 
+#[derive(Default)]
+struct WakeRetryTracker {
+    entries: HashMap<(String, String), (i64, usize, i64)>,
+}
+
+impl WakeRetryTracker {
+    fn should_attempt(&mut self, bot_id: &str, intent: &str, latest_seq: i64, now: i64) -> bool {
+        let key = (bot_id.to_owned(), intent.to_owned());
+        let (next, index, last_seq) = self.entries.entry(key).or_insert((0, 0, 0));
+        if latest_seq > *last_seq {
+            *last_seq = latest_seq;
+            *index = 0;
+            *next = 0;
+            return true;
+        }
+        *next <= now
+    }
+
+    fn record_ok(&mut self, bot_id: &str, intent: &str, latest_seq: i64, now: i64) {
+        self.entries
+            .insert((bot_id.to_owned(), intent.to_owned()), (now + 1000, 0, latest_seq));
+    }
+
+    fn record_fail(&mut self, bot_id: &str, intent: &str, latest_seq: i64, now: i64) {
+        let key = (bot_id.to_owned(), intent.to_owned());
+        let (next, index, last_seq) = self.entries.entry(key).or_insert((0, 0, latest_seq));
+        *last_seq = latest_seq;
+        *next = now + [2000, 5000, 15000, 60000, 300000][*index];
+        *index = (*index + 1).min(4);
+    }
+}
+
 pub async fn run(e: Arc<Engine>) {
-    let mut retry: HashMap<String, (i64, usize)> = HashMap::new();
+    let mut retry = WakeRetryTracker::default();
     loop {
         let _ = tokio::time::timeout(Duration::from_secs(2), INBOX_NOTIFY.notified()).await;
         // 500ms 突发合并窗口，避免连续事件触发响铃风暴
@@ -607,20 +639,20 @@ pub async fn run(e: Arc<Engine>) {
             .collect();
         for w in wakes {
             let id = w["bot_id"].as_str().unwrap_or_default().to_string();
+            let intent = w["intent"].as_str().unwrap_or("unknown").to_string();
+            let latest_seq = w["latest_seq"].as_i64().unwrap_or(0);
             if via_hub.contains(&id) || !is_configured(&id) {
                 continue;
             }
-            let (next, index) = retry.entry(id.clone()).or_insert((0, 0usize));
-            if *next > now_ms() {
+            let now = now_ms();
+            if !retry.should_attempt(&id, &intent, latest_seq, now) {
                 continue;
             }
             if send_with_record(Some(&e), &w).await.is_ok() {
                 let _ = db(&e).bot_woken(&w);
-                *index = 0;
-                *next = now_ms() + 1000;
+                retry.record_ok(&id, &intent, latest_seq, now_ms());
             } else {
-                *next = now_ms() + [2000, 5000, 15000, 60000, 300000][*index];
-                *index = (*index + 1).min(4);
+                retry.record_fail(&id, &intent, latest_seq, now_ms());
             }
         }
     }
@@ -836,6 +868,23 @@ mod tests {
             .unwrap();
         assert_eq!(r_replay_post.status(), StatusCode::GONE);
         server.abort();
+    }
+
+    #[test]
+    fn wake_retry_isolates_intents_and_resets_on_new_seq() {
+        let mut tracker = WakeRetryTracker::default();
+        assert!(tracker.should_attempt("muse", "news.approval_needed", 10, 1000));
+        for _ in 0..5 {
+            tracker.record_fail("muse", "news.approval_needed", 10, 1000);
+        }
+        // 旧 intent 进入 5 分钟退避，但新的 room.speak 不应被阻塞
+        assert!(!tracker.should_attempt("muse", "news.approval_needed", 10, 2000));
+        assert!(tracker.should_attempt("muse", "room.speak", 98, 2000));
+        tracker.record_fail("muse", "room.speak", 98, 2000);
+        // 同一 seq 仍在退避期
+        assert!(!tracker.should_attempt("muse", "room.speak", 98, 2500));
+        // 新消息到达（seq 递增）立即触发，不等 5 分钟
+        assert!(tracker.should_attempt("muse", "room.speak", 99, 2500));
     }
 
     #[test]
