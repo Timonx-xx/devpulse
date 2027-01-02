@@ -78,3 +78,50 @@ export function resolveChoice(input: {
   }
   return { choice: fit({ model: null, effort: cfg?.default_effort ?? global?.effort ?? null }), rejected };
 }
+
+const EFFORT_LABELS: Record<string, string> = {
+  none: "不推理",
+  minimal: "极低",
+  low: "低",
+  medium: "中",
+  high: "高",
+  xhigh: "很高",
+  max: "最高",
+  ultra: "极限",
+  persistent: "持续",
+};
+
+export const effortLabel = (e: string | null | undefined) => {
+  const s = e?.trim();
+  if (!s) return "";
+  return EFFORT_LABELS[s.toLowerCase()] ?? s;
+};
+
+const INFERRED_EFFORT_MAP: Record<string, string> = {
+  minimal: "minimal",
+  low: "low",
+  medium: "medium",
+  high: "high",
+  xhigh: "xhigh",
+  "x-high": "xhigh",
+  extra_high: "xhigh",
+  "extra-high": "xhigh",
+};
+
+/** 从自带强度后缀的模型名（如 `gemini-4-neon-high`、`Gemini Neon (High)`）提取规范推理强度；不误判 `qwen-max` / `o3-mini`。 */
+export function inferEffortFromModel(model: string | null | undefined): string | null {
+  const s = model?.trim();
+  if (!s) return null;
+  const lower = s.toLowerCase();
+  const paren = lower.match(/\(([^()]+)\)\s*$/);
+  if (paren) {
+    const hit = INFERRED_EFFORT_MAP[paren[1].trim()];
+    if (hit) return hit;
+  }
+  const sep = lower.match(/[-_/: ](x-high|extra[_-]high|minimal|low|medium|high|xhigh)$/);
+  if (sep) {
+    const hit = INFERRED_EFFORT_MAP[sep[1].trim()];
+    if (hit) return hit;
+  }
+  return null;
+}

@@ -275,5 +275,44 @@ describe("TaskChecklist 复刻 Hermesh 任务进度清单 UI", () => {
     expect(dock.getAttribute("data-state")).toBe("paused");
     expect(dock.textContent).toContain("结束时完成 1/3");
     expect(dock.textContent).not.toContain("进行中");
+    expect(dock.querySelector(".tcheck-bar-fill")?.className).not.toContain("is-flowing");
+    expect(dock.querySelector(".tcheck-bar-fill")?.className).not.toContain("is-indeterminate");
+  });
+
+  test("运行中 0% 启用平滑滑动进度条、>0% 启用流动高光，等待审批时暂停动效", async () => {
+    const zeroDone = {
+      plan: [
+        { step: "读取代码", status: "inProgress" },
+        { step: "实现改动", status: "pending" },
+      ],
+    };
+    await act(() =>
+      root.render(<TaskChecklist data={zeroDone} variant="dock" isLive scopeKey="anim:1" />),
+    );
+    const fill0 = container.querySelector<HTMLElement>(".tcheck-bar-fill")!;
+    expect(fill0.className).toContain("is-indeterminate");
+    expect(fill0.style.width).toBe("");
+
+    const halfDone = {
+      plan: [
+        { step: "读取代码", status: "completed" },
+        { step: "实现改动", status: "inProgress" },
+      ],
+    };
+    await act(() =>
+      root.render(<TaskChecklist data={halfDone} variant="dock" isLive scopeKey="anim:1" />),
+    );
+    const fill50 = container.querySelector<HTMLElement>(".tcheck-bar-fill")!;
+    expect(fill50.className).toContain("is-flowing");
+    expect(fill50.style.width).toBe("50%");
+
+    // 等待审批时停用进度条动效
+    await act(() =>
+      root.render(<TaskChecklist data={halfDone} variant="dock" isLive waiting scopeKey="anim:1" />),
+    );
+    const fillWait = container.querySelector<HTMLElement>(".tcheck-bar-fill")!;
+    expect(fillWait.className).not.toContain("is-flowing");
+    expect(fillWait.className).not.toContain("is-indeterminate");
+    expect(container.querySelector(".tcheck-bar")?.className).toContain("is-waiting");
   });
 });

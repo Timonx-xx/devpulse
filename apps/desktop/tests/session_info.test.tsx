@@ -120,3 +120,30 @@ test("上下文与运行优先取本回合上报，运行中回退实时进度�
   expect(card("上下文与运行")!.textContent).toContain("claude-sonnet-4-5");
   expect(card("上下文与运行")!.textContent).toContain("推理强度中");
 });
+
+test("运行中优先展示实时模型与后缀推导强度，当前进展卡带动态进度条", async () => {
+  const d = detail("running");
+  (getState() as any).live = {
+    t: {
+      deltas: {},
+      running: {},
+      plan: null,
+      diffTick: 0,
+      progress: {
+        stage: "streaming",
+        label: "正在生成输出…",
+        model: "gemini-4-neon-high",
+        effort: null,
+        startedAt: Date.now() - 4000,
+        lastActivityAt: Date.now(),
+        steps: [],
+      },
+    },
+  };
+  await show(d, glance);
+  expect(card("上下文与运行")!.textContent).toContain("gemini-4-neon-high");
+  expect(card("上下文与运行")!.textContent).toContain("推理强度高");
+  const barFill = card("当前进展")!.querySelector(".ic-bar-fill");
+  expect(barFill).not.toBeNull();
+  expect(barFill!.className).toContain("is-indeterminate");
+});

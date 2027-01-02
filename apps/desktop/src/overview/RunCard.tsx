@@ -52,13 +52,14 @@ export function RunCard({ t, b, project, place, list, now, onOpen }: { t: Task; 
         <b>{t.title}</b>
         <RelayToss relay={relay} blocked={blocked} />
         <span className="rc-s"><span title={hint}>{hint}</span><i>第 {relay.current} 棒{!still && plan ? ` · ${plan.done}/${plan.total} 步` : ""}</i></span>
-        <span className="rc-bar legs" aria-hidden="true">
+        <span className={"rc-bar legs" + (!still && !stopping ? " is-flowing" : "")} aria-hidden="true">
           {relay.legs.map((_, i) => i + 1 < relay.current ? <i key={i} className="ok" /> : i + 1 === relay.current ? <i key={i} className={tone} style={{ "--part": `${part}%` } as CSSProperties} /> : <i key={i} />)}
         </span>
         <small className="rc-w">{place}</small>
       </button>
     );
   }
+  const moving = local && !stopping;
   return (
     <button type="button" className="run-card" onClick={onOpen}>
       <span className="rc-top">{head}{time}</span>
@@ -66,7 +67,10 @@ export function RunCard({ t, b, project, place, list, now, onOpen }: { t: Task; 
       <span className="rc-p"><Icon name="branch" size={12} /><code title={target ? `${branch} → ${target}` : branch ?? undefined}>{branch || "未建分支"}</code>
         {glance && glance.files > 0 && <DiffCount add={glance.additions} del={glance.deletions} />}</span>
       <span className="rc-s"><span title={step}>{step}</span>{plan && <i>{plan.done}/{plan.total} 步</i>}</span>
-      <span className="rc-bar" {...(plan ? { role: "progressbar", "aria-label": "计划步骤", "aria-valuemin": 0, "aria-valuemax": plan.total, "aria-valuenow": plan.done } : { "aria-hidden": true })}>
+      <span
+        className={"rc-bar" + (moving && !plan ? " is-indeterminate" : moving ? " is-flowing" : "")}
+        {...(plan ? { role: "progressbar", "aria-label": "计划步骤", "aria-valuemin": 0, "aria-valuemax": plan.total, "aria-valuenow": plan.done } : { "aria-hidden": true })}
+      >
         {plan ? Array.from({ length: plan.total }, (_, i) => <i key={i} className={i < plan.done ? "done" : i === plan.done ? "now" : ""} />) : <i />}
       </span>
       <small className="rc-w">{place}</small>

@@ -27,6 +27,14 @@ html[data-os] .taskpage .sp-files { padding: 8px 10px; }
 .ic-time { font-family: var(--mono); font-weight: var(--fw-strong); }
 .ic-text, .ic-progress { font-size: var(--fs-caption); line-height: 18px; color: var(--text-secondary); overflow-wrap: anywhere; }
 .ic-progress { color: var(--text-primary); display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; overflow: hidden; }
+.ic-bar { position: relative; height: 3px; border-radius: var(--r-pill); background: var(--border-subtle); overflow: hidden; }
+.ic-bar-fill { position: relative; height: 100%; border-radius: var(--r-pill); background: var(--accent); overflow: hidden; transition: width var(--t-mid) var(--ease); }
+.ic-bar-fill.is-indeterminate { width: 38%; will-change: transform; }
+.ic-bar-fill.is-flowing::after { content: ""; position: absolute; inset: 0; background: linear-gradient(90deg, transparent, var(--bg-canvas), transparent); opacity: .48; will-change: transform; }
+@media (prefers-reduced-motion: no-preference) {
+  .ic-bar-fill.is-indeterminate { animation: dp-bar-glide 1.5s cubic-bezier(.4, 0, .2, 1) infinite; }
+  .ic-bar-fill.is-flowing::after { animation: dp-bar-sweep 1.8s linear infinite; }
+}
 .ic-note { font-size: var(--fs-caption); line-height: 18px; color: var(--text-secondary); }
 .branch-box { display: flex; flex-direction: column; gap: 6px; padding: 8px 9px; border: 1px solid var(--border-subtle); border-radius: var(--r-md); background: var(--bg-canvas); font-size: var(--fs-caption); }
 .branch-box > div { display: flex; align-items: center; gap: 6px; min-width: 0; min-height: 20px; }
@@ -254,7 +262,9 @@ html[data-os] .run-board-h .btn { height: 24px; padding: 0 9px; border-radius: 6
 .run-card time { flex: none; font-family: var(--mono); font-size: var(--fs-body); color: var(--accent-text); font-variant-numeric: tabular-nums; }
 .rc-p code { padding: 0; border: 0; background: none; font-size: inherit; color: inherit; } .rc-p > .icon { flex: none; } .rc-p > :last-child:not(code) { margin-left: auto; }
 .rc-s > i { flex: none; font-style: normal; font-variant-numeric: tabular-nums; }
-.rc-bar { display: flex; gap: 3px; } .rc-bar i { flex: 1; min-width: 0; height: 4px; border-radius: 4px; background: var(--border-strong); } .rc-bar i.done { background: var(--accent); } .rc-bar i.now { background: linear-gradient(90deg, var(--accent) 50%, var(--border-strong) 50%); }
+.rc-bar { display: flex; gap: 3px; } .rc-bar i { position: relative; flex: 1; min-width: 0; height: 4px; border-radius: 4px; background: var(--border-strong); overflow: hidden; } .rc-bar i.done { background: var(--accent); } .rc-bar i.now { background: linear-gradient(90deg, var(--accent) 50%, var(--border-strong) 50%); }
+.rc-bar.is-indeterminate i::after { content: ""; position: absolute; inset: 0; width: 36%; border-radius: inherit; background: var(--accent); will-change: transform; }
+.rc-bar.is-flowing i.now::after, .rc-bar.legs.is-flowing i.run::after { content: ""; position: absolute; inset: 0; background: linear-gradient(90deg, transparent, var(--bg-canvas), transparent); opacity: .5; will-change: transform; }
 /* 接力：链路图项目行走爪印，运行卡抛毛线球。只有执棒中有动画，且只动 transform、opacity 与 stroke-dashoffset */
 .rl-badge { position: relative; flex: none; display: inline-grid; place-items: center; width: 20px; height: 20px; border: 1px solid var(--success-border); border-radius: 50%; background: var(--bg-surface); } .rl-badge .agent-mark { margin: 0; --mark-size: 12px; }
 .rl-badge.now { border-color: var(--accent-text); } .rl-badge:is(.wait, .next) { border-color: var(--light-attention); } .rl-badge.bad { border-color: var(--light-failed); } .rl-badge:is(.idle, .next) { border-style: dashed; } .rl-badge.idle { border-color: var(--border-strong); } .rl-badge.idle .agent-mark { opacity: .55; }
@@ -281,6 +291,8 @@ html[data-os] .run-board-h .btn { height: 24px; padding: 0 9px; border-radius: 6
 .rl-loose { position: absolute; left: -28px; top: 11px; width: 80px; height: 20px; z-index: -1; } .rl-loose path { fill: none; stroke: var(--light-failed); stroke-width: 1.6; stroke-linecap: round; }
 .rc-bar.legs i.ok { background: var(--success); } .rc-bar.legs i.run { background: linear-gradient(90deg, var(--accent) var(--part), var(--border-strong) var(--part)); } .rc-bar.legs i.wait { background: var(--light-attention); } .rc-bar.legs i.bad { background: var(--light-failed); }
 @media (prefers-reduced-motion: no-preference) {
+  .rc-bar.is-indeterminate i::after { animation: dp-bar-glide 1.5s cubic-bezier(.4, 0, .2, 1) infinite; }
+  .rc-bar.is-flowing i.now::after, .rc-bar.legs.is-flowing i.run::after { animation: dp-bar-sweep 1.8s linear infinite; }
   .rl-paws.step path { animation: relay-paw 1.8s linear infinite; } .wire-paws path { animation: relay-paw 2.4s linear infinite; }
   :is(.rl-paws.step, .wire-paws) path:nth-child(2) { animation-delay: .4s; } :is(.rl-paws.step, .wire-paws) path:nth-child(3) { animation-delay: .8s; }
   .wire-bead { animation: relay-bead 2.4s linear infinite; } .rl-arc .rl-head { display: none; }

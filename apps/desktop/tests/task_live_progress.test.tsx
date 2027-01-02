@@ -60,12 +60,60 @@ test("实时上报分步进度、模型、推理强度与用时", async () => {
   expect(txt).toContain("正在等待 Codex 开始响应…");
   expect(txt).toContain("Codex");
   expect(txt).toContain("gpt-5.4");
-  expect(txt).toContain("high");
+  expect(txt).toContain("强度 高");
   expect(txt).toContain("准备工作区");
   expect(txt).toContain("启动 Agent");
   expect(txt).toContain("发送请求");
   expect(txt).toContain("已用时");
   expect(txt).not.toContain("当前步骤长时间无响应");
+  const barFill = container.querySelector('[data-testid="live-progress-bar"] .live-bar-fill');
+  expect(barFill).not.toBeNull();
+  expect(barFill!.className).toContain("is-indeterminate");
+});
+
+test("模型名自带强度后缀时自动补全实时推理强度，有计划进度时进度条按百分比流动", async () => {
+  const now = Date.now();
+  const live: Live = {
+    deltas: {},
+    running: {},
+    plan: {
+      plan: [
+        { step: "读取代码", status: "completed" },
+        { step: "实现动效", status: "inProgress" },
+        { step: "运行测试", status: "pending" },
+        { step: "合并收尾", status: "pending" },
+      ],
+    },
+    diffTick: 0,
+    progress: {
+      stage: "streaming",
+      label: "正在输出回复…",
+      model: "gemini-4-neon-high",
+      effort: null,
+      startedAt: now - 5_000,
+      lastActivityAt: now - 1_000,
+      steps: [],
+    },
+  };
+
+  await act(() =>
+    root.render(
+      <LiveStatusCard
+        taskId="t-inferred"
+        agentName="Antigravity"
+        startedAt={now - 5_000}
+        live={live}
+      />,
+    ),
+  );
+
+  expect(container.querySelector('[data-testid="live-model"]')?.textContent).toBe("gemini-4-neon-high");
+  expect(container.querySelector('[data-testid="live-effort"]')?.textContent).toBe("强度 高");
+  const bar = container.querySelector('[data-testid="live-progress-bar"]')!;
+  expect(bar.getAttribute("aria-valuenow")).toBe("25");
+  const fill = bar.querySelector<HTMLElement>(".live-bar-fill")!;
+  expect(fill.className).toContain("is-flowing");
+  expect(fill.style.width).toBe("25%");
 });
 
 test("空白等待超阈值显示卡在哪一步并提供重试与取消按钮", async () => {
