@@ -139,3 +139,11 @@ date: 2026-12-23
 - MCP 模板 `store_mcp::McpTemplate` 没有存放值的字段且拒绝未知字段；本机导入经 `from_local` 去值，两端共用 `validate`。
 - 本机导入在 `devpulse_runner::agents::store_import`：只读，正文只能按扫描清单内的路径读取；`raw_path` 不上传。
 - 桌面端按 `/api/health` 的 `features` 判断能力（`store_mcp`、`store_scan`、`store_history`），协议号仍为 1。
+
+### 核验交付
+- `Engine::finish_turn` 是唯一结算点；`Store::set_task_status` 在核验未闭环时把 Done 改写为 Attention，其他入口不能绕过。
+- 结论由 `finish_acceptance_run` 按落库时的条目重新计算，run_id 不匹配的迟到结果丢弃。「需重新核验」是 `snapshot::worktree_tree` 与结论树哈希的比较结果，不落库。
+- 测试命令存 meta `acceptance_verify:{project_id}`。`verify::GATE` 全机串行：核验取写锁，接力验证取读锁。
+- 审查在空临时目录运行，只拿原话、清单、Diff 与测试结果；它给出的代码片段和测试名必须由 Runner 在工作区找到才算依据。没有审查结果时不得通过。
+- 界面、平台、发布类条目不由模型放行。同时要求合并与发版的条目按发布类处理。
+- 核验数据不写 change log，不进 Hub、飞书、胶囊与团队动态。Bot 只拿到本任务的结论与缺口（`acceptance_for_bot`）。
