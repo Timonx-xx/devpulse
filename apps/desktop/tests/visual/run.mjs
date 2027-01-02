@@ -365,7 +365,8 @@ async function capture(theme, [name, view, action, scene = {}]) {
 try {
   await fetch(base);
   // 深浅主题分批执行，避免同源并发标签页互相覆盖 localStorage("dp.theme")
-  const themes = isManual ? ["light"] : ["light", "dark"];
+  const themeArg = arg("theme", "");
+  const themes = themeArg === "both" ? ["light", "dark"] : themeArg ? [themeArg] : isManual ? ["light"] : ["light", "dark"];
   let warmed = false;
   for (const theme of themes) {
     const jobs = VIEWS.map((v) => [theme, v]);

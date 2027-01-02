@@ -49,7 +49,7 @@ export function buildManual(now) {
     task_id, engine, model, exec_device: "dev1", branch, turns: 2, turn_status, started_at: ago(a + 6 * MIN), ended_at: status === "active" ? null : ago(a), failure_message: null, additions, deletions, source: i ? null : source, awaiting_confirmation: false,
   }));
   const turn = (id, status, prompt) => ({ id, session_id: "s1", ordinal: 1, intent: "chat", status, prompt, engine_turn_id: null, failure_kind: null, failure_message: null, started_at: ago(12 * MIN), ended_at: ago(6 * MIN), created_at: ago(12 * MIN) });
-  const session = (task_id, engine, branch) => ({ id: "s1", task_id, engine, engine_thread_id: "th", exec_device: "dev1", workspace_mode: "worktree", cwd: "D:\\devpulse-work\\wt\\pay", branch, base_commit: "1dc6d8f0a1b2", status: "idle", ...stamp });
+  const session = (task_id, engine, branch) => ({ id: "s1", task_id, engine, engine_thread_id: "th", exec_device: "dev1", workspace_mode: "worktree", cwd: "D:\\MiaomoWork\\wt\\pay", branch, base_commit: "1dc6d8f0a1b2", status: "idle", ...stamp });
   const item = (seq, kind, payload) => ({ id: `i${seq}`, session_id: "s1", turn_id: "u1", seq, kind, payload, created_at: ago(12 * MIN) + seq * 1e4 });
   const usage = [{ turn_id: "u1", model: "gpt-5.4", effort: "high", input: 18500, cached: 11200, output: 3400, reasoning: 900, total: 21900, calls: 4, last_context: 62000, peak_context: 71000, context_window: 200000 }];
   const say = (text) => ({ content: [{ type: "text", text }], text });
@@ -136,7 +136,7 @@ export function buildManual(now) {
   const diagOk = { checked_at: ago(MIN), brand: "feishu", app_id: "cli_demo00c0de", bot_name: "派活助手", bot_open_id: "ou_demo", overall_ok: true, checks: [["conn", "长连接", "实时在线"], ["scope", "权限", "权限齐全"], ["chat", "群聊", "已进 2 个群"]].map(([id, title, summary]) => ({ id, title, status: "ok", summary, fix_steps: [] })), chats, docs: [], console_version_url: "", console_auth_url: "", console_security_url: "" };
   const ping = (st) => ({ ping_id: "pg1", message_id: "om1", status: st, sent_at: ago(MIN), expires_at: now + 9 * MIN, confirmed_at: st === "confirmed" ? ago(MIN) : null, confirmed_by: null, last_verified_at: st === "confirmed" ? ago(MIN) : null });
   const reg = { session_id: "qr1", qr_url: "https://example.com/demo-qr", qr_svg: fakeQr(), expires_at: now + 292e3, interval_secs: 60, brand: "feishu" };
-  const botCfg = (o = {}) => ({ enabled: true, app_id: "cli_demo0a11ce", has_app_secret: true, brand: "feishu", owner_open_id: "ou_alice4c18", owner_name: "研发爱丽丝", default_project_id: null, allow_others: false, storage_backend: "keyring", status: status({ bot_name: "DevPulse 个人派活助手" }), pairing: null, manual_guide: guide, ...o });
+  const botCfg = (o = {}) => ({ enabled: true, app_id: "cli_demo0a11ce", has_app_secret: true, brand: "feishu", owner_open_id: "ou_alice4c18", owner_name: "研发爱丽丝", default_project_id: null, allow_others: false, storage_backend: "keyring", status: status({ bot_name: "Miaomo 个人派活助手" }), pairing: null, manual_guide: guide, ...o });
   const botNone = botCfg({ enabled: false, app_id: "", has_app_secret: false, owner_open_id: null, owner_name: null, status: status({ state: "disconnected", bot_name: null, connected_at: null }) });
   const link = (state) => ({ state, doc_app_tail: null, can_rollback: false, reuse_dismissed: false });
   const teamHub = (i, o = {}) => ({
@@ -227,25 +227,141 @@ export function buildManual(now) {
 
   // ---- 设置 ----
   const settings = { mode: "auto", default_agent: null, model: null, effort: null, extra_instructions: null, knowledge_off: false, kb_l0_max_tokens: 4000, kb_l1_max_tokens: 12000, kb_budget_customized: false, auto_scaffold_kb: true, auto_archive_enabled: true, auto_archive_days: 7, worktree_quota_mb: 10240, worktree_max_count: 20, worktree_auto_clean_enabled: true, worktree_auto_clean_limit: 10, drift_enforcement: "warn_confirm", stall_detection_enabled: true, readonly_wrap_up_calls: 25, readonly_stop_calls: 40, task_timeout_mins: 45, tool_timeout_mins: 10, expert_mode: false };
-  const appInfo = { version: "0.2.135", build_tag: "v0.2.135", build_commit: "demo127", device_id: "dev1", machine_name: "demo-workstation", data_dir: "D:\\devpulse\\data", os: "windows", arch: "x86_64" };
+  const appInfo = { version: "0.2.187", build_tag: "v0.2.187", build_commit: "2abc99c0", device_id: "dev1", machine_name: "demo-workstation", data_dir: "D:\\Miaomo\\data", os: "windows", arch: "x86_64" };
   const gitProbe = { found: true, ok: true, version: "2.48.0", raw_output: "git version 2.48.0", error: null, longpaths_enabled: true, longpaths_state: "enabled" };
   const codexCfg = { config_path: "", config_dir: "", exists: true, status: "ok", issue_keys: [], can_auto_repair: false, summary: "配置正常", issues: [] };
-  const envCheck = { checked_at: ago(MIN), app_version: "0.2.135", os: "windows", arch: "x86_64", git: gitProbe, default_agent: "codex", default_model: "gpt-5.4", default_effort: "high", codex_config: codexCfg, data_dir: "D:\\devpulse\\data", exec_dir: "D:\\devpulse\\work", data_dir_on_c_drive: false, directories: [["data", "数据目录", "D:\\devpulse\\data"], ["exec", "执行区目录", "D:\\devpulse\\work"]].map(([id, label, path]) => ({ id, label, path, exists: true, readable: true, writable: true, is_git_repo: null, ok: true })), feishu_local: { bot_enabled: false, bot_configured: false, bot_state: "disconnected", doc_configured: false, doc_oauth_bound: false }, hub_spaces: [{ space_id: TEAM, name: "全链路演练团队", url: URL_, connected: true, stream_mode: "sse", error: null }] };
-  const storageInfo = { data_dir: "D:\\devpulse\\data", default_dir: "D:\\devpulse\\data", configured_dir: null, from_env: false, on_c_drive: false, should_prompt_location: false, suggested_dir: null, usage: { total_bytes: 23 * MB, total_files: 58, db_bytes: 14 * MB, worktrees_bytes: 0, attachments_bytes: 6 * MB, other_bytes: 3 * MB }, data_only_bytes: 23 * MB, data_only_files: 58, exec_dir: "D:\\devpulse\\work", exec_configured: true, suggested_exec_dir: null, exec_roots: [{ dir: "D:\\devpulse\\work", current: true, available: true, bytes: 162 * MB, files: 584, worktrees_bytes: 148 * MB }] };
+  const envCheck = { checked_at: ago(MIN), app_version: "0.2.187", os: "windows", arch: "x86_64", git: gitProbe, default_agent: "codex", default_model: "gpt-5.4", default_effort: "high", codex_config: codexCfg, data_dir: "D:\\Miaomo\\data", exec_dir: "D:\\MiaomoWork", data_dir_on_c_drive: false, directories: [["data", "数据目录", "D:\\Miaomo\\data"], ["exec", "执行区目录", "D:\\MiaomoWork"]].map(([id, label, path]) => ({ id, label, path, exists: true, readable: true, writable: true, is_git_repo: null, ok: true })), feishu_local: { bot_enabled: false, bot_configured: false, bot_state: "disconnected", doc_configured: false, doc_oauth_bound: false }, hub_spaces: [{ space_id: TEAM, name: "全链路演练团队", url: URL_, connected: true, stream_mode: "sse", error: null }] };
+  const storageInfo = { data_dir: "D:\\Miaomo\\data", default_dir: "D:\\Miaomo\\data", configured_dir: null, from_env: false, on_c_drive: false, should_prompt_location: false, suggested_dir: null, usage: { total_bytes: 23 * MB, total_files: 58, db_bytes: 14 * MB, worktrees_bytes: 0, attachments_bytes: 6 * MB, other_bytes: 3 * MB }, data_only_bytes: 23 * MB, data_only_files: 58, exec_dir: "D:\\MiaomoWork", exec_configured: true, suggested_exec_dir: null, exec_roots: [{ dir: "D:\\MiaomoWork", current: true, available: true, bytes: 162 * MB, files: 584, worktrees_bytes: 148 * MB }] };
   const quota = { quota_mb: 10240, quota_bytes: 10240 * MB, used_bytes: 162 * MB, worktree_count: 3, max_count: 20, auto_clean_enabled: true, auto_clean_limit: 10, over_quota: false, over_count: false, reclaimable_bytes: 0, reclaimable_count: 0, entries: [], checked_at: ago(MIN) };
   const tool = (name) => ({ name, description: name, read_only: true, reason: "" });
   const conn = (id, name, o) => ({ id, name, server_name: name, enabled: true, transport: "mcp_http", url: "", command: "", args: [], auth_mode: "keyring", token_env_var: "", env_var_present: true, token_configured: true, credential_error: null, readonly_only: true, project_scope: "all", enabled_project_ids: [], discovered_tools: [tool("search_docs"), tool("read_doc")], last_checked_at: ago(10 * MIN), last_error: null, legacy_source: null, grafana: null, created_at: ago(9 * D), updated_at: ago(D), ...o });
   const connectors = { credential_backend: "windows", credential_backend_label: "Windows 凭据管理器", windows_env_settings_supported: true, connectors: [conn("k1", "内部接口文档中心（MCP）", { url: "https://mcp.example.com/api-docs", project_scope: "selected", enabled_project_ids: ["p1"] }), conn("k2", "本地 SQLite 只读排查工具", { transport: "mcp_stdio", command: "uvx", args: ["mcp-server-sqlite", "--read-only"], auth_mode: "env_var", token_env_var: "DEMO_MCP_TOKEN", discovered_tools: [tool("query")] })] };
-  const sync = { enabled: true, target: "git@github.com:demo-user/devpulse-sync.git", device_name: "demo-workstation", share_task_titles: true, last_ok_at: ago(5 * MIN), last_error: null, last_compact_at: ago(2 * D), history_commits: 48, keep_recent_commits: 20, compact_trigger_commits: 200, devices: { dev1: { seq: 9, name: "demo-workstation", last_push_at: ago(5 * MIN) }, dev2: { seq: 4, name: "demo-laptop", last_push_at: ago(2 * H) } }, conflicts: [] };
-  const release = { tag_name: "v0.2.136", version: "0.2.136", name: "DevPulse v0.2.136", body: changelogNotes("v0.2.136"), html_url: "https://example.com/release", published_at: null, prerelease: false, asset: { name: "DevPulse_0.2.136_x64-setup.exe", size: 18 * MB, download_url: "", target: "windows-x86_64", signed: true } };
-  const update = { current_version: "0.2.135", current_tag: "v0.2.135", current_commit: "demo127", repo: "Timonx-xx/miaomo", include_prerelease: false, has_update: true, dismissed: false, checked_at: ago(MIN), manual_download_url: "https://example.com/release", latest: release };
+  const sync = { enabled: false, target: "git@github.com:demo-user/miaomo-sync.git", device_name: "demo-workstation", share_task_titles: true, last_ok_at: ago(5 * MIN), last_error: null, last_compact_at: ago(2 * D), history_commits: 48, keep_recent_commits: 20, compact_trigger_commits: 200, devices: { dev1: { seq: 9, name: "demo-workstation", last_push_at: ago(5 * MIN) }, dev2: { seq: 4, name: "demo-laptop", last_push_at: ago(2 * H) } }, conflicts: [] };
+  const release = { tag_name: "v0.2.187", version: "0.2.187", name: "Miaomo v0.2.187", body: changelogNotes("v0.2.187"), html_url: "https://github.com/Timonx-xx/miaomo/releases/tag/v0.2.187", published_at: null, prerelease: false, asset: { name: "Miaomo_0.2.187_x64-setup.exe", size: 18 * MB, download_url: "", target: "windows-x86_64", signed: true } };
+  const update = { current_version: "0.2.186", current_tag: "v0.2.186", current_commit: "c5872f06", repo: "Timonx-xx/miaomo", include_prerelease: false, has_update: true, dismissed: false, checked_at: ago(MIN), manual_download_url: "https://github.com/Timonx-xx/miaomo/releases/latest", latest: release };
   const diagSnapshot = {
-    format: 1, collected_at_ms: now, app: { version: "0.2.135", build_tag: "v0.2.135", build_commit: "demo127", os: "windows", arch: "x86_64", schema_version: 26, protocol_version: 9, device_id: "dev1" }, active_context: null,
+    format: 1, collected_at_ms: now, app: { version: "0.2.187", build_tag: "v0.2.187", build_commit: "2abc99c0", os: "windows", arch: "x86_64", schema_version: 30, protocol_version: 17, device_id: "dev1" }, active_context: null,
     agents: { default_agent: "codex", default_model: "gpt-5.4", default_effort: "high", runtime_mode: "auto", installed_count: 4, enabled_count: 3, items: agentDef.map(([id, name, , driver, version, enabled]) => ({ id, name, driver, found: true, enabled, version, default_model: null })) },
     config_check: { git_ok: true, git_version: "2.48.0", git_error: null, git_longpaths_enabled: true, git_longpaths_state: "enabled", codex_config_status: "ok", codex_config_exists: true, codex_config_issue_keys: [], codex_config_can_auto_repair: false, codex_config_summary: "配置正常", data_dir_source: "custom", data_dir_on_c_drive: false, exec_dir_separate: true, should_prompt_location: false, hub_migration_pending: false },
-    hubs: [{ space_id: TEAM, team_name: "全链路演练团队", url_masked: "https://hub.***", connected: true, reachable: true, latency_ms: 18, version: "0.2.135", commit: "demo127", schema: 9, protocol_ok: true, protocol_error: null, initialized: true, closed: false, migration_status: "active", features: [], health_error: null, stream_mode: "sse", stream_connected: true, stream_last_seq: 42, stream_error: null }],
+    hubs: [{ space_id: TEAM, team_name: "全链路演练团队", url_masked: "https://hub.***", connected: true, reachable: true, latency_ms: 18, version: "0.2.187", commit: "2abc99c0", schema: 17, protocol_ok: true, protocol_error: null, initialized: true, closed: false, migration_status: "active", features: ["store", "store_plugins", "replica_backup", "hub_pairing"], health_error: null, stream_mode: "sse", stream_connected: true, stream_last_seq: 42, stream_error: null }],
     feishu: { personal_bot: { configured: false, enabled: false, brand: "feishu", state: "disconnected", stage: null, last_attempt_at: null, connected_at: null, last_error: null, last_error_code: null, next_retry_at: null, reconnects: 0, events_received: 0 }, personal_docs: { configured: false, oauth_bound: false, poll_enabled: false, poll_interval_secs: 180, binding_count: 0 }, hub_bots: [] }, raw_errors: [], recent_transitions: [], log_tail: [],
   };
+
+  // ---- 插件、Bot、Hub、小组件、审批与核验 ----
+  const mkPlugin = (slug, name, version, summary, capabilities, source_kind, o = {}) => ({
+    slug, name, version, plugin_api_version: "1", api_compatible: true, summary, author: "Miaomo 研发团队", author_pubkey: source_kind === "dev_link" ? null : "ed25519:7c2f90e1a4b38d12f0a19c",
+    digest: "sha256:9f2a1c", source_kind, source_ref: source_kind === "dev_link" ? "D:\\work\\miaomo-plugin-demo" : `${slug}-${version}.mpkg`,
+    enabled: true, running: true, disabled_reason: null, security_flagged: false, crash_count: 0, last_error: null, stderr_tail: null, capabilities,
+    manifest: { slug, name, version, plugin_api_version: "1", summary, capabilities, permissions: { network: ["oapi.dingtalk.com"], fs: ["plugin_data"], secrets: [] } },
+    granted_permissions: { network: ["oapi.dingtalk.com"], fs: ["plugin_data"], secrets: [] }, pending_permissions: null, pending_permission_diff: null,
+    runtime_check: { runtime: "node", available: true, version: "22.14.0" }, secrets_status: [], project_scope: "all", enabled_project_ids: [], config: {},
+    installed_at: ago(5 * D), updated_at: ago(D), ...o,
+  });
+  const pluginsList = {
+    developer_mode: true,
+    credential_backend_label: "Windows 凭据管理器",
+    plugins: [
+      mkPlugin("dingtalk-channel", "钉钉群提单渠道", "1.2.0", "接收钉钉群 @机器人 提单并回传脱敏进度卡片（不含远程唤醒）。", ["channel-provider"], "mpkg"),
+      mkPlugin("jira-kb-overlay", "工单系统只读知识源", "0.8.1", "将当前项目关联工单以 @plugin/jira-kb-overlay/*.md 虚拟叠加注入，不污染 Git 工作区。", ["kb-source", "mcp-provider"], "hub_store", { project_scope: "selected", enabled_project_ids: ["p1"], granted_permissions: { network: ["jira.example.com"], fs: ["workspace_read"], secrets: ["JIRA_TOKEN"] }, secrets_status: [{ key: "JIRA_TOKEN", label: "工单只读令牌", required: true, configured: true }] }),
+      mkPlugin("commit-guard-hook", "提交前红线检查钩子", "0.3.0-dev", "本地开发目录热重载：检测敏感字段与未声明依赖，仅收紧审批不放行。", ["task-hook"], "dev_link"),
+    ],
+  };
+  const widgetState = { config: { enabled: true, size: "md", popover_style: "cloud", always_on_top: true, x: null, y: null }, popover_side: "left", window_width: 498, window_height: 192 };
+  const botEntry = (id, name, o = {}) => ({
+    id, url: "", enabled: 1, created_at: ago(10 * D), allowed_agents: ["codex", "claude"], history: [], binding_state: "connected", mode: "hub_v2", space: TEAM,
+    bot_pub_key: id, fingerprint: "3F2A 91BC", seen: ago(2 * MIN), pending: 0, authorized: ago(5 * D),
+    projects: [{ id: "p1", name: "支付网关", remote: true }, { id: "p2", name: "核心风控", remote: false }],
+    profile: { name }, max_runtime_mode: "auto", grant_ttl_ms: 30 * D, grant_expires: now + 25 * D, grant_expired: false, ...o,
+  });
+  const botCmd = {
+    "private_bot:list": [
+      botEntry("b1", "Muse", { profile: { name: "Muse" } }),
+      botEntry("b2", "值班助手", { mode: "direct", max_runtime_mode: "supervised", projects: [{ id: "p1", name: "支付网关", remote: false }], seen: ago(38 * MIN) }),
+    ],
+    "private_bot:account_bots": [],
+    "private_bot:device_info": { device_slug: "demo-workstation" },
+    "private_bot:wake_status": { wake_configured: true, wake_summary: { url: "https://bot.example.com/wake", has_auth_header: true }, wake_history: [{ at: ago(12 * MIN), ok: true, status: 200, event: "turn.completed" }], ticket_active: false },
+    "remote_access:devices": [
+      { id: "d1", name: "本机", os: "windows", self: true, online: true, last_seen_at: now, fingerprint: "7C10 55DE", allowed: false, changed: false },
+      { id: "d2", name: "书房 Mac mini", os: "macos", self: false, online: true, last_seen_at: ago(MIN), fingerprint: "A9E4 02B7", allowed: true, last_used_at: ago(H), changed: false },
+      { id: "d3", name: "出差笔记本", os: "macos", self: false, online: false, last_seen_at: ago(3 * D), fingerprint: "11F0 C3D8", allowed: false, changed: false },
+    ],
+    "remote_access:phones": [{ id: "ph1", name: "iPhone 17 Pro", created_at: ago(3 * D), last_used_at: ago(2 * H) }],
+    "remote_access:mcp_list": { url: "https://hub.example.com/mcp", connectors: [{ bot: "b9", name: "Claude 网页版", bot_pub_key: "k", enabled: true, last_used_at: ago(4 * H), clients: "Claude" }] },
+  };
+  const roomCmd = {
+    "private_bot:list": [botEntry("b1", "Claude", { peer: "a" }), botEntry("b2", "Gemini", { peer: "b" })],
+    "private_bot:rooms": [{
+      id: "r1", name: "支付网关评审", members: ["b1", "b2"], lead: "b1", rounds: 2, pending: [], proposal: "为重复回调补充并发测试",
+      history: [
+        { author: "", text: "回调偶尔重复到达，应该先检查哪里？", at: ago(4 * MIN) },
+        { author: "b1", text: "先核对订单号和渠道流水号。同一笔支付的两次通知应命中同一个幂等键。", at: ago(3 * MIN) },
+        { author: "b2", text: "建议补一条并发测试，同时发送两次相同的回调，确认只记账一次。", at: ago(2 * MIN), conclusion: true },
+        { author: "", text: "/派活 为重复回调补充并发测试", at: ago(MIN) },
+      ],
+    }],
+  };
+  const pendingApproval = {
+    approval_id: "appr-1", turn_id: "u1", method: "item/commandExecution/requestApproval",
+    command: "cargo test -p pay-gateway --test callback_idempotent",
+    reason: "运行支付回调幂等回归测试并验证超时退避逻辑",
+    dangerous: false, bot_managed: false, can_bot_approve: true, approval_location: "desktop_or_bot",
+    params: { command: "cargo test -p pay-gateway --test callback_idempotent", cwd: "D:\\MiaomoWork\\wt\\pay", reason: "运行支付回调幂等回归测试" },
+  };
+  const approvalTaskDetail = {
+    source, fork: null,
+    task: { ...tasks[0], status: "attention", title: "#H-12 支付回调签名窗口校验与幂等改造" },
+    sessions: [{ ...session("t1", "codex", "dp/pay-sign-window"), status: "waiting_input" }],
+    turns: [{ ...turn("u1", "waiting_input", "x"), ended_at: null }],
+    usage,
+    security_policy: { mode: "auto", source: "default" },
+    live_progress: { phase: "waiting_approval", model: "gpt-5.4", effort: "high", label: "等待审批" },
+    live_plan: {
+      explanation: "按方案补齐联合幂等键并验证单测",
+      plan: [
+        { step: "定位 src/callback.rs 重复入账根因", status: "completed" },
+        { step: "新增 (order_no, event_id) 联合幂等键校验", status: "completed" },
+        { step: "运行 callback_idempotent 回归测试", status: "inProgress" },
+        { step: "核对 Diff 并准备提交", status: "pending" },
+      ],
+    },
+    pending_approvals: [pendingApproval],
+    items: [
+      item(1, "user_message", say("#H-12 支付回调签名窗口校验与幂等改造\n\n请按方案在独立副本里补齐 order_no + event_id 幂等校验并跑回归测试。")),
+      item(2, "reasoning", { summary: ["已在 src/callback.rs 加入幂等键查重，准备运行单测验证"] }),
+      item(3, "file_change", { changes: [{ path: "src/callback.rs", kind: { type: "update" }, diff: "@@ -40,4 +40,8 @@\n fn handle_callback(req: CallbackReq) {\n+    let key = make_idempotency_key(&req.order_no, &req.event_id);\n+    if store.check_and_mark(&key).await? { return Ok(StatusCode::OK); }\n" }] }),
+      item(4, "approval_request", { approvalId: "appr-1", kind: "command", method: pendingApproval.method, command: pendingApproval.command, reason: pendingApproval.reason, params: pendingApproval.params }),
+    ],
+  };
+  const acceptItem = (ordinal, text, o = {}) => ({
+    id: `ai${ordinal}`, ordinal, quote: text, text, kind: "feature", platform: null, required: true, passed: false, reason: "", standing: "gap",
+    evidence: { code: ["src/callback.rs:44"], tests: ["callback_idempotent"], note: "" }, decision: null, origin_item_id: null, ...o,
+  });
+  const acceptanceGapView = {
+    task_id: "t3", state: "gap", note: "", drafting: false, stale: false, headline: "2 项未通过核验", missing: [],
+    report: { tree: "a", commands: [{ command: "cargo test -p pay-gateway", exit_code: 0, note: null, duration_ms: 8200, output: "" }], cases: 42, mutated: [], skips: [], waiting: null, scripts: [], truncated: [], review: null, reviewer: "Claude Code", review_note: "", blocked: false, at: ago(MIN) },
+    tally: { total: 4, ok: 2, waived: 0, deferred: 0, gaps: 2 },
+    items: [
+      acceptItem(1, "重复回调返回 200 且只入账一次", { passed: true, standing: "passed" }),
+      acceptItem(2, "连接超时 5s、总超时 15s", { passed: true, standing: "passed" }),
+      acceptItem(3, "仅改动支付回调与测试目录，不修改风控策略", { kind: "scope", reason: "Diff 触及 src/risk/threshold.rs" }),
+      acceptItem(4, "补齐压测环境并发重试实测截图", { kind: "ui", reason: "需要你亲自确认" }),
+    ],
+  };
+  const hubAuthSessions = {
+    personal: false,
+    devices: [
+      { id: "dev-sess-1", device: "办公室台式机（Windows）", current: true, created_at: ago(14 * D), last_seen: ago(MIN) },
+      { id: "dev-sess-2", device: "书房 Mac mini（macOS）", current: false, created_at: ago(7 * D), last_seen: ago(25 * MIN) },
+      { id: "dev-sess-3", device: "出差笔记本（macOS）", current: false, created_at: ago(20 * D), last_seen: ago(3 * D) },
+    ],
+  };
+  const replicaStatus = {
+    admin: true, initialized: true, can_initialize: false, current: true, managed: true, reseal_needed: false,
+    health: "healthy", password_set: true, created_at: ago(2 * H), bytes: 4_820_992, members: 5, copies: 3,
+    holders: [{ name: "管理员老王", copies: 1, verified_at: ago(10 * MIN) }, { name: "研发爱丽丝", copies: 1, verified_at: ago(14 * MIN) }, { name: "研发小博", copies: 1, verified_at: ago(22 * MIN) }],
+  };
+  const personalHubSpace = { space_id: "sp-personal-hub", team_id: "personal-demo", name: "我的个人 Hub", url: "https://my-hub.example.com", connected: true, personal: true, user: me(0), require_commit_hook: false };
 
   const cmd = {
     list_spaces: [{ id: LOCAL, kind: "local", name: "个人空间", hub_url: null, ...stamp }, { id: TEAM, kind: "team", name: "全链路演练团队", hub_url: URL_, team_id: "team-demo", ...stamp }], ...role(0),
@@ -254,7 +370,7 @@ export function buildManual(now) {
     update_check: { ...update, has_update: false, latest: null }, update_config: { repo: "Timonx-xx/miaomo", default_repo: "Timonx-xx/miaomo", include_prerelease: false, auto_check: true, check_interval_hours: 6, dismissed_tag: null, manual_download_url: "" }, update_rollback_status: null,
     hub_stream_status: [{ space_id: TEAM, mode: "sse", connected: true, last_seq: 42, error: null }], capsule_queue: [], capsule_attachment_cache_read: null, hub_sync_projects: projects,
     "task_detail:t1": analysis, "task_detail:t3": edited, task_highlights_list: [],
-    race_memberships: {}, sidechat_list: [], sidechat_detail: null,
+    race_memberships: {}, sidechat_list: [], sidechat_detail: null, relay_view: null, acceptance_view: null, acceptance_open: [],
     diff_file: "@@ -40,6 +40,10 @@ pub async fn handle_callback(req: CallbackReq)\n     let order = load_order(&req).await?;\n+    let key = make_idempotency_key(&req.order_no, &req.event_id);\n+    if store.check_and_mark(&key).await? {\n+        return Ok(StatusCode::OK);\n+    }\n     let client = HttpClient::builder()\n-        .timeout(Duration::from_secs(60))\n+        .connect_timeout(Duration::from_secs(5))\n+        .timeout(Duration::from_secs(15))\n         .build()?;\n",
     drift_task_spec_get: null, "drift_task_spec_get:t3": spec, drift_reports_list: [], "drift_reports_list:t3": [report], drift_candidates: [], drift_policy_get: { mode: "warn_confirm", source: "default", locked_by_admin: false, reason: "" },
     diff_stat: files, "diff_stat:t1": [], task_report: { branch: "feat/pay-idempotent", files, commits: [], truncated: false }, "task_report:t1": { branch: "dp/pay-sign-window", files: [], commits: [], truncated: false },
@@ -268,13 +384,14 @@ export function buildManual(now) {
     feishu_config: { app_id: "cli_demo", has_app_secret: true, api_base: "", oauth_port: 17870, redirect_uri: "", poll_enabled: true, poll_interval_secs: 180, storage_backend: "keyring", identity: { open_id: "ou_admin9a03", union_id: null, tenant_key: null, name: "管理员老王", avatar_url: null, bound_at: ago(D), token_expires_at: null, has_refresh_token: true }, shared_with_bot: true, user_authorized: true },
     feishu_list_bindings: fsBindings, feishu_list_items: fsItems, feishu_bot_config: botNone, feishu_app_link: link("none"), feishu_bot_qr_begin: reg, feishu_bot_qr_poll: { status: "pending" }, feishu_bot_diagnostics: diagOk, feishu_bot_verify_status: ping("confirmed"), feishu_bot_verify_send: ping("sent"), feishu_merge_preview: [],
     turn_activity: turnActivity(now, ["p1", "p2"]), usage_commit_count: USAGE_COMMITS, usage_stats: usageStats(now, { projects: projects.map((p) => p.name), tasks: tasks.slice(0, 5).map((t) => [t.id, t.title]) }), agent_quotas: quotas, local_git_commits: { projects: projects.slice(0, 2).map((p) => ({ project_id: p.id, project_name: p.name, current_branch: "main", identity: "研发爱丽丝", branches: ["main", "feat/pay-idempotent"], has_local_repo: true, truncated: false, error: null })), commits, fetched_at: ago(MIN) },
-    env_self_check: envCheck, pilot_env_check: { app_version: "0.2.135", build_tag: "v0.2.135", build_commit: "demo127", os: "windows", arch: "x86_64", git: gitProbe, data_dir_on_c_drive: false, data_dir_source: "custom" }, codex_config_diagnose: codexCfg, storage_info: storageInfo, worktree_quota_status: quota, connectors_list: connectors, collect_diagnostics_snapshot: diagSnapshot,
+    env_self_check: envCheck, pilot_env_check: { app_version: "0.2.187", build_tag: "v0.2.187", build_commit: "2abc99c0", os: "windows", arch: "x86_64", git: gitProbe, data_dir_on_c_drive: false, data_dir_source: "custom" }, codex_config_diagnose: codexCfg, storage_info: storageInfo, worktree_quota_status: quota, connectors_list: connectors, plugins_list: pluginsList, widget_get_state: widgetState, ...botCmd, collect_diagnostics_snapshot: diagSnapshot,
     get_close_behavior: "ask", get_autostart: { enabled: true, start_minimized: true, supported: true, mechanism: "registry" }, get_notifications_enabled: true,
     codex_probe: { state: "ready", found: true, binary_path: null, native: true, version: "0.118.0", app_server_ok: true, account_type: "chatgpt", plan_type: "plus", logged_in: true, error: null, elapsed_ms: 320 },
     agents_readiness_check: { selected_agent: "codex", selected_ready: true, selected_name: "Codex", selected_enabled: true, selected_found: true, selected_state: "ready", selected_reason: null, selected_install_hint: null, selected_login_hint: null, ready_agents: agentDef.slice(0, 3).map(([id, name, vendor, , version]) => ({ id, name, vendor, version, account_summary: null })), installed_unready: [], recommended_agent: "codex", summary: "3 个 Agent 已就绪" },
   };
   const hub = {
-    "GET /api/projects": { projects: hubProjects }, "GET /api/contacts": { users: contacts }, "GET /api/activity": { activity }, "GET /api/invites": { invites }, "GET /api/audit": { logs, has_more: false }, "GET /api/health": { version: "0.2.130", schema: 10, features: ["store", "audit", "capsule_subtasks"] }, "GET /api/team/owner/transfer": { transfer: null }, "GET /api/team": { name: "全链路演练团队" },
+    "GET /api/projects": { projects: hubProjects }, "GET /api/contacts": { users: contacts }, "GET /api/activity": { activity }, "GET /api/invites": { invites }, "GET /api/audit": { logs, has_more: false }, "GET /api/health": { version: "0.2.187", schema: 17, features: ["store", "audit", "capsule_subtasks", "store_plugins", "replica_backup", "hub_pairing"] }, "GET /api/team/owner/transfer": { transfer: null }, "GET /api/team": { name: "全链路演练团队" },
+    "GET /api/auth/sessions": hubAuthSessions, "GET /api/replica/status": replicaStatus,
     "GET /api/admin/storage": storage, "GET /api/capsule-storage/policy": storage.policy, "GET /api/store/items": { items: store, next_offset: null }, "GET /api/store/moderation": { items: [] }, "GET /api/capsules?box=pool": { capsules: caps }, "GET /api/capsules?box=inbox": { capsules: [claimed] }, "GET /api/capsules?box=outbox": { capsules: [] }, "GET /api/capsules/c12": { capsule: claimed, comments: [], events: [] },
     "GET /api/projects/p1/envs": envs, "GET /api/projects/p1/members": { members: contacts.map((u, i) => ({ user_id: u.id, username: u.username, display_name: u.display_name, role: u.role, project_role: i < 2 ? "maintainer" : "developer", added_at: ago(9 * D), disabled: false })) },
     "GET /api/projects/p1/feishu-bindings": { bindings: [] }, "GET /api/projects/p1/requirements/batches": { batches }, "POST /api/feishu/probe-doc": { probe: { ok: true, status: "ok", doc_type: "bitable", title: "支付网关缺陷跟踪表", subtable_count: 2, can_write: true, error_code: null, detail: null, fix_url: null } }, ...teamHub(0),
@@ -351,7 +468,12 @@ export function buildManual(now) {
 
   const views = [
     v("00", ov), v("01", { kind: "new" }, [], { space: LOCAL, cmd: { ...solo, onboarding_done: false } }), v("02", { kind: "new" }, [click("开始设置"), click("Codex", ".ob-choice-card")], { space: LOCAL, cmd: { ...solo, onboarding_done: false } }),
-    v("03", pane("engine")), v("04", { kind: "new", projectId: "p1" }, [click("高级")]), v("05", { kind: "task", id: "t1" }), v("06", { kind: "git", projectId: "p1" }), v("07", docsV), v("08", pane("prompt")),
+    v("03", pane("engine")), v("03b", pane("engine"), [`document.querySelector('input.switch[aria-label*="OpenCode"]:not(:checked)')?.click()`], { cmd: { agents_toggle: agents.map((a) => ({ ...a, enabled: true })) } }),
+    v("04-home", { kind: "new", projectId: "p1" }), v("04", { kind: "new", projectId: "p1" }, [click("高级")]),
+    v("05", { kind: "task", id: "t1" }),
+    v("05b", { kind: "task", id: "t1" }, [], { cmd: { pending_approvals: ["appr-1"], "task_detail:t1": approvalTaskDetail } }),
+    v("05c", { kind: "task", id: "t3" }, [], { cmd: { task_briefs: briefs.map((b) => b.task_id === "t3" ? { ...b, acceptance: { state: "gap", headline: acceptanceGapView.headline, stale: false, total: 4, ok: 2 } } : b), acceptance_view: acceptanceGapView, acceptance_commands: { commands: ["cargo test -p pay-gateway"], confirmed: true } } }),
+    v("06", { kind: "git", projectId: "p1" }), v("07", docsV), v("08", pane("prompt")),
     v("09", team), v("10", team, [click("通讯录")]), v("11", team, [click("共享中心"), click("审计日志"), css(".audit-filter button")]),
     v("12", { kind: "capsules" }, [click("提单或发送胶囊"), under("内容", "订单导出超过 10 万行时金额列偶发为空"), under("目标", "修复对账单大批量导出时金额列为空，保证 10 万行以上全量准确。"), under("进展", "已在测试环境复现：前 8 万行正常，超过后流式分页缓存被提前清空。"), under("卡点与下一步", "怀疑 src/export.rs 缓冲区复用未重置，建议先查 write_row() 第 142 行附近。"), under("验收标准", "1. 导出 12 万行测试账单金额列无空值\n2. 导出耗时 <= 15 秒且补充回归单测")]),
     v("13", { kind: "capsules" }, [click("待认领池"), click("缺陷")]), v("14", { kind: "capsules" }, [click("待认领池")]), v("15", { kind: "capsules", hubId: "c12", at: 1 }, [], { cmd: role(1), hub: { "GET /api/capsules?box=pool": { capsules: caps.slice(1) } } }),
@@ -369,12 +491,19 @@ export function buildManual(now) {
     v("43", fs, [], { hub: teamHub(0, { "GET /api/feishu/bot/status": { status: status({ state: "unauthorized", reason: "app secret invalid", last_error: "app secret invalid", last_error_code: "10014" }), manual_guide: guide }, "POST /api/feishu/bot/onboarding": onboard({ chats: [], chats_ok: false }) }) }),
     v("44", ov, [click("用量")]), v("44b", ov, [click("用量"), click("分享", ".us-filters button"), click("30 天")]), v("45", ov, [click("提交", ".content button, .toolbar button, [role=tab]")]), v("46", ov, [click("额度")]),
     v("47", { kind: "task", id: "t3" }, [css('[title^="改动面板"]'), click("src/callback.rs")], { cmd: { task_highlights_list: [{ id: "h1", task_id: "t3", turn_id: "u1", item_id: "i2", turn_ordinal: 1, source_role: "agent", agent_id: "codex", quote, prefix: "幂等键校验，", suffix: "。", start_offset: 0, end_offset: 0, color: "amber", created_at: ago(MIN) }] } }),
-    v("48", docsV, [click("项目历史")]), v("49", docsV, [click("健康度")]), v("50", team, [click("存储治理")]), v("51", team, [click("邀请码")]), v("52", team, [click("动态")]),
-    v("53", pane("general"), [scrollTo("专家模式")], { cmd: { get_settings: { ...settings } }, ls: { "dp.expertFlags": js({ multiDeviceSync: true }) } }), v("54", pane("env_check")), v("55", pane("storage")), v("56", fs, [click("开始个人绑定")], personal(botNone, "none")), v("57", pane("connectors")), v("58", pane("sync"), [], { cmd: { sync_status: sync }, ls: { "dp.expertFlags": js({ multiDeviceSync: true }) } }),
-    // 分屏、边聊、赛马
+    v("48", docsV, [click("项目历史")]), v("49", docsV, [click("健康度")]), v("50", team, [click("备份与存储"), scrollTo("胶囊附件存储治理")]), v("50b", team, [click("设备授权")]), v("51", team, [click("邀请码")]), v("52", team, [click("动态")]),
+    v("53", pane("general"), [click("查看 4 项"), scrollTo("专家模式")], { cmd: { get_settings: { ...settings } } }), v("54", pane("env_check")), v("55", pane("storage")), v("56", fs, [click("开始个人绑定")], personal(botNone, "none")), v("57", pane("connectors")),
+    v("58", pane("hub"), [], { cmd: { hub_spaces: [personalHubSpace, role(0).hub_spaces[0]] } }),
+    // 分屏、边聊、赛马、Bot、插件、群聊、小组件设置
     v("61", { kind: "task", id: "t1" }, [`window.__actions.splitOpen({ kind: "task", id: "t3" }, "right")`]),
     v("62", { kind: "task", id: "t1" }, [css('button[aria-label^="边聊"]')], { cmd: sideCmd }),
     v("63", { kind: "task", id: "r1" }, [`window.__openRace("race1")`], { cmd: raceCmd }), v("64", { kind: "task", id: "r1" }, [`window.__openRace("race1")`, click("改动对比", ".race-bar button")], { cmd: raceCmd }),
+    v("65", pane("bot")),
+    v("65b", pane("bot"), [click("唤醒配置")]),
+    v("65c", pane("bot"), [`document.querySelector('[data-testid="remote-access"]')?.scrollIntoView({ block: "start" })`]),
+    v("66", pane("plugins")),
+    v("67", { kind: "rooms" }, [], { space: LOCAL, cmd: { ...solo, ...roomCmd } }),
+    v("69", pane("general")),
   ];
   return { cmd, hub, views };
 }
