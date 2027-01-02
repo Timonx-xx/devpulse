@@ -1,5 +1,22 @@
 # 变更记录
 
+## devpulse：攒版统一发版（v0.2.185，Hub 同步：可选升级，Schema 仍为 v17）
+
+- **Hub 同步说明（Schema 仍为 v17，零迁移）**：常规桌面端、本机/中继 Bot 派活、待处理审批可见与合并分支切换均随桌面端与 `miaomo-bot` 升级即生效；仅使用自托管 Hub 远程 MCP `start_task` 的可选 `title` 字段时建议同步升级 Hub。
+- **1. Bot 派活默认放行常规操作仅拦危险并使「本会话允许」粘住（`devpulse-runner/src/engine.rs`、`bot_gateway/owner.rs`、`approvalDock.ts`、`PrivateBots.tsx`、`TaskPage.tsx`）**：
+  - 私人 Bot 任务（`max_runtime_mode = auto` 且非托管远程 MCP 连接器）默认经 `assess_approval` 判定安全后直接自动放行工作区内常规操作，仅危险操作（递归删除、提权、`git push` / `reset --hard`、越界/敏感路径写入、扩展系统权限、插件 `force_human` 等）强制桌面确认并硬拒绝 Bot 代批准；
+  - 本机普通任务与严格模式点击「本会话允许」（`acceptForSession`）后持久粘住当前会话后续常规操作（危险操作仍拦截，切回 `supervised` 自动清除粘性）。
+- **2. 去掉 Bot 并发限流（`devpulse-core/src/store/bots.rs`、`bot_gateway/owner.rs`、`engine.rs`）**：移除 `own >= 3` 与 `all >= 12` 并发进行中任务上限，解除私人 Bot 多路并发派活受限。
+- **3. 区分并发上限限流与鉴权失效提示（`devpulse-core/src/store/bots.rs`、`bot_gateway/mod.rs`、`owner.rs`、`miaomo-bot/src/lib.rs`、`apps/desktop/src/pilot.ts`）**：修复客户端与前端将 HTTP `429` 限流误报为 `403` 未授权或登录过期的问题，明确区分限流/并发上限、Bot 鉴权失效、请求号不匹配、透传业务报错与本机 CLI 未登录。
+- **4. Bot 派活支持独立标题字段与自动标题清理（`devpulse-core/src/title.rs`、`devpulse-feishu/src/lib.rs`、`devpulse-hub/src/mcp.rs`、`bot_gateway/owner.rs`、`miaomo-bot/src/lib.rs`）**：`miaomo-bot remote start --title`、Owner API 与 Hub MCP `start_task` 支持独立 `title` 字段；留空时自动提取标题并去除句首模型/Agent 前缀与噪音标记，同步统一飞书提单标题清理。
+- **5. 待处理审批可见与实时待审批快照（`devpulse-core/src/model.rs`、`store/mod.rs`、`devpulse-runner/src/engine.rs`、`src-tauri/src/lib.rs`、`approvalDock.ts`、`store.ts`、`SessionInfo.tsx`、`OverviewPage.tsx`、`TaskPage.tsx`）**：
+  - `TaskDetail` 新增内存态 `pending_approvals` 快照，`task_briefs` 在存在桌面待审批时兜底补齐 `awaiting_confirmation`；
+  - 前端防竞态对账同步 `pendingApprovals`，窗口回前台、分屏切回及待处理态缺卡时自动补拉并融合后端快照兜底构造审批卡；ApprovalCard 补齐 Claude 工具命令展示并约束吸底审批区高度与层级防裁切；
+  - 右侧会话信息待审批时以「等待审批」入口卡替代旋转「正在执行」卡，概览「待处理」行融合快照直接露出审批按钮。
+- **6. 显示实际合并目标分支并支持快捷与弹窗切换（`devpulse-runner/src/git.rs`、`engine.rs`、`project.rs`、`src-tauri/src/lib.rs`、`drift.rs`、`mergeTarget.ts`、`SessionInfo.tsx`、`MergeConfirm.tsx`、`MergeGate.tsx`、`GitPage.tsx`、`TaskPage.tsx`）**：
+  - 修复已合并状态识别（兼容普通合并、变基、拣选、压缩合并与多目标分支）并支持指定目标分支合并；
+  - 改动卡、合并确认、偏离门禁与「代码与分支」展示实际合并目标分支，支持快捷菜单与弹窗内切换合并目标分支。
+
 ## devpulse：攒版统一发版（v0.2.184，Hub 同步：需升级，Schema v16 → v17）
 
 > 原 `v0.2.183` 未正式发版，已与后续整改和优化合并为 `v0.2.184` 统一发布。
