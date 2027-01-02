@@ -1806,17 +1806,45 @@ fn extract_model_context_window(v: &Value) -> Option<i64> {
         return Some(w);
     }
     // Claude stream-json `result.modelUsage.<model>.contextWindow`
-    v.get("modelUsage")
-        .and_then(Value::as_object)
-        .and_then(|map| {
-            map.values().find_map(|entry| {
-                entry
-                    .get("contextWindow")
-                    .or_else(|| entry.get("context_window"))
-                    .and_then(Value::as_i64)
-                    .filter(|&w| w > 0)
-            })
-        })
+    // 多模型共存时（如主会话 Opus + 辅助 Haiku），优先匹配事件 model 或输入量最大的主模型，
+    // 避免 BTreeMap 字典序把 `claude-haiku-*` 的 200k 错当成主模型窗口。
+    let map = v.get("modelUsage").and_then(Value::as_object)?;
+    let window_of = |entry: &Value| {
+        entry
+            .get("contextWindow")
+            .or_else(|| entry.get("context_window"))
+            .and_then(Value::as_i64)
+            .filter(|&w| w > 0)
+    };
+    if let Some(hint) = v
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let h = hint.to_ascii_lowercase();
+        if let Some(w) = map.iter().find_map(|(k, entry)| {
+            let kl = k.to_ascii_lowercase();
+            (kl == h || kl.starts_with(&h) || h.starts_with(&kl))
+                .then(|| window_of(entry))
+                .flatten()
+        }) {
+            return Some(w);
+        }
+    }
+    let usage_weight = |entry: &Value| -> i64 {
+        let g = |k: &str| entry.get(k).and_then(Value::as_i64).unwrap_or(0).max(0);
+        g("inputTokens")
+            .saturating_add(g("input_tokens"))
+            .saturating_add(g("cacheReadInputTokens"))
+            .saturating_add(g("cache_read_input_tokens"))
+            .saturating_add(g("cacheCreationInputTokens"))
+            .saturating_add(g("cache_creation_input_tokens"))
+    };
+    map.values()
+        .filter_map(|entry| window_of(entry).map(|w| (usage_weight(entry), w)))
+        .max_by_key(|&(weight, w)| (weight, w))
+        .map(|(_, w)| w)
 }
 
 fn emit_usage(
@@ -2426,5 +2454,22 @@ for raw in sys.stdin:
         assert_eq!(agent_msgs, vec!["GROK-SWITCH-OK"]);
         assert_eq!(final_text.as_deref(), Some("GROK-SWITCH-OK"));
         assert_eq!(cached_seen, 50);
+    }
+
+    #[test]
+    fn extract_model_context_window_prefers_primary_opus_over_helper_haiku() {
+        let result_frame = json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "result": "done",
+            "session_id": "cl-opus-1",
+            "usage": {"input_tokens": 175436, "cache_read_input_tokens": 150000, "output_tokens": 800},
+            "modelUsage": {
+                "claude-haiku-4-5-20251001": {"inputTokens": 420, "cacheReadInputTokens": 0, "contextWindow": 200000},
+                "claude-opus-4-6": {"inputTokens": 25436, "cacheReadInputTokens": 150000, "contextWindow": 1000000}
+            }
+        });
+        assert_eq!(extract_model_context_window(&result_frame), Some(1_000_000));
     }
 }

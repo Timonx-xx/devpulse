@@ -30,6 +30,8 @@ html[data-os] .taskpage .sp-files { padding: 8px 10px; }
 .ic-progress { color: var(--text-primary); display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; overflow: hidden; }
 .ic-bar { position: relative; height: 3px; border-radius: var(--r-pill); background: var(--border-subtle); overflow: hidden; }
 .ic-bar-fill { position: relative; height: 100%; border-radius: var(--r-pill); background: var(--accent); overflow: hidden; transition: width var(--t-mid) var(--ease); }
+.ic-bar-fill.is-warn { background: var(--warning-text); }
+.ic-ctx { display: flex; flex-direction: column; gap: 5px; }
 .ic-bar-fill.is-indeterminate { width: 38%; will-change: transform; }
 .ic-bar-fill.is-flowing::after { content: ""; position: absolute; inset: 0; background: linear-gradient(90deg, transparent, var(--bg-canvas), transparent); opacity: .48; will-change: transform; }
 @media (prefers-reduced-motion: no-preference) {

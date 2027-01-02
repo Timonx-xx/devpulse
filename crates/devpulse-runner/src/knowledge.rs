@@ -5616,20 +5616,14 @@ pub fn read_doc_paginated_l2(
 
 // ---------------------------------------------------------------- L3 工具输出折叠与 75% 结构化摘要压缩
 
-/// 按模型名称估算上下文窗口上限（仅在引擎未上报真实 `context_window` 时兜底使用）。
+/// 按模型名称获取上下文窗口上限（未知模型回落到统一兜底值）。
 pub fn model_context_window(model: Option<&str>) -> usize {
-    let m = model.unwrap_or("").to_lowercase();
-    if m.contains("gemini-2.5") || m.contains("gemini-3") || m.contains("gemini-4") || m.contains("1m") {
-        1_000_000
-    } else if m.contains("gpt-5") || m.contains("codex") {
-        258_400
-    } else if m.contains("claude") || m.contains("sonnet") || m.contains("opus") || m.contains("haiku") || m.contains("o3") || m.contains("o4") || m.contains("grok") {
-        200_000
-    } else if m.contains("32k") || m.contains("qwen") || m.contains("deepseek") {
-        64_000
-    } else {
-        128_000
-    }
+    devpulse_core::context_window::model_context_window(model)
+}
+
+/// 综合引擎上报值与模型配置表解析有效上下文窗口长度。
+pub fn resolve_context_window(model: Option<&str>, reported: Option<i64>) -> i64 {
+    devpulse_core::context_window::resolve_context_window(model, reported)
 }
 
 /// L3 一级微压缩：对超过预算（默认 1,500 tokens）的工具/命令输出折叠为紧凑存根（保留首尾关键行与原长说明）。

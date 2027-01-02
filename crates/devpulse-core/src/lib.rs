@@ -11,6 +11,7 @@
 pub mod acceptance;
 pub mod capsule;
 pub mod capsule_category;
+pub mod context_window;
 pub mod crypto;
 pub mod drift;
 pub mod feishu;

@@ -13,6 +13,7 @@ import { api, type CommitSplitAdvice, type FileStat, type KnowledgeManifest, typ
 import { resolveEffectiveTaskPolicy, resolvePendingApprovals, securityPolicyLabel, type PendingApprovalItem } from "../approvalDock";
 import { SecurityPolicyPicker } from "../components/SecurityPolicyPicker";
 import { actions, activeTeamOf, getState, liveOf, toast, toastError, useStore } from "../store";
+import { DEFAULT_L3_COMPACT_THRESHOLD_PCT, resolveContextWindow } from "../contextWindow";
 import { getCapsuleAutoSync, subscribeCapsuleAutoSync, syncCompletedTurnToCapsule } from "../capsuleAutoSync";
 import { turnDoneText } from "../acceptance";
 import { resolveTaskExecutionView } from "../taskState";
@@ -1804,7 +1805,13 @@ function TurnView({
             title={[
               `累计输入 ${usage.input.toLocaleString()}（缓存 ${usage.cached.toLocaleString()}），输出 ${usage.output.toLocaleString()}（推理 ${usage.reasoning.toLocaleString()}）`,
               usage.calls ? `调用 ${usage.calls} 次` : "",
-              usage.peak_context ? `峰值上下文 ${usage.peak_context.toLocaleString()}${usage.context_window ? ` / ${usage.context_window.toLocaleString()}` : ""}` : "",
+              usage.peak_context
+                ? (() => {
+                    const win = resolveContextWindow(usage.model, usage.context_window);
+                    const pct = Math.min(100, Math.max(0, Math.floor((usage.peak_context * 100) / win)));
+                    return `峰值上下文 ${pct}%（${usage.peak_context.toLocaleString()} / ${win.toLocaleString()}）`;
+                  })()
+                : "",
               usage.model ? `${usage.model}${usage.effort ? ` · ${usage.effort}` : ""}` : "",
             ].filter(Boolean).join(" · ")}
           >
@@ -2055,10 +2062,23 @@ function ItemView({
         );
       }
       if (p.type === "context_threshold") {
+        const ctxTokens = typeof p.context_tokens === "number" ? p.context_tokens : 0;
+        const winTokens = typeof p.window_tokens === "number" ? p.window_tokens : null;
+        let displayText = p.text;
+        if (ctxTokens > 0) {
+          const effectiveWin = resolveContextWindow(usage?.model ?? null, winTokens);
+          const effectivePct = Math.min(100, Math.max(0, Math.floor((ctxTokens * 100) / effectiveWin)));
+          if (effectivePct < DEFAULT_L3_COMPACT_THRESHOLD_PCT) {
+            return null;
+          }
+          if (winTokens !== effectiveWin) {
+            displayText = `当前上下文占用已达 ${effectivePct}%（${ctxTokens}/${effectiveWin} tokens），建议点击「结构化压缩」开启新上下文并重注 L0/L1 核心规范`;
+          }
+        }
         return (
           <div className="banner warn small">
             <Icon name="alert" size={14} />
-            <span className="banner-t">{p.text}</span>
+            <span className="banner-t">{displayText}</span>
             {isLastTurn && (
               <button className="btn small primary" disabled={running || compacting} onClick={onCompact}>
                 {compacting ? "压缩中…" : expertFlags.injectionDetails ? "结构化压缩（重注 L0/L1）" : "压缩对话上下文"}

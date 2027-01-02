@@ -71,6 +71,25 @@ const VIEWS = (manual?.views ?? [
   ["task-approval", { kind: "task", id: "t1" }],
   ["task-running", { kind: "task", id: "t2" }],
   ["task-done", { kind: "task", id: "t3" }],
+  ["task-opus-context", { kind: "task", id: "t3" }, null, {
+    ls: { "dp.expert.flags": JSON.stringify({ tokenBill: true, injectionDetails: true, ruleConflicts: false }) },
+    cmd: {
+      "task_detail:t3": {
+        source: null,
+        fork: null,
+        task: { id: "t3", space_id: "sp-team", project_id: "p1", title: "devpulse 全量核查", title_source: "user", status: "done", scratch: false, pinned: false, archived_at: null, last_activity_at: FIXED_NOW - 15 * 6e4, created_at: FIXED_NOW - 2e6, updated_at: FIXED_NOW - 15 * 6e4, rev: 1, origin_device: "dev1" },
+        sessions: [{ id: "s1", task_id: "t3", engine: "claude", engine_thread_id: "th-opus", exec_device: "dev1", workspace_mode: "worktree", cwd: "D:\\dp\\wt\\opus", branch: "fix/context-window", base_commit: "1dc6d8f0", status: "idle", created_at: FIXED_NOW - 2e6, updated_at: FIXED_NOW - 15 * 6e4, rev: 1 }],
+        turns: [{ id: "u1", session_id: "s1", ordinal: 1, intent: "chat", status: "completed", prompt: "全量核查上下文占用", engine_turn_id: null, failure_kind: null, failure_message: null, started_at: FIXED_NOW - 9e5, ended_at: FIXED_NOW - 6e5, created_at: FIXED_NOW - 9e5 }],
+        items: [
+          { id: "i0", session_id: "s1", turn_id: "u1", seq: 1, kind: "user_message", payload: { content: [{ type: "text", text: "全量核查上下文占用情况与注入开销。" }], text: "全量核查上下文占用情况与注入开销。" }, created_at: FIXED_NOW - 9e5 },
+          { id: "i1", session_id: "s1", turn_id: "u1", seq: 2, kind: "notice", payload: { type: "knowledge", manifest: { task_profile: "locate", injected_count: 1, injected_tokens: 189, total_budget: 2000, guardrail_count: 0, l0_degraded_count: 0, items: [{ path: ".ai/AGENT_RULES.md", title: "项目必读规范", mode: "full", tokens: 189 }] } }, created_at: FIXED_NOW - 89e4 },
+          { id: "i2", session_id: "s1", turn_id: "u1", seq: 3, kind: "agent_message", payload: { text: "已完成全量核查：\n\n- 实际项目知识注入仅 **189 tokens**；\n- Claude Opus 4.6 上下文窗口为 **1M（1,000,000 tokens）**；\n- 当前单次上下文 `175,436 / 1,000,000`，真实占用约 **17%**（17.54%），无超限风险。" }, created_at: FIXED_NOW - 65e4 },
+          { id: "i3", session_id: "s1", turn_id: "u1", seq: 4, kind: "notice", payload: { type: "context_threshold", percent: 87, context_tokens: 175436, input_tokens: 175436, window_tokens: 200000, text: "当前上下文占用已达 87%（175436/200000 tokens），建议点击「结构化压缩」开启新上下文并重注 L0/L1 核心规范" }, created_at: FIXED_NOW - 62e4 },
+        ],
+        usage: [{ turn_id: "u1", model: "claude-opus-4-6", effort: "high", input: 175436, cached: 150000, output: 2400, reasoning: 0, total: 177836, calls: 6, last_context: 175436, peak_context: 175436, context_window: 200000 }],
+      },
+    },
+  }],
   ...workbenchScenes(),
   ...relayScenes(),
   ...acceptanceScenes(),

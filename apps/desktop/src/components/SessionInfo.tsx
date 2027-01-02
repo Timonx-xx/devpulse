@@ -21,6 +21,7 @@ import { useMergeGate } from "./MergeGate";
 import { candidateMergeTargets, resolveDisplayMergeTarget, type MergeTargetOption } from "../mergeTarget";
 import { effortLabel } from "./ModelPicker";
 import { inferEffortFromModel } from "../modelChoice";
+import { computeContextOccupancy, DEFAULT_L3_COMPACT_THRESHOLD_PCT, formatContextTokens, formatContextWindow } from "../contextWindow";
 import { normalizePlanPayload, summarizeChecklist } from "../taskChecklist";
 import { workspaceModeLabel } from "../workspaceMode";
 
@@ -378,6 +379,11 @@ export function SessionInfo({ detail, project, glance, remoteUrl, close, act = {
   const machine = devices[s.exec_device] || (local ? "本机" : "其他设备");
   const fallback = detail.workspace_fallback;
   const tokens = usage.reduce((n, u) => n + (u.total ?? 0), 0);
+  const lastContextUsage =
+    (bill && ((bill.last_context ?? 0) > 0 || (bill.peak_context ?? 0) > 0) ? bill : null) ??
+    usage.findLast((u) => sessionTurnIds.has(u.turn_id) && ((u.last_context ?? 0) > 0 || (u.peak_context ?? 0) > 0)) ??
+    null;
+  const contextOccupancy = computeContextOccupancy(lastContextUsage, displayModel);
   const injected = (flags.tokenBill || flags.injectionDetails) ? items?.findLast(i => i.kind === "notice" && i.payload?.type === "knowledge")?.payload : null;
   const docs = injected ? injected.manifest?.injected_count ?? injected.entries?.length ?? 0 : 0;
   return <aside aria-label="会话信息" className="sidepanel session-info">
@@ -404,6 +410,28 @@ export function SessionInfo({ detail, project, glance, remoteUrl, close, act = {
         <h4>上下文与运行</h4>
         <Row icon="cpu" title="模型">{displayModel ? <code>{displayModel}</code> : <><span className="ic-suf">模型</span><b>未上报</b></>}</Row>
         <Row icon="gauge"><span className="ic-suf">推理强度</span><b className="strong">{effortLabel(displayEffort) || "未上报"}</b></Row>
+        {contextOccupancy && (
+          <div className="ic-ctx" data-testid="session-context-usage">
+            <Row
+              icon="layers"
+              title={`当前上下文占用 ${contextOccupancy.percent}%（${contextOccupancy.used.toLocaleString()} / ${contextOccupancy.window.toLocaleString()} tokens）`}
+            >
+              <span className="ic-suf">上下文</span>
+              <b className={"strong" + (contextOccupancy.percent >= DEFAULT_L3_COMPACT_THRESHOLD_PCT ? " warn" : "")}>
+                {contextOccupancy.percent}%
+              </b>
+              <span className="ic-suf">
+                {formatContextTokens(contextOccupancy.used)} / {formatContextWindow(contextOccupancy.window)}
+              </span>
+            </Row>
+            <div className="ic-bar" aria-hidden="true">
+              <div
+                className={"ic-bar-fill" + (contextOccupancy.percent >= DEFAULT_L3_COMPACT_THRESHOLD_PCT ? " is-warn" : "")}
+                style={{ width: `${Math.min(100, Math.max(contextOccupancy.percent, 2))}%` }}
+              />
+            </div>
+          </div>
+        )}
         <hr />
         <Row icon="clock" title={flags.tokenBill ? "状态 · 累计用时 · Token 用量" : "状态 · 累计用时"}><b className={"strong " + ((status === checked?.label ? { ok: "ok", warn: "warn", run: "run", mute: "" }[checked.tone] : STATE_TONE[status]) ?? (active ? "run" : ""))} data-state={status}>{status}</b>
           <span className="ic-suf" data-testid="info-elapsed">{turns.some(t => t.started_at != null) ? ` · ${clock(elapsed)}` : ""}{flags.tokenBill && tokens > 0 ? ` · ${fmtTok(tokens)} Token` : ""}</span></Row>

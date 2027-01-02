@@ -4810,6 +4810,8 @@ impl Engine {
                     let single_ctx = field(&["lastInputTokens", "contextTokens", "contextUsed"])
                         .unwrap_or(if at.tool_call_count == 0 { t.input } else { 0 });
                     let calls = if t.total > 0 { (at.tool_call_count as i64).saturating_add(1) } else { 0 };
+                    let reported_window = field(&["contextWindow", "context_window", "modelContextWindow"]);
+                    let effective_window = knowledge::resolve_context_window(at.model.as_deref(), reported_window);
                     let usage = TurnUsage {
                         turn_id: at.turn_id.clone(),
                         model: at.model.clone(),
@@ -4822,7 +4824,7 @@ impl Engine {
                         calls,
                         last_context: single_ctx,
                         peak_context: single_ctx,
-                        context_window: field(&["contextWindow", "context_window", "modelContextWindow"]),
+                        context_window: Some(effective_window),
                         cache_write: t.cache_write,
                     };
                     let _ = lock(&engine.store).set_turn_usage(&usage, t.evidence(false, true));
@@ -6338,6 +6340,7 @@ impl Engine {
                         peak_context = peak_context.max(tokens.input);
                         cum.replace(seen, tokens);
                     }
+                    let effective_window = knowledge::resolve_context_window(detected_model.as_deref(), context_window);
                     let u = TurnUsage {
                         turn_id: turn_id.clone(),
                         model: detected_model.clone(),
@@ -6350,7 +6353,7 @@ impl Engine {
                         calls,
                         last_context,
                         peak_context,
-                        context_window,
+                        context_window: Some(effective_window),
                         cache_write: cum.cache_write,
                     };
                     let _ = lock(&engine.store).set_turn_usage(&u, cum.evidence(calls_exact, false));
@@ -7027,6 +7030,7 @@ impl Engine {
                 track.context_window = Some(w);
             }
             let d: [i64; 5] = std::array::from_fn(|i| (total[i] - track.base[i]).max(0));
+            let effective_window = knowledge::resolve_context_window(t.model.as_deref(), track.context_window);
             (
                 TurnUsage {
                     turn_id: turn_id.clone(),
@@ -7040,7 +7044,7 @@ impl Engine {
                     calls: track.calls,
                     last_context: track.last_context,
                     peak_context: track.peak_context,
-                    context_window: track.context_window,
+                    context_window: Some(effective_window),
                     cache_write: None,
                 },
                 t.session_id.clone(),
@@ -7064,10 +7068,7 @@ impl Engine {
         if current_ctx <= 0 {
             return;
         }
-        let window = usage
-            .context_window
-            .filter(|&w| w > 0)
-            .unwrap_or_else(|| knowledge::model_context_window(usage.model.as_deref()) as i64);
+        let window = knowledge::resolve_context_window(usage.model.as_deref(), usage.context_window);
         if window <= 0 {
             return;
         }
@@ -11592,6 +11593,112 @@ for line in sys.stdin:
         assert_eq!(notices.len(), 1);
         assert_eq!(notices[0].payload["window_tokens"], json!(258_400));
         assert!(!lock(&e.rt).interrupt_requested.contains(&task_id), "Token 用量只做账单展示，绝不做闸门拦截");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opus_1m_context_window_avoids_87pct_false_alarm_and_unknown_falls_back() {
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let dir = std::env::temp_dir().join(format!("dp-opus-1m-{}", ids::new_id()));
+        let e = Engine::new(store.clone(), dir.clone(), Arc::new(|_: EngineEvent| {}));
+        let (sid, task_id) = {
+            let mut s = lock(&store);
+            let d = s.create_task(&NewTask { scratch: true, ..Default::default() }).unwrap();
+            (d.sessions[0].id.clone(), d.task.id)
+        };
+        let t1 = lock(&store).start_turn(&sid, TurnIntent::Start, "opus full audit").unwrap();
+
+        // 复现真实误报场景：Opus 单次上下文 175,436 tokens（未报窗口或误报 200,000）
+        // 真实窗口应按模型配置为 1,000,000（17.54%，约 17%），绝不应触发 87% 阈值误报
+        for reported in [None, Some(200_000), Some(1_000_000)] {
+            let u = devpulse_core::model::TurnUsage {
+                turn_id: t1.id.clone(),
+                model: Some("claude-opus-4-6".into()),
+                effort: Some("high".into()),
+                input: 175_436,
+                cached: 160_000,
+                output: 1_200,
+                reasoning: 0,
+                total: 176_636,
+                calls: 6,
+                last_context: 175_436,
+                peak_context: 175_436,
+                context_window: reported,
+                cache_write: None,
+            };
+            e.check_l3_threshold(&task_id, &sid, &t1.id, &u);
+        }
+        let d_mid = lock(&store).task_detail(&task_id).unwrap();
+        assert_eq!(
+            d_mid
+                .items
+                .iter()
+                .filter(|i| i.kind == ItemKind::Notice && i.payload["type"] == "context_threshold")
+                .count(),
+            0,
+            "Opus 175,436 / 1,000,000 = 17.54%，不得误报 87% 阈值"
+        );
+
+        // 当 Opus 真正达到 760,000 / 1,000,000（76%）时才触发提醒，且分母为 1,000,000
+        let u_real_high = devpulse_core::model::TurnUsage {
+            turn_id: t1.id.clone(),
+            model: Some("claude-opus-4-6".into()),
+            effort: Some("high".into()),
+            input: 760_000,
+            cached: 700_000,
+            output: 2_000,
+            reasoning: 0,
+            total: 762_000,
+            calls: 20,
+            last_context: 760_000,
+            peak_context: 760_000,
+            context_window: None,
+            cache_write: None,
+        };
+        e.check_l3_threshold(&task_id, &sid, &t1.id, &u_real_high);
+        let d_high = lock(&store).task_detail(&task_id).unwrap();
+        let notices: Vec<_> = d_high
+            .items
+            .iter()
+            .filter(|i| i.kind == ItemKind::Notice && i.payload["type"] == "context_threshold")
+            .collect();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].payload["percent"], json!(76));
+        assert_eq!(notices[0].payload["window_tokens"], json!(1_000_000));
+
+        // 未知模型无上报窗口时走 128,000 兜底
+        let (sid2, task_id2) = {
+            let mut s = lock(&store);
+            let d = s.create_task(&NewTask { scratch: true, ..Default::default() }).unwrap();
+            (d.sessions[0].id.clone(), d.task.id)
+        };
+        let t2 = lock(&store).start_turn(&sid2, TurnIntent::Start, "unknown model").unwrap();
+        let u_unknown = devpulse_core::model::TurnUsage {
+            turn_id: t2.id.clone(),
+            model: Some("my-custom-unknown-llm".into()),
+            effort: None,
+            input: 100_000,
+            cached: 0,
+            output: 500,
+            reasoning: 0,
+            total: 100_500,
+            calls: 3,
+            last_context: 100_000,
+            peak_context: 100_000,
+            context_window: None,
+            cache_write: None,
+        };
+        e.check_l3_threshold(&task_id2, &sid2, &t2.id, &u_unknown);
+        let d_unk = lock(&store).task_detail(&task_id2).unwrap();
+        let unk_notices: Vec<_> = d_unk
+            .items
+            .iter()
+            .filter(|i| i.kind == ItemKind::Notice && i.payload["type"] == "context_threshold")
+            .collect();
+        assert_eq!(unk_notices.len(), 1);
+        assert_eq!(unk_notices[0].payload["window_tokens"], json!(128_000));
+        assert_eq!(unk_notices[0].payload["percent"], json!(78));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
