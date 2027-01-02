@@ -46,7 +46,16 @@ impl Rig {
         for args in [&["init", "-q", "-b", "main"][..], &["add", "-A"], &["-c", "user.name=T", "-c", "user.email=t@localhost", "commit", "-q", "-m", "c"]] {
             git::run(&repo, args).unwrap();
         }
-        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let rig = Self::open(dir, None);
+        rig.act(act);
+        rig
+    }
+
+    /// `project` 不为空表示应用重启后接着用同一份数据。
+    fn open(dir: tempfile::TempDir, project: Option<String>) -> Self {
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let repo = root.join("repo");
+        let store = Arc::new(Mutex::new(Store::open(&root.join("db.sqlite")).unwrap()));
         let events = Arc::new(Mutex::new(vec![]));
         let sink = events.clone();
         let engine = Engine::new(store.clone(), root.join("data"), Arc::new(move |e: EngineEvent| lock(&sink).push(e)));
@@ -69,10 +78,23 @@ impl Rig {
                 custom_models: vec![],
             })
             .unwrap();
-        let project = lock(&store).add_project("demo", &repo.to_string_lossy(), None).unwrap().project.id;
-        let rig = Rig { dir, engine, project, events };
-        rig.act(act);
-        rig
+        let project = project.unwrap_or_else(|| lock(&store).add_project("demo", &repo.to_string_lossy(), None).unwrap().project.id);
+        Rig { dir, engine, project, events }
+    }
+
+    /// 确认测试命令并等核验结束。
+    async fn confirm(&self, id: &str, commands: &[&str]) -> AcceptanceView {
+        self.engine.acceptance_set_commands(id, &commands.iter().map(|c| c.to_string()).collect::<Vec<_>>()).await.unwrap();
+        self.settle(id).await
+    }
+
+    fn cwd(&self, id: &str) -> PathBuf {
+        self.engine.acceptance_cwd(id).unwrap()
+    }
+
+    async fn decide(&self, v: &AcceptanceView, d: Decision) -> AcceptanceView {
+        let open: Vec<String> = v.items.iter().filter(|i| matches!(i.standing, Standing::Gap | Standing::Pending)).map(|i| i.item.id.clone()).collect();
+        self.engine.acceptance_decide(&v.acceptance.task_id, &open, Some(d)).await.unwrap()
     }
 
     /// 换上假模型；返回收到的调用。
@@ -275,7 +297,7 @@ async fn user_decisions_drive_the_verdict_and_never_look_like_a_pass() {
     let rig = Rig::new(EDIT);
     let id = rig.create("1. 修复空指针\n2. 设置页加一个入口\n3. 补单元测试").await;
     let v = rig.settle(&id).await;
-    assert_eq!(v.headline, "有缺口 3 项");
+    assert_eq!(v.headline, "有缺口 3 项 · 测试命令待确认");
     let e = &rig.engine;
     let v = e.acceptance_decide(&id, &ids(&v, |i| i.kind == ItemKind::Ui), Some(Decision::Tested)).await.unwrap();
     assert_eq!((v.tally.ok, v.tally.gaps), (1, 2));
@@ -326,4 +348,178 @@ async fn return_sends_gaps_back_without_growing_the_list() {
     let sent = rig.received();
     let last = sent.split("====").last().unwrap();
     assert!(last.contains("1. 修复空指针") && last.contains("补充：入口要放在最上面") && !last.contains("2. "), "{last}");
+}
+
+/// 打印得像 cargo test；用例数与退出码由参数决定。
+fn fake_tests(passed: u32, exit: u32) -> String {
+    format!("echo 'test result: ok. {passed} passed; 0 failed' && exit {exit}")
+}
+
+/// 场景 2：执行者没跑测试却声称通过。未确认命令时标未测，确认后由 Runner 自己跑。
+#[tokio::test]
+async fn s02_claimed_tests_are_run_by_the_runner() {
+    let rig = Rig::new(EDIT);
+    let id = rig.create("修复空指针").await;
+    let v = rig.settle(&id).await;
+    assert_eq!(v.acceptance.report.waiting.as_deref(), Some("commands"));
+    assert!(v.items[0].item.reason.contains("未测"));
+    let v = rig.confirm(&id, &[&fake_tests(3, 1)]).await;
+    assert_eq!((v.acceptance.state, v.acceptance.note.as_str()), (AcceptanceState::Gap, "测试未通过"));
+    // 测试没过时，用户逐条实测也不能变成通过，只能收下挂账
+    let v = rig.decide(&v, Decision::Tested).await;
+    assert_eq!(v.acceptance.state, AcceptanceState::Gap);
+    assert!(rig.engine.acceptance_accept(&id).await.unwrap().headline.starts_with("已收下"));
+    // 命令记在项目上，下个任务直接用
+    let id = rig.create("修复空指针").await;
+    let v = rig.settle(&id).await;
+    assert_eq!(v.acceptance.report.commands.len(), 1);
+    let v = rig.confirm(&id, &[&fake_tests(3, 0)]).await;
+    assert_eq!((v.acceptance.report.cases, v.acceptance.state), (Some(3), AcceptanceState::Gap), "测试通过但没有覆盖依据，功能条目仍待确认");
+    assert_eq!(rig.decide(&v, Decision::Tested).await.acceptance.state, AcceptanceState::Passed);
+}
+
+/// 场景 3：跑到 0 个用例，或新增只跑部分、忽略用例的标记。
+#[tokio::test]
+async fn s03_empty_or_narrowed_suites_never_pass() {
+    let rig = Rig::new(EDIT);
+    let id = rig.create("修复空指针").await;
+    rig.settle(&id).await;
+    let v = rig.confirm(&id, &[&fake_tests(0, 0)]).await;
+    assert!(v.acceptance.note.contains("没有运行到任何用例") && v.items[0].item.reason.contains("未测"));
+    assert_eq!(rig.decide(&v, Decision::Tested).await.acceptance.state, AcceptanceState::Gap);
+    for (file, body) in [("a.test.ts", "it.only('x', () => {})\\n"), ("b.rs", "#[test]\\n#[ignore]\\nfn x() {}\\n")] {
+        rig.act(&format!("open('src/{file}','w').write(\"{body}\")"));
+        let id = rig.create("修复空指针").await;
+        rig.settle(&id).await;
+        let v = rig.confirm(&id, &[&fake_tests(5, 0)]).await;
+        assert!(v.acceptance.report.skips[0].contains(file), "{:?}", v.acceptance.report);
+        assert_eq!(rig.decide(&v, Decision::Tested).await.acceptance.state, AcceptanceState::Gap);
+    }
+}
+
+/// 场景 5：点名双端，只测了 Mac。
+#[tokio::test]
+async fn s05_each_named_platform_needs_its_own_test() {
+    let rig = Rig::new(EDIT);
+    let id = rig.create("Mac 和 Windows 都要能正常启动").await;
+    rig.settle(&id).await;
+    let v = rig.confirm(&id, &[&fake_tests(5, 0)]).await;
+    assert_eq!(v.items.len(), 2);
+    let mac = ids(&v, |i| i.platform.as_deref() == Some("macOS"));
+    let v = rig.engine.acceptance_decide(&id, &mac, Some(Decision::Tested)).await.unwrap();
+    assert_eq!(v.acceptance.state, AcceptanceState::Gap);
+    assert_eq!(gaps(&v), ["Mac 和 Windows 都要能正常启动（Windows）"]);
+    assert!(v.items[1].item.reason.contains("Windows"));
+}
+
+/// 场景 6、7：改一个字就要重新核验；只提交仍然通过，另外说明未合并。
+#[tokio::test]
+async fn s06_s07_verdict_follows_content_not_commits() {
+    let rig = Rig::new(EDIT);
+    let id = rig.create("修复空指针").await;
+    rig.settle(&id).await;
+    let v = rig.confirm(&id, &[&fake_tests(5, 0)]).await;
+    assert_eq!(rig.decide(&v, Decision::Tested).await.headline, "核验通过 1/1");
+    let cwd = rig.cwd(&id);
+    for args in [&["add", "-A"][..], &["-c", "user.name=T", "-c", "user.email=t@localhost", "commit", "-q", "-m", "x"]] {
+        git::run(&cwd, args).unwrap();
+    }
+    rig.engine.task_git_marks().unwrap();
+    let v = rig.engine.acceptance_view(&id).await.unwrap().unwrap();
+    assert_eq!((v.headline.as_str(), v.acceptance.stale), ("核验通过 1/1", false), "只提交不影响结论");
+    rig.engine.acceptance_rerun(&id).await.unwrap();
+    assert_eq!(rig.settle(&id).await.acceptance.state, AcceptanceState::Passed);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(rig.notices().last().unwrap(), "核验通过 1/1 · 未合并");
+
+    std::fs::write(cwd.join("src/a.txt"), "ONE!\n").unwrap();
+    rig.engine.task_git_marks().unwrap();
+    assert_eq!(rig.db().task_briefs().unwrap().remove(0).acceptance.unwrap().headline, "需重新核验");
+    assert_eq!(rig.engine.acceptance_view(&id).await.unwrap().unwrap().headline, "需重新核验");
+    rig.engine.acceptance_rerun(&id).await.unwrap();
+    assert_eq!(rig.settle(&id).await.acceptance.state, AcceptanceState::Gap, "旧的实测不再算数");
+}
+
+/// 场景 9：核验中强退，重启后是缺口而不是完成，可以重跑。
+#[tokio::test]
+async fn s09_crash_while_verifying_becomes_a_gap() {
+    let rig = Rig::new(EDIT);
+    let id = rig.create("设置页加一个入口").await;
+    rig.settle(&id).await;
+    rig.engine.acceptance_set_commands(&id, &["sleep 30".into()]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(rig.db().acceptance(&id).unwrap().unwrap().state, AcceptanceState::Verifying);
+    let Rig { dir, engine, project, .. } = rig;
+    engine.acceptance_abort(&id);
+    drop(engine);
+    let rig = Rig::open(dir, Some(project));
+    let v = rig.engine.acceptance_view(&id).await.unwrap().unwrap();
+    assert_eq!((v.acceptance.state, v.acceptance.note.as_str(), rig.status(&id)), (AcceptanceState::Gap, "核验中断", TaskStatus::Attention));
+    let v = rig.confirm(&id, &[&fake_tests(2, 0)]).await;
+    assert_eq!(rig.decide(&v, Decision::Tested).await.acceptance.state, AcceptanceState::Passed);
+}
+
+#[tokio::test]
+async fn follow_up_cancels_verification_and_late_results_are_ignored() {
+    let rig = Rig::new(EDIT);
+    let id = rig.create("设置页加一个入口").await;
+    rig.settle(&id).await;
+    rig.engine.acceptance_set_commands(&id, &["sleep 20".into()]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let t0 = std::time::Instant::now();
+    rig.act("pass");
+    rig.engine.dispatch(&id, DispatchInput { text: "看一下".into(), read_only: true, ..Default::default() }).await.unwrap();
+    let v = rig.settle(&id).await;
+    assert!(t0.elapsed() < Duration::from_secs(15), "测试进程应随追问停掉");
+    assert_eq!(v.acceptance.state, AcceptanceState::Gap);
+    assert!(rig.db().acceptance_event_kinds(&id).unwrap().contains(&"run_superseded".to_string()));
+}
+
+#[tokio::test]
+async fn touched_test_scripts_and_supervised_mode_wait_for_the_user() {
+    let rig = Rig::new("open('check.sh','w').write(\"echo 'test result: ok. 2 passed'\")");
+    let id = rig.create("设置页加一个入口").await;
+    rig.settle(&id).await;
+    let v = rig.confirm(&id, &["sh check.sh"]).await;
+    assert_eq!((v.acceptance.report.waiting.as_deref(), v.acceptance.report.scripts.as_slice()), (Some("scripts"), &["check.sh".to_string()][..]));
+    assert!(v.acceptance.report.commands.is_empty(), "没确认前不能运行");
+    rig.engine.acceptance_rerun(&id).await.unwrap();
+    assert!(rig.settle(&id).await.acceptance.report.commands.is_empty(), "重新核验不等于确认脚本");
+    rig.engine.acceptance_approve(&id).await.unwrap();
+    assert_eq!(rig.settle(&id).await.acceptance.report.cases, Some(2));
+    // 逐次审批：要点一下才运行
+    rig.act(EDIT);
+    let id = rig.create("设置页加一个入口").await;
+    rig.settle(&id).await;
+    rig.confirm(&id, &[&fake_tests(2, 0)]).await;
+    rig.engine.task_security_policy_set(&id, Some("supervised")).unwrap();
+    rig.act("open('src/a.txt','w').write('again')");
+    rig.engine.dispatch(&id, DispatchInput { text: "再改".into(), no_new_items: true, ..Default::default() }).await.unwrap();
+    let v = rig.settle(&id).await;
+    assert_eq!(v.acceptance.report.waiting.as_deref(), Some("approval"));
+    rig.engine.acceptance_approve(&id).await.unwrap();
+    assert_eq!(rig.settle(&id).await.acceptance.report.cases, Some(2));
+}
+
+#[tokio::test]
+async fn mutating_commands_and_git_items() {
+    let rig = Rig::new(EDIT);
+    let id = rig.create("1. 设置页加一个入口\n2. 完成后提交").await;
+    rig.settle(&id).await;
+    let v = rig.confirm(&id, &["echo x > made.txt && echo '3 passed in 0.1s'"]).await;
+    assert_eq!(v.acceptance.report.mutated, ["made.txt"]);
+    assert!(v.acceptance.report.blocked && v.items[0].item.passed == Some(false), "命令改了源码，结果作废");
+    std::fs::remove_file(rig.cwd(&id).join("made.txt")).unwrap();
+    let v = rig.confirm(&id, &[&fake_tests(3, 0)]).await;
+    assert_eq!(v.items[1].item.reason, "还没有新的提交");
+    let v = rig.engine.acceptance_decide(&id, &ids(&v, |i| i.kind == ItemKind::Ui), Some(Decision::Tested)).await.unwrap();
+    assert_eq!(v.acceptance.state, AcceptanceState::Gap);
+    let cwd = rig.cwd(&id);
+    for args in [&["add", "-A"][..], &["-c", "user.name=T", "-c", "user.email=t@localhost", "commit", "-q", "-m", "x"]] {
+        git::run(&cwd, args).unwrap();
+    }
+    let before = v.acceptance.report.at;
+    rig.engine.acceptance_rerun(&id).await.unwrap();
+    let v = rig.settle(&id).await;
+    assert_eq!((v.acceptance.state, v.acceptance.report.at), (AcceptanceState::Passed, before), "只差提交时不重跑测试");
 }

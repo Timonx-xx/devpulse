@@ -265,3 +265,29 @@ test("三列可各自拖宽、恢复均分并随布局保存；关掉一格后�
   expect(wide(moveEdge(moved, 1, null))).toEqual([33, 33, 33]);
   expect(wide(closeSlot(moved, moved.columns[0].rows[0].id).ws!)).toEqual([50, 50]);
 });
+
+test("核验开关默认关；打开后随派活传入，赛马、接力与飞书提单不显示", async () => {
+  known.createTask = () => ({ task: task("t1") });
+  const sw = () => btn("核验", ".nt-bar");
+  await mount(<NewTaskPage initialPrompt="修复并发" />);
+  expect(sw()!.getAttribute("aria-pressed")).toBe("false");
+  expect(el.textContent).not.toContain("没有证据不算完成");
+  await click(sw());
+  expect(el.textContent).toContain("逐条核对需求，没有证据不算完成。");
+  await click(btn("接力", ".nt-bar"));
+  expect(sw()).toBeUndefined();
+  await click(btn("取消接力", ".nt-bar"));
+  await click($(".btn.send"));
+  await flush(50);
+  expect(named("createTask")[0].at(-1)).toMatchObject({ acceptance: { criteria: [] } });
+});
+
+test("没开核验时不带任何核验参数；飞书提单没有开关", async () => {
+  known.createTask = () => ({ task: task("t1") });
+  await mount(<NewTaskPage initialPrompt="修复并发" />);
+  await click($(".btn.send"));
+  await flush(50);
+  expect(named("createTask")[0].at(-1)).toMatchObject({ acceptance: null });
+  await mount(<NewTaskPage key="2" initialPrompt="x" fromFeishu={{ itemId: "f1", title: "并发 401", sourceUrl: "", bindingTitle: "需求", itemType: "requirement" }} />);
+  expect(btn("核验", ".nt-bar")).toBeUndefined();
+});

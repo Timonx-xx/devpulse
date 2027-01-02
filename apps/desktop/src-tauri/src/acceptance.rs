@@ -3,7 +3,7 @@
 use devpulse_core::acceptance::Decision;
 use devpulse_core::model::Turn;
 use devpulse_core::store::acceptance::NewItem;
-use devpulse_runner::acceptance::AcceptanceView;
+use devpulse_runner::acceptance::{AcceptanceCommands, AcceptanceView};
 use tauri::State;
 
 use crate::AppState;
@@ -52,4 +52,19 @@ pub async fn acceptance_rerun(st: State<'_, AppState>, task_id: String) -> CmdRe
 #[tauri::command]
 pub fn acceptance_stop(st: State<'_, AppState>, task_id: String) -> bool {
     st.engine.acceptance_stop(&task_id)
+}
+
+#[tauri::command]
+pub async fn acceptance_commands(st: State<'_, AppState>, task_id: String) -> CmdResult<AcceptanceCommands> {
+    st.engine.acceptance_commands(&task_id).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn acceptance_set_commands(st: State<'_, AppState>, task_id: String, commands: Vec<String>) -> CmdResult<AcceptanceView> {
+    st.engine.acceptance_set_commands(&task_id, &commands).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn acceptance_approve(st: State<'_, AppState>, task_id: String) -> CmdResult<AcceptanceView> {
+    st.engine.acceptance_approve(&task_id).await.map_err(err)
 }

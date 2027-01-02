@@ -1684,7 +1684,7 @@ pub fn working_tree_dirty_count(cwd: &Path) -> Result<usize> {
 }
 
 /// 解析仓库默认主干分支名（优先 `origin/HEAD`，其次 `main`/`master` 本地或远端分支）。
-fn default_target_branch(repo: &Path) -> Option<String> {
+pub(crate) fn default_target_branch(repo: &Path) -> Option<String> {
     if let Ok(sym) = run(repo, &["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]) {
         let name = sym.trim().strip_prefix("origin/").unwrap_or(sym.trim());
         if !name.is_empty() && name != "HEAD" {

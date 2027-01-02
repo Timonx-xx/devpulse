@@ -49,4 +49,5 @@ pub mod usage;
 pub mod win_longpath;
 
 pub use engine::{DispatchInput, Engine, EngineEvent, EngineSettings, EventSink, RuntimeMode};
+pub(crate) mod verify;
 pub mod bot_gateway;

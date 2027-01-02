@@ -8,7 +8,6 @@
 //! - 写入前拦截不可靠（工作区内的写入多数驱动不发审批），因此承诺是「棒末发现、停下、可还原」。
 
 mod packet;
-mod verify;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -25,7 +24,7 @@ use crate::agents::{self, DriverKind};
 use devpulse_core::capsule::is_sensitive_path;
 use crate::drift::path_matches_rule;
 use crate::engine::{RuntimeMode, DispatchInput, Engine, EngineError, EngineEvent, Result, auto_title};
-use crate::{git, snapshot};
+use crate::{git, snapshot, verify};
 
 pub use packet::{READ_ONLY_PHASE, RELAY_TAG, WRAP_UP_STEER};
 
@@ -501,6 +500,9 @@ impl Engine {
 
     /// 在已有任务上发起接力，此前的用户原话与最后答复一并带给各棒。
     pub async fn relay_start(self: &Arc<Self>, task_id: &str, first: DispatchInput, plan: RelayPlan) -> Result<RelayView> {
+        if self.relay_db().acceptance(task_id)?.is_some() {
+            return Err(invalid("开了核验的任务暂不支持接力"));
+        }
         let goal = first.text.trim().to_string();
         if goal.is_empty() {
             return Err(invalid("请输入这次接力要完成的内容"));
@@ -1131,7 +1133,11 @@ impl Engine {
             b.cancel.subscribe()
         };
         self.emit_relay(task_id);
-        let run = verify::run(&cwd, &c.spec.verify_commands, rx.clone()).await.map_err(invalid);
+        let run = {
+            // 核验独占时先等它跑完，两边同时压测会互相拖垮
+            let _turn = verify::GATE.read().await;
+            verify::run(&cwd, &c.spec.verify_commands, rx.clone(), verify::TAIL_BYTES).await.map_err(invalid)
+        };
         if let Some(b) = lock(&self.relay_runs.busy).get_mut(task_id) {
             b.verifying = false;
         }

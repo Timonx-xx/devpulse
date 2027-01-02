@@ -161,6 +161,7 @@ export function NewTaskPage({
   // 同题赛马：第一路就是当前选择，这里只存额外加入的各路；为空时与普通任务完全一致
   const [extraLanes, setExtraLanes] = useState<RaceLane[]>([]);
   const racing = extraLanes.length > 0;
+  const [verify, setVerify] = useState(false);
   // 接力：多个 Agent 在同一工作区依次规划、执行、检查；与赛马互斥
   const [relay, setRelay] = useState<RelayDraft | null>(null);
   const [relayIgnored, setRelayIgnored] = useState(false);
@@ -254,6 +255,9 @@ export function NewTaskPage({
   );
   const lanes: RaceLane[] = racing ? [{ key: "main", engine: agentId, choice: modelChoice }, ...extraLanes] : [];
   const raceBlocked = racing && !scratch && worktreeDegraded ? "这个项目暂时不能建立独立工作区，无法赛马" : null;
+  // 赛马、接力各有自己的结算；飞书提单与胶囊暂不接入核验
+  const canVerify = !racing && !relay && !externalBot && !scratch && hasLocalRepo && !fromFeishu && !fromCapsule;
+  const verifying = verify && canVerify;
   const relayBlocked = !relay ? null : scratch || !hasLocalRepo ? "接力要在绑定了本机 Git 仓库的项目里进行" : draftProblem(relay);
   const relayFound = useMemo(() => (relay || relayIgnored || !prompt.includes("@") ? null : parseRelay(prompt, mention.targets)), [prompt, mention.targets, relay, relayIgnored]);
   const openRelay = () => {
@@ -765,6 +769,7 @@ export function NewTaskPage({
           task_profile: taskProfileOverride,
           slot_overrides: slotOverrides,
           security_policy: nextReadOnly ? "read_only" : securityPolicy,
+          acceptance: verifying && !nextScratch ? { criteria: reqDraft?.acceptance_criteria ?? [] } : null,
         },
       );
       const ids = race ? race.entries.map((x) => x.task_id) : [d!.task.id];
@@ -1415,6 +1420,7 @@ export function NewTaskPage({
               {mention.list}
               {noImage && <p className="att-warn"><Icon name="alert" size={13} />{chosen!.name} 不支持图片，请切换模型或移除图片</p>}
 
+              {verifying && <p className="nt-verify">逐条核对需求，没有证据不算完成。</p>}
               <div className={"nt-bar" + (racing ? " racing" : "")}>
                 <div className="bar-start">
                   <button className="btn icon ghost attach" title="添加图片或文件" aria-label="添加图片或文件" onClick={att.choose}>
@@ -1431,6 +1437,11 @@ export function NewTaskPage({
                   {!racing && !externalBot && (
                     <button type="button" className="btn small ghost race-add" title={relay ? "取消接力" : "多个 Agent 依次规划、执行、检查；也可在输入框里写 @Gemini规划→@Claude执行→@Grok检查"} aria-pressed={!!relay} onClick={() => (relay ? setRelay(null) : openRelay())}>
                       <Icon name="swap" size={13} /><span>{relay ? "取消接力" : "接力"}</span>
+                    </button>
+                  )}
+                  {canVerify && (
+                    <button type="button" className="btn small ghost race-add" title="逐条核对需求，没有证据不算完成。" aria-pressed={verify} onClick={() => setVerify((v) => !v)}>
+                      <Icon name={verify ? "checkCircle" : "shield"} size={13} /><span>核验</span>
                     </button>
                   )}
                   {!relay && <RaceAddButton engine={agentId} choice={modelChoice} count={extraLanes.length + 1} onAdd={addLane} />}

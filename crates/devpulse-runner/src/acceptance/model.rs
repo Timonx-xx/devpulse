@@ -1,7 +1,7 @@
 //! 核验用到的一次性只读模型调用，走现有的只读问答通道，用量进同一本台账。
 
-use std::future::Future;
-use std::pin::Pin;
+#[cfg(test)]
+use std::{future::Future, pin::Pin};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -21,7 +21,9 @@ pub(crate) struct Ask {
     pub timeout: Duration,
 }
 
+#[cfg(test)]
 pub(crate) type Reply = Pin<Box<dyn Future<Output = Result<String, String>> + Send>>;
+#[cfg(test)]
 pub(crate) type AskFn = Arc<dyn Fn(Ask) -> Reply + Send + Sync>;
 
 impl Engine {

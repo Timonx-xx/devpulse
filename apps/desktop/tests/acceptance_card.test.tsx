@@ -6,7 +6,7 @@ import type { AcceptanceItem, AcceptanceView } from "../src/api";
 
 vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}), emit: vi.fn() }));
-const api = vi.hoisted(() => ({ acceptanceDecide: vi.fn(), acceptanceAdd: vi.fn(), acceptanceEdit: vi.fn(), acceptanceAccept: vi.fn(), acceptanceReturn: vi.fn(), acceptanceRerun: vi.fn(), acceptanceStop: vi.fn(), acceptanceCommands: vi.fn() }));
+const api = vi.hoisted(() => ({ acceptanceDecide: vi.fn(), acceptanceAdd: vi.fn(), acceptanceEdit: vi.fn(), acceptanceAccept: vi.fn(), acceptanceReturn: vi.fn(), acceptanceRerun: vi.fn(), acceptanceStop: vi.fn(), acceptanceCommands: vi.fn(), acceptanceSetCommands: vi.fn(), acceptanceApprove: vi.fn() }));
 vi.mock("../src/api", async (orig) => ({ ...(await orig<object>()), api }));
 import { AcceptanceCard } from "../src/components/AcceptanceCard";
 import { ModalHost } from "../src/components/Modals";
@@ -73,4 +73,30 @@ test("执行中只能改清单，不能下结论；通过后收成一行", async
   await show(view({ state: "passed", headline: "核验通过 3/3" }));
   expect(el.querySelector(".tcheck-body")).toBeNull();
   expect(el.textContent).toContain("核验通过 3/3");
+});
+
+const report = (o: object) => ({ ...view().report, ...o }) as AcceptanceView["report"];
+
+test("第一次用要确认测试命令，预填推荐值", async () => {
+  api.acceptanceCommands.mockResolvedValue({ commands: ["pnpm test"], confirmed: false });
+  api.acceptanceSetCommands.mockResolvedValue(view());
+  await show(view({ report: report({ waiting: "commands" }) }));
+  expect(el.querySelector("textarea")!.value).toBe("pnpm test");
+  await click(button("确认并运行"));
+  expect(api.acceptanceSetCommands).toHaveBeenCalledWith("t", ["pnpm test"]);
+});
+
+test("改过测试脚本要看过再运行；日志默认收起", async () => {
+  api.acceptanceApprove.mockResolvedValue(view());
+  await show(view({ report: report({ waiting: "scripts", scripts: ["vitest.config.ts"] }) }));
+  expect(el.textContent).toContain("vitest.config.ts");
+  await click(button("已查看，运行测试"));
+  expect(api.acceptanceApprove).toHaveBeenCalledWith("t");
+  const commands = [{ command: "pnpm test", exit_code: 1, note: null, duration_ms: 3000, output: "expected 1 to be 2" }];
+  await show(view({ report: report({ commands, skips: ["a.test.ts：it.only("], blocked: true }) }));
+  expect(el.textContent).toContain("1 条命令失败");
+  expect(el.textContent).toContain("新增了跳过标记");
+  expect(el.textContent).not.toContain("expected 1 to be 2");
+  await click(el.querySelector<HTMLButtonElement>(".acpt-fold")!);
+  expect(el.textContent).toContain("expected 1 to be 2");
 });

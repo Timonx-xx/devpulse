@@ -7,6 +7,8 @@
 
 mod actions;
 mod checklist;
+mod examine;
+mod facts;
 pub(crate) mod model;
 #[cfg(test)]
 mod tests;
@@ -27,6 +29,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 
+pub use self::examine::AcceptanceCommands;
 use crate::engine::{DispatchInput, Engine, EngineError, EngineEvent, Result};
 use crate::{git, snapshot};
 
@@ -389,42 +392,6 @@ impl Engine {
         })
     }
 
-    /// 逐项核验。返回的结论只在运行编号仍有效时生效。
-    async fn acceptance_examine(self: &Arc<Self>, run: &Run, mut cancel: watch::Receiver<bool>) -> Result<Outcome> {
-        let id = run.task_id.as_str();
-        // 执行者可能比清单先结束
-        let waited = tokio::time::Instant::now();
-        while self.acceptance_db().acceptance(id)?.is_some_and(|a| a.drafting) && waited.elapsed() < DRAFT_WAIT {
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_millis(200)) => {}
-                _ = cancel.changed() => return Ok(Outcome::default()),
-            }
-        }
-        self.acceptance_ensure_items(id)?;
-        let (me, tid) = (self.clone(), id.to_string());
-        let tree = blocking(move || me.acceptance_tree(&tid).ok_or_else(|| invalid("任务的工作区不在本机或已释放"))).await?;
-        let (a, items) = {
-            let s = self.acceptance_db();
-            (s.acceptance(id)?.ok_or_else(|| invalid("核验记录已不存在"))?, s.acceptance_items(id)?)
-        };
-        let key = checked_key(&tree, &[], &items);
-        let unchanged = !run.force && a.checked_key.as_deref() == Some(key.as_str());
-        let mut out = Outcome { tree: Some(tree.clone()), key: Some(key), report: a.report.clone(), items, note: a.note.clone(), unchanged, verdict: Verdict::ByItems };
-        if !unchanged {
-            out.report = AcceptanceReport { at: now_ms(), ..Default::default() };
-            for i in out.items.iter_mut() {
-                (i.passed, i.source, i.tree) = (Some(false), Some("machine".into()), Some(tree.clone()));
-                (i.reason, i.evidence) = ("还没有可用的证据".into(), Evidence::default());
-            }
-            out.note = if out.items.is_empty() { NO_ITEMS.into() } else { String::new() };
-        }
-        // 追问没有改动内容时，用户之前收下的结论继续有效
-        if unchanged && a.resume_state == Some(AcceptanceState::Accepted) && tally(&out.items, Some(&tree)).gaps == 0 {
-            out.verdict = Verdict::Keep;
-        }
-        Ok(out)
-    }
-
     /// 给发起任务的 Bot 发结果；必须等结论出来再发。
     fn acceptance_bot_news(&self, task_id: &str, turn_id: &str) {
         let (Ok(task), Ok(session)) = ({ self.acceptance_db().get_task(task_id) }, { self.acceptance_db().current_session(task_id) }) else { return };
@@ -525,4 +492,11 @@ struct Outcome {
     items: Vec<AcceptanceItem>,
     /// 内容与清单都没变，沿用上次结果
     unchanged: bool,
+}
+
+impl Outcome {
+    fn failed(mut self) -> Self {
+        self.verdict = Verdict::Gap;
+        self
+    }
 }

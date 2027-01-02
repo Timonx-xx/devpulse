@@ -114,6 +114,7 @@ export function AcceptanceCard({ taskId, view, busy, onView }: { taskId: string;
             })}
             {!items.length && !view.drafting && <li className="acpt-none">还没有条目</li>}
           </ul>
+          <Tests taskId={taskId} view={view} settled={settled} acting={acting} act={act} />
           {view.missing.length > 0 && (
             <div className="acpt-miss">
               <b>可能遗漏</b>
@@ -145,6 +146,58 @@ export function AcceptanceCard({ taskId, view, busy, onView }: { taskId: string;
         </Menu>
       )}
     </section>
+  );
+}
+
+type Act = (f: () => Promise<AcceptanceView | void>, failed: string) => Promise<void>;
+
+/** 测试部分：要用户确认时直接给出按钮，其余收在「测试详情」里。 */
+function Tests({ taskId, view, settled, acting, act }: { taskId: string; view: AcceptanceView; settled: boolean; acting: boolean; act: Act }) {
+  const r = view.report;
+  const [editing, setEditing] = useState(false);
+  const [open, setOpen] = useState(false);
+  useEffect(() => { setEditing(false); setOpen(false); }, [taskId, r.at]);
+  const bad = r.commands.filter((c) => c.exit_code !== 0).length;
+  const problems = [...r.skips.map((s) => `新增了跳过标记 · ${s}`), ...(r.mutated.length ? [`测试命令改动了源码 · ${r.mutated.join("、")}`] : [])];
+  if (!settled) return null;
+  return (
+    <div className="acpt-tests">
+      {(r.waiting === "commands" || editing) && <CommandForm taskId={taskId} acting={acting} act={act} onCancel={editing ? () => setEditing(false) : undefined} />}
+      {r.waiting === "scripts" && <div className="acpt-ask"><p>这次改动涉及测试脚本或配置，看过再运行：</p><ul>{r.scripts.map((s) => <li key={s}><code>{s}</code></li>)}</ul>
+        <button type="button" className="btn small" disabled={acting} onClick={() => act(() => api.acceptanceApprove(taskId), "测试没有启动")}>已查看，运行测试</button></div>}
+      {r.waiting === "approval" && <div className="acpt-ask"><p>逐次审批模式下，测试要你点一下才运行。</p>
+        <button type="button" className="btn small" disabled={acting} onClick={() => act(() => api.acceptanceApprove(taskId), "测试没有启动")}>运行测试</button></div>}
+      {problems.map((p) => <p key={p} className="acpt-bad"><Icon name="alert" size={13} />{p}</p>)}
+      {r.commands.length > 0 && (
+        <button type="button" className="acpt-fold" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
+          <Icon name="chevronDown" size={12} className={open ? "" : "shut"} />
+          {bad ? `测试没有通过 · ${bad} 条命令失败` : r.cases === null ? "测试通过 · 用例数量未知" : r.cases === 0 ? "没有运行到任何用例" : `测试通过 · ${r.cases} 个用例`}
+        </button>
+      )}
+      {open && r.commands.map((c) => (
+        <div key={c.command} className="acpt-cmd"><div><code>{c.command}</code><span>{c.note ?? (c.exit_code === 0 ? "通过" : `退出码 ${c.exit_code}`)} · {Math.max(1, Math.round(c.duration_ms / 1000))} 秒</span></div>
+          {c.output.trim() && <pre tabIndex={0}>{c.output.trim().split("\n").slice(-60).join("\n")}</pre>}</div>
+      ))}
+      {open && !editing && <button type="button" className="btn small ghost acpt-add" onClick={() => setEditing(true)}>修改测试命令</button>}
+    </div>
+  );
+}
+
+function CommandForm({ taskId, acting, act, onCancel }: { taskId: string; acting: boolean; act: Act; onCancel?: () => void }) {
+  const [text, setText] = useState("");
+  useEffect(() => {
+    let alive = true;
+    void Promise.resolve(api.acceptanceCommands(taskId)).then((c) => { if (alive && c) setText((t) => t || c.commands.join("\n")); }).catch(() => {});
+    return () => { alive = false; };
+  }, [taskId]);
+  const list = text.split("\n").map((l) => l.trim()).filter(Boolean);
+  return (
+    <div className="acpt-ask">
+      <p>确认这个项目的测试命令，每行一条，以后的任务直接使用。</p>
+      <textarea className="input" aria-label="测试命令" rows={Math.min(5, Math.max(2, list.length + 1))} spellCheck={false} placeholder="如 pnpm test" value={text} onChange={(e) => setText(e.target.value)} />
+      <div><button type="button" className="btn small" disabled={acting || !list.length} onClick={() => act(() => api.acceptanceSetCommands(taskId, list), "命令没有保存")}>确认并运行</button>
+        {onCancel && <button type="button" className="btn small ghost" onClick={onCancel}>取消</button>}</div>
+    </div>
   );
 }
 

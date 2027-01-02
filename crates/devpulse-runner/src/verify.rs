@@ -19,7 +19,9 @@ const MAX_COMMANDS: usize = 8;
 /// 单条命令的最长时间。
 const TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// 只保留输出末尾这么多字节，错误通常在最后。
-const TAIL_BYTES: usize = 16 * 1024;
+pub const TAIL_BYTES: usize = 16 * 1024;
+/// 核验一次只跑一组，且不与接力的验证同时跑：核验取写锁，接力取读锁。
+pub static GATE: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 
 /// 去空行、去重并限制条数。
 pub fn clean_commands(raw: &[String]) -> Result<Vec<String>, String> {
@@ -58,7 +60,7 @@ fn shell(command: &str) -> tokio::process::Command {
 }
 
 /// 读到结束，只留末尾。
-async fn tail(mut r: impl AsyncRead + Unpin, keep: std::sync::Arc<std::sync::Mutex<Vec<u8>>>) {
+async fn tail(mut r: impl AsyncRead + Unpin, keep: std::sync::Arc<std::sync::Mutex<Vec<u8>>>, max: usize) {
     let mut buf = [0u8; 8192];
     while let Ok(n) = r.read(&mut buf).await {
         if n == 0 {
@@ -66,14 +68,14 @@ async fn tail(mut r: impl AsyncRead + Unpin, keep: std::sync::Arc<std::sync::Mut
         }
         let mut k = keep.lock().unwrap_or_else(|e| e.into_inner());
         k.extend_from_slice(&buf[..n]);
-        if k.len() > TAIL_BYTES * 2 {
-            let cut = k.len() - TAIL_BYTES;
+        if k.len() > max * 2 {
+            let cut = k.len() - max;
             k.drain(..cut);
         }
     }
 }
 
-async fn run_one(cwd: &Path, command: &str, limit: Duration, cancel: &mut watch::Receiver<bool>) -> VerifyResult {
+async fn run_one(cwd: &Path, command: &str, limit: Duration, cancel: &mut watch::Receiver<bool>, max: usize) -> VerifyResult {
     let started = Instant::now();
     let mut res = VerifyResult { command: command.to_string(), ..Default::default() };
     let mut cmd = shell(command);
@@ -88,8 +90,8 @@ async fn run_one(cwd: &Path, command: &str, limit: Duration, cancel: &mut watch:
     let mut guard = ProcessTreeGuard::new(child.id());
     let kept = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let readers = [
-        child.stdout.take().map(|s| tokio::spawn(tail(s, kept.clone()))),
-        child.stderr.take().map(|s| tokio::spawn(tail(s, kept.clone()))),
+        child.stdout.take().map(|s| tokio::spawn(tail(s, kept.clone(), max))),
+        child.stderr.take().map(|s| tokio::spawn(tail(s, kept.clone(), max))),
     ];
     let status = tokio::select! {
         s = child.wait() => Some(s),
@@ -122,14 +124,14 @@ async fn run_one(cwd: &Path, command: &str, limit: Duration, cancel: &mut watch:
         }
     }
     let bytes = std::mem::take(&mut *kept.lock().unwrap_or_else(|e| e.into_inner()));
-    let from = bytes.len().saturating_sub(TAIL_BYTES);
+    let from = bytes.len().saturating_sub(max);
     res.output = String::from_utf8_lossy(&bytes[from..]).into_owned();
     res.duration_ms = started.elapsed().as_millis() as i64;
     res
 }
 
 /// 依次运行全部命令，前一条失败也继续，让用户一次看全。
-pub async fn run(cwd: &Path, commands: &[String], mut cancel: watch::Receiver<bool>) -> Result<VerifyRun, String> {
+pub async fn run(cwd: &Path, commands: &[String], mut cancel: watch::Receiver<bool>, max: usize) -> Result<VerifyRun, String> {
     let tree_of = |cwd: &Path| {
         let cwd = cwd.to_path_buf();
         async move { tokio::task::spawn_blocking(move || snapshot::worktree_tree(&cwd)).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string()) }
@@ -140,7 +142,7 @@ pub async fn run(cwd: &Path, commands: &[String], mut cancel: watch::Receiver<bo
         if *cancel.borrow() {
             break;
         }
-        results.push(run_one(cwd, c, TIMEOUT, &mut cancel).await);
+        results.push(run_one(cwd, c, TIMEOUT, &mut cancel, max).await);
     }
     let after = tree_of(cwd).await?;
     let mutated = if after == tree {
@@ -167,7 +169,7 @@ mod tests {
         let d = repo();
         let (_tx, rx) = watch::channel(false);
         let cmds = ["false | tail -1".to_string(), "echo out; echo err >&2".into(), "exit 7".into()];
-        let r = run(d.path(), &cmds, rx.clone()).await.unwrap();
+        let r = run(d.path(), &cmds, rx.clone(), TAIL_BYTES).await.unwrap();
         assert_eq!(r.results.iter().map(|r| r.exit_code).collect::<Vec<_>>(), [Some(1), Some(0), Some(7)], "管道不得掩盖失败");
         assert!(r.results[1].output.contains("out") && r.results[1].output.contains("err"));
         assert!(r.mutated.is_empty());
@@ -175,7 +177,7 @@ mod tests {
         std::fs::write(d.path().join("a"), "2").unwrap();
         assert_ne!(r.tree, snapshot::worktree_tree(d.path()).unwrap(), "改了代码，旧结果就不再对应");
 
-        let r = run(d.path(), &["echo x > made".into()], rx).await.unwrap();
+        let r = run(d.path(), &["echo x > made".into()], rx, TAIL_BYTES).await.unwrap();
         assert_eq!(r.mutated, ["made"]);
     }
 
@@ -183,10 +185,10 @@ mod tests {
     async fn timeout_and_cancel_leave_no_exit_code() {
         let d = repo();
         let (tx, mut rx) = watch::channel(false);
-        let r = run_one(d.path(), "sleep 30", Duration::from_millis(200), &mut rx).await;
+        let r = run_one(d.path(), "sleep 30", Duration::from_millis(200), &mut rx, TAIL_BYTES).await;
         assert!(r.exit_code.is_none() && r.note.unwrap().contains("超过"));
         let t0 = Instant::now();
-        let (r, _) = tokio::join!(run_one(d.path(), "sleep 30 & wait", TIMEOUT, &mut rx), async {
+        let (r, _) = tokio::join!(run_one(d.path(), "sleep 30 & wait", TIMEOUT, &mut rx, TAIL_BYTES), async {
             tokio::time::sleep(Duration::from_millis(100)).await;
             tx.send(true).unwrap();
         });
@@ -199,5 +201,37 @@ mod tests {
         let v = clean_commands(&[" a ".into(), "".into(), "a".into(), "b".into()]).unwrap();
         assert_eq!(v, ["a", "b"]);
         assert!(clean_commands(&(0..9).map(|i| i.to_string()).collect::<Vec<_>>()).is_err());
+    }
+}
+
+/// Windows 走 `cmd`，退出码、超时回收与路径都要单独验证；由 CI 的 Windows 任务运行。
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cmd_exit_codes_quotes_and_mutation() {
+        let d = tempfile::tempdir().unwrap();
+        git::run(d.path(), &["init", "-q"]).unwrap();
+        std::fs::create_dir(d.path().join("sub dir")).unwrap();
+        std::fs::write(d.path().join("a"), "1").unwrap();
+        let (_tx, rx) = watch::channel(false);
+        let cmds = ["exit 7".to_string(), "cd \"sub dir\" && exit 3".into(), "echo out && echo err 1>&2".into(), "no-such-command-xyz".into()];
+        let r = run(d.path(), &cmds, rx.clone(), TAIL_BYTES).await.unwrap();
+        assert_eq!(r.results[..3].iter().map(|r| r.exit_code).collect::<Vec<_>>(), [Some(7), Some(3), Some(0)]);
+        assert!(r.results[2].output.contains("out") && r.results[2].output.contains("err"));
+        assert!(!r.results[3].passed());
+        assert!(r.mutated.is_empty());
+        assert_eq!(run(d.path(), &["echo x>made".into()], rx, TAIL_BYTES).await.unwrap().mutated, ["made"]);
+    }
+
+    #[tokio::test]
+    async fn timeout_kills_the_whole_tree() {
+        let d = tempfile::tempdir().unwrap();
+        let (_tx, mut rx) = watch::channel(false);
+        let t0 = Instant::now();
+        let r = run_one(d.path(), "ping -n 30 127.0.0.1 >nul", Duration::from_millis(500), &mut rx, TAIL_BYTES).await;
+        assert!(r.exit_code.is_none() && r.note.unwrap().contains("超过"));
+        assert!(t0.elapsed() < Duration::from_secs(15));
     }
 }
