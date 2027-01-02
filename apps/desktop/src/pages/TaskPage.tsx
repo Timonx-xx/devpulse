@@ -2561,7 +2561,7 @@ function Composer({
               />
             )}
 {!running && !preparing && canRelay && relayLeg === null && (
-              <button type="button" className="btn small ghost race-add" title="多个 Agent 依次规划、执行、检查；也可直接输入 @Gemini规划→@Claude执行→@Grok检查" onClick={() => setRelaying(true)}>
+              <button type="button" className="btn small ghost race-add nt-relay-btn" title="接力：多个 Agent 依次规划、执行、检查；也可直接输入 @Gemini规划→@Claude执行→@Grok检查" aria-label="接力" onClick={() => setRelaying(true)}>
                 <Icon name="swap" size={13} /><span>接力</span>
               </button>
             )}

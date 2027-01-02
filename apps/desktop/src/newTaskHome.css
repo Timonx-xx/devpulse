@@ -733,6 +733,32 @@ html[data-os] .newtask.nt-home .nt-bar.racing .race-add,
   color: var(--accent-text);
 }
 
+html[data-os] .newtask.nt-home .nt-bar .race-add.on,
+html[data-os] .newtask.nt-home .nt-bar .race-add[aria-pressed="true"],
+.newtask.nt-home .nt-bar .race-add.on,
+.newtask.nt-home .nt-bar .race-add[aria-pressed="true"] {
+  background: var(--accent-subtle-hover);
+  box-shadow: inset 0 0 0 1px var(--accent-border-strong);
+  color: var(--accent-text);
+  font-weight: var(--fw-strong);
+}
+
+html[data-os] .newtask.nt-home .nt-bar .race-add.on:hover:not(:disabled),
+html[data-os] .newtask.nt-home .nt-bar .race-add[aria-pressed="true"]:hover:not(:disabled),
+.newtask.nt-home .nt-bar .race-add.on:hover:not(:disabled),
+.newtask.nt-home .nt-bar .race-add[aria-pressed="true"]:hover:not(:disabled) {
+  background: var(--accent-subtle-active);
+  box-shadow: inset 0 0 0 1px var(--accent-border-strong);
+  color: var(--accent-text);
+}
+
+@container pane (max-width: 520px) {
+  html[data-os] .newtask.nt-home .nt-bar .race-add,
+  .newtask.nt-home .nt-bar .race-add {
+    padding: 0 7px;
+  }
+}
+
 .nt-ctx-summary {
   height: 28px;
   padding: 0 8px;

@@ -259,3 +259,11 @@ test("接力动画只动 transform、opacity 与 stroke-dashoffset，且不用�
     expect(["transform", "opacity", "stroke-dashoffset", "animation-timing-function"], name).toContain(prop);
   expect(css).not.toMatch(/backdrop-filter:\s*(?!none)/);
 });
+
+test("窄窗格下模式按钮不盲目折叠核验文字，且核验开启态具备强选中样式", () => {
+  const homeCss = readFileSync(join(srcDir, "newTaskHome.css"), "utf8");
+  expect(stylesCss).not.toMatch(/@container pane \(max-width: 520px\)\s*\{\s*\.race-add > span \{ display: none; \}/);
+  expect(stylesCss).toContain(".race-add:not(.nt-verify-btn) > span { display: none; }");
+  expect(stylesCss).toMatch(/\.race-add\.on, \.race-add\[aria-pressed="true"\]\s*\{[^}]*--accent-border-strong/);
+  expect(homeCss).toMatch(/\.nt-bar \.race-add\[aria-pressed="true"\][\s\S]*?--accent-subtle-hover[\s\S]*?--accent-border-strong[\s\S]*?--fw-strong/);
+});

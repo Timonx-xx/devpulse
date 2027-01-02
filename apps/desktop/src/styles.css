@@ -3026,7 +3026,10 @@ button.kbh-row:hover:not(:disabled), button.kbh-stale:hover:where(:not(:disabled
 /* ---------- 同题赛马 ---------- */
 .menu-hint { margin: 4px 0 0; padding: 4px 12px; font-size: var(--fs-caption); color: var(--text-tertiary); }
 .race-add { gap: 4px; color: var(--text-secondary); font-weight: var(--fw-regular); }
-@container pane (max-width: 520px) { .race-add > span { display: none; } }
+.race-add.on, .race-add[aria-pressed="true"] { background: var(--accent-subtle-hover); box-shadow: inset 0 0 0 1px var(--accent-border-strong); color: var(--accent-text); font-weight: var(--fw-strong); }
+.race-add.on:hover:not(:disabled), .race-add[aria-pressed="true"]:hover:not(:disabled) { background: var(--accent-subtle-active); box-shadow: inset 0 0 0 1px var(--accent-border-strong); color: var(--accent-text); }
+@container pane (max-width: 520px) { .race-add { padding: 0 6px; } }
+@container pane (max-width: 400px) { .race-add:not(.nt-verify-btn) > span { display: none; } }
 .race-roster { margin: 0 12px 8px; padding: 8px 12px; border: 1px solid var(--border-subtle); border-radius: var(--r-lg); background: var(--bg-surface); }
 .race-roster-h { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: var(--fs-caption); line-height: 20px; color: var(--text-secondary); }
 .race-roster-h > .icon { flex: none; color: var(--accent-text); } .race-roster-h b { flex: none; font-weight: var(--fw-medium); color: var(--text-primary); } .race-roster-h > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .race-roster-h > .bad { color: var(--danger-text); } .race-roster-h > .link { flex: none; font-size: inherit; }

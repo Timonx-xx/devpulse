@@ -1440,12 +1440,26 @@ export function NewTaskPage({
                     />
                   )}
                   {!racing && !externalBot && (
-                    <button type="button" className="btn small ghost race-add" title={relay ? "取消接力" : "多个 Agent 依次规划、执行、检查；也可在输入框里写 @Gemini规划→@Claude执行→@Grok检查"} aria-pressed={!!relay} onClick={() => (relay ? setRelay(null) : openRelay())}>
+                    <button
+                      type="button"
+                      className={"btn small ghost race-add nt-relay-btn" + (relay ? " on" : "")}
+                      title={relay ? "接力已开启（点击取消接力）" : "接力：多个 Agent 依次规划、执行、检查；也可在输入框里写 @Gemini规划→@Claude执行→@Grok检查"}
+                      aria-label={relay ? "取消接力" : "接力"}
+                      aria-pressed={!!relay}
+                      onClick={() => (relay ? setRelay(null) : openRelay())}
+                    >
                       <Icon name="swap" size={13} /><span>{relay ? "取消接力" : "接力"}</span>
                     </button>
                   )}
                   {canVerify && (
-                    <button type="button" className="btn small ghost race-add" title="逐条核对需求，没有证据不算完成。" aria-pressed={verify} onClick={() => setVerify((v) => !v)}>
+                    <button
+                      type="button"
+                      className={"btn small ghost race-add nt-verify-btn" + (verify ? " on" : "")}
+                      title={verify ? "核验已开启：逐条核对需求，没有证据不算完成（点击关闭）" : "核验交付：逐条核对需求，没有证据不算完成"}
+                      aria-label={verify ? "核验（已开启）" : "核验"}
+                      aria-pressed={verify}
+                      onClick={() => setVerify((v) => !v)}
+                    >
                       <Icon name={verify ? "checkCircle" : "shield"} size={13} /><span>核验</span>
                     </button>
                   )}

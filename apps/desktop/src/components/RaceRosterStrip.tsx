@@ -17,7 +17,7 @@ export function RaceAddButton({ engine, choice, count, onAdd }: { engine: string
   const pick = (lane: RaceLane) => { setOpen(false); onAdd(lane); };
   return (
     <>
-      <button ref={ref} type="button" className="btn small ghost race-add" title="添加对比模型（同题赛马）" aria-label="添加对比模型（同题赛马）" aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(true)}>
+      <button ref={ref} type="button" className="btn small ghost race-add" title={count > 1 ? "同题赛马：再加一路对比模型" : "同题赛马：添加对比模型（多个 Agent 或模型同时做同一题，逐文件对比选优）"} aria-label="添加对比模型（同题赛马）" aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(true)}>
         <Icon name="flag" size={13} /><span>{count > 1 ? "加一路" : "同题赛马"}</span>
       </button>
       {open && (
