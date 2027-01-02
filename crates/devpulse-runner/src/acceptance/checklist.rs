@@ -30,7 +30,7 @@ static DEVICE: LazyLock<Regex> = LazyLock::new(|| re(r"真机|实机"));
 static RELEASE: LazyLock<Regex> =
     LazyLock::new(|| re(r"(?i)安装包|发版|上架|打包|发布(?:到|版本|新版|正式|一版|上线|$|[，。,.；;])|\brelease\b|\bdmg\b|\bmsi\b|部署(?:到|上线|$|[，。,.；;])|上线"));
 static GIT: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"(?i)(?:^|[，,。；;并后再然且]|\s)请?把?(?:代码|改动|修改)?\s*(?:提交(?:代码|改动|修改|到|一下|推送|并|后|$|[，。,.；;])|推送|git\s+(?:commit|push|merge)|push(?:\s|$|到)|commit(?:\s|$|[，。,.；;])|合[并入](?:到|进|回|入)?\s*(?:本地\s*)?(?:main|master|主干|主分支|主线|dev(?:elop)?\b|远端|$))")
+    re(r"(?i)(?:^|[，,。；;并后再然且]|\s)请?把?(?:代码|改动|修改)?\s*(?:提交(?:代码|改动|修改|到|一下|推送|并|后|$|[，。,.；;])|推送|git\s+(?:commit|push|merge)|push(?:\s|$|到)|commit(?:\s|$|[，。,.；;])|合[并入](?:到|进|回|入)?\s*(?:本地\s*)?(?:main|master|主干|主分支|主线|dev(?:elop)?\b|远端|$))|合[并入到进回]?到?\s*(?:本地\s*)?(?:(?:main|master)(?-u:\b)|主干|主分支|主线)")
 });
 static UI: LazyLock<Regex> = LazyLock::new(|| {
     re(r"(?i)界面|页面|按钮|入口|弹窗|弹层|浮层|样式|布局|颜色|配色|文案|显示|展示|动画|动效|交互|体验|图标|菜单|提示|点击|点开|拖拽|拖动|滚动|暗色|深色|主题|侧栏|侧边栏|卡片|字体|对齐|闪烁|卡顿|手感|看起来|好看|美观|间距|圆角|悬停|居中|窗口|标题栏|\bui\b|\bux\b|hover|tooltip")
@@ -60,10 +60,11 @@ fn platforms(text: &str) -> Vec<&'static str> {
 pub fn classify(text: &str) -> ItemKind {
     if !platforms(text).is_empty() || DEVICE.is_match(text) {
         ItemKind::Platform
+    } else if RELEASE.is_match(text) {
+        // 又合并又发版时按发版算：合并了不等于发出去了
+        ItemKind::Release
     } else if GIT.is_match(text) {
         ItemKind::Git
-    } else if RELEASE.is_match(text) {
-        ItemKind::Release
     } else if UI.is_match(text) {
         ItemKind::Ui
     } else {
@@ -209,6 +210,15 @@ fn clauses(text: &str) -> Vec<&str> {
     text.split(['。', '！', '？', '!', '?', '；', ';', '，', ',', '\n']).map(str::trim).filter(|s| !s.is_empty()).collect()
 }
 
+const LIST_SEP: [char; 4] = ['、', '/', '及', '与'];
+
+/// 一段里至少一半的相邻字对出现在条目里；模型会改语序、补主语，不能要求逐字相同。
+fn overlaps(quote: &str, part: &str) -> bool {
+    let c: Vec<char> = part.chars().collect();
+    let pairs: Vec<String> = c.windows(2).map(|w| w.iter().collect()).collect();
+    pairs.iter().filter(|p| quote.contains(p.as_str())).count() * 2 >= pairs.len()
+}
+
 /// 没有被任何条目引用、又像是要求的句子。
 pub fn missing(sources: &[String], items: &[AcceptanceItem]) -> Vec<String> {
     let quotes: Vec<String> = items.iter().flat_map(|i| [squash(&i.quote), squash(&i.text)]).filter(|q| !q.is_empty()).collect();
@@ -220,6 +230,11 @@ pub fn missing(sources: &[String], items: &[AcceptanceItem]) -> Vec<String> {
         for c in clauses(s) {
             let k = squash(c);
             let covered = quotes.iter().any(|q| q.contains(&k) || (k.contains(q.as_str()) && q.chars().count() * 2 >= k.chars().count()));
+            // 「甲、乙及丙」拆成多条时没有哪条含整句，改看各段是否都有着落
+            // 冒号前只是标题
+            let body = c.rsplit(['：', ':']).next().unwrap_or(c);
+            let parts: Vec<String> = body.split(LIST_SEP).map(squash).filter(|p| p.chars().count() >= 2).collect();
+            let covered = covered || (!parts.is_empty() && (parts.len() > 1 || body != c) && parts.iter().all(|p| quotes.iter().any(|q| overlaps(q, p))));
             if k.chars().count() >= 4 && !c.ends_with(['：', ':']) && ASK.is_match(c) && !covered && !out.iter().any(|o| o == c) {
                 out.push(c.to_string());
             }
@@ -340,6 +355,8 @@ mod tests {
             ("提交按钮加防抖", Ui),
             ("合并单元格时保留格式", Feature),
             ("合并到 main 并推送", Git),
+            ("改完合main", Git),
+            ("改完合main发版", Release),
             ("完成后提交", Git),
             ("把改动推送到远端", Git),
             ("打 dmg 安装包", Release),
@@ -390,6 +407,14 @@ mod tests {
         assert!(matches!(plan("修复登录超时，再补一个重试", &[], true), Plan::Ask));
         let c = AcceptanceCriterion { id: "1".into(), text: "超时后重试三次".into(), required: true };
         assert!(matches!(plan("修复登录超时，再补一个重试", &[c], false), Plan::Items(v) if texts(&v) == ["超时后重试三次"]));
+    }
+
+    #[test]
+    fn enumerations_split_into_items_are_not_missing() {
+        let src = "通知机制补齐：先试响再保存、Hub 重试与历史、离开转飞书";
+        let v = |t: &[&str]| stored(&t.iter().flat_map(|t| whole(t)).collect::<Vec<_>>());
+        assert!(missing(&[src.into()], &v(&["通知先试响再保存", "Hub 支持重试", "Hub 支持查看历史", "离开转飞书"])).is_empty());
+        assert_eq!(missing(&[src.into()], &v(&["通知先试响再保存", "Hub 支持重试", "Hub 支持查看历史"])).len(), 1, "少一段仍要提醒");
     }
 
     #[test]

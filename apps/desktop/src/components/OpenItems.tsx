@@ -40,7 +40,7 @@ export function OpenItemsRow({ items, carry, onCarry, onChanged }: { items: Open
             {items.map((i) => (
               <li key={i.id}>
                 <label><input type="checkbox" checked={picked.includes(i.id)} onChange={(e) => setPicked(e.target.checked ? [...picked, i.id] : picked.filter((x) => x !== i.id))} /><span>{i.text}<small>{i.task_title}</small></span></label>
-                <button type="button" className="icon-btn small" aria-label={`关闭：${i.text}`} title="关闭，不再提醒" onClick={() => void close(i)}><Icon name="x" size={13} /></button>
+                <button type="button" className="btn small icon ghost" aria-label={`关闭：${i.text}`} title="关闭，不再提醒" onClick={() => void close(i)}><Icon name="x" size={13} /></button>
               </li>
             ))}
           </ul>

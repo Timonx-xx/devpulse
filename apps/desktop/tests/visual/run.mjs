@@ -28,6 +28,7 @@ import { gateScenes, overviewScenes } from "./scenes.mjs";
 import { remoteScenes } from "./remote.mjs";
 import { relayMotionScenes, relayScenes } from "./relay.mjs";
 import { workbenchScenes } from "./workbench.mjs";
+import { acceptanceScenes } from "./acceptance.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, "../..");
@@ -72,6 +73,7 @@ const VIEWS = (manual?.views ?? [
   ["task-done", { kind: "task", id: "t3" }],
   ...workbenchScenes(),
   ...relayScenes(),
+  ...acceptanceScenes(),
   ...relayMotionScenes(FIXED_NOW),
   ["git", { kind: "git" }],
   ["docs", { kind: "docs" }],

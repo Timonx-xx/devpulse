@@ -831,10 +831,10 @@ export function TaskPage({ taskId }: { taskId: string }) {
           </div>
         </div>
         {!foreign && session.engine.startsWith("bot:") && <BotFeedback key={lastTurn?.id} detail={detail} handoff={activeTeam?.connected || LOCAL_SNAPSHOTS_ENABLED ? () => startCapsuleFromTask(detail, projects.find(p => p.id === task.project_id)?.remote_url ?? null) : undefined} />}
-        {!foreign && checked && <AcceptanceCard taskId={task.id} view={checked} busy={running || preparing} onView={setChecked} />}
         {!foreign && (
           <Composer
             taskId={task.id}
+            docked={checked && <AcceptanceCard taskId={task.id} view={checked} busy={running || preparing} onView={setChecked} />}
             sessionEngine={session.engine}
             fork={detail.fork}
             running={running}
@@ -2293,8 +2293,11 @@ function Composer({
   relayLeg = null,
   canRelay = false,
   onRelay,
+  docked,
 }: {
   taskId: string;
+  /** 停靠在输入框上方的卡片 */
+  docked?: React.ReactNode;
   projectId?: string | null;
   /** 接力进行中时停在第几棒 */
   relayLeg?: number | null;
@@ -2498,6 +2501,7 @@ function Composer({
           onDismiss={() => setComposerGuard(null)}
         />
       )}
+      {!folded && docked}
       {dockedChecklist && !folded && (
         <TaskChecklist
           data={dockedChecklist.data}

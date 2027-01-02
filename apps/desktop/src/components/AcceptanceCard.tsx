@@ -109,7 +109,7 @@ export function AcceptanceCard({ taskId, view, busy, onView }: { taskId: string;
                     {shown === i.id && <Proof item={i} />}
                   </div>
                   {settled && isGap(i) && <input type="checkbox" aria-label={`选择：${i.text}`} checked={picked.includes(i.id)} onChange={(e) => setPicked(e.target.checked ? [...picked, i.id] : picked.filter((x) => x !== i.id))} />}
-                  <button type="button" className="icon-btn small" aria-label={`更多操作：${i.text}`} title="更多操作" disabled={acting} onClick={(e) => setMenu({ item: i, el: e.currentTarget })}><Icon name="more" size={14} /></button>
+                  <button type="button" className="btn small icon ghost" aria-label={`更多操作：${i.text}`} title="更多操作" disabled={acting} onClick={(e) => setMenu({ item: i, el: e.currentTarget })}><Icon name="more" size={14} /></button>
                 </li>
               );
             })}
