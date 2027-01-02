@@ -1,10 +1,22 @@
 # 变更记录
 
-## devpulse：个人与团队 Hub 免密配对（v0.2.183，Hub Schema 17）
+## devpulse：攒版统一发版（v0.2.184，Hub 同步：需升级，Schema v16 → v17）
 
-- 新增 `pairing_v1`。首次初始化与受邀注册可省略密码。个人模式禁止邀请与注册第二个账号。
-- 设备配对码只保存摘要，签发、兑换、撤销会话写入审计。兑换与签发令牌在同一事务内完成。迁移、重建与账号停用清理未用码。
-- 桌面按 Hub 标识复用空间，已绑定不同标识的空间不会因 URL 相同被覆盖。详见[配对与恢复](hub-deploy.md#pairing)。
+> 原 `v0.2.183` 未正式发版，已与后续整改和优化合并为 `v0.2.184` 统一发布。
+
+- **Hub 同步说明（Schema v16 → v17）**：新增 `pairing_v1` 设备免密配对与逐设备会话撤销；请先停服或冷备数据卷后升级自托管 Hub 至 v0.2.184（Schema 17），再升级桌面端与 `miaomo-bot`。纯单机使用可直接升级桌面端。
+- **1. 个人与团队 Hub 免密配对、逐设备撤销与多空间隔离（`devpulse-hub/src/pairing.rs`、`TeamPage.tsx`、`src-tauri/src/hub.rs`、`install-hub.sh`）**：首次初始化与受邀注册可省略密码；个人模式禁止邀请与注册第二个账号；5 分钟一次性配对码仅存摘要，签发、兑换与撤销会话写审计且兑换与签发令牌在同一事务内完成，迁移、重建与账号停用自动清理未用码；桌面端按 Hub 标识复用空间，不因 URL 相同覆盖不同标识空间。详见[配对与恢复](hub-deploy.md#pairing)。
+- **2. 群聊列表右键归档删除、Bot 官方 logo 与 Windows 桌面图标对齐（`RoomsPage.tsx`、`AgentMark.tsx`、`agentAssets.ts`、`src-tauri/icons/`）**：左侧群聊列表支持右键菜单执行归档、取消归档与删除；内置 Doubao、Grok、HermesAgent、MiniMax、Muse、OpenClaw、Zhipu 等官方品牌 SVG 图标并统一用于群聊、任务栏与设置页；同步对齐 Windows `icon.ico`、`32x32.png`、`64x64.png`。
+- **3. 核验交付审查整改与窄窗格辨识度（`acceptance/`、`store/migrations.rs` 0030、`NewTaskPage.tsx`、`AcceptanceCard.tsx`、`OpenItems.tsx`）**：
+  - 界面与文档统一大白话文案（「先收下，保留未完成项」「N 项未通过核验」「未完成项」等）；
+  - 窄窗格模式区收紧间距并始终保留「核验」文字标签，补齐各模式 tooltip 与 `.on` / `[aria-pressed=true]` 强选中态；
+  - 清单拆分与完整性护栏自动剥离分期/暂缓限定语避免人工编辑后误判遗漏；新增 `ItemKind::Scope`（本机迁移 0030，前端显示「范围与约束」），对「不要修改其他文件」「只改某文件」类约束按 Diff 文件清单核对。
+- **4. Bot 派发任务分级代审免打扰与提前收尾未闭环拦截（`approval_policy.rs`、`premature_wrapup.rs`、`bot_gateway/owner.rs`、`engine.rs`、`TaskPage.tsx`、`PrivateBots.tsx`）**：
+  - 审批风险分级：常规工作区内操作标为 `desktop_or_bot` 由 Bot 代审，不弹桌面系统通知/离开转飞书、不切待处理；危险操作（递归删除、提权、`git push` / `reset --hard`、管道执行远程脚本、越界或敏感路径写入、系统权限扩展、插件 `force_human` 等）强制 `desktop_only` 弹桌面确认并硬拒绝 Bot 代批准；
+  - 未闭环拦截：普通模式回合结束执行确定性检测（未完成 Todo 步骤、未勾选 `- [ ]`、自承提前收尾/留待后续、未满足 Git 提交/合并要求或关联需求偏离），命中时置待处理、写「未闭环」提示卡并通知 Bot（`completed: false, unclosed: true`）；核验模式同步拦截未完成步骤与遗漏原话要求。
+- **5. 任务列表整理（`Sidebar.tsx`、`SessionInfo.tsx`、`taskSource.ts`）**：任务来源移至「本机」之后展示，并自动去除任务标题中冗余的 Bot 前缀。
+- **6. 桌面小组件动画调慢（`widget/yarnMotion.ts`、`CatStage.tsx`、`widget.css`）**：单球抛接周期由 1.86s 调慢至 4.0s（滞空 1.18s、接球停顿 1.52s），多球单拍间隔由 0.78s 调慢至 1.8s，接力抛传与猫头随动由 2.0s 调慢至 4.0s，状态切换与悬停过渡同步放缓。
+- **7. 实时显示模型与推理强度并让运行进度条动起来（`devpulse-core/src/model.rs`、`devpulse-runner/src/engine.rs`、`stream_cli.rs`、`TaskPage.tsx`、`SessionInfo.tsx`、`TaskChecklist.tsx`、`compact.css`）**：`TaskDetail` 新增内存态 `live_progress` 快照（打开或刷新运行中任务立即还原），`emit_progress` 合并模型/推理强度并支持 ACP `config_option_update`、`stream_cli` `system.effort` 与模型后缀推导；LiveStatusCard、输入舱底栏与右侧「上下文与运行」实时展示中文推理强度；恢复 `.tcheck-bar` 并为任务清单、实时状态卡、侧栏当前进展卡与概览运行卡补齐滑动/流动高光进度条动效（等待审批与减弱动态时自动静止）。
 
 ## devpulse：核验交付（v0.2.182）（Hub 同步：Schema 仍为 v16，无需迁移）
 

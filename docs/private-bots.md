@@ -129,6 +129,7 @@ miaomo-bot emit --turn <TURN_ID> --kind completed --text '已完成测试计划'
 ## 只读任务与归档状态
 
 - `remote start --verify` 开的任务等核验结束才发 `news.turn_done`，正文首行是结论和本任务的未通过项。免验、实测确认、收下与关闭未完成项只能由主人在桌面端操作，Bot 请求一律拒绝；未完成项数量也不会告诉 Bot。
+- 普通模式回合结束同样执行确定性未闭环检测（未完成 Todo 步骤、未勾选 `- [ ]`、自承提前收尾或未满足提交/合并要求等），命中时任务置待处理、写入「未闭环」提示并向 Bot 发送 `completed: false, unclosed: true`，避免提前收尾误报完成。
 - `remote start --policy read_only` 开的任务禁止修改文件，完成后直接结束，不需要确认；后续回复仍为只读，需要改代码时显式指定其他 `--policy`。
 - `remote status --task <任务>` 返回任务状态与 `archived`、`archived_at`；归档后的任务仍可查询。需要桌面端 v0.2.173 及以上。
 
