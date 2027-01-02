@@ -1,7 +1,7 @@
 //! Miaomo 桌面壳：Tauri 命令层，把 UI 请求转发给 core（本地 SQLite）与 runner（派活引擎 / git）。
 
-#[cfg(target_os = "macos")]
 mod acceptance;
+#[cfg(target_os = "macos")]
 mod app_menu;
 mod archive;
 mod backup;
